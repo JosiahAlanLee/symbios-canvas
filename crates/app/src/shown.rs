@@ -504,14 +504,12 @@ impl Shown {
             HeldContent::Control(control) => controls.draw(ui, &item.id, control),
             _ => draw_entry(ui, self.kept(&item.content, loader), item),
         }
+        // A caption at the size of the text, in the quieter colour: the small size, 9 points, was too small to read
+        // on the dark theme, in the window and in a snapshot alike.
         if let Some(caption) = &item.caption {
             ui.add(
-                egui::Label::new(
-                    egui::RichText::new(cut(caption, SHOWN_LABEL_CHARS))
-                        .small()
-                        .weak(),
-                )
-                .wrap(),
+                egui::Label::new(egui::RichText::new(cut(caption, SHOWN_LABEL_CHARS)).weak())
+                    .wrap(),
             );
         }
     }

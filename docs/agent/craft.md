@@ -18,5 +18,9 @@ they press feeds this page.
 
 ## Notes
 
-None yet. Add one as `- YYYY-MM-DD, board <id>: what happened, and the rule it supports or the new rule it asks
-for.`
+Add one as `- YYYY-MM-DD, board <id>: what happened, and the rule it supports or the new rule it asks for.`
+
+- 2026-12-11, board `compare` (the first board of an agent new to the canvas, canvas #6): the two screenshots it was
+  given differed in size and subject, so they showed at two sizes, and the board could only say in words that they
+  were not comparable. Supports "Before | after under one camera": when the pictures cannot share the size and the
+  crop, make them share it before showing them, and when they show different things, say so first.

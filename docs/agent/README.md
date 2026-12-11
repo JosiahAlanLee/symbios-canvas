@@ -7,10 +7,11 @@ example, `canvas help board` the board commands, and `-h` after a command that c
 prints what the running canvas has: its kinds of item, the requests it answers and its limits.
 [../protocol.md](../protocol.md) is the wire under them.
 
-**What works today (2026-12-11, during milestone M1):** `canvas help`, `start`, `status`, `stop`, `restart`, the
-board commands `board new`, `apply`, `patch`, `list`, `get`, `remove` and `show`, and items: `item put` of a text, a
-Markdown document, a PNG or JPEG image or a table (CSV or JSON), from a file or stdin, `item remove`, `canvas kinds`,
-which asks the running canvas what it has, and `layout set`, which arranges a board's items in rows and columns.
+**What works today (2026-12-11: milestone M1, and board state and controls of M2):** `canvas help`, `start`,
+`status`, `stop`, `restart`, the board commands `board new`, `apply`, `patch`, `list`, `get`, `remove` and `show`,
+and items: `item put` of a text, a Markdown document, a PNG or JPEG image or a table (CSV or JSON), from a file or
+stdin, `item remove`, `canvas kinds`, which asks the running canvas what it has, and `layout set`, which arranges a
+board's items in rows and columns.
 `board apply` makes a whole board from one document in one call, and `board patch` changes one by a list of small
 changes in one call; `canvas show notes.md plot.png` puts files on a board with no document to write. The canvas
 keeps its own copy of each content, so a board does not miss a source file you delete, and a file travels once:
@@ -20,8 +21,10 @@ their latest revision, and `board get <id> --revision N` reads an older one back
 or one item of it, as the window shows it, to a PNG you can read, also while the window is minimized. A board holds
 named values, its state, which its document declares: `state get` reads them and `state set` sets them, and the
 person changes them with its controls, items they operate: a button, a toggle, a choice, a slider, a number and a
-text field. The person's side arrives with M2 ([../plan.md](../plan.md), "Milestones"); until then `canvas` refuses its
-commands as `unknown_command`. This page grows with every milestone and says what works.
+text field. The events that tell you the person did something arrive later in M2 ([../plan.md](../plan.md),
+"Milestones"): until then, read what the person set with `state get` once they tell you they have answered, and
+`canvas` refuses the commands still to come as `unknown_command`. This page grows with every milestone and says what
+works.
 
 | Topic | Read it before |
 | --- | --- |
@@ -115,6 +118,30 @@ commands as `unknown_command`. This page grows with every milestone and says wha
    `canvas state get plan`. A button adds 1 to its number at each press, so a count that went up is a press. A
    control travels in the document, never in a file: `item put` takes none. `canvas kinds` lists each control's
    fields ([../protocol.md](../protocol.md), "Items").
+
+   A board that asks the person something declares the answer in its `state`, and gives them the controls to give
+   it with:
+
+   ```json
+   {
+     "title": "Does the new hair look right?",
+     "state": {"verdict": "unsure", "note": ""},
+     "items": [
+       {"id": "after", "content": {"kind": "image", "file": "after.png"}},
+       {"id": "verdict", "content": {"kind": "choice", "label": "Does it look right?", "value": "verdict", "options": [
+         {"value": "yes", "label": "Looks right"},
+         {"value": "no", "label": "Looks wrong"},
+         {"value": "unsure", "label": "Not sure"}
+       ]}},
+       {"id": "note", "content": {"kind": "field", "label": "What is off, if anything", "value": "note", "lines": 3}}
+     ],
+     "layout": {"column": [{"item": "after"}, {"row": [{"item": "verdict"}, {"item": "note"}]}]}
+   }
+   ```
+
+   Once the person says they have answered, `canvas state get hair` reads what they chose and wrote, such as
+   `{"note": "the fringe", "verdict": "no"}`. A choice marks the option equal to its value; `state set` may give it a
+   value that is none of its options, and then it marks none.
 2. What each kind shows, what it is read from, its fields and its limits: `canvas kinds`. It asks the running
    canvas, and lists under `only_command_line_knows` what your command line has that the canvas lacks. One item at
    a time works too: `canvas item put plan intro --kind markdown --file intro.md` puts or replaces one, and
@@ -125,6 +152,9 @@ commands as `unknown_command`. This page grows with every milestone and says wha
    `{"row": [{"item": "before"}, {"item": "after"}]}` for a two-up ([../protocol.md](../protocol.md), "Layouts"). A
    row's nodes share its width by `weight`; a column's take the height their content needs. Items the layout does
    not name follow below it; a document without a layout, or `canvas layout set plan --default`, shows one column.
+   An item's `title` shows above it and its `caption` below it, in a quieter colour. An image shows at its own size,
+   made smaller to fit its place but never larger, so two pictures side by side show at one size only when they
+   have one: make them so before you show them.
 4. Look at what you made before the person does: `canvas snapshot plan --out plan.png`, then read the picture. A
    table cut off or an image shrunk to a stamp is found here. The picture is the window's size and shows the board
    from the top, as the person first sees it; `--item <item>` draws one item alone, and `--size 1280x800` another
