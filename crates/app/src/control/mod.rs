@@ -1,12 +1,15 @@
 //! The control socket: how the `canvas` command line, the tests and later an MCP server reach the running canvas
 //! (docs/protocol.md).
 //!
-//! A Unix socket that only its owner can open, at the path `symbios_canvas_protocol::socket_path` names, with a
-//! lock beside it that makes this canvas the only one listening there ([`open`]). One thread accepts connections,
-//! and each connection gets a thread that reads its one call, hands it to the app over a channel, wakes the app's
-//! loop, and writes the answer back. The app answers in its next frame. It sleeps until something happens
-//! (docs/plan.md, "Quiet when idle"), so a call must wake it: through winit's event loop in the window, or through
-//! the headless loop's channel without one ([`Waker`]).
+//! A Unix socket that only its owner can open, at the path `symbios_canvas_protocol::socket_path` names, with a lock
+//! beside it that makes this canvas the only one listening there ([`open`]). One thread accepts connections, and each
+//! connection gets a thread that reads its one call, hands it to the app over a channel, wakes the app's loop, and
+//! writes the answer back. The app answers in its next frame; an `events` call that finds no event waits for one, and
+//! its connection's thread answers it with the empty page when its wait is over ([`Waiting`]). A `watch` call's
+//! connection stays open after its answer, and its thread writes each event of the session the app hands it, a line
+//! each, while a second thread of the connection notices the client's end closing ([`Watch`]). The app sleeps
+//! until something happens (docs/plan.md, "Quiet when idle"), so a call must wake it: through winit's event loop in the
+//! window, or through the headless loop's channel without one ([`Waker`]).
 //!
 //! As the app ends, its socket's path goes in its last frame ([`withdraw`]), the answers still on their way go out
 //! once its loop has ended ([`Connections::settle`]), and the lock goes last, as the hold drops.
@@ -18,14 +21,15 @@ mod socket;
 use std::fs;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bevy::prelude::*;
 use bevy::window::ExitSystems;
 use bevy::winit::{EventLoopProxy, EventLoopProxyWrapper, WinitUserEvent};
-use symbios_canvas_protocol::{Answer, Call, Failure, HeldItem};
+use symbios_canvas_protocol::{Answer, Call, Failure, HeldItem, MAX_WATCH_QUEUE};
 
 use crate::store::Store;
 
@@ -42,6 +46,124 @@ pub struct Envelope {
     pub kept: Option<Kept>,
     /// Where the app sends the answer.
     pub reply: mpsc::Sender<Answer>,
+    /// For an `events` call that may wait for an event: until when, and where the app leaves the empty page.
+    pub wait: Option<Waiting>,
+    /// For a `watch` call: where the app sends the session's events once it has answered.
+    pub watch: Option<Watch>,
+}
+
+/// How an `events` call waits for its session's next event. The app keeps no timer for it: when it finds no event, it
+/// leaves the empty page here and keeps the call's reply, which the session's next event answers in its frame
+/// ([`crate::events::EventLog::wait`]); at `until` the connection's thread answers the empty page itself, unless the
+/// app has answered first.
+#[derive(Debug, Clone)]
+pub struct Waiting {
+    /// When the wait is over.
+    pub until: Instant,
+    /// The answer for a wait that sees no event: the page the call would have had at once.
+    pub empty: Arc<OnceLock<Answer>>,
+}
+
+/// How a `watch` call's connection follows its session's events. The app answers the call on its reply, hands over
+/// the events after its `since` that the log keeps, in one message that the connection makes the lines of, and from
+/// then on sends each new event of the session, in the frame it happens ([`crate::events::EventLog::watch`]); the
+/// connection's thread writes each as it comes, blocked on its channel in between, so that a watch costs the app no
+/// timer and no frame. The app never waits for the connection: it holds at most [`MAX_WATCH_QUEUE`] new events the
+/// connection has not taken yet, and a watch that would need more has fallen behind and is ended ([`WatchState`]).
+#[derive(Debug, Clone)]
+pub struct Watch {
+    /// Where the app sends the events.
+    pub lines: mpsc::Sender<WatchLine>,
+    /// What the app and the connection's threads tell each other about the watch.
+    pub state: Arc<WatchState>,
+}
+
+/// What the app sends a watch's connection.
+#[derive(Debug, PartialEq)]
+pub enum WatchLine {
+    /// The events the log kept after the watch's `since` as the watch began, oldest first, which the connection's
+    /// thread makes into lines, so that none is made in a frame. They do not count towards [`MAX_WATCH_QUEUE`].
+    Kept(crate::events::Backlog),
+    /// A new event, which counts towards [`MAX_WATCH_QUEUE`] until the connection takes it.
+    New {
+        /// The event's number in its session's log.
+        seq: u64,
+        /// The event's JSON, as an `events` page holds it, without a line end: made once for every watch of the
+        /// session.
+        json: Arc<str>,
+    },
+}
+
+/// What the app and a watch's connection tell each other, with no lock: how many new events the app sent that the
+/// connection has not taken yet, whether its reader has gone or its client closed its sending side, whether it fell
+/// behind, and whether the connection is ending it.
+#[derive(Debug, Default)]
+pub struct WatchState {
+    held: AtomicUsize,
+    gone: AtomicBool,
+    closed: AtomicBool,
+    fell_behind: AtomicBool,
+    ended: AtomicBool,
+}
+
+impl WatchState {
+    /// Counts in a new event the app is about to send, when the watch has room for it: whether it has. A watch that
+    /// has none fell behind, which this marks, and the app lets go of it, so that its connection, once it has written
+    /// the events it holds, writes the last line that says so.
+    pub fn hold_one(&self) -> bool {
+        // Only the app adds, so the count read here only falls before the add.
+        if self.held.load(Ordering::SeqCst) >= MAX_WATCH_QUEUE {
+            self.fell_behind.store(true, Ordering::SeqCst);
+            return false;
+        }
+        self.held.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    /// Counts out a new event the connection has taken.
+    pub fn took_one(&self) {
+        self.held.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Marks the watch's reader gone: reading its connection failed, or a write to it did. The app drops the watch
+    /// in the frame the connection wakes it for, or when it next looks at the watches.
+    pub fn reader_gone(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
+
+    /// Marks the watch closed by its client: reading its connection came to the end, as the client closed its
+    /// sending side, or the whole connection, which the two cannot tell apart. The app drops it as one whose reader
+    /// has gone, and the connection, once it has written the events it holds, writes a last line that says why, when
+    /// the watch did not fall behind; to a client that closed the whole connection, that write fails, harmlessly.
+    pub fn client_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the watch's reader has gone, or its client closed its side: either way the app drops it.
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::SeqCst) || self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Whether the watch's client closed its side of the connection.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Whether the watch fell behind.
+    pub fn fell_behind(&self) -> bool {
+        self.fell_behind.load(Ordering::SeqCst)
+    }
+
+    /// Marks the watch ended by its own connection, before the connection shuts down, so that the end of reading
+    /// which that shutdown brings is not taken for the client closing.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the connection ended the watch itself.
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
 }
 
 /// Items as a board will hold them, which the socket's thread has checked and whose contents it has kept in the
@@ -105,13 +227,29 @@ pub fn serve(
     app.insert_resource(answer::Inbox::new(inbox))
         .insert_resource(answer::Started(Instant::now()))
         .insert_resource(Socket(socket.to_owned()))
-        .add_systems(PreUpdate, answer::answer_calls)
+        .insert_resource(Watched(connections.clone()))
+        .add_systems(PreUpdate, (drop_gone_watches, answer::answer_calls).chain())
         .add_systems(Last, withdraw.after(ExitSystems));
     thread::Builder::new()
         .name("canvas-control".into())
         .spawn(move || connection::accept(listener, calls, waker, counted, store))
         .map(|_| connections)
         .map_err(|error| format!("starting the control socket's thread: {error}"))
+}
+
+/// The connections, as far as the app asks them whether a watch's reader went ([`drop_gone_watches`]).
+#[derive(Resource)]
+struct Watched(Connections);
+
+/// Drops every watch whose reader has gone, of every session, in the frame that a connection woke the app for as it
+/// marked its watch so: a closed reader of a quiet session holds no thread and no file descriptor until the session's
+/// next event. No timer, no polling: a frame in which no reader went costs one atomic swap.
+fn drop_gone_watches(watched: Res<Watched>, events: Option<ResMut<crate::events::EventLog>>) {
+    if watched.0.take_readers_gone()
+        && let Some(mut events) = events
+    {
+        events.drop_gone();
+    }
 }
 
 /// The socket's path, which [`withdraw`] takes away.
@@ -122,16 +260,25 @@ struct Socket(PathBuf);
 /// a window: from then on a client finds no canvas there, as it will once this one has ended, and a canvas that
 /// starts meanwhile waits for the lock rather than taking this one for a running one. A call already on its way
 /// still gets its answer, or hears that the canvas stopped. The hold removes the path again as it drops, and finds
-/// it gone.
-fn withdraw(mut exits: MessageReader<AppExit>, socket: Res<Socket>) {
+/// it gone. Every watch ends in that frame too, so that its connection is served before the canvas lets go of its
+/// socket.
+fn withdraw(
+    mut exits: MessageReader<AppExit>,
+    socket: Res<Socket>,
+    events: Option<ResMut<crate::events::EventLog>>,
+) {
     if exits.read().next().is_some() {
         // INTENTIONAL: best effort; the hold tries again as it drops.
         let _ = fs::remove_file(&socket.0);
+        // Every watch ends with the canvas, with no line more: its connection writes what it holds, and closes.
+        if let Some(mut events) = events {
+            events.end_watches();
+        }
     }
 }
 
 /// The connections the socket's threads serve, counted, so that an ending canvas can let their answers go out before
-/// the process ends and takes the threads with it.
+/// the process ends and takes the threads with it; and whether a watch's reader went since the app last asked.
 #[derive(Clone, Default)]
 pub struct Connections(Arc<Count>);
 
@@ -139,6 +286,7 @@ pub struct Connections(Arc<Count>);
 struct Count {
     open: Mutex<usize>,
     served: Condvar,
+    readers_gone: AtomicBool,
 }
 
 impl Connections {
@@ -146,6 +294,17 @@ impl Connections {
     fn count_in(&self) -> Counted {
         *self.0.open.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         Counted(self.clone())
+    }
+
+    /// Notes that a watch's reader went, after its connection marked the watch so, for the app to drop it in the frame
+    /// the connection wakes it for.
+    fn reader_went(&self) {
+        self.0.readers_gone.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a watch's reader went since the last time this was asked.
+    fn take_readers_gone(&self) -> bool {
+        self.0.readers_gone.swap(false, Ordering::SeqCst)
     }
 
     /// Waits until every connection counted in has been served, or `within` has passed; whether they all were.
@@ -218,6 +377,104 @@ pub(crate) mod tests {
         );
         assert!(settled, "every connection was served");
         assert!(open(&path, Duration::ZERO).is_ok(), "once it has ended");
+    }
+
+    #[test]
+    fn every_watch_ends_in_the_frame_the_canvas_ends_in_with_no_line_more() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixStream;
+
+        let dir = TestDir::new("ending-watch");
+        let path = dir.join("c.sock");
+        let (hold, listener) = open(&path, Duration::ZERO).unwrap();
+        let mut app = App::new();
+        app.add_plugins(TaskPoolPlugin::default())
+            .init_resource::<crate::events::EventLog>();
+        let (wake, wakes) = mpsc::channel();
+        let store = Store::open(&dir.join("store"), u64::MAX).unwrap();
+        let connections = serve(&mut app, &path, listener, Waker::Headless(wake), store).unwrap();
+        let call = symbios_canvas_protocol::Call::new(
+            Some(symbios_canvas_protocol::Id::new("s1").unwrap()),
+            symbios_canvas_protocol::Request::Watch { since: 0 },
+        );
+        let mut stream = UnixStream::connect(&path).unwrap();
+        writeln!(stream, "{}", serde_json::to_string(&call).unwrap()).unwrap();
+        // The call wakes the app, whose frame answers it.
+        wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+        app.update();
+        let mut reader = BufReader::new(stream);
+        let mut answer = String::new();
+        reader.read_line(&mut answer).unwrap();
+        let watching = app
+            .world_mut()
+            .resource_mut::<crate::events::EventLog>()
+            .watchers();
+
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        // Still in the app's hands, not torn down yet: the watch has ended all the same.
+        let mut rest = String::new();
+        let read = reader.read_line(&mut rest).unwrap();
+        drop(app);
+        let settled = connections.settle(SETTLE_WITHIN);
+        drop(hold);
+
+        assert!(answer.starts_with(r#"{"ok":true"#), "{answer}");
+        assert_eq!(watching, 1);
+        assert_eq!(read, 0, "no line more: {rest}");
+        assert!(settled);
+    }
+
+    #[test]
+    fn a_watch_whose_client_closes_is_dropped_in_the_frame_its_wake_brings_with_no_event_and_no_status()
+     {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::os::unix::net::UnixStream;
+
+        let dir = TestDir::new("closed-watch");
+        let path = dir.join("c.sock");
+        let (hold, listener) = open(&path, Duration::ZERO).unwrap();
+        let mut app = App::new();
+        app.add_plugins(TaskPoolPlugin::default())
+            .init_resource::<crate::events::EventLog>();
+        let (wake, wakes) = mpsc::channel();
+        let store = Store::open(&dir.join("store"), u64::MAX).unwrap();
+        let connections = serve(&mut app, &path, listener, Waker::Headless(wake), store).unwrap();
+        let call = symbios_canvas_protocol::Call::new(
+            Some(symbios_canvas_protocol::Id::new("s1").unwrap()),
+            symbios_canvas_protocol::Request::Watch { since: 0 },
+        );
+        let mut stream = UnixStream::connect(&path).unwrap();
+        writeln!(stream, "{}", serde_json::to_string(&call).unwrap()).unwrap();
+        wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+        app.update();
+        let mut reader = BufReader::new(stream);
+        let mut answer = String::new();
+        reader.read_line(&mut answer).unwrap();
+        let held = |app: &App| {
+            app.world()
+                .resource::<crate::events::EventLog>()
+                .open_watches()
+        };
+        let before = held(&app);
+
+        drop(reader);
+        // The connection notices, marks the watch and wakes the app: no event comes, and nobody asks for a status.
+        let woken = wakes.recv_timeout(Duration::from_secs(10));
+        app.update();
+        let after = held(&app);
+        let served = connections.settle(Duration::from_secs(5));
+        drop(app);
+        drop(hold);
+
+        assert!(answer.starts_with(r#"{"ok":true"#), "{answer}");
+        assert!(woken.is_ok(), "the connection woke the app");
+        assert_eq!(
+            (before, after),
+            (1, 0),
+            "dropped in the frame the wake brought"
+        );
+        assert!(served, "the connection's threads ended with the watch");
     }
 
     /// A directory of its own for one test, short enough to hold a socket, removed when the test ends, passed or

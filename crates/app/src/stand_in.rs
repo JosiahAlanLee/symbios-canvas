@@ -1,29 +1,32 @@
 //! The stand-in (canvas #41): input in the person's place, which only a canvas started for tests takes (`stand_in`),
-//! so that a test presses, drags and types through a board's controls as the person would. A canvas with a window
+//! so that a test presses, drags and types through a board's controls, and turns the mouse wheel over its scrolling
+//! regions (canvas #43), as the person would. A canvas with a window
 //! refuses it, as the person's input is the person's ([`StandIn`] is there only in a canvas started for tests).
 //!
-//! The stand-in draws the board's page in an egui context of its own, not one of bevy_egui's: it needs no renderer,
-//! so it works without one (`CANVAS_HEADLESS=1`) as well as with one (`CANVAS_HEADLESS=render`). The page is drawn as
-//! the window draws the board in front, at the call's size, at 1 pixel per point and in the dark theme, with its
-//! contents made ready by loaders of its own, as a snapshot's are. Each step is fed to it as raw input over as many
-//! passes as egui needs to see it, a pass with the pointer over the spot before a press and one after the release, so
-//! that the real widgets answer it: a slider takes the value of the spot clicked, a field the text typed. What the
-//! controls change goes to the board's values as the person's changes go, marked as the stand-in's
-//! ([`Source::StandIn`]). The context stays with its board from one call to the next, so that what has the keyboard
-//! focus stays as well, and goes when the board goes ([`StandIn::forget`]).
+//! The stand-in draws the board's page in an egui context of its own, not one of bevy_egui's: it needs no renderer, so
+//! it works without one (`CANVAS_HEADLESS=1`) as well as with one (`CANVAS_HEADLESS=render`). The page is drawn as the
+//! window draws the board in front, at the call's size, at 1 pixel per point and in the dark theme, with its contents
+//! made ready by loaders of its own, as a snapshot's are. Each step is fed to it as raw input over as many passes as
+//! egui needs to see it, a pass with the pointer over the spot before a press and one after the release, so that the
+//! real widgets answer it: a slider takes the value of the spot clicked, a field the text typed, a scrolling region
+//! the wheel turned over it. What the controls
+//! change goes to the board's values as the person's changes go, marked as the stand-in's ([`Source::StandIn`]), and a
+//! button it presses is a press event by the stand-in, as the person's is by the person. The context stays with its
+//! board from one call to the next, so that what has the keyboard focus stays as well, and how far each scrolling
+//! region is scrolled, and goes when the board goes ([`StandIn::forget`]).
 
-use std::collections::{HashMap, hash_map};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bevy::log::debug;
 use bevy::prelude::{Mut, Resource, World};
 use bevy_egui::egui;
-use symbios_canvas_protocol::{Code, Failure, HeldContent, Id, Size, State, StateRead, Step};
+use symbios_canvas_protocol::{Code, Failure, HeldContent, Id, Size, StateRead, Step};
 
 use crate::boards::{Boards, Source, no_such_board};
 use crate::control::Waker;
 use crate::controls::{Controls, Place};
+use crate::events::EventLog;
 use crate::shown::{Loader, Shown};
 use crate::store::Store;
 use crate::{tabs, ui};
@@ -73,7 +76,8 @@ impl StandIn {
 }
 
 /// One board's page as the stand-in draws it: its own egui context, which keeps what has the keyboard focus, its own
-/// contents and the loaders that make them ready, its clock, and where each control was drawn in the last pass.
+/// contents and the loaders that make them ready, its clock, and where each control and each item was drawn in the
+/// last pass.
 struct Page {
     ctx: egui::Context,
     shown: Shown,
@@ -82,7 +86,12 @@ struct Page {
     loader: Loader,
     /// The time of the next pass, in seconds since the page was made.
     time: f64,
+    /// Where each control was drawn in the last pass, by its item's id.
     places: HashMap<Id, Place>,
+    /// Where each item was drawn in the last pass, by its id.
+    items: HashMap<Id, Place>,
+    /// The controls a press at the pointer would have reached in the last pass, by their items' ids.
+    pointed: HashSet<Id>,
 }
 
 impl Page {
@@ -105,6 +114,8 @@ impl Page {
             loader,
             time: 0.0,
             places: HashMap::new(),
+            items: HashMap::new(),
+            pointed: HashSet::new(),
         })
     }
 }
@@ -117,9 +128,9 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// Draws the board's page once, as it is now, with `events`, and gives the board's values what its controls
-    /// changed, as the stand-in's changes ([`Boards::operate`]). Each value goes on its own, so that one the board
-    /// refuses, such as text past its caps, leaves the others, as in the window.
+    /// Draws the board's page once, as it is now, with `events`, and takes what the stand-in did through its controls
+    /// as the window takes the person's ([`ui::take`]): the board's values take what they changed, each value on its
+    /// own, each button pressed is a press event by the stand-in, and the actions it set off run.
     fn draw(
         &self,
         world: &mut World,
@@ -153,7 +164,8 @@ impl Pass<'_> {
         let mut controls = Controls::live(
             &found.values,
             egui::Id::new(("board", self.session, self.board)),
-        );
+        )
+        .with_keys(&found.keys);
         let (shown, loader) = (&mut page.shown, &page.loader);
         page.ctx
             .run_ui(input, |ui| {
@@ -164,19 +176,21 @@ impl Pass<'_> {
             .drop_without_applying_deltas();
         let drawn = controls.finish();
         page.places = drawn.places;
-        for (name, value) in drawn.changed {
-            if let Err(failure) = world.resource_mut::<Boards>().operate(
+        page.items = drawn.items;
+        page.pointed = drawn.pointed;
+        if drawn.changed.is_empty() && drawn.pressed.is_empty() && drawn.runs.is_empty() {
+            return Ok(());
+        }
+        world.resource_scope(|world, mut events: Mut<EventLog>| {
+            ui::take(
                 Source::StandIn,
                 self.session,
                 self.board,
-                &State::from([(name, value)]),
-            ) {
-                debug!(
-                    "board {}/{}: a change the stand-in made is not taken: {}",
-                    self.session, self.board, failure.message
-                );
-            }
-        }
+                (drawn.changed, drawn.pressed, drawn.runs),
+                &mut world.resource_mut::<Boards>(),
+                &mut events,
+            );
+        });
         Ok(())
     }
 
@@ -210,6 +224,7 @@ impl Pass<'_> {
             Step::Click { item, at } => {
                 let spot = self.spot_now(page, index, item, at.unwrap_or([0.5, 0.5]))?;
                 self.draw(world, page, vec![egui::Event::PointerMoved(spot)])?;
+                self.reached(page, index, item)?;
                 self.draw(world, page, vec![button(spot, true)])?;
                 self.draw(world, page, vec![button(spot, false)])?;
             }
@@ -217,6 +232,7 @@ impl Pass<'_> {
                 let start = self.spot_now(page, index, item, *from)?;
                 let end = self.spot_now(page, index, item, *to)?;
                 self.draw(world, page, vec![egui::Event::PointerMoved(start)])?;
+                self.reached(page, index, item)?;
                 self.draw(world, page, vec![button(start, true)])?;
                 for done in 1..=DRAG_MOVES {
                     let at = start.lerp(end, done as f32 / DRAG_MOVES as f32);
@@ -226,6 +242,33 @@ impl Pass<'_> {
             }
             Step::Type { text } => {
                 self.draw(world, page, vec![egui::Event::Text(text.clone())])?;
+            }
+            Step::Scroll { item, by } => {
+                let spot = self.centre_now(page, index, item)?;
+                self.draw(world, page, vec![egui::Event::PointerMoved(spot)])?;
+                // As a touchpad's scroll comes, which egui takes at once, where a wheel's notches it eases out over
+                // frames: the region moves by `by` in this pass. A positive `by` brings what is further down into
+                // sight, which egui calls moving the content up.
+                let wheel = |delta: egui::Vec2, phase| egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta,
+                    phase,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let delta = -egui::vec2(by[0] as f32, by[1] as f32);
+                self.draw(
+                    world,
+                    page,
+                    vec![
+                        wheel(egui::Vec2::ZERO, egui::TouchPhase::Start),
+                        wheel(delta, egui::TouchPhase::Move),
+                    ],
+                )?;
+                self.draw(
+                    world,
+                    page,
+                    vec![wheel(egui::Vec2::ZERO, egui::TouchPhase::End)],
+                )?;
             }
             Step::Key { key, ctrl, shift } => {
                 let named = key_named(index, key)?;
@@ -270,36 +313,129 @@ impl Pass<'_> {
         item: &Id,
         at: [f64; 2],
     ) -> Result<egui::Pos2, Failure> {
-        let place = page.places.get(item).ok_or_else(|| {
-            Failure::new(
-                Code::Internal,
-                format!("input[{index}]: the stand-in's page did not draw the control `{item}`"),
-                "this is a bug in the canvas: report it with the command",
-            )
-        })?;
+        let place = page
+            .places
+            .get(item)
+            .ok_or_else(|| self.not_drawn(index, "control", item))?;
         // Inside the control's rect by half a point, so that a spot on its edge is on it.
         let rect = place.rect.shrink(0.5);
         let spot = rect.min + egui::vec2(at[0] as f32 * rect.width(), at[1] as f32 * rect.height());
         if place.seen.contains(spot) {
             return Ok(spot);
         }
+        Err(self.out_of_sight(index, "control", item, place))
+    }
+
+    /// The centre of the part of the item in sight, as the last pass drew it, where a `scroll` step turns the wheel;
+    /// refused when none of it is in sight.
+    fn centre(&self, page: &Page, index: usize, item: &Id) -> Result<egui::Pos2, Failure> {
+        let place = page
+            .items
+            .get(item)
+            .ok_or_else(|| self.not_drawn(index, "item", item))?;
+        if place.seen.is_positive() {
+            return Ok(place.seen.center());
+        }
+        Err(self.out_of_sight(index, "item", item, place))
+    }
+
+    /// [`Self::centre`] for a step about to run, as [`Self::spot_now`] is to [`Self::spot`].
+    fn centre_now(&self, page: &Page, index: usize, item: &Id) -> Result<egui::Pos2, Failure> {
+        if !page.items.contains_key(item) {
+            return Err(self.not_drawn_now(index, "item", item));
+        }
+        self.centre(page, index, item).map_err(moved_by_a_step)
+    }
+
+    /// Whether a press at the spot the pointer was moved to in the last pass reaches the item's control, and is not
+    /// taken by what is drawn over the control there, as a node of `layers` drawn after it ([`Drawn::pointed`]).
+    /// Checked before the press, so that nothing is pressed when it fails; the steps before it ran, and what they
+    /// changed stays.
+    ///
+    /// [`Drawn::pointed`]: crate::controls::Drawn::pointed
+    fn reached(&self, page: &Page, index: usize, item: &Id) -> Result<(), Failure> {
+        if page.pointed.contains(item) {
+            return Ok(());
+        }
+        let ran = if index > 0 {
+            "; the steps before it ran, and what they changed stays"
+        } else {
+            ""
+        };
         Err(Failure::new(
             Code::BadRequest,
             format!(
-                "input[{index}]: the control `{item}` is out of sight on the stand-in's page of {}",
+                "input[{index}]: the spot of the control `{item}` is covered by what is drawn over it on the \
+                 stand-in's page of {}, which a press there would reach in its place{ran}",
                 self.size
             ),
             format!(
-                "give `size` a height that reaches down to it, such as {}x{}",
-                self.size.width,
-                (place.rect.bottom().ceil() as u32 + 64).clamp(Size::MIN, Size::MAX)
+                "aim at a spot of it that nothing covers, with `at`, or change the layout so that nothing is drawn \
+                 over it; `canvas board get {}` shows the layout",
+                self.board
             ),
         ))
     }
 
-    /// [`Self::spot`] for a step about to run. Its control was in sight before the call's first step ran, so a
-    /// failure here means that a step before it moved the control out of sight, as text typed into a field of several
-    /// lines grows the field: the failure says that those steps ran, as what they changed stays.
+    /// The failure for a step whose `what`, the control or the item `item`, is drawn at `place` but out of sight.
+    fn out_of_sight(&self, index: usize, what: &str, item: &Id, place: &Place) -> Failure {
+        Failure::new(
+            Code::BadRequest,
+            format!(
+                "input[{index}]: the {what} `{item}` is out of sight on the stand-in's page of {}",
+                self.size
+            ),
+            format!(
+                "give `size` a height that reaches down to it, such as {}x{}, or bring it into sight with a `scroll` \
+                 step over the scrolling region it is in",
+                self.size.width,
+                (place.rect.bottom().ceil() as u32 + 64).clamp(Size::MIN, Size::MAX)
+            ),
+        )
+    }
+
+    /// The failure for a step whose `what`, the control or the item `item`, the page did not draw: the board has it,
+    /// so it is on a page of a `pages` node that does not show.
+    fn not_drawn(&self, index: usize, what: &str, item: &Id) -> Failure {
+        Failure::new(
+            Code::BadRequest,
+            format!(
+                "input[{index}]: the {what} `{item}` is not drawn on the stand-in's page of {}: it is on a page that \
+                 does not show",
+                self.size
+            ),
+            self.not_drawn_hint(),
+        )
+    }
+
+    /// [`Self::not_drawn`] for a step about to run, after the steps before it ran: one of them may have turned the
+    /// page, as a press of a button that counts the value a `pages` node turns on does, or the page never showed, as
+    /// a step after a `scroll` step is checked only as it runs.
+    fn not_drawn_now(&self, index: usize, what: &str, item: &Id) -> Failure {
+        Failure::new(
+            Code::BadRequest,
+            format!(
+                "input[{index}]: the {what} `{item}` is not drawn on the stand-in's page of {}: it is on a page that \
+                 does not show after the steps before it; those steps ran, and what they changed stays",
+                self.size
+            ),
+            self.not_drawn_hint(),
+        )
+    }
+
+    /// The hint of [`Self::not_drawn`] and [`Self::not_drawn_now`].
+    fn not_drawn_hint(&self) -> String {
+        format!(
+            "set the value its `pages` node turns on to the page it is on, with `canvas state set`, then send the \
+             step; `canvas board get {}` shows the layout",
+            self.board
+        )
+    }
+
+    /// [`Self::spot`] for a step about to run. Its control was in sight before the call's first step ran, or it comes
+    /// after a `scroll` step, so a failure here means that a step before it moved the control out of sight, as text
+    /// typed into a field of several lines grows the field, or left it on a page that does not show: the failure says
+    /// that those steps ran, as what they changed stays.
     fn spot_now(
         &self,
         page: &Page,
@@ -307,13 +443,22 @@ impl Pass<'_> {
         item: &Id,
         at: [f64; 2],
     ) -> Result<egui::Pos2, Failure> {
-        self.spot(page, index, item, at).map_err(|failure| Failure {
-            message: format!(
-                "{}, where a step before it moved it; the steps before it ran, and what they changed stays",
-                failure.message
-            ),
-            ..failure
-        })
+        if !page.places.contains_key(item) {
+            return Err(self.not_drawn_now(index, "control", item));
+        }
+        self.spot(page, index, item, at).map_err(moved_by_a_step)
+    }
+}
+
+/// `failure`, of a step whose control or item, drawn on the page, was in sight before the call's first step ran, or is
+/// aimed at after a `scroll` step: a step before it moved it, and those steps ran.
+fn moved_by_a_step(failure: Failure) -> Failure {
+    Failure {
+        message: format!(
+            "{}, where a step before it moved it; the steps before it ran, and what they changed stays",
+            failure.message
+        ),
+        ..failure
     }
 }
 
@@ -327,9 +472,18 @@ fn button(spot: egui::Pos2, pressed: bool) -> egui::Event {
     }
 }
 
-/// The key egui names `name`, for the `index`th step of a call.
+/// The key egui names `name`, or a board binds by it ([`symbios_canvas_protocol::action::KEY_NAMES`]), for the
+/// `index`th step of a call.
 fn key_named(index: usize, name: &str) -> Result<egui::Key, Failure> {
-    egui::Key::from_name(name).ok_or_else(|| {
+    // Every name a board binds a key by, the name egui's `Key` has in the code, such as `Num1`, which egui does not
+    // read as a key's name, and any name egui reads.
+    let bound = || {
+        egui::Key::ALL
+            .iter()
+            .copied()
+            .find(|key| format!("{key:?}") == name)
+    };
+    egui::Key::from_name(name).or_else(bound).ok_or_else(|| {
         Failure::new(
             Code::BadRequest,
             format!("input[{index}]: egui names no key `{name}`"),
@@ -352,10 +506,14 @@ fn refused() -> Failure {
 /// Answers a `stand_in` of the session's board: runs `input`'s steps on the board's page, at `size`, and answers the
 /// board's values after them. A canvas with a window refuses it ([`StandIn`]). A call that cannot run whole is
 /// refused before any step runs: one of more than [`Step::MOST_IN_A_CALL`] steps, of a size out of range, or with a
-/// step that aims at an item the board lacks or at an item that is no control, names a key egui does not, or aims at
-/// a control out of sight on the page as it stands before the steps. A step can still move a later step's control out
-/// of sight, as text typed into a field of several lines grows the field: the later step then fails the call, after
-/// the steps before it ran, and what they changed stays ([`Pass::spot_now`]).
+/// step that aims at an item the board lacks, a click at an item that is no control and has no `do`, a drag at an
+/// item that is no control, a key egui does not
+/// name, or a step before the first `scroll` step that aims at a control or an item out of sight on the page as it
+/// stands before the steps. A step can still move a later step's control out of sight, as text typed into a field of
+/// several lines grows the field, and a `scroll` step moves what is after it: the later step's aim is checked as it
+/// runs, and one out of sight fails the call, after the steps before it ran, and what they changed stays
+/// ([`Pass::spot_now`]). So does a click or a drag whose spot is covered by what is drawn over its control, which a
+/// press there would reach in its place, before the press ([`Pass::reached`]).
 pub fn answer(
     world: &mut World,
     session: &Id,
@@ -399,16 +557,30 @@ pub fn answer(
                         format!("`canvas board get {board}` lists the board's items"),
                     )
                 })?;
-            if !matches!(held.content, HeldContent::Control(_)) {
+            // A click reaches a control, or an item with a `do`, which runs as it is clicked; a drag only a control.
+            let reaches = match step {
+                Step::Scroll { .. } => true,
+                Step::Click { .. } => {
+                    matches!(held.content, HeldContent::Control(_)) || !held.actions.is_empty()
+                }
+                _ => matches!(held.content, HeldContent::Control(_)),
+            };
+            if !reaches {
                 return Err(Failure::new(
                     Code::BadRequest,
                     format!(
-                        "input[{index}]: the item `{item}` is a {}, and a step aims at a control",
-                        held.content.kind()
+                        "input[{index}]: the item `{item}` is a {}{}, and a step aims at a control",
+                        held.content.kind(),
+                        if held.actions.is_empty() {
+                            " without a `do`"
+                        } else {
+                            ""
+                        }
                     ),
                     format!(
-                        "aim a `click` or a `drag` at a button, a toggle, a choice, a slider, a number or a field; \
-                         `canvas board get {board}` lists the board's items with their kinds"
+                        "aim a `click` or a `drag` at a button, a toggle, a choice, a slider, a number or a field, or \
+                         a `click` at an item with a `do`; `canvas board get {board}` lists the board's items with \
+                         their kinds"
                     ),
                 ));
             }
@@ -430,7 +602,8 @@ pub fn answer(
             size,
         };
         pass.settle(world, page)?;
-        // Each control a step aims at is in sight on the page as it stands before any step runs.
+        // Each control or item a step aims at is in sight on the page as it stands before any step runs, up to the
+        // first `scroll` step, which moves what the steps after it aim at.
         for (index, step) in input.iter().enumerate() {
             match step {
                 Step::Click { item, at } => {
@@ -439,6 +612,10 @@ pub fn answer(
                 Step::Drag { item, from, to } => {
                     pass.spot(page, index, item, *from)?;
                     pass.spot(page, index, item, *to)?;
+                }
+                Step::Scroll { item, .. } => {
+                    pass.centre(page, index, item)?;
+                    break;
                 }
                 Step::Type { .. } | Step::Key { .. } => {}
             }
@@ -464,7 +641,7 @@ mod tests {
     use std::sync::mpsc;
 
     use serde_json::json;
-    use symbios_canvas_protocol::{HeldItem, MAX_STORE_BYTES, StateValue};
+    use symbios_canvas_protocol::{HeldItem, MAX_STORE_BYTES, State, StateValue};
 
     use super::*;
     use crate::boards::Document;
@@ -477,18 +654,38 @@ mod tests {
     /// The world of a canvas started for tests, with a store of its own, whose session `s1` has the board `song`
     /// holding `items` and declaring `state`.
     fn canvas(dir: &TestDir, items: Vec<HeldItem>, state: &serde_json::Value) -> World {
+        laid_out(dir, items, state, None)
+    }
+
+    /// [`canvas`], the board laid out by `layout`.
+    fn laid_out(
+        dir: &TestDir,
+        items: Vec<HeldItem>,
+        state: &serde_json::Value,
+        layout: Option<serde_json::Value>,
+    ) -> World {
+        made(
+            dir,
+            Document {
+                keys: Default::default(),
+                when: Vec::new(),
+                title: "Song".into(),
+                items,
+                layout: layout.map(|layout| serde_json::from_value(layout).unwrap()),
+                state: serde_json::from_value(state.clone()).unwrap(),
+            },
+        )
+    }
+
+    /// [`canvas`], the board made by `document`.
+    fn made(dir: &TestDir, document: Document) -> World {
         let mut world = World::new();
         world.insert_resource(Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap());
         // Nothing waits on the loop's end: the stand-in draws its pages itself, in the call.
         world.insert_resource(Waker::Headless(mpsc::channel().0));
         world.init_resource::<StandIn>();
+        world.init_resource::<EventLog>();
         let mut boards = Boards::default();
-        let document = Document {
-            title: "Song".into(),
-            items,
-            layout: None,
-            state: serde_json::from_value(state.clone()).unwrap(),
-        };
         boards
             .apply(&id("s1"), &id("song"), document, false)
             .unwrap();
@@ -496,8 +693,22 @@ mod tests {
         world
     }
 
+    /// A button on the number `value`.
+    fn button(item: &str, value: &str) -> HeldItem {
+        control(
+            item,
+            json!({"kind": "button", "label": item, "value": value}),
+        )
+    }
+
+    /// Where the stand-in's page of the board `song` drew the item `item` in its last pass.
+    fn drawn_at(world: &World, item: &str) -> Place {
+        world.resource::<StandIn>().pages[&(id("s1"), id("song"))].items[&id(item)]
+    }
+
     fn control(item: &str, wire: serde_json::Value) -> HeldItem {
         HeldItem {
+            actions: Vec::new(),
             id: id(item),
             title: None,
             caption: None,
@@ -618,10 +829,178 @@ mod tests {
     }
 
     #[test]
+    fn a_button_the_stand_in_clicks_is_a_press_event_by_the_stand_in_and_no_other_control_is_one() {
+        use symbios_canvas_protocol::{By, EventKind};
+
+        let dir = TestDir::new("stand-in-press");
+        let mut world = canvas(&dir, controls(), &start());
+
+        run(
+            &mut world,
+            json!([
+                {"click": "play"},
+                {"click": "loop"},
+                {"click": "level", "at": [0.75, 0.5]},
+                {"click": "notes"},
+                {"type": "hello"},
+                {"click": "play"}
+            ]),
+            None,
+        )
+        .unwrap();
+
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let presses: Vec<(u64, By, &EventKind)> = page
+            .events
+            .iter()
+            .map(|event| (event.seq, event.by, &event.what))
+            .collect();
+        let play = EventKind::Press {
+            item: id("play"),
+            label: "Play".into(),
+        };
+        assert_eq!(
+            presses,
+            [(1, By::StandIn, &play), (2, By::StandIn, &play)],
+            "each press of the button, and nothing the other controls changed"
+        );
+        assert!(page.events.iter().all(|event| event.board == id("song")));
+    }
+
+    #[test]
+    fn a_bound_key_an_item_clicked_and_a_field_sent_from_run_their_actions_and_a_field_keeps_its_keys()
+     {
+        use symbios_canvas_protocol::{By, EventKind};
+
+        let dir = TestDir::new("stand-in-actions");
+        let words = "Click me";
+        Store::open(&dir.join("store"), MAX_STORE_BYTES)
+            .unwrap()
+            .put(words.as_bytes())
+            .unwrap();
+        let mut items = controls();
+        for held in &mut items {
+            if held.id == id("notes") {
+                held.actions =
+                    serde_json::from_value(json!([{"send": "noted", "values": ["notes"]}]))
+                        .unwrap();
+            }
+        }
+        let mut story = control(
+            "story",
+            json!({"kind": "field", "label": "Story", "value": "story", "lines": 3}),
+        );
+        story.actions =
+            serde_json::from_value(json!([{"send": "told", "values": ["story"]}])).unwrap();
+        items.push(story);
+        let mut state = start();
+        state["story"] = json!("");
+        items.push(HeldItem {
+            actions: serde_json::from_value(json!([{"toggle": "looped"}])).unwrap(),
+            id: id("words"),
+            title: Some("Words".into()),
+            caption: None,
+            content: HeldContent::Text {
+                hash: crate::store::content_hash(words.as_bytes()),
+                size: words.len() as u64,
+            },
+        });
+        let mut world = made(
+            &dir,
+            Document {
+                keys: serde_json::from_value(
+                    json!({"Num1": [{"step": "plays"}], "Ctrl+ArrowRight": [{"step": "bpm", "by": 10}]}),
+                )
+                .unwrap(),
+                when: Vec::new(),
+                title: "Song".into(),
+                items,
+                layout: None,
+                state: serde_json::from_value(state).unwrap(),
+            },
+        );
+
+        let keyed = run(
+            &mut world,
+            json!([
+                {"key": "Num1"},
+                {"key": "ArrowRight", "ctrl": true},
+                {"key": "ArrowRight"},
+                {"click": "words"}
+            ]),
+            None,
+        )
+        .unwrap();
+        // The field has the keyboard: the key it takes runs nothing, and Enter sends from it.
+        let sent = run(
+            &mut world,
+            json!([{"click": "notes"}, {"type": "hi"}, {"key": "1"}, {"key": "Enter"}]),
+            None,
+        )
+        .unwrap();
+        // In a field of several lines Enter starts a line, and Ctrl+Enter sends.
+        let told = run(
+            &mut world,
+            json!([{"click": "story"}, {"type": "a"}, {"key": "Enter"}, {"type": "b"}, {"key": "Enter", "ctrl": true}]),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(keyed[&id("plays")], StateValue::Number(1.0));
+        assert_eq!(
+            keyed[&id("bpm")],
+            StateValue::Number(100.0),
+            "Ctrl+ArrowRight, and not ArrowRight alone"
+        );
+        assert_eq!(
+            keyed[&id("looped")],
+            StateValue::Bool(true),
+            "the text's `do`"
+        );
+        assert_eq!(sent[&id("plays")], StateValue::Number(1.0));
+        assert_eq!(sent[&id("notes")], StateValue::Text("hi".into()));
+        assert_eq!(told[&id("story")], StateValue::Text("a\nb".into()));
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let events: Vec<(By, &EventKind)> = page
+            .events
+            .iter()
+            .map(|event| (event.by, &event.what))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (
+                    By::StandIn,
+                    &EventKind::Send {
+                        what: id("noted"),
+                        values: State::from([(id("notes"), StateValue::Text("hi".into()))]),
+                        item: Some(id("notes")),
+                        label: Some("Notes".into()),
+                        key: None,
+                        when: None,
+                    }
+                ),
+                (
+                    By::StandIn,
+                    &EventKind::Send {
+                        what: id("told"),
+                        values: State::from([(id("story"), StateValue::Text("a\nb".into()))]),
+                        item: Some(id("story")),
+                        label: Some("Story".into()),
+                        key: None,
+                        when: None,
+                    }
+                )
+            ]
+        );
+    }
+
+    #[test]
     fn a_call_that_cannot_run_whole_is_refused_before_any_step_runs() {
         let dir = TestDir::new("stand-in-refused");
         let mut items = controls();
         items.push(HeldItem {
+            actions: Vec::new(),
             id: id("words"),
             title: None,
             caption: None,
@@ -671,7 +1050,7 @@ mod tests {
             (words.code, words.message.as_str()),
             (
                 Code::BadRequest,
-                "input[1]: the item `words` is a text, and a step aims at a control"
+                "input[1]: the item `words` is a text without a `do`, and a step aims at a control"
             )
         );
         assert_eq!(
@@ -786,5 +1165,275 @@ mod tests {
             .unwrap();
         assert_eq!(board.values[&id("notes")], StateValue::Text(words));
         assert_eq!(board.values[&id("goes")], StateValue::Number(0.0));
+    }
+
+    #[test]
+    fn a_page_that_holds_no_scrolling_region_scrolls_as_a_board_so_its_end_is_in_reach() {
+        let dir = TestDir::new("stand-in-deep-page");
+        // A text for each line of the page, each kept in the store, and the button at the end of the page.
+        let mut items = Vec::new();
+        let mut lines = Vec::new();
+        {
+            let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+            for number in 0..60 {
+                let words = format!("Line {number} of a long page");
+                store.put(words.as_bytes()).unwrap();
+                items.push(HeldItem {
+                    actions: Vec::new(),
+                    id: id(&format!("line{number}")),
+                    title: None,
+                    caption: None,
+                    content: HeldContent::Text {
+                        hash: crate::store::content_hash(words.as_bytes()),
+                        size: words.len() as u64,
+                    },
+                });
+                lines.push(json!({"item": format!("line{number}")}));
+            }
+        }
+        items.push(button("deep", "deep"));
+        items.push(button("x", "x"));
+        lines.push(json!({"item": "deep"}));
+        let layout =
+            json!({"pages": [{"column": lines}, {"scroll": {"item": "x"}}], "page": "page"});
+        let mut world = laid_out(
+            &dir,
+            items,
+            &json!({"page": 0, "deep": 0, "x": 0}),
+            Some(layout),
+        );
+
+        let below = run(&mut world, json!([{"click": "deep"}]), None).unwrap_err();
+        let pressed = run(
+            &mut world,
+            json!([{"scroll": "line0", "by": [0, 100_000]}, {"click": "deep"}]),
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            below
+                .message
+                .starts_with("input[0]: the control `deep` is out of sight"),
+            "{}",
+            below.message
+        );
+        assert_eq!(pressed[&id("deep")], StateValue::Number(1.0));
+        let deep = drawn_at(&world, "deep");
+        assert_eq!(deep.seen, deep.rect, "scrolled into sight: {deep:?}");
+    }
+
+    #[test]
+    fn two_feeds_side_by_side_scroll_each_on_its_own_between_a_header_and_a_footer_that_stay() {
+        let dir = TestDir::new("stand-in-two-feeds");
+        let feed = |prefix: &str| -> (Vec<HeldItem>, serde_json::Value) {
+            let names: Vec<String> = (0..80).map(|number| format!("{prefix}{number}")).collect();
+            let posts: Vec<serde_json::Value> =
+                names.iter().map(|name| json!({"item": name})).collect();
+            (
+                names.iter().map(|name| button(name, "posts")).collect(),
+                json!({"scroll": {"column": posts}}),
+            )
+        };
+        let ((left, left_node), (right, right_node)) = (feed("a"), feed("b"));
+        let mut items = vec![button("head", "heads"), button("foot", "feet")];
+        items.extend(left);
+        items.extend(right);
+        let layout = json!({"column": [
+            {"item": "head"},
+            {"row": [left_node, right_node]},
+            {"item": "foot"}
+        ]});
+        let mut world = laid_out(
+            &dir,
+            items,
+            &json!({"heads": 0, "feet": 0, "posts": 0}),
+            Some(layout),
+        );
+
+        let footed = run(&mut world, json!([{"click": "foot"}]), None).unwrap();
+        let (foot, b0) = (drawn_at(&world, "foot"), drawn_at(&world, "b0"));
+        let left_end = run(
+            &mut world,
+            json!([{"scroll": "a0", "by": [0, 100_000]}, {"click": "a79"}]),
+            None,
+        )
+        .unwrap();
+        let after_left = (
+            drawn_at(&world, "foot"),
+            drawn_at(&world, "a0"),
+            drawn_at(&world, "b0"),
+        );
+        let right_end = run(
+            &mut world,
+            json!([{"scroll": "b0", "by": [0, 100_000]}, {"click": "b79"}, {"click": "foot"}]),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(footed[&id("feet")], StateValue::Number(1.0));
+        assert!(
+            foot.rect.bottom() <= 800.0 && foot.rect.bottom() > 800.0 - 24.0,
+            "the footer at the bottom of the page: {foot:?}"
+        );
+        assert_eq!(foot.seen, foot.rect, "the footer in sight");
+        assert_eq!(left_end[&id("posts")], StateValue::Number(1.0));
+        assert_eq!(
+            after_left.0, foot,
+            "the footer stays as the left feed scrolls"
+        );
+        assert_eq!(
+            after_left.1.seen,
+            egui::Rect::NOTHING,
+            "the left feed scrolled"
+        );
+        assert_eq!(after_left.2, b0, "and the right one did not");
+        assert_eq!(right_end[&id("posts")], StateValue::Number(2.0));
+        assert_eq!(right_end[&id("feet")], StateValue::Number(2.0));
+        assert_eq!(
+            drawn_at(&world, "foot"),
+            foot,
+            "the footer stays as the right feed scrolls"
+        );
+        assert_eq!(drawn_at(&world, "b0").seen, egui::Rect::NOTHING);
+    }
+
+    #[test]
+    fn a_click_on_a_control_that_another_covers_fails_before_the_press_and_one_on_a_spot_it_leaves_is_taken()
+     {
+        use symbios_canvas_protocol::EventKind;
+
+        let state = json!({"under": 0, "over": 0});
+        let items = || {
+            vec![
+                button("under", "under"),
+                control(
+                    "over",
+                    json!({"kind": "button", "label": "over", "value": "over"}),
+                ),
+            ]
+        };
+        let long = || {
+            vec![
+                control(
+                    "under",
+                    json!({"kind": "button", "label": "under, a button with a long label", "value": "under"}),
+                ),
+                button("over", "over"),
+            ]
+        };
+        let dir = TestDir::new("stand-in-covered");
+        let mut covered = laid_out(
+            &dir,
+            items(),
+            &state,
+            Some(json!({"layers": [{"item": "under"}, {"item": "over", "at": [0, 0]}]})),
+        );
+        let other = TestDir::new("stand-in-uncovered");
+        let mut beside = laid_out(
+            &other,
+            long(),
+            &state,
+            Some(
+                json!({"layers": [{"item": "under"}, {"item": "over", "at": [0, 0], "size": [40, 40]}]}),
+            ),
+        );
+
+        let failed = run(
+            &mut covered,
+            json!([{"click": "over"}, {"click": "under"}]),
+            None,
+        )
+        .unwrap_err();
+        let dragged = run(
+            &mut covered,
+            json!([{"drag": "under", "from": [0.5, 0.5], "to": [0.6, 0.5]}]),
+            None,
+        )
+        .unwrap_err();
+        let taken = run(
+            &mut beside,
+            json!([{"click": "under", "at": [0.9, 0.5]}]),
+            None,
+        )
+        .unwrap();
+        let still_covered = run(
+            &mut beside,
+            json!([{"click": "under", "at": [0.02, 0.5]}]),
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(failed.code, Code::BadRequest);
+        assert!(
+            failed.message.starts_with(
+                "input[1]: the spot of the control `under` is covered by what is drawn over it"
+            ) && failed
+                .message
+                .ends_with("the steps before it ran, and what they changed stays"),
+            "{}",
+            failed.message
+        );
+        assert!(failed.hint.contains("`at`"), "{}", failed.hint);
+        assert!(
+            dragged
+                .message
+                .starts_with("input[0]: the spot of the control `under` is covered"),
+            "{}",
+            dragged.message
+        );
+        let values = &covered
+            .resource::<Boards>()
+            .find(&id("s1"), &id("song"))
+            .unwrap()
+            .values;
+        assert_eq!(
+            (&values[&id("over")], &values[&id("under")]),
+            (&StateValue::Number(1.0), &StateValue::Number(0.0)),
+            "the step before ran, and nothing was pressed for the covered one"
+        );
+        let page = covered.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let pressed: Vec<&EventKind> = page.events.iter().map(|event| &event.what).collect();
+        assert_eq!(
+            pressed,
+            [&EventKind::Press {
+                item: id("over"),
+                label: "over".into()
+            }]
+        );
+        assert_eq!(taken[&id("under")], StateValue::Number(1.0));
+        assert_eq!(taken[&id("over")], StateValue::Number(0.0));
+        assert!(
+            still_covered.message.contains("is covered"),
+            "{}",
+            still_covered.message
+        );
+    }
+
+    #[test]
+    fn a_control_on_a_page_that_does_not_show_after_the_steps_before_it_says_so() {
+        let dir = TestDir::new("stand-in-turned");
+        let items = vec![button("next", "page"), button("back", "backs")];
+        let layout = json!({"pages": [{"item": "next"}, {"item": "back"}], "page": "page"});
+        let mut world = laid_out(&dir, items, &json!({"page": 0, "backs": 0}), Some(layout));
+
+        // A press of `next` counts up the value the pages turn on, which turns the page away from it.
+        let turned = run(
+            &mut world,
+            json!([{"click": "next"}, {"click": "next"}]),
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            turned.message,
+            "input[1]: the control `next` is not drawn on the stand-in's page of 1280x800: it is on a page that does \
+             not show after the steps before it; those steps ran, and what they changed stays"
+        );
+        let board = world.resource::<Boards>();
+        assert_eq!(
+            board.find(&id("s1"), &id("song")).unwrap().values[&id("page")],
+            StateValue::Number(1.0)
+        );
     }
 }

@@ -10,9 +10,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
-    Bytes, Change, Code, ContentHash, Failure, Id, Item, ItemSet, MAX_ANSWER_SECS, MAX_LINE_BYTES,
-    MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Node, PROTOCOL_VERSION, State,
-    StateValue, Step,
+    Bytes, Change, Code, ContentHash, Failure, Id, Item, ItemSet, Keys, MAX_ANSWER_SECS,
+    MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Node, PROTOCOL_VERSION,
+    State, StateValue, Step, When,
 };
 
 /// One request with what surrounds it: the line a client writes to the socket.
@@ -81,7 +81,8 @@ pub enum Request {
         title: String,
     },
     /// Make the session's board what a document says, in one call: its title, its items in their order, its layout,
-    /// and the names of its state with their starting values: [`BoardApplied`](crate::BoardApplied). The board is
+    /// the names of its state with their starting values, and what it does by itself, its keys and its whens:
+    /// [`BoardApplied`](crate::BoardApplied). The board is
     /// made when the session has none of that id, and the items the document does not name are removed, so that the
     /// document is the board. A document that changes nothing makes no revision, and one with problems changes
     /// nothing: it is refused with [`Code::BadDocument`], which lists every problem found, each with its place.
@@ -107,6 +108,15 @@ pub enum Request {
             deserialize_with = "crate::state::names_or_none"
         )]
         state: State,
+        /// The keys the board binds, each with the actions it runs as the person presses it while the board is in
+        /// front and no widget has the keyboard ([`Keys`]): at most [`MAX_KEYS`](crate::MAX_KEYS). None when not
+        /// given.
+        #[serde(default, skip_serializing_if = "Keys::is_empty")]
+        keys: Keys,
+        /// The values the board follows, each with the actions it runs as the value changes ([`When`]): at most
+        /// [`MAX_WHENS`](crate::MAX_WHENS). None when not given.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        when: Vec<When>,
         /// Whether the board's tab comes to the front inside the canvas once the call is done, as `board_show`
         /// brings it.
         #[serde(default, skip_serializing_if = "is_false")]
@@ -245,19 +255,36 @@ pub enum Request {
         /// event is missed.
         #[serde(default)]
         since: u64,
-        /// How long to wait for an event when there is none, in seconds, up to
-        /// [`MAX_WAIT_SECS`]; 0 answers at once.
+        /// How long to wait for an event when there is none, in seconds, up to [`MAX_WAIT_SECS`], as which the canvas
+        /// takes a longer wait; 0 answers at once. The session's first event answers a call that waits, and one that
+        /// sees none is answered at the end of its wait with the page it would have had at once.
         #[serde(default)]
         wait_secs: u32,
+    },
+    /// Follow the session's events as they come, on a connection that stays open: the first line back is the answer,
+    /// [`Watching`](crate::Watching), and after it the canvas sends one line per event, each the
+    /// [`Event`](crate::Event) as an `events` page holds it: first the events after `since` that the log still keeps,
+    /// oldest first, then each new event of the session, in the frame it happens. A watch sees only its own session's
+    /// events. It ends when the canvas ends, with no line more; when its reader falls more than
+    /// [`MAX_WATCH_QUEUE`](crate::MAX_WATCH_QUEUE) events behind, with a last line that fails with
+    /// [`Code::FellBehind`]; or when its caller closes its sending side of the connection, with a last line that fails
+    /// with [`Code::BadRequest`]. At most [`MAX_WATCHES`](crate::MAX_WATCHES) are open at once, and one more is
+    /// refused with [`Code::TooLarge`]. A watch whose reader has gone is dropped.
+    Watch {
+        /// The last event already seen; 0 for all the log keeps. A `since` past the newest event reads as 0, as for
+        /// `events`.
+        #[serde(default)]
+        since: u64,
     },
     /// Input in the person's place, for tests: the board's values after it, as
     /// [`StateRead`](crate::StateRead) gives them. Only a canvas started for tests (with `CANVAS_HEADLESS` set) takes
     /// it, and a canvas with a window refuses it with [`Code::BadRequest`], as the person's input is the person's.
     /// The canvas draws the board's page off screen, as large as `size`, and feeds it each step in turn as the
     /// person's pointer and keyboard would reach it; what the controls change goes to the board's values as the
-    /// person's changes go. A step that does not read, or aims at an item the board lacks or at an item that is no
-    /// control, is refused before any step runs. The page keeps what has the keyboard focus from one call to the
-    /// next, so text typed in one call goes into the field clicked in the call before.
+    /// person's changes go. A step that does not read, aims at an item the board lacks, or clicks or drags an item
+    /// that is no control, is refused before any step runs. The page keeps what has the keyboard focus from one call
+    /// to the next, so text typed in one call goes into the field clicked in the call before, and how far each
+    /// scrolling region is scrolled.
     StandIn {
         /// The board.
         board: Id,
@@ -292,6 +319,7 @@ impl Request {
         "content_has",
         "snapshot",
         "events",
+        "watch",
         "stand_in",
     ];
 
@@ -317,6 +345,7 @@ impl Request {
             Self::ContentHas { .. } => "content_has",
             Self::Snapshot { .. } => "snapshot",
             Self::Events { .. } => "events",
+            Self::Watch { .. } => "watch",
             Self::StandIn { .. } => "stand_in",
         }
     }
@@ -523,6 +552,8 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                 items,
                 layout,
                 state,
+                keys,
+                when,
                 show,
                 reset_state,
                 ..
@@ -546,6 +577,8 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                     items,
                     layout,
                     state,
+                    keys,
+                    when,
                     show,
                     reset_state,
                 },
@@ -815,6 +848,10 @@ struct BoardApplyRequest<'a> {
     #[serde(default, deserialize_with = "crate::state::names_or_none")]
     state: State,
     #[serde(default)]
+    keys: Keys,
+    #[serde(default)]
+    when: Vec<When>,
+    #[serde(default)]
     show: bool,
     #[serde(default)]
     reset_state: bool,
@@ -999,6 +1036,8 @@ mod tests {
         );
         round_trip(
             Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("plan"),
                 title: None,
                 items: vec![],
@@ -1011,9 +1050,12 @@ mod tests {
         );
         round_trip(
             Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("plan"),
                 title: Some("The plan".into()),
                 items: vec![Item {
+                    actions: Vec::new(),
                     id: id("figure"),
                     title: None,
                     caption: Some("0.26.1".into()),
@@ -1067,6 +1109,7 @@ mod tests {
             Request::ItemPut {
                 board: id("plan"),
                 item: Item {
+                    actions: Vec::new(),
                     id: id("intro"),
                     title: None,
                     caption: None,
@@ -1131,6 +1174,16 @@ mod tests {
             json!({ "command": "events", "since": 41, "wait_secs": 100 }),
         );
         round_trip(
+            Request::Watch { since: 41 },
+            json!({ "command": "watch", "since": 41 }),
+        );
+        let from_the_start = json!({ "protocol": PROTOCOL_VERSION, "session": "s1", "request": { "command": "watch" } });
+        assert_eq!(
+            read_call(&from_the_start.to_string()).unwrap().request,
+            Request::Watch { since: 0 },
+            "a watch without `since` follows every event the log keeps"
+        );
+        round_trip(
             Request::BoardPatch {
                 board: id("plan"),
                 changes: vec![
@@ -1159,6 +1212,8 @@ mod tests {
         );
         round_trip(
             Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("song"),
                 title: None,
                 items: vec![],
@@ -1414,6 +1469,39 @@ mod tests {
     }
 
     #[test]
+    fn a_board_apply_carries_its_keys_and_whens_and_reads_back_the_same_on_its_own_path() {
+        let line = json!({
+            "protocol": PROTOCOL_VERSION,
+            "session": "s1",
+            "request": {
+                "command": "board_apply",
+                "board": "deck",
+                "items": [{"id": "next", "content": {"kind": "button", "label": "Next"}, "do": [{"step": "slide"}]}],
+                "state": {"slide": 0},
+                "keys": {"ArrowLeft": [{"step": "slide", "by": -1, "min": 0}]},
+                "when": [{"changes": "slide", "do": [{"send": "turned", "values": ["slide"]}]}]
+            }
+        });
+        let call = read_call(&line.to_string()).unwrap();
+        let Request::BoardApply {
+            items, keys, when, ..
+        } = &call.request
+        else {
+            panic!("{call:?}");
+        };
+        assert_eq!(items[0].actions.len(), 1);
+        assert_eq!(keys.0[0].0, "ArrowLeft");
+        assert_eq!(when[0].changes, id("slide"));
+        assert_eq!(serde_json::to_value(&call).unwrap(), line);
+        // A key that does not read is a bad request, as any field that does not read.
+        let mut wrong = line.clone();
+        wrong["request"]["keys"] = json!({"N": [{"flip": "a"}]});
+        let failure = read_call(&wrong.to_string()).unwrap_err();
+        assert_eq!(failure.code, Code::BadRequest);
+        assert!(failure.message.contains("flip"), "{}", failure.message);
+    }
+
+    #[test]
     fn the_commands_listed_are_every_request_the_crate_reads_in_its_order() {
         // serde names every request it reads when it meets a command it does not: a request added to the crate is
         // on that list, which no one keeps by hand.
@@ -1443,6 +1531,7 @@ mod tests {
                 since: 0,
                 wait_secs: 0,
             },
+            Request::Watch { since: 0 },
         ];
         for request in requests {
             assert_eq!(
@@ -1640,6 +1729,7 @@ mod tests {
                 Request::ItemPut {
                     board: id("plan"),
                     item: Item {
+                        actions: Vec::new(),
                         id: id("a"),
                         title: None,
                         caption: None,
@@ -1734,6 +1824,7 @@ mod tests {
     #[test]
     fn an_image_at_the_content_cap_fits_in_a_line() {
         let item = Item {
+            actions: Vec::new(),
             id: id("big"),
             title: None,
             caption: None,
@@ -1764,9 +1855,12 @@ mod tests {
         let call = Call::new(
             Some(id("s1")),
             Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("plan"),
                 title: Some("The plan".into()),
                 items: vec![Item {
+                    actions: Vec::new(),
                     id: id("long"),
                     title: None,
                     caption: None,
@@ -1786,6 +1880,8 @@ mod tests {
         assert_eq!(
             read_call(last).unwrap().request,
             Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("plan"),
                 title: None,
                 items: vec![],
@@ -1897,6 +1993,7 @@ mod tests {
                 board: id("plan"),
                 changes: vec![
                     Change::Put(Item {
+                        actions: Vec::new(),
                         id: id("long"),
                         title: None,
                         caption: None,
@@ -2026,6 +2123,8 @@ mod tests {
         assert!(Request::BoardShow { board: id("b") }.needs_session());
         assert!(
             Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("b"),
                 title: None,
                 items: vec![],
@@ -2089,6 +2188,8 @@ mod tests {
     fn an_apply_or_a_patch_asks_for_its_board_to_be_shown_only_when_it_says_so() {
         round_trip(
             Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("plan"),
                 title: None,
                 items: vec![],

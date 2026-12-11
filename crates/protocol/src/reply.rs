@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Bytes, ContentHash, Event, HeldItem, Id, Node, State};
+use crate::{Bytes, ContentHash, Event, HeldItem, Id, Keys, Node, State, When};
 
 /// What `status` answers. `app` and `protocol` keep their names and meanings in every version, since `status` is
 /// answered whatever the version. The other fields may change in a later version: they read as 0 when a canvas
@@ -22,6 +22,9 @@ pub struct Status {
     /// How many boards the canvas holds.
     #[serde(default)]
     pub boards: u32,
+    /// How many `watch` connections are open, of every session: each follows its session's events as they come.
+    #[serde(default)]
+    pub watchers: u32,
     /// The canvas's process id, for a person who has to end a canvas that no longer answers.
     #[serde(default)]
     pub pid: u32,
@@ -107,6 +110,12 @@ pub struct Board {
     /// not the value it has now, which `state_get` reads; left out when it declares none.
     #[serde(default, skip_serializing_if = "State::is_empty")]
     pub state: State,
+    /// The keys its document binds at this revision, each with its actions; left out when it binds none.
+    #[serde(default, skip_serializing_if = "Keys::is_empty")]
+    pub keys: Keys,
+    /// The values its document follows at this revision, each with its actions; left out when it follows none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<When>,
 }
 
 /// What `board_remove` answers.
@@ -224,6 +233,17 @@ pub struct SnapshotSaved {
     pub revision: u64,
 }
 
+/// What `watch` answers, as the first line of its connection, before the events it sends one a line: where it
+/// starts, and what it missed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Watching {
+    /// The `since` the watch starts after: the one asked for, or 0 when that is past the session's newest event, as
+    /// for `events` ([`Request::Watch`](crate::Request::Watch)).
+    pub since: u64,
+    /// How many of the session's events after `since` the log dropped unread, as it keeps only the newest.
+    pub dropped: u64,
+}
+
 /// What `events` answers. Like an [`Event`], it serializes and never deserializes.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct EventPage {
@@ -263,9 +283,17 @@ mod tests {
                 uptime_secs: 3600,
                 sessions: 2,
                 boards: 5,
+                watchers: 1,
                 pid: 4242,
             },
-            json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5, "pid": 4242 }),
+            json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5, "watchers": 1, "pid": 4242 }),
+        );
+        round_trip(
+            &Watching {
+                since: 41,
+                dropped: 0,
+            },
+            json!({ "since": 41, "dropped": 0 }),
         );
         round_trip(
             &BoardCreated {
@@ -298,12 +326,15 @@ mod tests {
         );
         round_trip(
             &Board {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("plan"),
                 session: id("s1"),
                 title: "The plan".into(),
                 revision: 4,
                 layout: Some(Node::new(Part::Item(id("intro")))),
                 items: vec![HeldItem {
+                    actions: Vec::new(),
                     id: id("intro"),
                     title: None,
                     caption: None,
@@ -424,6 +455,7 @@ mod tests {
                 uptime_secs: 0,
                 sessions: 0,
                 boards: 4,
+                watchers: 0,
                 pid: 0,
             }
         );
@@ -432,6 +464,8 @@ mod tests {
     #[test]
     fn a_board_without_a_layout_says_so_with_null() {
         let board = Board {
+            keys: Default::default(),
+            when: Vec::new(),
             board: id("plan"),
             session: id("s1"),
             title: "The plan".into(),

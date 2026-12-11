@@ -43,9 +43,11 @@ pub enum Control {
 pub struct Button {
     /// The words on the button.
     pub label: String,
-    /// The number of the board's state that each press adds 1 to: until a board's actions come, the agent sees each
-    /// press as the count going up.
-    pub value: Id,
+    /// The number of the board's state that each press adds 1 to, so that the agent sees each press as the count
+    /// going up; none for a button whose item has `do`, the actions a press runs
+    /// ([`Item::actions`](crate::Item::actions)), which may leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Id>,
 }
 
 /// A box the person ticks or clears.
@@ -265,7 +267,7 @@ fn write_number<S: Serializer>(number: &f64, serializer: S) -> Result<S::Ok, S::
 }
 
 /// Writes a number that is given as [`write_number`] writes it.
-fn write_some_number<S: Serializer>(
+pub(crate) fn write_some_number<S: Serializer>(
     number: &Option<f64>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
@@ -314,21 +316,22 @@ impl Control {
         }
     }
 
-    /// The value of its board's state it shows and changes.
-    pub fn shows(&self) -> Shows<'_> {
+    /// The value of its board's state it shows and changes; none for a button without `value`, whose item's `do` runs
+    /// in its place.
+    pub fn shows(&self) -> Option<Shows<'_>> {
         let (name, needs) = match self {
-            Self::Button(button) => (&button.value, StateType::Number),
+            Self::Button(button) => (button.value.as_ref()?, StateType::Number),
             Self::Toggle(toggle) => (&toggle.value, StateType::Bool),
             Self::Choice(choice) => (&choice.value, choice.needs()),
             Self::Slider(slider) => (&slider.value, StateType::Number),
             Self::Number(number) => (&number.value, StateType::Number),
             Self::Field(field) => (&field.value, StateType::Text),
         };
-        Shows {
+        Some(Shows {
             kind: self.kind(),
             name,
             needs,
-        }
+        })
     }
 
     /// Its words, each with what a failure calls it: its label, a field's placeholder and the labels of a choice's
@@ -618,7 +621,7 @@ pub fn control_problems<'a>(
             let crate::Content::Control(control) = &item.content else {
                 return None;
             };
-            let shows = control.shows();
+            let shows = control.shows()?;
             let declared = match declared(shows.name) {
                 None => None,
                 Some(None) => return None,
@@ -694,7 +697,7 @@ mod tests {
         let kinds = [&button, &toggle, &choice, &slider, &number, &field].map(Control::kind);
         assert_eq!(kinds, Control::KINDS);
         let needs = [&button, &toggle, &choice, &slider, &number, &field]
-            .map(|control| control.shows().needs);
+            .map(|control| control.shows().unwrap().needs);
         use StateType::{Bool, Number as Num, Text};
         assert_eq!(needs, [Num, Bool, Text, Num, Num, Text]);
         let Control::Choice(choice) = choice else {
@@ -710,10 +713,6 @@ mod tests {
             (
                 json!({"kind": "button", "value": "presses"}),
                 "a button item needs `label`",
-            ),
-            (
-                json!({"kind": "button", "label": "Go"}),
-                "a button item needs `value`",
             ),
             (
                 json!({"kind": "choice", "value": "key"}),

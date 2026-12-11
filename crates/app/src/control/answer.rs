@@ -1,4 +1,6 @@
-//! The app's side of the socket: each frame answers the calls that the socket's threads handed over since the last.
+//! The app's side of the socket: each frame answers the calls that the socket's threads handed over since the last,
+//! but for an `events` call that finds no event and asks to wait, which its session's next event answers. A `watch`
+//! is answered at once, and its session's events follow on its connection.
 
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Instant;
@@ -9,8 +11,9 @@ use symbios_canvas_protocol::{
     describe,
 };
 
-use super::{Envelope, Kept};
-use crate::boards::{Boards, Document, no_such_board};
+use super::{Envelope, Kept, Waiting, Watch};
+use crate::boards::{Boards, Document, Source, no_such_board};
+use crate::events::EventLog;
 use crate::stand_in::{self, StandIn};
 use crate::tabs::Tabs;
 
@@ -39,7 +42,8 @@ impl Inbox {
 pub struct Started(pub Instant);
 
 /// Answers every call waiting, in the order they came. A `snapshot` is taken over a few frames, and answered once its
-/// picture is taken ([`crate::snapshot`]); it shows the board as this call's turn finds it.
+/// picture is taken ([`crate::snapshot`]); it shows the board as this call's turn finds it. An `events` call that asks
+/// to wait and finds no event is answered by its session's next event ([`answer_events`]).
 ///
 /// Exclusive, as later requests may need any part of the world; a frame with nothing waiting costs one `try_recv`.
 pub fn answer_calls(world: &mut World) {
@@ -48,10 +52,94 @@ pub fn answer_calls(world: &mut World) {
             crate::snapshot::ask(world, &envelope.call, envelope.reply);
             continue;
         }
+        if let Some(wait) = envelope.wait {
+            answer_events(world, &envelope.call, wait, envelope.reply);
+            continue;
+        }
+        if let Some(watch) = envelope.watch {
+            answer_watch(world, &envelope.call, watch, &envelope.reply);
+            continue;
+        }
         let answer = answer(world, &envelope.call, envelope.kept);
         // INTENTIONAL: the client may have stopped waiting; there is nobody left to tell.
         let _ = envelope.reply.send(answer);
     }
+}
+
+/// Answers an `events` call that asks to wait, as `wait` says: with its page at once when there are events after its
+/// `since`, or when its wait is over already; otherwise it leaves the empty page for the connection's thread, which
+/// answers it at the deadline, and the session's next event answers it on `reply` in its frame
+/// ([`EventLog::wait`]). The empty page is left before the deadline is looked at, so that a connection whose wait
+/// ends meanwhile finds it.
+fn answer_events(world: &mut World, call: &Call, wait: Waiting, reply: mpsc::Sender<Answer>) {
+    let Request::Events { since, .. } = call.request else {
+        // INTENTIONAL: the client may have stopped waiting; there is nobody left to tell.
+        let _ = reply.send(answer(world, call, None));
+        return;
+    };
+    let page = call
+        .require_session()
+        .and_then(|session| Ok((session, event_log(world)?)));
+    let (session, mut log) = match page {
+        Ok(found) => found,
+        Err(failure) => {
+            // INTENTIONAL: as above.
+            let _ = reply.send(failure.into());
+            return;
+        }
+    };
+    let page = log.page(session, since);
+    if page.events.is_empty() {
+        // INTENTIONAL: the app is the only one to set it, once.
+        let _ = wait.empty.set(Answer::done(&page));
+        if Instant::now() < wait.until {
+            log.wait(session, since, wait.until, reply);
+            return;
+        }
+    }
+    // INTENTIONAL: as above.
+    let _ = reply.send(Answer::done(page));
+}
+
+/// Answers a `watch` call, and from then on its session's events follow on `watch` ([`EventLog::watch`]); its
+/// connection writes the answer before them. A watch past the cap of those open is refused. A watch whose connection
+/// no longer waits for its answer is marked gone, and dropped as a watch whose reader has gone is.
+fn answer_watch(world: &mut World, call: &Call, watch: Watch, reply: &mpsc::Sender<Answer>) {
+    let Request::Watch { since } = call.request else {
+        // INTENTIONAL: the client may have stopped waiting; there is nobody left to tell.
+        let _ = reply.send(answer(world, call, None));
+        return;
+    };
+    let found = call
+        .require_session()
+        .and_then(|session| Ok((session, event_log(world)?)));
+    let (session, mut log) = match found {
+        Ok(found) => found,
+        Err(failure) => {
+            // INTENTIONAL: as above.
+            let _ = reply.send(failure.into());
+            return;
+        }
+    };
+    let state = watch.state.clone();
+    let answer = match log.watch(session, since, watch) {
+        Ok(watching) => Answer::done(watching),
+        Err(failure) => failure.into(),
+    };
+    if reply.send(answer).is_err() {
+        state.reader_gone();
+    }
+}
+
+/// The event log, which every canvas has.
+fn event_log(world: &mut World) -> Result<Mut<'_, EventLog>, Failure> {
+    world.get_resource_mut::<EventLog>().ok_or_else(|| {
+        Failure::new(
+            Code::Internal,
+            "the canvas has no event log",
+            "this is a bug in the canvas: report it with the command",
+        )
+    })
 }
 
 /// The answer to one call, with what the socket's thread kept for it. A request reaches only the boards of the
@@ -87,6 +175,8 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             title,
             layout,
             state,
+            keys,
+            when,
             show,
             reset_state,
             ..
@@ -100,6 +190,8 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
                 items,
                 layout: layout.clone(),
                 state: state.clone(),
+                keys: keys.clone(),
+                when: when.clone(),
             };
             let applied =
                 world
@@ -162,11 +254,30 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             Answer::done(world.resource::<Boards>().state(session, board, names)?)
         }
         // Values are no revision: the board's tab is not marked.
+        // A value it changes that a `when` of the board follows runs the `when`'s actions, set off by the agent, within
+        // the caps of one trigger.
         Request::StateSet { board, values } => {
             let session = call.require_session()?;
+            let before = crate::actions::before(world.resource::<Boards>(), session, board);
             let written = world
                 .resource_mut::<Boards>()
                 .set_state(session, board, values)?;
+            if written.changed
+                && let Some(before) = before
+                && world.contains_resource::<EventLog>()
+            {
+                world.resource_scope(|world, mut events: Mut<EventLog>| {
+                    crate::actions::follow(
+                        Source::Agent,
+                        session,
+                        board,
+                        &before,
+                        &mut crate::actions::Budget::default(),
+                        &mut world.resource_mut::<Boards>(),
+                        &mut events,
+                    );
+                });
+            }
             Answer::done(written)
         }
         Request::BoardList { all } => {
@@ -222,16 +333,17 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             let session = call.require_session()?;
             Answer::done(stand_in::answer(world, session, board, input, *size)?)
         }
-        other => {
-            let command = other.command();
-            let arrives = describe::NOT_YET
-                .iter()
-                .find(|(later, _)| *later == command)
-                .map_or("a later build answers it", |(_, arrives)| arrives);
+        // A call that asks to wait comes with its wait, and is answered by `answer_events`.
+        Request::Events { since, .. } => {
+            let session = call.require_session()?;
+            Answer::done(event_log(world)?.page(session, *since))
+        }
+        // A watch comes with its connection's channel, and is answered by `answer_watch`.
+        Request::Watch { .. } => {
             return Err(Failure::new(
                 Code::Internal,
-                format!("this canvas build does not answer `{command}` yet: {arrives}"),
-                "`canvas kinds` lists the requests this canvas answers; a later build answers the rest",
+                "`watch` reached the app without the channel its events go down",
+                "this is a bug in the canvas: report it with the command",
             ));
         }
     })
@@ -264,7 +376,11 @@ fn retab(world: &mut World, session: &Id, board: &Id) {
         .put(session, board, &title, revision);
 }
 
-fn status(world: &World) -> Status {
+/// The canvas's status, with the watches still open, those whose readers have gone dropped first.
+fn status(world: &mut World) -> Status {
+    let watchers = world
+        .get_resource_mut::<EventLog>()
+        .map_or(0, |mut log| log.watchers());
     let boards = world.resource::<Boards>();
     Status {
         app: env!("CARGO_PKG_VERSION").to_owned(),
@@ -272,6 +388,7 @@ fn status(world: &World) -> Status {
         uptime_secs: world.resource::<Started>().0.elapsed().as_secs(),
         sessions: boards.sessions(),
         boards: boards.count(),
+        watchers: u32::try_from(watchers).unwrap_or(u32::MAX),
         pid: std::process::id(),
     }
 }
@@ -293,6 +410,7 @@ mod tests {
         world.init_resource::<Tabs>();
         world.insert_resource(Inbox::new(inbox));
         world.insert_resource(Started(Instant::now()));
+        world.init_resource::<EventLog>();
         (world, calls)
     }
 
@@ -315,6 +433,7 @@ mod tests {
         text: &str,
     ) -> Answer {
         let item = Item {
+            actions: Vec::new(),
             id: id("note"),
             title: None,
             caption: None,
@@ -354,6 +473,15 @@ mod tests {
     }
 
     fn ask(calls: &mpsc::Sender<Envelope>, request: Request) -> mpsc::Receiver<Answer> {
+        ask_waiting(calls, request, None)
+    }
+
+    /// [`ask`], for a call that waits as `wait` says, as the socket's thread hands over an `events` call.
+    fn ask_waiting(
+        calls: &mpsc::Sender<Envelope>,
+        request: Request,
+        wait: Option<Waiting>,
+    ) -> mpsc::Receiver<Answer> {
         let (reply, answer) = mpsc::channel();
         let call = Call::new(Some(Id::new("s1").unwrap()), request);
         calls
@@ -361,6 +489,8 @@ mod tests {
                 call,
                 kept: None,
                 reply,
+                wait,
+                watch: None,
             })
             .unwrap();
         answer
@@ -417,27 +547,188 @@ mod tests {
         assert_eq!(exits(&world), [AppExit::Success]);
     }
 
+    fn waiting_for(secs: u64) -> Waiting {
+        Waiting {
+            until: Instant::now() + std::time::Duration::from_secs(secs),
+            empty: std::sync::Arc::new(std::sync::OnceLock::new()),
+        }
+    }
+
     #[test]
-    fn a_request_this_build_cannot_answer_yet_says_which_milestone_brings_it() {
+    fn events_are_answered_at_once_when_there_are_some_and_a_call_that_waits_is_answered_by_the_next()
+     {
         let (mut world, calls) = world_with_inbox();
-        let answer = ask(
+        let events = |since, wait_secs| Request::Events { since, wait_secs };
+        let pressed = |world: &mut World| {
+            world.resource_mut::<EventLog>().press(
+                crate::boards::Source::StandIn,
+                &id("s1"),
+                &id("song"),
+                &id("play"),
+                "Play",
+            )
+        };
+
+        // None yet: a call that does not wait gets the empty page, one that waits gets nothing in this frame.
+        let at_once = ask(&calls, events(0, 0));
+        let wait = waiting_for(20);
+        let waits = ask_waiting(&calls, events(0, 20), Some(wait.clone()));
+        let without_session = {
+            let (reply, answer) = mpsc::channel();
+            calls
+                .send(Envelope {
+                    call: Call::new(None, events(0, 20)),
+                    kept: None,
+                    reply,
+                    wait: Some(waiting_for(20)),
+                    watch: None,
+                })
+                .unwrap();
+            answer
+        };
+        answer_calls(&mut world);
+        let empty = done(at_once.try_recv().unwrap());
+        let unanswered = waits.try_recv();
+        let left = wait.empty.get().cloned();
+
+        // The press answers the waiting call in its frame, with what a call from its `since` would get.
+        let seq = pressed(&mut world);
+        let woken = done(waits.try_recv().unwrap());
+        // With an event after its `since`, a call that would wait is answered at once.
+        let found = ask_waiting(&calls, events(0, 20), Some(waiting_for(20)));
+        answer_calls(&mut world);
+
+        assert_eq!(
+            empty,
+            serde_json::json!({"events": [], "next": 0, "dropped": 0})
+        );
+        assert_eq!(unanswered, Err(mpsc::TryRecvError::Empty));
+        assert_eq!(
+            left,
+            Some(Answer::done(
+                serde_json::json!({"events": [], "next": 0, "dropped": 0})
+            ))
+        );
+        assert_eq!(
+            failed(without_session.try_recv().unwrap()).code,
+            Code::SessionRequired
+        );
+        assert_eq!(seq, 1);
+        assert_eq!(woken["events"][0]["kind"], "press");
+        assert_eq!(woken["events"][0]["payload"]["label"], "Play");
+        assert_eq!(woken["next"], 1);
+        assert_eq!(done(found.try_recv().unwrap()), woken);
+        assert_eq!(world.resource::<EventLog>().waiting(&id("s1")), 0);
+    }
+
+    #[test]
+    fn a_call_whose_wait_is_over_when_the_app_takes_it_is_answered_the_empty_page_and_does_not_wait()
+     {
+        let (mut world, calls) = world_with_inbox();
+        let over = Waiting {
+            until: Instant::now() - std::time::Duration::from_millis(1),
+            empty: std::sync::Arc::new(std::sync::OnceLock::new()),
+        };
+        let answer = ask_waiting(
             &calls,
             Request::Events {
                 since: 0,
-                wait_secs: 0,
+                wait_secs: 20,
             },
+            Some(over.clone()),
         );
 
         answer_calls(&mut world);
 
-        let Answer::Failed(failure) = answer.try_recv().unwrap() else {
-            panic!("events was answered");
+        let empty = serde_json::json!({"events": [], "next": 0, "dropped": 0});
+        assert_eq!(done(answer.try_recv().unwrap()), empty);
+        assert_eq!(
+            over.empty.get(),
+            Some(&Answer::done(empty)),
+            "left for the connection, whose wait may end first"
+        );
+        assert_eq!(world.resource::<EventLog>().waiting(&id("s1")), 0);
+    }
+
+    #[test]
+    fn a_watch_is_answered_where_it_starts_its_events_follow_and_status_counts_the_watchers() {
+        let (mut world, calls) = world_with_inbox();
+        let pressed = |world: &mut World, session: &str| {
+            world.resource_mut::<EventLog>().press(
+                crate::boards::Source::StandIn,
+                &id(session),
+                &id("song"),
+                &id("play"),
+                "Play",
+            )
         };
-        assert_eq!(failure.code, Code::Internal);
-        assert!(
-            failure.message.contains("`events`") && failure.message.contains("M2"),
-            "{}",
-            failure.message
+        pressed(&mut world, "s1");
+        let watch = |calls: &mpsc::Sender<Envelope>, session: Option<&str>, since: u64| {
+            let (reply, answer) = mpsc::channel();
+            let (lines, received) = mpsc::channel();
+            let state = std::sync::Arc::new(super::super::WatchState::default());
+            calls
+                .send(Envelope {
+                    call: Call::new(session.map(id), Request::Watch { since }),
+                    kept: None,
+                    reply,
+                    wait: None,
+                    watch: Some(Watch {
+                        lines,
+                        state: state.clone(),
+                    }),
+                })
+                .unwrap();
+            (answer, received, state)
+        };
+        let status =
+            |world: &mut World| done(from(world, None, Request::Status))["watchers"].clone();
+        let before = status(&mut world);
+
+        let (answer, received, _) = watch(&calls, Some("s1"), 0);
+        let (other_answer, other_received, other_state) = watch(&calls, Some("s2"), 7);
+        let (refused, _, _) = watch(&calls, None, 0);
+        answer_calls(&mut world);
+        let both = status(&mut world);
+        pressed(&mut world, "s1");
+        other_state.reader_gone();
+        let one = status(&mut world);
+
+        assert_eq!(before, 0);
+        assert_eq!(
+            done(answer.try_recv().unwrap()),
+            serde_json::json!({"since": 0, "dropped": 0})
+        );
+        assert_eq!(
+            done(other_answer.try_recv().unwrap()),
+            serde_json::json!({"since": 0, "dropped": 0}),
+            "a since past the newest event reads as 0"
+        );
+        assert_eq!(
+            failed(refused.try_recv().unwrap()).code,
+            Code::SessionRequired
+        );
+        let lines: Vec<(u64, bool)> = received
+            .try_iter()
+            .flat_map(|line| match line {
+                super::super::WatchLine::Kept(backlog) => backlog
+                    .lines()
+                    .map(|(seq, _)| (seq, false))
+                    .collect::<Vec<_>>(),
+                super::super::WatchLine::New { seq, .. } => vec![(seq, true)],
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [(1, false), (2, true)],
+            "the event kept, then the new one"
+        );
+        assert!(other_received.try_recv().is_err(), "s2 has had no event");
+        assert_eq!((both, one), (serde_json::json!(2), serde_json::json!(1)));
+        // Without its channel, a watch is a bug, and says so.
+        assert_eq!(
+            failed(from(&mut world, Some("s1"), Request::Watch { since: 0 })).code,
+            Code::Internal
         );
     }
 
@@ -481,6 +772,7 @@ mod tests {
     /// A request of every command the protocol has, in its order.
     fn every_request() -> Vec<Request> {
         let item = Item {
+            actions: Vec::new(),
             id: id("note"),
             title: None,
             caption: None,
@@ -492,6 +784,8 @@ mod tests {
             Request::Describe,
             board_new("plan", "The plan"),
             Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("plan"),
                 title: None,
                 items: vec![],
@@ -545,6 +839,7 @@ mod tests {
                 since: 0,
                 wait_secs: 0,
             },
+            Request::Watch { since: 0 },
             Request::StandIn {
                 board: id("plan"),
                 input: vec![],
@@ -707,6 +1002,7 @@ mod tests {
         let store = Store::open(&dir.join("store"), u64::MAX).unwrap();
         let apply = |world: &mut World, caption: &str| {
             let items = vec![Item {
+                actions: Vec::new(),
                 id: id("note"),
                 title: None,
                 caption: Some(caption.into()),
@@ -714,9 +1010,18 @@ mod tests {
                     text: "the plan".into(),
                 },
             }];
-            let kept =
-                items::keep_document(&store, None, &items, None, &Default::default()).unwrap();
+            let kept = items::keep_document(
+                &store,
+                None,
+                &items,
+                None,
+                &Default::default(),
+                (&Default::default(), &[]),
+            )
+            .unwrap();
             let request = Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("plan"),
                 title: None,
                 items,
@@ -742,6 +1047,8 @@ mod tests {
             &mut world,
             Some("s1"),
             Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("plan"),
                 title: None,
                 items: vec![],
@@ -787,6 +1094,7 @@ mod tests {
             )
         };
         let note = Change::Put(Item {
+            actions: Vec::new(),
             id: id("note"),
             title: None,
             caption: None,
@@ -974,8 +1282,18 @@ mod tests {
         let store = Store::open(&dir.join("store"), u64::MAX).unwrap();
         done(from(&mut world, Some("s1"), board_new("notes", "Notes")));
         let apply = |world: &mut World, show: bool| {
-            let kept = items::keep_document(&store, None, &[], None, &Default::default()).unwrap();
+            let kept = items::keep_document(
+                &store,
+                None,
+                &[],
+                None,
+                &Default::default(),
+                (&Default::default(), &[]),
+            )
+            .unwrap();
             let request = Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: id("plan"),
                 title: None,
                 items: vec![],
@@ -1043,6 +1361,8 @@ mod tests {
     fn state_is_read_and_set_by_calls_and_a_set_makes_no_revision_and_leaves_the_tab_unmarked() {
         let (mut world, _calls) = world_with_inbox();
         let apply = Request::BoardApply {
+            keys: Default::default(),
+            when: Vec::new(),
             board: id("song"),
             title: None,
             items: vec![],
@@ -1173,6 +1493,7 @@ mod tests {
         world.insert_resource(crate::control::Waker::Headless(mpsc::channel().0));
         world.init_resource::<StandIn>();
         let play = symbios_canvas_protocol::HeldItem {
+            actions: Vec::new(),
             id: id("play"),
             title: None,
             caption: None,
@@ -1182,9 +1503,12 @@ mod tests {
             .unwrap(),
         };
         let apply = Request::BoardApply {
+            keys: Default::default(),
+            when: Vec::new(),
             board: id("song"),
             title: None,
             items: vec![Item {
+                actions: Vec::new(),
                 id: id("play"),
                 title: None,
                 caption: None,

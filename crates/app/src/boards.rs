@@ -17,11 +17,12 @@
 //! revision once that is kept on disk, and the values it changes with it ([`Boards::keep`]): what the disk cannot keep
 //! changes nothing and fails, so that the window never shows what a restart would lose.
 //!
-//! A control on a board shows a value its state declares, of the control's type: a put of one meets the state as the
-//! changes before it left it, and a change that takes away a name a control shows, or gives it another type, fails
-//! ([`Draft::shows`], [`Draft::declare`]). What the person changes through a control comes in one way, with where it
-//! came from ([`Boards::operate`]), and is written at the end of the frame, at most every [`WRITE_EVERY`] while the
-//! person keeps changing it.
+//! A control on a board shows a value its state declares, of the control's type, and so does every action of the
+//! board, an item's `do`, a key's or a `when`'s, name values it declares, of the types the actions need: a put of one
+//! meets the state as the changes before it left it, and a change that takes away a name a control shows or an action
+//! or a `when` names, or gives it another type, fails ([`Draft::shows`], [`Draft::declare`]). What the person changes
+//! through a control comes in one way, with where it came from ([`Boards::operate`]), and is written at the end of the
+//! frame, at most every [`WRITE_EVERY`] while the person keeps changing it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
@@ -31,12 +32,15 @@ use std::time::{Duration, Instant};
 use bevy::app::AppExit;
 use bevy::log::{debug, warn};
 use bevy::prelude::{MessageReader, Res, ResMut, Resource};
+use serde::{Deserialize, Serialize};
+use symbios_canvas_protocol::action::{Use, check_uses};
 use symbios_canvas_protocol::control::Shows;
 use symbios_canvas_protocol::{
     Board as BoardAnswer, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved,
-    BoardSummary, Change, Code, Failure, HeldContent, HeldItem, Id, ItemRemoved, ItemSet,
-    ItemWritten, LayoutWritten, MAX_BOARD_ITEMS, MAX_STATE_NAMES, Node, Problem, State, StateRead,
-    StateType, StateValue, StateWritten, check_label, check_state_change, check_state_len,
+    BoardSummary, By, Change, Code, Failure, HeldContent, HeldItem, Id, ItemRemoved, ItemSet,
+    ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_STATE_NAMES, Node, Problem, State,
+    StateRead, StateType, StateValue, StateWritten, When, check_label, check_state_change,
+    check_state_len,
 };
 
 use crate::control::Waker;
@@ -61,6 +65,10 @@ pub struct Board {
     pub items: Vec<HeldItem>,
     /// The names of its state its document declares, each with its starting value.
     pub state: State,
+    /// The keys its document binds, each with the actions it runs.
+    pub keys: Keys,
+    /// The values its document follows, each with the actions it runs as the value changes.
+    pub when: Vec<When>,
     /// The values of its state now: one for each name `state` declares, of the type of its starting value.
     pub values: State,
     /// Whether its values have changed since they were last kept on disk: those a call changes are kept before it
@@ -96,6 +104,8 @@ impl Board {
             layout: self.layout.clone(),
             items: self.items.clone(),
             state: self.state.clone(),
+            keys: self.keys.clone(),
+            when: self.when.clone(),
         }
     }
 
@@ -110,6 +120,8 @@ impl Board {
             layout: self.layout.clone(),
             items: self.items.clone(),
             state: self.state.clone(),
+            keys: self.keys.clone(),
+            when: self.when.clone(),
         }
     }
 }
@@ -127,6 +139,8 @@ impl From<Saved> for Board {
             items: saved.items,
             values: saved.state.clone(),
             state: saved.state,
+            keys: saved.keys,
+            when: saved.when,
             unsaved: false,
             written: None,
         }
@@ -172,22 +186,36 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 pub const WRITE_EVERY: Duration = Duration::from_millis(250);
 
 /// Where a change of a board's values that no call makes comes from: the person, through a control in the window, or
-/// the stand-in, which a canvas started for tests takes in the person's place (`stand_in`). The events of milestone
-/// M2 (canvas #17) are to say which.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// the stand-in, which a canvas started for tests takes in the person's place (`stand_in`); or, for the changes the
+/// actions of a `when` make, the agent, whose `state_set` changed the value the `when` follows ([`crate::actions`]).
+/// An event says which in its `by` ([`crate::events`]), and the event log keeps it under the same names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Source {
     /// The person, in the window.
     Person,
     /// The stand-in, in place of the person, for tests.
     StandIn,
+    /// An agent, whose `state_set` changed a value a `when` follows.
+    Agent,
 }
 
 impl Source {
     /// Who it is, as the log says it.
-    fn who(self) -> &'static str {
+    pub fn who(self) -> &'static str {
         match self {
             Self::Person => "the person",
             Self::StandIn => "the stand-in",
+            Self::Agent => "a `when` an agent's `state_set` set off",
+        }
+    }
+
+    /// What an event it sets off says in `by`.
+    pub fn by(self) -> By {
+        match self {
+            Self::Person => By::Person,
+            Self::StandIn => By::StandIn,
+            Self::Agent => By::Agent,
         }
     }
 }
@@ -236,7 +264,18 @@ impl Boards {
                 created: false,
             });
         }
-        self.create(session, board, title, Vec::new(), None, State::new())?;
+        self.create(
+            session,
+            board,
+            Document {
+                title: title.to_owned(),
+                items: Vec::new(),
+                layout: None,
+                state: State::new(),
+                keys: Keys::default(),
+                when: Vec::new(),
+            },
+        )?;
         Ok(BoardCreated {
             board: board.clone(),
             revision: 1,
@@ -244,12 +283,12 @@ impl Boards {
         })
     }
 
-    /// Makes the session's board `board` what a document says: its title, its items in their order, its layout and
-    /// the names of its state with their starting values, each checked already ([`crate::items::keep_document`]). A
-    /// board the session does not have is made at revision 1, its values its starting values; on one it has, the
-    /// document replaces all four, the items it does not name go, and its values follow the names it declares
-    /// ([`keep_or_start`]), each starting again when `reset`. A document the board is already makes no revision,
-    /// and leaves its values as they are, unless `reset`.
+    /// Makes the session's board `board` what a document says: its title, its items in their order, its layout, the
+    /// names of its state with their starting values, and its keys and whens, each checked already
+    /// ([`crate::items::keep_document`]). A board the session does not have is made at revision 1, its values its
+    /// starting values; on one it has, the document replaces all of them, the items it does not name go, and its
+    /// values follow the names it declares ([`keep_or_start`]), each starting again when `reset`. A document the
+    /// board is already makes no revision, and leaves its values as they are, unless `reset`.
     pub fn apply(
         &mut self,
         session: &Id,
@@ -258,13 +297,7 @@ impl Boards {
         reset: bool,
     ) -> Result<BoardApplied, Failure> {
         if self.find(session, board).is_none() {
-            let Document {
-                title,
-                items,
-                layout,
-                state,
-            } = document;
-            self.create(session, board, &title, items, layout, state)?;
+            self.create(session, board, document)?;
             return Ok(BoardApplied {
                 board: board.clone(),
                 revision: 1,
@@ -317,7 +350,8 @@ impl Boards {
             };
             match (change, kept) {
                 (Change::Put(item), Ok(Some(held))) => {
-                    if let Err(failure) = draft.shows(&held).and_then(|()| draft.put(held)) {
+                    let shown = draft.shows(&held).map_err(|(_, failure)| failure);
+                    if let Err(failure) = shown.and_then(|()| draft.put(held)) {
                         draft.stand_in(&item.id, item.content.kind());
                         problem(failure);
                     }
@@ -375,25 +409,27 @@ impl Boards {
     /// Makes a board the session does not have, at revision 1, with what it holds, its values its starting values,
     /// and keeps that revision on disk. Its values need no file of their own until they change: a board without one
     /// starts from its starting values.
-    fn create(
-        &mut self,
-        session: &Id,
-        board: &Id,
-        title: &str,
-        items: Vec<HeldItem>,
-        layout: Option<Node>,
-        state: State,
-    ) -> Result<(), Failure> {
+    fn create(&mut self, session: &Id, board: &Id, document: Document) -> Result<(), Failure> {
+        let Document {
+            title,
+            items,
+            layout,
+            state,
+            keys,
+            when,
+        } = document;
         let made = Board {
             session: session.clone(),
             id: board.clone(),
             made: self.next_made,
-            title: title.to_owned(),
+            title,
             revision: 1,
             layout,
             items,
             values: state.clone(),
             state,
+            keys,
+            when,
             unsaved: false,
             written: None,
         };
@@ -474,6 +510,8 @@ impl Boards {
                 layout: saved.layout,
                 items: saved.items,
                 state: saved.state,
+                keys: saved.keys,
+                when: saved.when,
             }),
             Ok(None) => Err(Failure::new(
                 Code::NoSuchRevision,
@@ -506,9 +544,10 @@ impl Boards {
             .ok_or_else(|| no_such_board(board))?;
         let id = item.id.clone();
         let mut draft = Draft::of(found, board);
-        // A control meets the board's state as it is, at the place of its value in the call.
-        draft.shows(&item).map_err(|failure| {
-            Failure::values(vec![Problem::new("item.content.value", Some(&id), failure)])
+        // A control and the item's actions meet the board's state as it is, at the place in the call of the value it
+        // shows or of its `do`.
+        draft.shows(&item).map_err(|(at, failure)| {
+            Failure::values(vec![Problem::new(format!("item.{at}"), Some(&id), failure)])
         })?;
         let replaced = draft.put(item)?;
         let (revision, _) = self.keep(session, board, draft, false)?;
@@ -665,6 +704,48 @@ impl Boards {
         Ok(true)
     }
 
+    /// Sets `values` in `next`, a copy of the session's board's values that a run of actions changes before the board
+    /// takes it whole ([`Boards::take_values`]), checked as [`Boards::with_values`] checks them against the board's
+    /// values: so that the actions of a run change one copy, and not each a copy of its own. Values that fail leave
+    /// `next` as it was.
+    pub fn change_values(
+        &self,
+        session: &Id,
+        board: &Id,
+        next: &mut State,
+        values: &State,
+    ) -> Result<(), Failure> {
+        let index = self
+            .position(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        self.set_in(index, next, values)
+    }
+
+    /// Gives the session's board `next` as its values, which a run of actions set off by `source` changed from a copy
+    /// of them ([`Boards::change_values`]), as [`Boards::operate`] gives it the values a control changed: they make no
+    /// revision, and the end of the frame writes them. Answers whether a value changed.
+    pub fn take_values(&mut self, source: Source, session: &Id, board: &Id, next: State) -> bool {
+        let Some(index) = self.position(session, board) else {
+            return false;
+        };
+        let found = &mut self.boards[index];
+        if next == found.values {
+            return false;
+        }
+        debug!(
+            "board {session}/{board}: actions {} set off changed {}",
+            source.who(),
+            next.iter()
+                .filter(|(name, value)| found.values.get(*name) != Some(value))
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        found.values = next;
+        found.unsaved = true;
+        true
+    }
+
     /// The values of the board at `index` once `values` are set: each name must be one its latest document declares,
     /// and each value of the type of the name's starting value and within its caps. Values with problems fail with
     /// every problem found, each at its value's place ([`Failure::values`]); and values that would leave the board's
@@ -672,6 +753,14 @@ impl Boards {
     /// `values`. The agent's values come here before they are written at once ([`Boards::set_state`]), and the values
     /// a control changes before they are kept by marking the board's values unsaved ([`Boards::operate`]).
     fn with_values(&self, index: usize, values: &State) -> Result<State, Failure> {
+        let mut next = self.boards[index].values.clone();
+        self.set_in(index, &mut next, values)?;
+        Ok(next)
+    }
+
+    /// Sets `values` in `next`, values of the board at `index`, checked as [`Boards::with_values`] says; values that
+    /// fail leave `next` as it was.
+    fn set_in(&self, index: usize, next: &mut State, values: &State) -> Result<(), Failure> {
         let found = &self.boards[index];
         let mut problems = Vec::new();
         for (name, value) in values {
@@ -689,18 +778,23 @@ impl Boards {
         if !problems.is_empty() {
             return Err(Failure::values(problems));
         }
-        let mut next = found.values.clone();
-        next.extend(
-            values
-                .iter()
-                .map(|(name, value)| (name.clone(), value.clone())),
-        );
-        check_state_len(
+        let was: Vec<(&Id, Option<StateValue>)> = values
+            .iter()
+            .map(|(name, value)| (name, next.insert(name.clone(), value.clone())))
+            .collect();
+        if let Err(failure) = check_state_len(
             &format!("the values of board `{}` would hold", found.id),
             next.values(),
-        )
-        .map_err(|failure| Failure::values(vec![Problem::new("values", None, failure)]))?;
-        Ok(next)
+        ) {
+            for (name, value) in was {
+                match value {
+                    Some(value) => next.insert(name.clone(), value),
+                    None => next.remove(name),
+                };
+            }
+            return Err(Failure::values(vec![Problem::new("values", None, failure)]));
+        }
+        Ok(())
     }
 
     /// Writes `values` to disk as the values of the board at `index`, and gives the board them once they are there:
@@ -890,6 +984,8 @@ impl Boards {
                 items,
                 layout,
                 state,
+                keys,
+                when,
             },
             restarted,
         ) = draft.done();
@@ -920,6 +1016,8 @@ impl Boards {
             && items == found.items
             && layout == found.layout
             && state == found.state
+            && keys == found.keys
+            && when == found.when
         {
             let revision = found.revision;
             if values != found.values {
@@ -937,6 +1035,8 @@ impl Boards {
             layout,
             items,
             state,
+            keys,
+            when,
             values,
             unsaved: found.unsaved && !changes_values,
             written: found.written,
@@ -1006,8 +1106,8 @@ pub fn keep_values(
     }
 }
 
-/// A board's document as a board takes it, each part checked already: its title, its items, its layout, and the
-/// names of its state with their starting values.
+/// A board's document as a board takes it, each part checked already: its title, its items, its layout, the names
+/// of its state with their starting values, and what it does by itself, its keys and its whens.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     /// The title on the board's tab.
@@ -1018,6 +1118,10 @@ pub struct Document {
     pub layout: Option<Node>,
     /// The names of its state, each with its starting value.
     pub state: State,
+    /// The keys it binds, each with its actions.
+    pub keys: Keys,
+    /// The values it follows, each with its actions.
+    pub when: Vec<When>,
 }
 
 /// A document of `title`, `items` and `layout` that declares no state, as tests apply it.
@@ -1028,6 +1132,8 @@ pub fn document(title: &str, items: Vec<HeldItem>, layout: Option<Node>) -> Docu
         items,
         layout,
         state: State::new(),
+        keys: Keys::default(),
+        when: Vec::new(),
     }
 }
 
@@ -1042,6 +1148,10 @@ struct Draft<'b> {
     layout: Option<Node>,
     /// The names of the board's state, each with its starting value.
     state: State,
+    /// The keys the board binds, which no change of a patch changes.
+    keys: Keys,
+    /// The values the board follows, which no change of a patch changes.
+    when: Vec<When>,
     /// The items whose put in a patch had a problem, each with the kind it would have been: the changes after it are
     /// checked as if it had worked, so that its problem is not told again as theirs.
     stand_ins: Vec<(Id, &'static str)>,
@@ -1065,6 +1175,8 @@ impl<'b> Draft<'b> {
             items,
             layout,
             state,
+            keys,
+            when,
         } = document;
         let names = items.iter().map(|item| item.id.clone()).collect();
         Self {
@@ -1073,6 +1185,8 @@ impl<'b> Draft<'b> {
             items,
             layout,
             state,
+            keys,
+            when,
             stand_ins: Vec::new(),
             names,
             removed: HashSet::new(),
@@ -1089,6 +1203,8 @@ impl<'b> Draft<'b> {
                 items: found.items.clone(),
                 layout: found.layout.clone(),
                 state: found.state.clone(),
+                keys: found.keys.clone(),
+                when: found.when.clone(),
             },
         )
     }
@@ -1108,6 +1224,8 @@ impl<'b> Draft<'b> {
                 items: self.items,
                 layout,
                 state: self.state,
+                keys: self.keys,
+                when: self.when,
             },
             self.restarted,
         )
@@ -1164,13 +1282,62 @@ impl<'b> Draft<'b> {
     }
 
     /// Whether the board's state, as the draft has it, declares the value that `item` shows, when it is a control, of
-    /// the control's type ([`Shows::check`]). Any other item shows none.
-    fn shows(&self, item: &HeldItem) -> Result<(), Failure> {
-        let HeldContent::Control(control) = &item.content else {
-            return Ok(());
-        };
-        let shows = control.shows();
-        shows.check(self.state.get(shows.name).map(StateValue::type_of))
+    /// the control's type ([`Shows::check`]), and every value its `do` names, of the type each action needs
+    /// ([`check_uses`]). The failure comes with its place in the item: `content.value` or `do`.
+    fn shows(&self, item: &HeldItem) -> Result<(), (&'static str, Failure)> {
+        let declared = |name: &Id| self.state.get(name).map(StateValue::type_of);
+        if let HeldContent::Control(control) = &item.content
+            && let Some(shows) = control.shows()
+        {
+            shows
+                .check(declared(shows.name))
+                .map_err(|failure| ("content.value", failure))?;
+        }
+        check_uses("do", &item.actions, declared).map_err(|failure| ("do", failure))
+    }
+
+    /// Every value the board's actions and whens name, as the draft has them, each with what names it, as a failure
+    /// says it: the actions of each item's `do`, of each key, and of each `when`, and the value each `when` follows.
+    fn used(&self) -> Vec<(String, Use<'_>)> {
+        fn of(what: String, actions: &[symbios_canvas_protocol::Action]) -> Vec<(String, Use<'_>)> {
+            actions
+                .iter()
+                .enumerate()
+                .flat_map(|(index, action)| {
+                    let what = format!("{what}[{index}]");
+                    action
+                        .uses()
+                        .into_iter()
+                        .map(move |used| (what.clone(), used))
+                })
+                .collect()
+        }
+        let mut used = Vec::new();
+        for held in &self.items {
+            used.extend(of(
+                format!("the `do` of the item `{}`, at do", held.id),
+                &held.actions,
+            ));
+        }
+        for (key, actions) in &self.keys.0 {
+            used.extend(of(format!("the key `{key}`, at keys.{key}"), actions));
+        }
+        for (index, follows) in self.when.iter().enumerate() {
+            used.push((
+                format!("the `when` at when[{index}]"),
+                Use {
+                    action: "when",
+                    at: "changes".to_owned(),
+                    name: &follows.changes,
+                    needs: None,
+                },
+            ));
+            used.extend(of(
+                format!("the `when` at when[{index}].do"),
+                &follows.actions,
+            ));
+        }
+        used
     }
 
     /// Stands in for the item of a put that had a problem, as the kind it would have been, so that the changes after
@@ -1238,7 +1405,8 @@ impl<'b> Draft<'b> {
     }
 
     /// Sets the layout, or with none goes back to the default, one column. Its shape is checked ([`Node::check`]),
-    /// and every item it names must be on the board.
+    /// every item it names must be on the board, and each `pages` node must turn on a number the board's state
+    /// declares ([`Node::check_pages`]).
     fn lay_out(&mut self, layout: Option<Node>) -> Result<(), Failure> {
         if let Some(layout) = &layout {
             layout.check()?;
@@ -1259,6 +1427,7 @@ impl<'b> Draft<'b> {
                     ),
                 ));
             }
+            layout.check_pages(|name| self.state.get(name).map(StateValue::type_of))?;
         }
         // The new layout names only items the draft has now, among them one a change before it removed and put
         // again, which stays in it.
@@ -1280,14 +1449,37 @@ impl<'b> Draft<'b> {
     /// [`MAX_STATE_BYTES`](symbios_canvas_protocol::MAX_STATE_BYTES) of text together. A name the board does not
     /// declare, declared no more, is no failure. A name it declares, declared no more or with a starting value of
     /// another type, starts again ([`Draft::restarted`]); a name a control on the board shows cannot be declared no
-    /// more, nor given a starting value of another type than the control shows, while the control is there.
+    /// more, nor given a starting value of another type than the control shows, while the control is there; nor can
+    /// a name a `pages` node of the layout turns on, given another type than a number, while the layout turns on it.
     fn declare(&mut self, names: &BTreeMap<Id, Option<StateValue>>) -> Result<(), Failure> {
         check_state_change(names)?;
+        self.keeps_pages(names)?;
+        for (what, used) in self.used() {
+            let Some(start) = names.get(used.name) else {
+                continue;
+            };
+            match start {
+                None if self.state.contains_key(used.name) => {
+                    return Err(named_by(&what, &used, None));
+                }
+                Some(start)
+                    if self
+                        .state
+                        .get(used.name)
+                        .is_some_and(|before| before.type_of() != start.type_of()) =>
+                {
+                    return Err(named_by(&what, &used, Some(start.type_of())));
+                }
+                _ => {}
+            }
+        }
         for held in &self.items {
             let HeldContent::Control(control) = &held.content else {
                 continue;
             };
-            let shows = control.shows();
+            let Some(shows) = control.shows() else {
+                continue;
+            };
             match names.get(shows.name) {
                 Some(None) if self.state.contains_key(shows.name) => {
                     return Err(shown_by(&held.id, shows, None));
@@ -1343,6 +1535,102 @@ impl<'b> Draft<'b> {
         }
         Ok(())
     }
+}
+
+impl Draft<'_> {
+    /// Whether a `state` change leaves every name the layout's `pages` nodes turn on declared, a number: the layout as
+    /// the changes before it left it, without the items they removed, which takes out a `pages` node they emptied.
+    fn keeps_pages(&self, names: &BTreeMap<Id, Option<StateValue>>) -> Result<(), Failure> {
+        let touches = |name: &Id| {
+            names.get(name).is_some_and(|start| {
+                start
+                    .as_ref()
+                    .is_none_or(|start| start.type_of() != StateType::Number)
+            })
+        };
+        let Some(layout) = &self.layout else {
+            return Ok(());
+        };
+        if !layout.page_names().into_iter().any(touches) {
+            return Ok(());
+        }
+        // Only now, as it costs a copy of the layout and a place for each node: one whose items a change before
+        // removed may have lost the `pages` node.
+        let left = if self.removed.is_empty() {
+            Some(layout.clone())
+        } else {
+            layout.clone().without_items(&self.removed)
+        };
+        let Some(left) = left else {
+            return Ok(());
+        };
+        match left
+            .pages_names()
+            .into_iter()
+            .find(|(_, name)| touches(name))
+        {
+            Some((place, name)) => Err(turned_on(
+                &place,
+                name,
+                names[name].as_ref().map(StateValue::type_of),
+            )),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The failure for a `state` change that declares a name no more, when `given` is `None`, or gives it a starting value
+/// of the type `given`, while the `pages` node at `place` of the layout turns on it.
+fn turned_on(place: &str, name: &Id, given: Option<StateType>) -> Failure {
+    let (message, hint) = match given {
+        None => (
+            format!(
+                "the change declares `{name}` no more, and the pages node at {place} turns on it"
+            ),
+            format!(
+                "set a layout whose pages turn on another value, or none, before this change; or keep `{name}` \
+                 declared"
+            ),
+        ),
+        Some(given) => (
+            format!(
+                "the change makes `{name}` {}, and the pages node at {place} turns on it, which is a number",
+                given.a_value()
+            ),
+            format!(
+                "give `{name}` a starting value that is a number, or set a layout whose pages turn on another value, \
+                 before this change"
+            ),
+        ),
+    };
+    Failure::new(Code::BadDocument, message, hint)
+}
+
+/// The failure for a `state` change that declares a name no more, when `given` is `None`, or gives it a starting value
+/// of another type, `given`, while `what`, an action or a `when` of the board, names it as `used` says.
+fn named_by(what: &str, used: &Use<'_>, given: Option<StateType>) -> Failure {
+    let name = used.name;
+    let (message, hint) = match given {
+        None => (
+            format!("the change declares `{name}` no more, and {what} names it"),
+            format!(
+                "apply the board's document without the action or the `when` that names `{name}`, or keep `{name}` \
+                 declared"
+            ),
+        ),
+        Some(given) => (
+            format!(
+                "the change makes `{name}` {}, and {what} names it as it is: a name an action or a `when` names \
+                 keeps its type",
+                given.a_value()
+            ),
+            format!(
+                "keep `{name}` of its type, or apply the board's document without the action or the `when` that \
+                 names it"
+            ),
+        ),
+    };
+    Failure::new(Code::BadDocument, message, hint)
 }
 
 /// The failure for a `state` change that declares a name no more, when `given` is `None`, or gives it a starting value
@@ -1566,6 +1854,7 @@ mod tests {
 
     fn held(item: &str, text: &str) -> HeldItem {
         HeldItem {
+            actions: Vec::new(),
             id: id(item),
             title: None,
             caption: None,
@@ -1963,6 +2252,7 @@ mod tests {
     /// An image as a board holds it, whose words a `set` can change.
     fn picture(item: &str) -> HeldItem {
         HeldItem {
+            actions: Vec::new(),
             id: id(item),
             title: None,
             caption: None,
@@ -1988,6 +2278,7 @@ mod tests {
 
     fn put(item: &str) -> Change {
         Change::Put(Item {
+            actions: Vec::new(),
             id: id(item),
             title: None,
             caption: None,
@@ -3156,6 +3447,7 @@ mod tests {
     /// An item that is the control `wire` describes, as the board holds it.
     fn control(item: &str, wire: serde_json::Value) -> HeldItem {
         HeldItem {
+            actions: Vec::new(),
             id: id(item),
             title: None,
             caption: None,
@@ -3169,6 +3461,7 @@ mod tests {
         wire: serde_json::Value,
     ) -> (Change, Result<Option<HeldItem>, Failure>) {
         let put = Change::Put(Item {
+            actions: Vec::new(),
             id: id(item),
             title: None,
             caption: None,
@@ -3326,6 +3619,168 @@ mod tests {
         assert_eq!((removed_first.revision, removed_first.changed), (3, true));
         let board = boards.find(&s1, &song).unwrap();
         assert!(board.items.is_empty() && board.state.is_empty());
+    }
+
+    #[test]
+    fn a_layouts_pages_turn_on_a_number_the_board_declares_and_no_change_takes_it_away_or_retypes_it()
+     {
+        let mut boards = Boards::default();
+        let (s1, deck) = (id("s1"), id("deck"));
+        boards.make(&s1, &deck, "Deck").unwrap();
+        let pages = || {
+            layout(
+                json!({"column": [{"pages": [{"item": "one"}, {"item": "two"}], "page": "slide"}]}),
+            )
+        };
+        let mut patch = |changes: Vec<Change>| {
+            let kept = kept(&changes);
+            boards.patch(&s1, &deck, &changes, kept)
+        };
+        let state =
+            |name: &str, start: Option<StateValue>| Change::State([(id(name), start)].into());
+
+        patch(vec![put("one"), put("two")]).unwrap();
+        let undeclared = patch(vec![Change::Layout(Some(pages()))]).unwrap_err();
+        let text_first = patch(vec![
+            state("slide", Some(text("first"))),
+            Change::Layout(Some(pages())),
+        ])
+        .unwrap_err();
+        let laid_out = patch(vec![
+            state("slide", Some(number(0.0))),
+            Change::Layout(Some(pages())),
+        ])
+        .unwrap();
+        let taken_away = patch(vec![state("slide", None)]).unwrap_err();
+        let retyped = patch(vec![state("slide", Some(text("first")))]).unwrap_err();
+        let renumbered = patch(vec![state("slide", Some(number(1.0)))]).unwrap();
+        // Once the items of its pages are removed, the pages node goes from the layout, and its name may go too.
+        let emptied = patch(vec![
+            Change::Remove(id("one")),
+            Change::Remove(id("two")),
+            state("slide", None),
+        ])
+        .unwrap();
+        let undeclared_set = boards
+            .set_layout(
+                &s1,
+                &deck,
+                Some(layout(
+                    json!({"pages": [{"item": "ghost"}], "page": "slide"}),
+                )),
+            )
+            .unwrap_err();
+
+        assert_eq!(places(&undeclared), [("changes[0]", Code::NoSuchState)]);
+        assert_eq!(
+            undeclared.problems[0].message,
+            "the pages node at layout.column[0] turns on `slide`, which the board's state does not declare"
+        );
+        assert_eq!(places(&text_first), [("changes[1]", Code::BadDocument)]);
+        assert_eq!((laid_out.revision, renumbered.revision), (3, 4));
+        assert_eq!(places(&taken_away), [("changes[0]", Code::BadDocument)]);
+        assert_eq!(
+            taken_away.problems[0].message,
+            "the change declares `slide` no more, and the pages node at layout.column[0] turns on it"
+        );
+        assert_eq!(places(&retyped), [("changes[0]", Code::BadDocument)]);
+        assert_eq!(
+            retyped.problems[0].message,
+            "the change makes `slide` text, and the pages node at layout.column[0] turns on it, which is a number"
+        );
+        assert_eq!((emptied.revision, emptied.changed), (5, true));
+        let board = boards.find(&s1, &deck).unwrap();
+        assert!(board.layout.is_none() && board.state.is_empty() && board.items.is_empty());
+        // A layout of a board without the item it names is refused for the item first.
+        assert_eq!(undeclared_set.code, Code::BadLayout);
+    }
+
+    #[test]
+    fn no_change_takes_away_or_retypes_a_name_an_action_a_key_or_a_when_uses_and_a_put_meets_the_state()
+     {
+        let mut boards = Boards::default();
+        let (s1, deck) = (id("s1"), id("deck"));
+        let actions = |wire: serde_json::Value| -> Vec<symbios_canvas_protocol::Action> {
+            serde_json::from_value(wire).unwrap()
+        };
+        let with_do = |item: &str, wire: serde_json::Value| HeldItem {
+            actions: actions(wire),
+            ..held(item, "words")
+        };
+        let keys: Keys =
+            serde_json::from_value(json!({"ArrowRight": [{"step": "slide", "max": 3}]})).unwrap();
+        let when: Vec<When> = serde_json::from_value(
+            json!([{"changes": "mode", "do": [{"send": "moved", "values": ["note"]}]}]),
+        )
+        .unwrap();
+        boards
+            .apply(
+                &s1,
+                &deck,
+                Document {
+                    keys,
+                    when,
+                    ..stated(
+                        "Deck",
+                        state_of([
+                            ("slide", number(0.0)),
+                            ("mode", text("a")),
+                            ("note", text("")),
+                            ("seen", StateValue::Bool(false)),
+                            ("free", number(1.0)),
+                        ]),
+                    )
+                },
+                false,
+            )
+            .unwrap();
+        boards
+            .put_item(&s1, &deck, with_do("intro", json!([{"toggle": "seen"}])))
+            .unwrap();
+        let mut patch = |changes: Vec<Change>| {
+            let kept = kept(&changes);
+            boards.patch(&s1, &deck, &changes, kept)
+        };
+        let state =
+            |name: &str, start: Option<StateValue>| Change::State([(id(name), start)].into());
+
+        let by_key = patch(vec![state("slide", None)]).unwrap_err();
+        let by_when = patch(vec![state("mode", Some(number(1.0)))]).unwrap_err();
+        let by_send = patch(vec![state("note", None)]).unwrap_err();
+        let by_item = patch(vec![state("seen", Some(text("yes")))]).unwrap_err();
+        let unused = patch(vec![state("free", None)]).unwrap();
+        // Once the item is removed, nothing uses `seen` any more.
+        let removed_first = patch(vec![Change::Remove(id("intro")), state("seen", None)]).unwrap();
+        let undeclared = boards
+            .put_item(&s1, &deck, with_do("go", json!([{"step": "ghost"}])))
+            .unwrap_err();
+        let retyped_use = boards
+            .put_item(&s1, &deck, with_do("go", json!([{"toggle": "slide"}])))
+            .unwrap_err();
+
+        assert_eq!(places(&by_key), [("changes[0]", Code::BadDocument)]);
+        assert_eq!(
+            by_key.problems[0].message,
+            "the change declares `slide` no more, and the key `ArrowRight`, at keys.ArrowRight[0] names it"
+        );
+        assert_eq!(places(&by_when), [("changes[0]", Code::BadDocument)]);
+        assert!(
+            by_when.problems[0].message.starts_with(
+                "the change makes `mode` a number, and the `when` at when[0] names it as it is"
+            ),
+            "{}",
+            by_when.problems[0].message
+        );
+        assert_eq!(places(&by_send), [("changes[0]", Code::BadDocument)]);
+        assert_eq!(places(&by_item), [("changes[0]", Code::BadDocument)]);
+        assert!(by_item.problems[0].message.contains("the item `intro`"));
+        assert_eq!((unused.changed, removed_first.changed), (true, true));
+        assert_eq!(places(&undeclared), [("item.do", Code::NoSuchState)]);
+        assert_eq!(places(&retyped_use), [("item.do", Code::BadDocument)]);
+        let board = boards.find(&s1, &deck).unwrap();
+        assert_eq!(board.items.len(), 0);
+        assert_eq!(board.keys.0.len(), 1);
+        assert_eq!(board.when.len(), 1);
     }
 
     #[test]

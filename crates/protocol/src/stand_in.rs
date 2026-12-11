@@ -1,14 +1,14 @@
 //! The stand-in: input that a canvas started for tests takes in place of the person's, so that a test presses,
-//! drags and types through a board's controls as the person would (`stand_in`). A canvas with a window refuses it, as
-//! the person's input is the person's.
+//! drags and types through a board's controls, and scrolls its scrolling regions, as the person would (`stand_in`).
+//! A canvas with a window refuses it, as the person's input is the person's.
 
 use serde::{Deserialize, Serialize};
 
 use crate::Id;
 
 /// One step of the stand-in's input, as `stand_in` carries it: an object of one key that names it, `click`, `drag`,
-/// `type` or `key`, with what that step takes beside it. A spot of a control is two fractions of its width and height,
-/// from its top left corner, each from 0 to 1.
+/// `type`, `key` or `scroll`, with what that step takes beside it. A spot of a control is two fractions of its width
+/// and height, from its top left corner, each from 0 to 1.
 ///
 /// ```json
 /// {"click": "start"}
@@ -16,6 +16,7 @@ use crate::Id;
 /// {"drag": "bars", "from": [0.5, 0.5], "to": [0.9, 0.5]}
 /// {"type": "a note"}
 /// {"key": "Enter", "ctrl": true}
+/// {"scroll": "feed", "by": [0, 400]}
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "StepWire", into = "StepWire")]
@@ -50,16 +51,36 @@ pub enum Step {
         /// Whether Shift is held.
         shift: bool,
     },
+    /// The mouse wheel turned with the pointer over the item, at the centre of the part of it in sight, which moves
+    /// the scrolling region under the pointer by `by` points, as far as it goes.
+    Scroll {
+        /// The item, of any kind.
+        item: Id,
+        /// How far the region's content moves, `[dx, dy]` in points: a positive `dy` brings what is further down into
+        /// sight. Every scrolling region scrolls up and down only, so `dx` moves nothing yet: it is kept for regions
+        /// that scroll sideways. Each at most [`Step::MOST_SCROLL`] either way.
+        by: [f64; 2],
+    },
 }
 
 impl Step {
     /// The most steps one `stand_in` carries.
     pub const MOST_IN_A_CALL: usize = 100;
 
-    /// The item it aims at, for a click or a drag.
+    /// The most points a `scroll` step moves its region either way on each axis.
+    pub const MOST_SCROLL: f64 = 100_000.0;
+
+    /// The keys a step may give, as its wire form reads them: the one that names it, and what it takes beside it.
+    pub const KEYS: [&'static str; 11] = [
+        "click", "at", "drag", "from", "to", "type", "key", "ctrl", "shift", "scroll", "by",
+    ];
+
+    /// The item it aims at, for a click, a drag or a scroll.
     pub fn item(&self) -> Option<&Id> {
         match self {
-            Self::Click { item, .. } | Self::Drag { item, .. } => Some(item),
+            Self::Click { item, .. } | Self::Drag { item, .. } | Self::Scroll { item, .. } => {
+                Some(item)
+            }
             Self::Type { .. } | Self::Key { .. } => None,
         }
     }
@@ -87,6 +108,10 @@ struct StepWire {
     ctrl: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     shift: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scroll: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    by: Option<[f64; 2]>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -104,6 +129,18 @@ fn spot(name: &str, at: [f64; 2]) -> Result<[f64; 2], String> {
     }
 }
 
+/// Whether a scroll's `by` is two numbers within [`Step::MOST_SCROLL`] either way.
+fn scrolled(by: [f64; 2]) -> Result<[f64; 2], String> {
+    if by.iter().all(|points| points.abs() <= Step::MOST_SCROLL) {
+        Ok(by)
+    } else {
+        Err(format!(
+            "a `scroll` step's `by` is two numbers of points, each from -{most} to {most}, not {by:?}",
+            most = Step::MOST_SCROLL
+        ))
+    }
+}
+
 impl TryFrom<StepWire> for Step {
     type Error = String;
 
@@ -113,6 +150,7 @@ impl TryFrom<StepWire> for Step {
             ("drag", wire.drag.is_some()),
             ("type", wire.text.is_some()),
             ("key", wire.key.is_some()),
+            ("scroll", wire.scroll.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, here)| here.then_some(name))
@@ -128,13 +166,14 @@ impl TryFrom<StepWire> for Step {
                     .join(" and ")
             };
             return Err(format!(
-                "a step gives one of `click`, `drag`, `type` and `key`, and this one gives {has}"
+                "a step gives one of `click`, `drag`, `type`, `key` and `scroll`, and this one gives {has}"
             ));
         };
         let besides: &[&str] = match *name {
             "click" => &["at"],
             "drag" => &["from", "to"],
             "key" => &["ctrl", "shift"],
+            "scroll" => &["by"],
             _ => &[],
         };
         let others = [
@@ -143,12 +182,19 @@ impl TryFrom<StepWire> for Step {
             ("to", wire.to.is_some()),
             ("ctrl", wire.ctrl),
             ("shift", wire.shift),
+            ("by", wire.by.is_some()),
         ];
         if let Some((other, _)) = others
             .iter()
             .find(|(other, here)| *here && !besides.contains(other))
         {
             return Err(format!("a `{name}` step has no `{other}`"));
+        }
+        if let Some(item) = wire.scroll {
+            return Ok(Self::Scroll {
+                item,
+                by: scrolled(wire.by.ok_or("a `scroll` step needs `by`")?)?,
+            });
         }
         Ok(match (wire.click, wire.drag, wire.text, wire.key) {
             (Some(item), ..) => Self::Click {
@@ -167,7 +213,9 @@ impl TryFrom<StepWire> for Step {
                 shift: wire.shift,
             },
             (None, None, None, None) => {
-                return Err("a step gives one of `click`, `drag`, `type` and `key`".into());
+                return Err(
+                    "a step gives one of `click`, `drag`, `type`, `key` and `scroll`".into(),
+                );
             }
         })
     }
@@ -185,6 +233,8 @@ impl From<Step> for StepWire {
             key: None,
             ctrl: false,
             shift: false,
+            scroll: None,
+            by: None,
         };
         match step {
             Step::Click { item, at } => {
@@ -201,6 +251,10 @@ impl From<Step> for StepWire {
                 wire.key = Some(key);
                 wire.ctrl = ctrl;
                 wire.shift = shift;
+            }
+            Step::Scroll { item, by } => {
+                wire.scroll = Some(item);
+                wire.by = Some(by);
             }
         }
         wire
@@ -256,6 +310,20 @@ mod tests {
                 },
                 json!({"key": "Enter", "ctrl": true}),
             ),
+            (
+                Step::Scroll {
+                    item: id("feed"),
+                    by: [0.0, 400.0],
+                },
+                json!({"scroll": "feed", "by": [0.0, 400.0]}),
+            ),
+            (
+                Step::Scroll {
+                    item: id("wide"),
+                    by: [-Step::MOST_SCROLL, 0.5],
+                },
+                json!({"scroll": "wide", "by": [-Step::MOST_SCROLL, 0.5]}),
+            ),
         ] {
             assert_eq!(serde_json::to_value(&step).unwrap(), wire);
             assert_eq!(serde_json::from_value::<Step>(wire).unwrap(), step);
@@ -290,6 +358,23 @@ mod tests {
             (json!({"click": "a", "at": [0.5]}), "array"),
             (json!({"click": "a/b"}), "not '/'"),
             (json!({"press": "a"}), "press"),
+            (json!({"scroll": "a"}), "a `scroll` step needs `by`"),
+            (
+                json!({"scroll": "a", "by": [0, 100_001]}),
+                "each from -100000 to 100000",
+            ),
+            (
+                json!({"scroll": "a", "by": [0, 1], "at": [0.5, 0.5]}),
+                "a `scroll` step has no `at`",
+            ),
+            (
+                json!({"click": "a", "by": [0, 1]}),
+                "a `click` step has no `by`",
+            ),
+            (
+                json!({"scroll": "a", "click": "b", "by": [0, 1]}),
+                "gives `click` and `scroll`",
+            ),
         ] {
             let error = serde_json::from_value::<Step>(wrong.clone())
                 .unwrap_err()

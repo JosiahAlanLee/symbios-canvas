@@ -6,10 +6,11 @@ use std::fmt;
 use serde::de::{self, DeserializeSeed, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::action::check_actions;
 use crate::control::{Button, ChoiceOption, ChoiceStyle, Control, Field, Number, Slider, Toggle};
 use crate::{
-    Bytes, Code, ContentHash, Failure, Id, MAX_CONTENT_BYTES, MAX_LABEL_BYTES, MAX_TABLE_CELLS,
-    MAX_TABLE_COLUMNS,
+    Action, Bytes, Code, ContentHash, Failure, Id, MAX_CONTENT_BYTES, MAX_LABEL_BYTES,
+    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
 };
 
 /// An item as an agent puts it on a board: `item_put`. A put on an id the board already has replaces that item in
@@ -27,9 +28,23 @@ pub struct Item {
     pub caption: Option<String>,
     /// What the item shows.
     pub content: Content,
+    /// What the item does by itself, `do` on the wire: the actions a press of a button runs in place of its `press`
+    /// event, those a field runs as the person presses the key that sends (Enter in a field of one line, Ctrl+Enter
+    /// in one of several), and those a text, a Markdown, an image or a table runs as the person clicks it. None when
+    /// not given; a toggle, a choice, a slider and a number take none ([`Item::check_do`]).
+    #[serde(rename = "do", default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
 }
 
 impl Item {
+    /// Whether its `do` keeps its rules, whatever the board declares: only a kind that takes one has it, a button,
+    /// a field, a text, a Markdown, an image or a table; a button has `value`, `do` or both; and the list holds at
+    /// most [`MAX_ACTIONS`](crate::MAX_ACTIONS) actions, each as [`Action::check`] checks it. Whether the board
+    /// declares the values its actions name, the board checks ([`action_problems`](crate::action_problems)).
+    pub fn check_do(&self) -> Result<(), Failure> {
+        check_do(self.content.kind(), &self.content, &self.actions)
+    }
+
     /// Whether its words keep to [`MAX_LABEL_BYTES`]: its title, its caption, an image's `alt`, and a control's
     /// words ([`Control::check_labels`]).
     pub fn check_labels(&self) -> Result<(), Failure> {
@@ -51,6 +66,44 @@ impl Item {
         }
         Ok(())
     }
+}
+
+/// The kinds whose item takes a `do`: those the person presses, clicks or sends from. A toggle, a choice, a slider
+/// and a number change a value, which a `when` follows in their place.
+pub const KINDS_WITH_DO: [&str; 6] = ["button", "field", "text", "markdown", "image", "table"];
+
+/// Whether an item of `kind`, showing `content`, can have `actions` as its `do` ([`Item::check_do`]).
+fn check_do(kind: &str, content: &Content, actions: &[Action]) -> Result<(), Failure> {
+    if let Content::Control(Control::Button(Button { value: None, .. })) = content
+        && actions.is_empty()
+    {
+        return Err(Failure::new(
+            Code::BadContent,
+            "a button needs `value`, the number its presses count, or the item's `do`, the actions a press runs",
+            "give the button a `value` the board's `state` declares, or give its item a `do`",
+        ));
+    }
+    if actions.is_empty() {
+        return Ok(());
+    }
+    if !KINDS_WITH_DO.contains(&kind) {
+        let follows = match content {
+            Content::Control(control) => control.shows().map_or_else(
+                || "the value it changes".to_owned(),
+                |shows| format!("`{}`", shows.name),
+            ),
+            _ => "the value it changes".to_owned(),
+        };
+        return Err(Failure::new(
+            Code::BadContent,
+            format!("a {kind} takes no `do`: a `when` on the value it changes does what one would"),
+            format!(
+                "leave `do` out of the item, and give the document a `when` that follows {follows}: \
+                 {{\"changes\": \"<name>\", \"do\": [...]}}"
+            ),
+        ));
+    }
+    check_actions("do", actions)
 }
 
 /// Whether a title, a caption or an image's words, which `what` names, keep to [`MAX_LABEL_BYTES`].
@@ -625,15 +678,16 @@ fn control(wire: ContentWire) -> Result<Control, String> {
     let name = wire.kind.name();
     let missing = |field: &str| format!("a {name} item needs `{field}`");
     let label = wire.label;
-    if wire.kind == Kind::Button && label.is_none() {
-        return Err(missing("label"));
+    if wire.kind == Kind::Button {
+        // A button may leave out its value when its item has `do`, which the item's check sees.
+        return Ok(Control::Button(Button {
+            label: label.ok_or_else(|| missing("label"))?,
+            value: wire.value,
+        }));
     }
     let value = wire.value.ok_or_else(|| missing("value"))?;
     Ok(match wire.kind {
-        Kind::Button => Control::Button(Button {
-            label: label.unwrap_or_default(),
-            value,
-        }),
+        Kind::Button => return Err(format!("a {name} item is read above")),
         Kind::Toggle => Control::Toggle(Toggle { label, value }),
         Kind::Choice => Control::Choice(crate::control::Choice {
             label,
@@ -881,6 +935,9 @@ pub struct HeldItem {
     pub caption: Option<String>,
     /// What the item shows, described.
     pub content: HeldContent,
+    /// What it does by itself, `do` on the wire, as it was put ([`Item::actions`]).
+    #[serde(rename = "do", default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
 }
 
 /// What a held item shows, by its `kind`: the canvas's copy of the content, named by a hash of it, with its size,
@@ -972,6 +1029,7 @@ mod tests {
     fn every_kind_is_one_tagged_object_and_reads_back_the_same() {
         round_trip(
             &Item {
+                actions: Vec::new(),
                 id: id("intro"),
                 title: None,
                 caption: None,
@@ -983,6 +1041,7 @@ mod tests {
         );
         round_trip(
             &Item {
+                actions: Vec::new(),
                 id: id("notes"),
                 title: Some("Notes".into()),
                 caption: None,
@@ -994,6 +1053,7 @@ mod tests {
         );
         round_trip(
             &Item {
+                actions: Vec::new(),
                 id: id("before"),
                 title: None,
                 caption: Some("Before the change".into()),
@@ -1010,6 +1070,7 @@ mod tests {
         );
         round_trip(
             &Item {
+                actions: Vec::new(),
                 id: id("times"),
                 title: None,
                 caption: None,
@@ -1031,6 +1092,90 @@ mod tests {
                     "rows": [["0.26.1", 0.42, true, null]]
                 }
             }),
+        );
+    }
+
+    #[test]
+    fn an_items_do_reads_back_as_it_was_put_and_a_held_item_keeps_it() {
+        for wire in [
+            json!({"id": "next", "content": {"kind": "button", "label": "Next"}, "do": [{"step": "slide"}]}),
+            json!({"id": "go", "content": {"kind": "button", "label": "Go", "value": "n"}, "do": [{"toggle": "on"}]}),
+            json!({"id": "note", "content": {"kind": "field", "value": "text"}, "do": [{"send": "note", "values": ["text"]}]}),
+            json!({"id": "intro", "content": {"kind": "text", "text": "hi"}, "do": [{"set": {"mode": "edit"}}]}),
+        ] {
+            let item: Item = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&item).unwrap(), wire);
+            assert_eq!(item.check_do(), Ok(()), "{wire}");
+        }
+        let held: HeldItem = serde_json::from_value(json!({
+            "id": "next",
+            "content": {"kind": "button", "label": "Next"},
+            "do": [{"step": "slide", "by": -1}]
+        }))
+        .unwrap();
+        assert_eq!(held.actions.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&held).unwrap()["do"],
+            json!([{"step": "slide", "by": -1}])
+        );
+        // An empty `do` is none, and is written so.
+        let none: Item = serde_json::from_value(
+            json!({"id": "a", "content": {"kind": "text", "text": ""}, "do": []}),
+        )
+        .unwrap();
+        assert!(serde_json::to_value(&none).unwrap().get("do").is_none());
+    }
+
+    #[test]
+    fn a_do_on_a_kind_that_takes_none_or_a_button_with_neither_value_nor_do_is_refused() {
+        let check =
+            |wire: serde_json::Value| serde_json::from_value::<Item>(wire).unwrap().check_do();
+        for kind in [
+            json!({"kind": "toggle", "value": "on"}),
+            json!({"kind": "choice", "value": "k", "options": ["A"]}),
+            json!({"kind": "slider", "value": "v", "min": 0, "max": 1}),
+            json!({"kind": "number", "value": "v"}),
+        ] {
+            let failure =
+                check(json!({"id": "c", "content": kind, "do": [{"toggle": "x"}]})).unwrap_err();
+            assert_eq!(failure.code, Code::BadContent);
+            assert!(
+                failure.message.contains(
+                    "takes no `do`: a `when` on the value it changes does what one would"
+                ),
+                "{}",
+                failure.message
+            );
+            assert!(failure.hint.contains("`when`"), "{}", failure.hint);
+        }
+        let bare =
+            check(json!({"id": "b", "content": {"kind": "button", "label": "Go"}})).unwrap_err();
+        assert_eq!(bare.code, Code::BadContent);
+        assert!(
+            bare.message.starts_with("a button needs `value`"),
+            "{}",
+            bare.message
+        );
+        let broken = check(json!({"id": "b", "content": {"kind": "button", "label": "Go"}, "do": [{"step": "n", "by": 0}]}))
+            .unwrap_err();
+        assert!(
+            broken.message.starts_with("do[0]: a `step`'s `by`"),
+            "{}",
+            broken.message
+        );
+        let stored = check(
+            json!({"id": "p", "content": {"kind": "image", "hash": "4a7d1ed414474e40c3b2a19f0e5d6c7b"}, "do": [{"toggle": "x"}]}),
+        );
+        assert_eq!(
+            stored,
+            Ok(()),
+            "an image named by its hash takes a `do` as well"
+        );
+        assert!(
+            serde_json::from_value::<Item>(
+                json!({"id": "a", "content": {"kind": "text", "text": ""}, "do": {}})
+            )
+            .is_err()
         );
     }
 
@@ -1085,6 +1230,7 @@ mod tests {
             assert_eq!(content.stored().unwrap_err().code, Code::Internal);
         }
         let stored_alt = Item {
+            actions: Vec::new(),
             id: id("figure"),
             title: None,
             caption: None,
@@ -1386,6 +1532,7 @@ mod tests {
     #[test]
     fn a_title_caption_or_alt_past_its_cap_is_refused_and_one_at_the_cap_is_not() {
         let item = |title: usize, caption: usize, alt: usize| Item {
+            actions: Vec::new(),
             id: Id::new("figure").unwrap(),
             title: Some("t".repeat(title)),
             caption: Some("c".repeat(caption)),
@@ -1495,6 +1642,7 @@ mod tests {
             ),
         ] {
             let held = HeldItem {
+                actions: Vec::new(),
                 id: id("a"),
                 title: None,
                 caption: None,

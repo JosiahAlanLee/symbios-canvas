@@ -24,12 +24,12 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use symbios_canvas_cli::{Env, Output, client, run};
+use symbios_canvas_cli::{Env, Output, client, run, run_to};
 use symbios_canvas_protocol::{
     Answer, Call, Code, Id, PROTOCOL_VERSION, Request, describe, lock_holder, lock_path,
 };
@@ -193,6 +193,22 @@ fn stand_in(place: &Place, board: &str, input: Value) -> Value {
     match client::call(&place.socket(), &call).unwrap().answer {
         Answer::Done(result) => result["state"].clone(),
         Answer::Failed(failure) => panic!("failed: {failure:?}"),
+    }
+}
+
+/// The failure of the stand-in's steps `input` on session `s1`'s board `board`, sent as [`stand_in`] sends them.
+fn stand_in_fails(place: &Place, board: &str, input: Value) -> symbios_canvas_protocol::Failure {
+    let call = Call::new(
+        Some(Id::new("s1").unwrap()),
+        Request::StandIn {
+            board: Id::new(board).unwrap(),
+            input: serde_json::from_value(input).unwrap(),
+            size: None,
+        },
+    );
+    match client::call(&place.socket(), &call).unwrap().answer {
+        Answer::Failed(failure) => failure,
+        Answer::Done(result) => panic!("done: {result}"),
     }
 }
 
@@ -1246,6 +1262,238 @@ fn each_control_the_stand_in_operates_changes_its_value_which_the_agent_reads_an
 }
 
 #[test]
+fn a_watcher_waiting_for_events_wakes_on_a_press_the_stand_in_makes_and_the_press_outlives_a_restart()
+ {
+    let place = Place::new("events");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let document = place.dir.join("song.json");
+    fs::write(
+        &document,
+        json!({
+            "title": "Song",
+            "items": [
+                {"id": "loop", "content": {"kind": "toggle", "label": "Loop", "value": "looped"}},
+                {"id": "play", "content": {"kind": "button", "label": "Play", "value": "plays"}}
+            ],
+            "state": {"looped": false, "plays": 0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "song",
+        "--file",
+        document.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+
+    // The watcher: `canvas events --since 0 --wait 20` on a thread of its own, through the command line's library.
+    let vars = place.vars();
+    let watcher = thread::spawn(move || {
+        let line: Vec<String> = ["events", "--since", "0", "--wait", "20", "--session", "s1"]
+            .map(String::from)
+            .to_vec();
+        let output = run(&line, &Env::new(vars, None));
+        (output, Instant::now())
+    });
+    // Waiting by now; were it not, the press would answer it at once all the same.
+    thread::sleep(Duration::from_millis(500));
+    let clicked = Instant::now();
+    // The toggle's change is state, and wakes no watcher; the press does.
+    let values = stand_in(
+        &place,
+        "song",
+        json!([{"click": "loop"}, {"click": "play"}]),
+    );
+    let (woken, at) = watcher.join().unwrap();
+    let page = result(&woken).clone();
+    let next = page["next"].as_u64().unwrap().to_string();
+    let after = place.run(&["events", "--since", &next, "--wait", "0", "--session", "s1"]);
+    let other = place.run(&["events", "--session", "s2"]);
+    let events = place.state().join("events");
+
+    assert!(place.run(&["stop"]).is_ok());
+    assert!(ends(first), "the first canvas ended");
+    let second = pid(result(&place.run(&["start"])));
+    place.watch(second);
+    let back = place.run(&["events", "--since", "0", "--session", "s1"]);
+
+    assert_eq!(values, json!({"looped": true, "plays": 1}));
+    assert!(
+        at >= clicked && at - clicked < Duration::from_secs(10),
+        "woken {:?} after the click",
+        at.saturating_duration_since(clicked)
+    );
+    let pressed = &page["events"];
+    assert_eq!(pressed.as_array().unwrap().len(), 1, "{page}");
+    let event = &pressed[0];
+    assert_eq!(event["seq"], 1);
+    assert_eq!(event["session"], "s1");
+    assert_eq!(event["board"], "song");
+    assert_eq!(event["by"], "stand_in");
+    assert_eq!(event["kind"], "press");
+    assert_eq!(event["payload"], json!({"item": "play", "label": "Play"}));
+    let time = event["time"].as_f64().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!((now - time).abs() < 60.0, "{time} against {now}");
+    assert_eq!(
+        (page["next"].clone(), page["dropped"].clone()),
+        (json!(1), json!(0))
+    );
+    assert_eq!(
+        result(&after),
+        &json!({"events": [], "next": 1, "dropped": 0}),
+        "nothing after `next`, at once"
+    );
+    assert_eq!(
+        result(&other),
+        &json!({"events": [], "next": 0, "dropped": 0}),
+        "another session sees none of s1's events"
+    );
+    assert_eq!(mode(&events), 0o700);
+    assert_eq!(mode(&events.join("s1.jsonl")), 0o600);
+    assert_ne!(first, second);
+    assert_eq!(
+        result(&back)["events"],
+        *pressed,
+        "the press came back with the restart"
+    );
+    assert_eq!(result(&back)["next"], 1);
+}
+
+/// What a command that prints line after line writes, handed on a line at a time with when it came, as a monitor
+/// reading `canvas watch` sees it.
+struct Lines {
+    open: Vec<u8>,
+    each: mpsc::Sender<(String, Instant)>,
+}
+
+impl std::io::Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let at = Instant::now();
+        self.open.extend_from_slice(bytes);
+        while let Some(end) = self.open.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = self.open.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line[..end]).into_owned();
+            // INTENTIONAL: a test that stopped listening has failed already.
+            let _ = self.each.send((line, at));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_watcher_gets_the_press_the_stand_in_makes_as_its_next_line_and_hears_when_the_canvas_ends() {
+    let place = Place::new("watch");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let document = place.dir.join("song.json");
+    fs::write(
+        &document,
+        json!({
+            "title": "Song",
+            "items": [{"id": "play", "content": {"kind": "button", "label": "Play", "value": "plays"}}],
+            "state": {"plays": 0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "song",
+        "--file",
+        document.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let before = place.run(&["status"]);
+
+    // The watcher: `canvas watch` on a thread of its own, through the command line's library, each line it prints
+    // handed on with when it came; and one of another session.
+    let watcher = |session: &'static str| {
+        let vars = place.vars();
+        let (each, lines) = mpsc::channel();
+        let running = thread::spawn(move || {
+            let line: Vec<String> = ["watch", "--session", session].map(String::from).to_vec();
+            let mut out = Lines {
+                open: Vec::new(),
+                each,
+            };
+            run_to(&line, &Env::new(vars, None), &mut out)
+        });
+        (running, lines)
+    };
+    let (watching, lines) = watcher("s1");
+    let (other, other_lines) = watcher("s2");
+    let within = Duration::from_secs(10);
+    let (answer, _) = lines.recv_timeout(within).expect("the answer line");
+    let (other_answer, _) = other_lines.recv_timeout(within).expect("the answer line");
+    let counted = place.run(&["status"]);
+
+    let sent = Instant::now();
+    let values = stand_in(&place, "song", json!([{"click": "play"}]));
+    let (pressed, at) = lines
+        .recv_timeout(within)
+        .expect("the press, as the next line");
+    let lag = at.saturating_duration_since(sent);
+    eprintln!(
+        "lag: {:.2} ms from the stand-in's call to the watcher's line",
+        lag.as_secs_f64() * 1000.0
+    );
+    let other_heard = other_lines.try_recv();
+
+    assert!(place.run(&["stop"]).is_ok());
+    let ended = watching.join().unwrap();
+    let other_ended = other.join().unwrap();
+
+    assert_eq!(result(&before)["watchers"], 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).unwrap(),
+        json!({"ok": true, "result": {"since": 0, "dropped": 0}})
+    );
+    assert_eq!(answer, other_answer);
+    assert_eq!(
+        result(&counted)["watchers"],
+        2,
+        "status counts the watchers"
+    );
+    assert_eq!(values, json!({"plays": 1}));
+    let event: Value = serde_json::from_str(&pressed).unwrap();
+    assert_eq!(event["seq"], 1);
+    assert_eq!(
+        (event["session"].as_str(), event["board"].as_str()),
+        (Some("s1"), Some("song"))
+    );
+    assert_eq!(event["by"], "stand_in");
+    assert_eq!(event["kind"], "press");
+    assert_eq!(event["payload"], json!({"item": "play", "label": "Play"}));
+    assert!(lag < within, "{lag:?}");
+    assert!(
+        other_heard.is_err(),
+        "another session's watcher hears none of s1's events"
+    );
+    for (output, lines) in [(&ended, &lines), (&other_ended, &other_lines)] {
+        assert_eq!(code(output), Code::NotRunning, "the canvas ended the watch");
+        assert!(!output.is_ok());
+        assert!(lines.try_recv().is_err(), "no line more");
+    }
+}
+
+#[test]
 fn a_changed_caption_travels_as_one_short_patch_and_a_patch_with_problems_changes_nothing() {
     let place = Place::new("patch");
     place.watch(pid(result(&place.run(&["start"]))));
@@ -1956,4 +2204,360 @@ fn snapshots_of_a_canvas_that_renders_without_a_window_show_its_board_pixel_for_
         .filter_map(|(name, picture)| against_golden(name, picture))
         .collect();
     assert!(drifted.is_empty(), "{}", drifted.join("\n"));
+}
+
+/// How many pixels of `one` and `other`, of one size, differ by more than [`STEPS`] in a channel.
+fn differ(one: &image::RgbImage, other: &image::RgbImage) -> usize {
+    one.pixels()
+        .zip(other.pixels())
+        .filter(|(ours, theirs)| {
+            ours.0
+                .iter()
+                .zip(theirs.0)
+                .any(|(ours, theirs)| ours.abs_diff(theirs) > STEPS)
+        })
+        .count()
+}
+
+/// The snapshot of session `s1`'s board `board`, kept as `name` in the test's place, at the size of the window a
+/// canvas that renders without one draws as, 1280x800.
+fn board_shot(place: &Place, board: &str, name: &str) -> image::RgbImage {
+    let out = place.dir.join(name);
+    let taken = place.run(&[
+        "snapshot",
+        board,
+        "--out",
+        out.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(taken.is_ok(), "{:?}", taken.answer());
+    picture(&out, 1280, 800)
+}
+
+#[test]
+fn a_deck_of_three_pages_turns_as_its_page_value_is_set_and_only_the_page_that_shows_takes_a_click()
+{
+    let place = Place::rendering("deck");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let pages = [
+        (0, "# One\n\nThe first slide."),
+        (1, "## Two\n\nThe second, with more to say about it."),
+        (2, "### Three\n\n- the last\n- slide"),
+    ];
+    let mut items = Vec::new();
+    for (number, words) in pages {
+        items.push(json!({"id": format!("words{number}"), "content": {"kind": "markdown", "markdown": words}}));
+        items.push(json!({"id": format!("go{number}"), "content": {"kind": "button", "label": format!("Go {number}"), "value": "goes"}}));
+    }
+    let document = json!({
+        "title": "Deck",
+        "items": items,
+        "state": {"slide": 0, "goes": 0},
+        "layout": {"pages": [
+            {"column": [{"item": "words0"}, {"item": "go0"}]},
+            {"column": [{"item": "words1"}, {"item": "go1"}]},
+            {"column": [{"item": "words2"}, {"item": "go2"}]}
+        ], "page": "slide", "id": "deck"}
+    });
+    let file = place.dir.join("deck.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "deck",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1);
+    let turn = |slide: &str| {
+        let set = place.run(&[
+            "state",
+            "set",
+            "deck",
+            &format!("slide={slide}"),
+            "--session",
+            "s1",
+        ]);
+        assert!(set.is_ok(), "{:?}", set.answer());
+    };
+
+    let first = board_shot(&place, "deck", "page0.png");
+    turn("1");
+    let second = board_shot(&place, "deck", "page1.png");
+    // The stand-in clicks the button on the page that shows, and cannot reach the one on a page that does not.
+    let pressed = stand_in(&place, "deck", json!([{"click": "go1"}]));
+    let elsewhere = stand_in_fails(&place, "deck", json!([{"click": "go0"}]));
+    turn("2");
+    let third = board_shot(&place, "deck", "page2.png");
+    // Past the end shows the last page, and the first page again shows as it did.
+    turn("7");
+    let past = board_shot(&place, "deck", "page7.png");
+    turn("0");
+    let again = board_shot(&place, "deck", "page0-again.png");
+    let revision =
+        result(&place.run(&["board", "list", "--session", "s1"]))["boards"][0]["revision"].clone();
+
+    for (one, other, what) in [
+        (&first, &second, "the first and the second page"),
+        (&second, &third, "the second and the third page"),
+        (&first, &third, "the first and the third page"),
+    ] {
+        let differs = differ(one, other);
+        assert!(differs > 200, "{differs} pixels differ between {what}");
+    }
+    assert!(
+        differ(&third, &past) < 10,
+        "a value past the end shows the last page"
+    );
+    assert!(
+        differ(&first, &again) < 10,
+        "the first page shows as it did"
+    );
+    assert_eq!(pressed, json!({"slide": 1, "goes": 1}));
+    assert_eq!(elsewhere.code, Code::BadRequest);
+    assert!(
+        elsewhere
+            .message
+            .starts_with("input[0]: the control `go0` is not drawn on the stand-in's page of 1280x800: it is on a page"),
+        "{}",
+        elsewhere.message
+    );
+    assert_eq!(
+        revision, 1,
+        "turning a page is setting a value, no revision"
+    );
+}
+
+#[test]
+fn a_long_feed_scrolls_between_a_header_and_a_footer_that_stay_and_the_stand_in_scrolls_it_to_its_end()
+ {
+    let place = Place::rendering("feed");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let (head, foot, first, last) = (
+        noise(160, 40, 11),
+        noise(160, 40, 12),
+        noise(96, 64, 13),
+        noise(96, 64, 14),
+    );
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    for (name, image) in [
+        ("head.png", &head),
+        ("foot.png", &foot),
+        ("first.png", &first),
+        ("last.png", &last),
+    ] {
+        fs::write(file(name), png_of(image)).unwrap();
+    }
+    let mut items = vec![
+        json!({"id": "head", "content": {"kind": "image", "file": path("head.png")}}),
+        json!({"id": "first", "content": {"kind": "image", "file": path("first.png")}}),
+    ];
+    let mut posts = vec![json!({"item": "first"})];
+    for number in 0..40 {
+        items.push(json!({"id": format!("post{number}"), "content": {"kind": "text", "text": format!("Post number {number} of the feed")}}));
+        posts.push(json!({"item": format!("post{number}")}));
+    }
+    items.push(json!({"id": "last", "content": {"kind": "image", "file": path("last.png")}}));
+    items.push(
+        json!({"id": "more", "content": {"kind": "button", "label": "More", "value": "more"}}),
+    );
+    items.push(json!({"id": "foot", "content": {"kind": "image", "file": path("foot.png")}}));
+    posts.push(json!({"item": "last"}));
+    posts.push(json!({"item": "more"}));
+    let document = json!({
+        "title": "Feed",
+        "items": items,
+        "state": {"more": 0},
+        "layout": {"column": [{"item": "head"}, {"scroll": {"column": posts}, "id": "feed"}, {"item": "foot"}]}
+    });
+    fs::write(file("feed.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "feed",
+        "--file",
+        &path("feed.json"),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1);
+
+    let before = board_shot(&place, "feed", "feed.png");
+    // The button at the feed's end is out of sight, below the region's end, until the stand-in scrolls to it.
+    let hidden = stand_in_fails(&place, "feed", json!([{"click": "more"}]));
+    let scrolled = stand_in(
+        &place,
+        "feed",
+        json!([{"scroll": "first", "by": [0, 100_000]}, {"click": "more"}]),
+    );
+    let after = board_shot(&place, "feed", "feed-after.png");
+    let events = result(&place.run(&["events", "--since", "0", "--session", "s1"])).clone();
+
+    let at = |part: &image::RgbImage, what: &str| -> (u32, u32) {
+        let found = find(&before, part);
+        assert_eq!(found.len(), 1, "{what} at {found:?}");
+        (found[0].0, found[0].1)
+    };
+    let (head_at, foot_at, first_at) = (
+        at(&head, "the header"),
+        at(&foot, "the footer"),
+        at(&first, "the first post"),
+    );
+    eprintln!("header at {head_at:?}, first post at {first_at:?}, footer at {foot_at:?}");
+    // The header under the board's heading, at the top; the footer at the bottom, within the panel's margin and the
+    // spacing after it; the feed between them, cut: its last post is not in the picture.
+    assert!(head_at.1 < 120, "the header at the top: {head_at:?}");
+    assert!(
+        foot_at.1 + 40 <= 800 && foot_at.1 + 40 > 800 - 24,
+        "the footer at the bottom: {foot_at:?}"
+    );
+    assert!(
+        head_at.1 + 40 <= first_at.1 && first_at.1 + 64 <= foot_at.1,
+        "the feed between them"
+    );
+    assert!(
+        find(&before, &last).is_empty(),
+        "the feed is cut: its last post is out of sight"
+    );
+    assert_eq!(hidden.code, Code::BadRequest);
+    assert!(
+        hidden
+            .message
+            .starts_with("input[0]: the control `more` is out of sight"),
+        "{}",
+        hidden.message
+    );
+    assert_eq!(scrolled, json!({"more": 1}));
+    let pressed = events["events"].as_array().unwrap();
+    assert_eq!(pressed.len(), 1, "{events}");
+    assert_eq!(
+        (
+            &pressed[0]["kind"],
+            &pressed[0]["by"],
+            &pressed[0]["payload"]["item"]
+        ),
+        (&json!("press"), &json!("stand_in"), &json!("more")),
+        "{events}"
+    );
+    // A snapshot draws a scrolling region from its top, whatever the stand-in's page scrolled.
+    assert!(
+        differ(&before, &after) < 10,
+        "the picture after the scroll is not the one before"
+    );
+}
+
+#[test]
+fn a_board_turns_its_pages_and_sends_by_itself_as_the_stand_in_clicks_types_and_presses_its_keys() {
+    let place = Place::rendering("actions");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let document = json!({
+        "title": "Deck",
+        "items": [
+            {"id": "one", "content": {"kind": "markdown", "markdown": "# One\n\nThe first slide."}},
+            {"id": "two", "content": {"kind": "markdown", "markdown": "## Two\n\nThe second, with more to say about it."}},
+            {"id": "next", "content": {"kind": "button", "label": "Next"}, "do": [{"step": "slide", "min": 0, "max": 1}]},
+            {"id": "ask", "content": {"kind": "field", "label": "Ask", "value": "question"},
+             "do": [{"send": "asked", "values": ["question"]}, {"set": {"question": ""}}]}
+        ],
+        "layout": {"column": [
+            {"pages": [{"item": "one"}, {"item": "two"}], "page": "slide"},
+            {"item": "next"},
+            {"item": "ask"}
+        ]},
+        "state": {"slide": 0, "question": ""},
+        "keys": {"ArrowLeft": [{"step": "slide", "by": -1, "min": 0}]},
+        "when": [{"changes": "slide", "do": [{"send": "turned", "values": ["slide"]}]}]
+    });
+    let file = place.dir.join("deck.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "deck",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+
+    let first = board_shot(&place, "deck", "page1.png");
+    let clicked = stand_in(&place, "deck", json!([{"click": "next"}]));
+    let second = board_shot(&place, "deck", "page2.png");
+    let sent = stand_in(
+        &place,
+        "deck",
+        json!([{"click": "ask"}, {"type": "Why two?"}, {"key": "Enter"}]),
+    );
+    let keyed = stand_in(&place, "deck", json!([{"key": "ArrowLeft"}]));
+    let back = board_shot(&place, "deck", "page1-again.png");
+    // The agent turns the page as well, which sets off the `when`, by the agent, and shows the second page again.
+    let set = place.run(&["state", "set", "deck", "slide=1", "--session", "s1"]);
+    assert!(set.is_ok(), "{:?}", set.answer());
+    let set_again = board_shot(&place, "deck", "page2-set.png");
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+
+    assert_eq!(clicked, json!({"slide": 1, "question": ""}));
+    assert_eq!(
+        sent,
+        json!({"slide": 1, "question": ""}),
+        "sent, then cleared"
+    );
+    assert_eq!(keyed, json!({"slide": 0, "question": ""}));
+    let differs = differ(&first, &second);
+    assert!(
+        differs > 200,
+        "{differs} pixels differ between the first and the second page"
+    );
+    assert!(
+        differ(&second, &set_again) < 10,
+        "the click showed the second page"
+    );
+    assert!(
+        differ(&first, &back) < 10,
+        "the key showed the first page again"
+    );
+    let seen: Vec<(Value, Value, Value)> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            (
+                event["by"].clone(),
+                event["kind"].clone(),
+                event["payload"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (
+                json!("stand_in"),
+                json!("send"),
+                json!({"what": "turned", "values": {"slide": 1}, "when": "slide"})
+            ),
+            (
+                json!("stand_in"),
+                json!("send"),
+                json!({"what": "asked", "values": {"question": "Why two?"}, "item": "ask", "label": "Ask"})
+            ),
+            (
+                json!("stand_in"),
+                json!("send"),
+                json!({"what": "turned", "values": {"slide": 0}, "when": "slide"})
+            ),
+            (
+                json!("agent"),
+                json!("send"),
+                json!({"what": "turned", "values": {"slide": 1}, "when": "slide"})
+            ),
+        ],
+        "no press for a button with a `do`, and each send by what set it off"
+    );
 }

@@ -1,4 +1,5 @@
-//! Calls: one request to the running canvas over its socket, and its answer.
+//! Calls: one request to the running canvas over its socket, and its answer; and a `watch`, whose events follow its
+//! answer on the same connection ([`watch`]).
 
 use std::io::{self, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
@@ -103,6 +104,83 @@ pub fn call(socket: &Path, call: &Call) -> Result<Reply, Failure> {
 /// Sends `call` as [`call`] does, but waits for the answer at most `within`: a canvas that keeps it waiting longer is
 /// a [`Code::Io`] failure.
 pub fn call_within(socket: &Path, call: &Call, within: Duration) -> Result<Reply, Failure> {
+    let (stream, cut) = send(socket, call, within)?;
+    read_reply(&stream).map_err(|failure| cut.map_or(failure, |error| connection_failed(&error)))
+}
+
+/// Sends a `watch` call to the canvas on `socket`, and hands `each` every line that comes back as it comes, the
+/// answer first and then one event a line, until the watch ends. Answers the line that ends it: the canvas's refusal
+/// of the call, which `each` is not handed, or the last line of a watch that ended so, such as one that fell behind.
+/// A watch that ends with no line more, as when the canvas ends, is a [`Code::NotRunning`] failure; a line `each`
+/// fails to take, as when the reader of the command line's output has gone, a [`Code::Io`] failure. The answer is
+/// waited for as long as the canvas may take to give it, and the events for as long as the watch lasts.
+pub fn watch(
+    socket: &Path,
+    call: &Call,
+    each: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> Result<Reply, Failure> {
+    let (stream, cut) = send(socket, call, call.request.answer_within() + MARGIN)?;
+    let mut reader = BufReader::new(&stream);
+    let answer = read_reply_from(&mut reader)
+        .map_err(|failure| cut.map_or(failure, |error| connection_failed(&error)))?;
+    if !answer.answer.is_ok() {
+        return Ok(answer);
+    }
+    each(&answer.line).map_err(|error| not_printed(&error))?;
+    stream
+        .set_read_timeout(None)
+        .map_err(|error| connection_failed(&error))?;
+    loop {
+        let line = match read_line(&mut reader, MAX_SMALL_LINE_BYTES) {
+            Ok(Some(line)) => line,
+            // The canvas ended, and the watch with it; a canvas that went at once resets the connection.
+            Ok(None) => return Err(watch_ended()),
+            Err(failure) if failure.code == Code::Io => return Err(watch_ended()),
+            Err(failure) => return Err(failure),
+        };
+        let value: Value = serde_json::from_str(&line).map_err(|error| {
+            Failure::new(
+                Code::Internal,
+                format!("a line the canvas sent the watch does not read: {error}"),
+                "this is a bug in the canvas or in this command line: report it with the command",
+            )
+        })?;
+        // An event has no `ok`; the line that ends the watch is an answer.
+        if value.get("ok").is_some() {
+            let answer = serde_json::from_value(value).map_err(|error| unreadable(&error))?;
+            return Ok(Reply { line, answer });
+        }
+        each(&line).map_err(|error| not_printed(&error))?;
+    }
+}
+
+/// The failure of a watch that ended with no line more: the canvas ended.
+fn watch_ended() -> Failure {
+    Failure::new(
+        Code::NotRunning,
+        "the canvas ended, and the watch with it",
+        "start the canvas again with `canvas start` when it is needed, and watch again from the last `seq` read, \
+         with `canvas watch --since <seq>`",
+    )
+}
+
+/// The failure of a watch whose line could not be handed on.
+fn not_printed(error: &io::Error) -> Failure {
+    Failure::new(
+        Code::Io,
+        format!("a line of the watch could not be printed: {error}"),
+        "keep reading the command's output while the watch lasts",
+    )
+}
+
+/// Sends `call` to the canvas on `socket`, with its answer waited for at most `within`: the connection, to read the
+/// answer from, and the error of a send that the canvas cut short by hanging up, whose answer may still say why. See
+/// [`call`] for the failures.
+fn send(
+    socket: &Path,
+    call: &Call,
+    within: Duration,
+) -> Result<(UnixStream, Option<io::Error>), Failure> {
     let mut line = serde_json::to_vec(call).map_err(|error| {
         Failure::new(
             Code::Internal,
@@ -118,13 +196,11 @@ pub fn call_within(socket: &Path, call: &Call, within: Duration) -> Result<Reply
         .map_err(|error| connection_failed(&error))?;
     if let Err(error) = stream.write_all(&line) {
         return match error.kind() {
-            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => {
-                read_reply(&stream).map_err(|_| connection_failed(&error))
-            }
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset => Ok((stream, Some(error))),
             _ => Err(connection_failed(&error)),
         };
     }
-    read_reply(&stream)
+    Ok((stream, None))
 }
 
 /// Whether a call line of `length` bytes keeps to the cap the canvas reads `request` with: [`MAX_LINE_BYTES`] for a
@@ -154,22 +230,29 @@ fn check_length(request: &Request, length: usize) -> Result<(), Failure> {
 
 /// The one answer on `stream`.
 fn read_reply(stream: &UnixStream) -> Result<Reply, Failure> {
+    read_reply_from(&mut BufReader::new(stream))
+}
+
+/// The answer that `reader` reads next.
+fn read_reply_from(reader: &mut impl io::BufRead) -> Result<Reply, Failure> {
     // An answer has no cap of its own; the longest one, a snapshot's, keeps within a call's.
-    let line = read_line(&mut BufReader::new(stream), MAX_LINE_BYTES)?.ok_or_else(|| {
+    let line = read_line(reader, MAX_LINE_BYTES)?.ok_or_else(|| {
         Failure::new(
             Code::Io,
             "the canvas closed the connection without answering",
             "try again; `canvas status` shows whether it still runs",
         )
     })?;
-    let answer = serde_json::from_str(&line).map_err(|error| {
-        Failure::new(
-            Code::Internal,
-            format!("the canvas's answer does not read: {error}"),
-            "this is a bug in the canvas or in this command line: report it with the command",
-        )
-    })?;
+    let answer = serde_json::from_str(&line).map_err(|error| unreadable(&error))?;
     Ok(Reply { line, answer })
+}
+
+fn unreadable(error: &serde_json::Error) -> Failure {
+    Failure::new(
+        Code::Internal,
+        format!("the canvas's answer does not read: {error}"),
+        "this is a bug in the canvas or in this command line: report it with the command",
+    )
 }
 
 fn unreachable(socket: &Path, error: &io::Error) -> Failure {
@@ -329,6 +412,7 @@ pub(crate) mod tests {
             Request::ItemPut {
                 board: Id::new("b").unwrap(),
                 item: Item {
+                    actions: Vec::new(),
                     id: Id::new("i").unwrap(),
                     title: None,
                     caption: None,
@@ -359,6 +443,7 @@ pub(crate) mod tests {
             Request::ItemPut {
                 board: Id::new("b").unwrap(),
                 item: Item {
+                    actions: Vec::new(),
                     id: Id::new("i").unwrap(),
                     title: None,
                     caption: None,

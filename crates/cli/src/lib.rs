@@ -3,9 +3,11 @@
 //!
 //! Every command prints ONE JSON object on stdout, an [`Output`]; anything meant for a person goes to stderr. The
 //! exit code is 0 when the command worked and 1 when it did not. [`run`] runs one command line in the surroundings
-//! an [`Env`] gives: the binary hands it its process's, a test its own.
+//! an [`Env`] gives: the binary hands it its process's, a test its own. The one command that prints more, `watch`,
+//! prints one JSON object a line as each comes, and its last line is its [`Output`]; [`run_to`] hands those lines to
+//! a writer of the caller's.
 //!
-//! - [`client`] sends one call to the running canvas and reads its answer.
+//! - [`client`] sends one call to the running canvas and reads its answer, or follows a watch.
 //! - [`launch`] starts, stops and restarts the canvas.
 
 pub mod client;
@@ -18,5 +20,5 @@ mod known;
 pub mod launch;
 mod words;
 
-pub use commands::{Output, run, run_os};
+pub use commands::{Output, run, run_os, run_os_to, run_to};
 pub use env::Env;

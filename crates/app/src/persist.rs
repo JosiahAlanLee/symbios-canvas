@@ -34,7 +34,7 @@ use std::{process, thread};
 
 use bevy::log::warn;
 use serde::{Deserialize, Serialize};
-use symbios_canvas_protocol::{HeldItem, Id, Node, State, lock_holder};
+use symbios_canvas_protocol::{HeldItem, Id, Keys, Node, State, When, lock_holder};
 
 /// How the name of a file that is still being written begins. Any found as the boards load is one that a canvas
 /// which stopped while it wrote left behind, and it is removed.
@@ -90,6 +90,12 @@ pub struct Saved {
     /// a revision's ([`Disk::save_values`]).
     #[serde(default, skip_serializing_if = "State::is_empty")]
     pub state: State,
+    /// The keys its document binds, each with its actions; none in a revision of a build before them.
+    #[serde(default, skip_serializing_if = "Keys::is_empty")]
+    pub keys: Keys,
+    /// The values its document follows, each with its actions; none in a revision of a build before them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<When>,
 }
 
 /// The values of a board's state, as its file of values holds them, with whose they are.
@@ -117,6 +123,51 @@ pub struct Disk {
     _lock: File,
 }
 
+/// Takes the lock beside the directory `dir` that holds the canvas's `what`, `<dir>.lock`, made private to its owner
+/// with the directory above it when they are missing, and writes this process's id into it. A lock that another
+/// canvas holds is waited for up to `wait`, as one that is stopping takes a moment to let go; past that, this canvas
+/// is refused with the holder's process id. The lock is held for as long as the file is.
+pub fn lock_beside(dir: &Path, what: &str, wait: Duration) -> Result<File, String> {
+    let failed = |error: io::Error| format!("the canvas's {what} at {}: {error}", dir.display());
+    let lock_path = dir.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(failed)?;
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(failed)?;
+    let started = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if started.elapsed() < wait => thread::sleep(LOCK_POLL),
+            Err(TryLockError::WouldBlock) => {
+                let holder =
+                    lock_holder(&lock_path).map_or_else(String::new, |pid| format!(" (pid {pid})"));
+                return Err(format!(
+                    "another canvas{holder} keeps its {what} in {}, and two canvases cannot share them: stop that one \
+                     first, or give this one directories of its own with XDG_DATA_HOME and XDG_STATE_HOME",
+                    dir.display()
+                ));
+            }
+            Err(TryLockError::Error(error)) => return Err(failed(error)),
+        }
+    }
+    lock.set_len(0)
+        .and_then(|()| lock.write_all_at(format!("{}\n", process::id()).as_bytes(), 0))
+        .map_err(failed)?;
+    Ok(lock)
+}
+
 impl Disk {
     /// Opens the boards' directory `dir`, private to its owner, and takes the lock beside it, `<dir>.lock`. A lock
     /// that another canvas holds is waited for up to `wait`, as one that is stopping takes a moment to let go; past
@@ -132,37 +183,7 @@ impl Disk {
         if fs::metadata(dir).map_err(failed)?.permissions().mode() & 0o077 != 0 {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(failed)?;
         }
-        let lock_path = dir.with_extension("lock");
-        let lock = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(failed)?;
-        let started = Instant::now();
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(TryLockError::WouldBlock) if started.elapsed() < wait => {
-                    thread::sleep(LOCK_POLL)
-                }
-                Err(TryLockError::WouldBlock) => {
-                    let holder = lock_holder(&lock_path)
-                        .map_or_else(String::new, |pid| format!(" (pid {pid})"));
-                    return Err(format!(
-                        "another canvas{holder} keeps its boards in {}, and two canvases cannot share them: stop that \
-                         one first, or give this one a data directory of its own with XDG_DATA_HOME",
-                        dir.display()
-                    ));
-                }
-                Err(TryLockError::Error(error)) => return Err(failed(error)),
-            }
-        }
-        lock.set_len(0)
-            .and_then(|()| lock.write_all_at(format!("{}\n", process::id()).as_bytes(), 0))
-            .map_err(failed)?;
+        let lock = lock_beside(dir, "boards", wait)?;
         Ok(Self {
             dir: dir.to_owned(),
             _lock: lock,
@@ -492,6 +513,8 @@ mod tests {
 
     fn saved(session: &str, board: &str, made: u64, revision: u64) -> Saved {
         Saved {
+            keys: Default::default(),
+            when: Vec::new(),
             session: id(session),
             board: id(board),
             made,
@@ -499,6 +522,7 @@ mod tests {
             revision,
             layout: None,
             items: vec![HeldItem {
+                actions: Vec::new(),
                 id: id("note"),
                 title: None,
                 caption: None,
@@ -788,7 +812,8 @@ mod tests {
 
         assert!(
             refused.contains(&format!("(pid {})", process::id()))
-                && refused.contains("XDG_DATA_HOME"),
+                && refused.contains("XDG_DATA_HOME")
+                && refused.contains("XDG_STATE_HOME"),
             "{refused}"
         );
         assert!(after.is_ok());

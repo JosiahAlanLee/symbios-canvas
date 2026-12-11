@@ -3,9 +3,10 @@
 //!
 //! One window that draws a frame only on the person's input, a window event or a call on its control socket
 //! ([`control`]), never asks for the keyboard focus, and remembers its size. Each board gets a tab, marked while an
-//! agent has changed it since the person last looked. The boards, their items, their revisions and the values of
-//! their state are kept in the canvas's data directory, and come back when it starts again. It speaks the protocol of
-//! `symbios-canvas-protocol`.
+//! agent has changed it since the person last looked. The boards, their items, their revisions and the values of their
+//! state are kept in the canvas's data directory, and come back when it starts again; the events of each session, such
+//! as a button pressed, in its state directory ([`events`]), which an agent reads or waits for. It speaks the protocol
+//! of `symbios-canvas-protocol`.
 //!
 //! With `CANVAS_HEADLESS=1` in its environment it runs without a window, for tests: it answers on its socket, draws
 //! nothing, and sleeps between calls as the window does. With `CANVAS_HEADLESS=render` it runs without a window too,
@@ -13,9 +14,11 @@
 //! such as Mesa's lavapipe where there is none ([`Mode`]). Either takes input in the person's place, the stand-in
 //! ([`stand_in`]), which the canvas with a window refuses.
 
+mod actions;
 mod boards;
 mod control;
 mod controls;
+mod events;
 mod items;
 mod markdown;
 mod persist;
@@ -69,6 +72,15 @@ fn main() -> AppExit {
         Ok(disk) => disk,
         Err(message) => return refuse(&message),
     };
+    // The events' lock too, so that one canvas at a time writes the events of this state directory; none without
+    // one, as the events are then kept in memory only.
+    let events = match state_dir(env)
+        .map(|state| events::EventLog::open(state.join("events"), control::LOCK_WAIT))
+    {
+        Some(Ok(events)) => Some(events),
+        Some(Err(message)) => return refuse(&message),
+        None => None,
+    };
     let store = match Store::open(&data.join("store"), MAX_STORE_BYTES) {
         Ok(store) => store,
         Err(message) => return refuse(&message),
@@ -91,15 +103,23 @@ fn main() -> AppExit {
         Ok(boards) => boards,
         Err(message) => return refuse(&message),
     };
+    let events = events.unwrap_or_else(|| {
+        warn!(
+            "there is no place for the events: neither XDG_STATE_HOME nor HOME is set to an absolute path; they are \
+             kept in memory only until the canvas ends"
+        );
+        events::EventLog::default()
+    });
     let mut tabs = Tabs::default();
     for board in boards.all() {
         tabs.restore(&board.session, &board.id, &board.title, board.revision);
     }
     info!("{} boards kept from the last run", boards.count());
-    // The boards, their tabs and the store of what they show, which calls change in either mode; and the values of
-    // the boards' state that wait to be kept on disk, written at the end of a frame, and in the app's last frame
-    // after Bevy's exit systems, which end the app when its window closes.
+    // The boards, their events, their tabs and the store of what they show, which calls change in either mode; and
+    // the values of the boards' state that wait to be kept on disk, written at the end of a frame, and in the app's
+    // last frame after Bevy's exit systems, which end the app when its window closes.
     app.insert_resource(boards)
+        .insert_resource(events)
         .insert_resource(tabs)
         .insert_resource(store.clone())
         .insert_resource(waker.clone())

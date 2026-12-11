@@ -29,15 +29,26 @@
 //!   number or a text field. A control shows a value of its board's state and changes it, in the frame the person
 //!   touches it, without the agent; the value it names must be one the state declares, of its type
 //!   ([`control_problems`]).
+//! - A board's layout ([`Node`]) arranges its items in rows and columns, pages of which one shows as a number of its
+//!   state says, scrolling regions and layers; each `pages` node must turn on a number the state declares
+//!   ([`page_problems`]).
+//! - A board acts by itself, with no agent attached, from a fixed list of actions ([`Action`]): it sets, flips or
+//!   steps values of its state, or sends its agent an event. A button's or another item's `do`, a key the document
+//!   binds ([`Keys`]) and a value that changes ([`When`]) run them; each value they name must be one the state
+//!   declares, of the type each needs ([`action_problems`]).
 //! - A canvas started for tests takes input in the person's place, `stand_in`, each a [`Step`]: a click, a drag, text
-//!   typed or a key. No other canvas takes it.
-//! - An [`Event`] is something the person did on a board. Events serialize and never deserialize, so no request
-//!   can carry one, and no client can make one up.
+//!   typed, a key or a turn of the mouse wheel. No other canvas takes it.
+//! - An [`Event`] is something that happened on a board that its session's agent should hear about, such as a
+//!   button pressed, numbered in the session's log, with what set it off ([`By`]). `events` reads the log a page at
+//!   a time ([`EventPage`]), and waits for the next event when there is none. `watch` keeps its connection open
+//!   ([`Watching`]) and sends each event of the session as a line of its own, in the frame it happens. Events
+//!   serialize and never deserialize, so no request can carry one, and no client can make one up.
 //! - The socket is at [`socket_path`], and the canvas that listens there holds the lock at [`lock_path`] while it
 //!   runs, with its process id written in it ([`lock_holder`]).
 //! - [`describe`] says what each kind of item shows, its fields and its limits, for a client to learn them from:
 //!   `canvas kinds` prints it.
 
+pub mod action;
 mod answer;
 mod bytes;
 pub mod control;
@@ -56,25 +67,26 @@ mod request;
 mod stand_in;
 mod state;
 
+pub use action::{Action, Keys, SetTo, When, action_problems, doing_problems};
 pub use answer::{Answer, Code, Failure, Problem};
 pub use bytes::Bytes;
 pub use control::{Control, Shows, control_problems};
 pub use document::document_problems;
-pub use event::{Event, EventKind};
+pub use event::{By, Event, EventKind};
 pub use hash::{ContentHash, HashError};
 pub use id::{Id, IdError};
 pub use item::{
-    Cell, Content, HeldContent, HeldItem, ImageFormat, Item, Kind, SharedCells, StoredTable,
-    check_label, read_table, table_cap_failure,
+    Cell, Content, HeldContent, HeldItem, ImageFormat, Item, KINDS_WITH_DO, Kind, SharedCells,
+    StoredTable, check_label, read_table, table_cap_failure,
 };
-pub use layout::{Node, Part};
+pub use layout::{Node, Part, page_failure, page_problems};
 pub use line::read_line;
 pub use patch::{Change, ItemSet, check_layouts_len};
 pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_path, state_dir};
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
     BoardSummary, ContentKept, ContentLacking, EventPage, ItemRemoved, ItemWritten, LayoutWritten,
-    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status,
+    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching,
 };
 pub use request::{Call, Request, Size, read_call};
 pub use stand_in::Step;
@@ -161,9 +173,59 @@ pub const MAX_STATE_TEXT_BYTES: usize = 65_536;
 /// patch or the `state_set` is refused with [`Code::TooLarge`].
 pub const MAX_STATE_BYTES: usize = 1_048_576;
 
+/// The most actions one list holds: an item's `do`, a key's actions, or a `when`'s. A document or a put of more is
+/// refused with [`Code::TooLarge`].
+pub const MAX_ACTIONS: usize = 32;
+
+/// The most keys one board's document binds ([`Keys`]). Past it, the document is refused with [`Code::TooLarge`].
+pub const MAX_KEYS: usize = 100;
+
+/// The most `when`s one board's document has ([`When`]). Past it, the document is refused with [`Code::TooLarge`].
+pub const MAX_WHENS: usize = 100;
+
+/// The most values one action names: the values a `set` sets, or those a `send` carries. Past it, the document or the
+/// put is refused with [`Code::TooLarge`].
+pub const MAX_ACTION_NAMES: usize = 32;
+
+/// The most actions one trigger runs: a press, a click, a key, a field's send, a stand-in's step or an agent's
+/// `state_set`, with the `when`s it sets off. Past it, the rest of the trigger's actions do not run, and the canvas's
+/// log says which board and trigger met which cap.
+pub const MAX_TRIGGER_ACTIONS: usize = 256;
+
+/// The most `send` events one trigger records, as for [`MAX_TRIGGER_ACTIONS`]: so that no trigger floods the session's
+/// events, which keep its newest [`MAX_EVENTS_KEPT`]. Past it, the rest of the trigger's actions do not run.
+pub const MAX_TRIGGER_SENDS: usize = 8;
+
+/// The most bytes of JSON the values of one trigger's `send` events carry together, as for [`MAX_TRIGGER_SENDS`].
+/// Past it, the `send` that would pass it is not recorded, and the rest of the trigger's actions do not run.
+pub const MAX_TRIGGER_SEND_BYTES: usize = 1024 * 1024;
+
 /// The longest an `events` request waits for something to happen, in seconds: under the two minutes after which an
 /// agent harness typically gives up on a command.
 pub const MAX_WAIT_SECS: u32 = 110;
+
+/// The most events the canvas keeps of a session: its newest. An older one goes as a newer one comes, and an `events`
+/// page counts in `dropped` those after its `since` that went unread.
+pub const MAX_EVENTS_KEPT: usize = 10_000;
+
+/// The most bytes of events the canvas keeps of a session, as its log on disk writes them, one JSON line each: its
+/// newest, as for [`MAX_EVENTS_KEPT`].
+pub const MAX_EVENTS_KEPT_BYTES: usize = 8 * 1024 * 1024;
+
+/// The most events one `events` page holds; `next` says where the next page starts.
+pub const MAX_EVENTS_PAGE: usize = 1_000;
+
+/// The most bytes of JSON the events of one `events` page hold together, as [`MAX_EVENTS_PAGE`] holds their count.
+pub const MAX_EVENTS_PAGE_BYTES: usize = 1024 * 1024;
+
+/// The most events the canvas holds for a `watch` that its connection has not sent yet, as the watcher reads more
+/// slowly than they come: one more, and the watcher has fallen behind, and its watch ends with [`Code::FellBehind`],
+/// so that a reader that stopped reading never holds up the canvas, nor fills its memory.
+pub const MAX_WATCH_QUEUE: usize = 1_000;
+
+/// The most `watch`es the canvas keeps open at once, of every session: each holds a connection and two threads. A
+/// watch past it is refused with [`Code::TooLarge`], once the watches whose readers have gone are dropped.
+pub const MAX_WATCHES: usize = 64;
 
 /// The longest the canvas takes to answer a call, in seconds, after the wait of an `events` call
 /// ([`Request::answer_within`]): it answers in its next frame, and past this it answers with [`Code::Internal`] that

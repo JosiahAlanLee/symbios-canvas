@@ -52,7 +52,7 @@ const NAMED: &str = "; or, with --hash, a content of the kind that the canvas's 
 pub fn kinds(described: &Described) -> Value {
     let own = "this is what the canvas that came with this command line knows";
     let (description, note) = match described {
-        Described::Canvas(canvas) => (canvas.clone(), None),
+        Described::Canvas(canvas) => ((**canvas).clone(), None),
         Described::NoCanvas => (
             describe::description(),
             Some(format!("no canvas runs: {own}; `canvas start` starts it")),
@@ -107,8 +107,11 @@ pub fn kinds(described: &Described) -> Value {
                   command line when none does, as `described_by` says, with a `note` that says why. `requests` are \
                   the requests it answers; `item` and each kind's `fields` are the JSON of an `item_put` call, \
                   `layout` the keys of a layout's node, `apply` the fields of a `board_apply` beside its board, \
-                  `changes` the changes of a `board_patch`, and `values` the types of a value of a board's state; \
-                  `limits` are its caps by name. `from` says what the command line reads a kind from, and `options` \
+                  `changes` the changes of a `board_patch`, `values` the types of a value of a board's state, `event` \
+                  the fields every event has, and `events` the kinds of event it sends, each with its payload's \
+                  fields, which `canvas events` prints; `actions` the keys of an action a board runs by itself, \
+                  `triggers` what runs actions, an item's `do` and a document's `keys` and `when`, and `key_names` \
+                  the keys a document's `keys` may bind; `limits` are its caps by name. `from` says what the command line reads a kind from, and `options` \
                   what `canvas item put` takes for it; a control has no `options`, as only a document or a patch puts \
                   one, and a kind with neither is one this command line cannot put. A kind or a field is in a canvas \
                   from the build its `since` names on. `only_command_line_knows` lists what this command line has \
@@ -121,6 +124,11 @@ pub fn kinds(described: &Described) -> Value {
         "apply": description.apply,
         "changes": description.changes,
         "values": description.values,
+        "event": description.event,
+        "events": description.events,
+        "actions": description.actions,
+        "triggers": description.triggers,
+        "key_names": description.key_names,
         "limits": description.limits,
     });
     match note {
@@ -602,7 +610,7 @@ mod tests {
                 .collect()
         };
 
-        let old = froms(&kinds(&Described::Canvas(before)));
+        let old = froms(&kinds(&Described::Canvas(Box::new(before))));
         let own = froms(&kinds(&Described::NoCanvas));
 
         assert_eq!(old.len(), Content::KINDS.len());

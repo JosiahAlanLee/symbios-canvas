@@ -3,7 +3,8 @@
 //!
 //! A picture gets a camera of its own, rendering into an image of the picture's size through an egui context of its
 //! own. It draws what the board was when the picture was asked for, as the window draws the board in front: the
-//! board's heading, the line that says where it comes from, and its items as its layout places them, from the top;
+//! board's heading, the line that says where it comes from, and its items as its layout places them, from the top,
+//! the page of each `pages` node that its values say and each scrolling region from its top, as its context is new;
 //! or one item alone, across the picture. It draws until every content it shows is ready, is read back once, and
 //! goes with its image and all that was made to render it; a few more frames let the GPU's copies go too
 //! ([`RELEASE_FRAMES`]), so that between pictures nothing renders or stays but the window's. Its contents are made
@@ -818,6 +819,7 @@ mod tests {
             items::keep(
                 &store,
                 &Item {
+                    actions: Vec::new(),
                     id: id(name),
                     title: None,
                     caption: None,

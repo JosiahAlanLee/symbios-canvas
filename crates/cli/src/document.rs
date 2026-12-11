@@ -18,10 +18,11 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use symbios_canvas_protocol::{
-    Change, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Kind, MAX_LAYOUT_NODES,
-    MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Node, Problem, SharedCells, State,
-    StateType, StateValue, check_label, check_layouts_len, check_state_change, control_problems,
-    document_problems, state_problems, table_cap_failure,
+    Action, Change, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind,
+    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Node, Problem,
+    SharedCells, State, StateType, StateValue, When, action_problems, check_label,
+    check_layouts_len, check_state_change, control_problems, document_problems, doing_problems,
+    page_problems, state_problems, table_cap_failure,
 };
 
 use crate::Env;
@@ -39,6 +40,10 @@ pub struct Document {
     pub layout: Option<Node>,
     /// The names of the board's state, each with its starting value; none when the document declares none.
     pub state: State,
+    /// The keys the board binds, each with the actions it runs; none when the document binds none.
+    pub keys: Keys,
+    /// What the board does as its values change; nothing when the document gives no `when`.
+    pub when: Vec<When>,
     /// The files the items name, each once, in the order the document first names them.
     pub files: Vec<Named>,
 }
@@ -98,7 +103,8 @@ impl Named {
     }
 }
 
-/// A document as it is written: its items, its layout and its state, kept as their text, each read on its own after.
+/// A document as it is written: its items, its layout, its state, its keys and its whens, kept as their text, each
+/// read on its own after.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Written<'a> {
@@ -110,6 +116,10 @@ struct Written<'a> {
     layout: Option<&'a RawValue>,
     #[serde(default, borrow)]
     state: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    keys: Option<&'a RawValue>,
+    #[serde(default, borrow, rename = "when")]
+    whens: Option<&'a RawValue>,
 }
 
 /// A document's `state` as it is written: each name as written with its starting value's text, in the order written,
@@ -167,6 +177,8 @@ struct FileItem {
     #[serde(default)]
     caption: Option<String>,
     content: FileContent,
+    #[serde(default, rename = "do")]
+    actions: Vec<Action>,
 }
 
 /// A content that names a file: its kind, the path, and for an image its words.
@@ -181,8 +193,13 @@ struct FileContent {
 
 /// What every problem of a document that does not read is told to do.
 const UNREAD_HINT: &str = "write the document as JSON: {\"title\": ..., \"items\": [...], \"layout\": ..., \"state\": \
-                           {...}}, each item as `item_put` carries it, whose content may give \"file\" in place of its \
+                           {...}, \"keys\": {...}, \"when\": [...]}, each item as `item_put` carries it, whose content may give \"file\" in place of its \
                            own field; `canvas help board apply` shows one, and `canvas kinds` lists each kind's fields";
+
+/// What a document's `keys` or `when` that does not read is told to do.
+const KEYS_HINT: &str = "write `keys` as an object of key names, each with a list of actions, such as {\"ArrowRight\": \
+                         [{\"step\": \"page\"}]}, and `when` as a list of {\"changes\": \"<name>\", \"do\": [...]}; \
+                         `canvas help board apply` shows one, and `canvas describe` lists the actions and the key names";
 
 /// What a document's `state` that is not an object of names is told to do.
 const STATE_HINT: &str = "write the state as an object of names, each with its starting value: a number, true or \
@@ -338,20 +355,56 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
         declared,
     } = read_state(written.state);
     problems.extend(state_problems);
-    // The values the controls show, last, as the canvas checks them: a state that does not read says nothing of them.
+    // The keys and the whens, each read on its own: one that does not read is one problem, at its place.
+    let keys: Option<Keys> = match written.keys {
+        None => Some(Keys::default()),
+        Some(raw) => serde_json::from_str(raw.get())
+            .map_err(|error| problems.push(unread_doing("keys", &error)))
+            .ok(),
+    };
+    let when: Option<Vec<When>> = match written.whens {
+        None => Some(Vec::new()),
+        Some(raw) => serde_json::from_str(raw.get())
+            .map_err(|error| problems.push(unread_doing("when", &error)))
+            .ok(),
+    };
+    let doing = (keys.unwrap_or_default(), when.unwrap_or_default());
+    // The values the controls show, the values the pages turn on, the keys and whens with their own rules, and the
+    // values the actions name, last, as the canvas checks them: a state that does not read says nothing of the
+    // values, and the keys and whens follow its problems.
     if let Some(declared) = declared {
-        problems.extend(control_problems(read_at.into_iter().zip(&items), |name| {
-            declared.get(name.as_str()).copied()
-        }));
+        let declared = |name: &Id| declared.get(name.as_str()).copied();
+        problems.extend(control_problems(
+            read_at.iter().copied().zip(&items),
+            declared,
+        ));
+        if let Some(layout) = &layout {
+            problems.extend(page_problems(layout, declared));
+        }
+        problems.extend(doing_problems(&doing.0, &doing.1));
+        problems.extend(action_problems(
+            read_at
+                .iter()
+                .zip(&items)
+                .map(|(index, item)| (*index, &item.id, item.actions.as_slice())),
+            &doing.0,
+            &doing.1,
+            declared,
+        ));
+    } else {
+        problems.extend(doing_problems(&doing.0, &doing.1));
     }
     if !problems.is_empty() {
         return Err(Failure::document(problems));
     }
+    let (keys, when) = doing;
     Ok(Document {
         title: written.title,
         items,
         layout,
         state,
+        keys,
+        when,
         files,
     })
 }
@@ -551,6 +604,23 @@ fn text_of(
             ),
         )])
     })
+}
+
+/// The problem of a document's `keys` or `when`, `what`, that does not read, at its place: it is read on its own, so
+/// its line and column would not be the document's.
+fn unread_doing(what: &str, error: &serde_json::Error) -> Problem {
+    Problem::new(
+        what,
+        None,
+        Failure::new(
+            Code::BadDocument,
+            format!(
+                "the document's `{what}` does not read: {}",
+                without_place(error)
+            ),
+            KEYS_HINT,
+        ),
+    )
 }
 
 /// The problem of a document or a patch, as `what` names it, that does not read as JSON of its shape, at its line
@@ -821,6 +891,7 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         let item: Item = serde_json::from_str(text).map_err(|error| unread(&error))?;
         item.check_labels()?;
         item.content.check()?;
+        item.check_do()?;
         return Ok(ItemRead { item, file: None });
     };
     if !file.is_string() {
@@ -835,6 +906,7 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         title,
         caption,
         content: FileContent { kind, file, alt },
+        actions,
     } = serde_json::from_str(text).map_err(|error| unread(&error))?;
     // The words first, as the canvas checks them, and before the file is read.
     for (what, label) in [("title", &title), ("caption", &caption), ("alt", &alt)] {
@@ -878,7 +950,9 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
             hash: hash.clone(),
             alt,
         },
+        actions,
     };
+    item.check_do()?;
     Ok(ItemRead {
         item,
         file: Some((hash, kind, file)),
@@ -1260,6 +1334,8 @@ mod tests {
         assert_eq!(
             empty,
             Document {
+                keys: Default::default(),
+                when: Vec::new(),
                 title: None,
                 items: vec![],
                 layout: None,
@@ -1416,6 +1492,155 @@ mod tests {
         assert!(read.files.is_empty());
     }
 
+    #[test]
+    fn a_documents_pages_turn_on_numbers_its_state_declares_each_told_at_the_layout_after_the_controls()
+     {
+        let dir = TestDir::new("document-pages");
+        let items = r#""items": [
+            {"id": "one", "content": {"kind": "text", "text": "one"}},
+            {"id": "two", "content": {"kind": "text", "text": "two"}},
+            {"id": "go", "content": {"kind": "button", "label": "Go", "value": "presses"}}
+        ]"#;
+
+        let failure = read_in(
+            &dir,
+            &format!(
+                r#"{{"state": {{"mood": "calm", "broken": null}}, {items}, "layout": {{"column": [
+                    {{"pages": [{{"item": "one"}}], "page": "slide"}},
+                    {{"layers": [{{"pages": [{{"item": "two"}}], "page": "mood"}}]}},
+                    {{"pages": [{{"item": "go"}}], "page": "broken"}}
+                ]}}}}"#
+            ),
+        )
+        .unwrap_err();
+        let read = read_in(
+            &dir,
+            &format!(
+                r#"{{"state": {{"slide": 0, "presses": 0}}, {items}, "layout": {{"pages": [{{"item": "one"}},
+                    {{"item": "two"}}], "page": "slide", "id": "deck"}}}}"#
+            ),
+        )
+        .unwrap();
+
+        // A name whose starting value does not read is a problem of its own, and not told again.
+        assert_eq!(
+            places(&failure),
+            [
+                ("state.broken", None, Code::BadDocument),
+                ("items[2].content.value", Some("go"), Code::NoSuchState),
+                ("layout", None, Code::NoSuchState),
+                ("layout", None, Code::BadDocument),
+            ]
+        );
+        assert_eq!(
+            failure.problems[2].message,
+            "the pages node at layout.column[0] turns on `slide`, which the board's state does not declare"
+        );
+        assert_eq!(
+            failure.problems[3].message,
+            "the pages node at layout.column[1].layers[0] turns on `mood`, which is text, and a pages node turns on \
+             a number"
+        );
+        assert!(read.layout.is_some_and(|layout| layout.id.is_some()));
+    }
+
+    #[test]
+    fn a_documents_actions_keys_and_whens_are_checked_as_the_canvas_checks_them_each_at_its_place_after_the_rest()
+     {
+        let dir = TestDir::new("document-actions");
+
+        let failure = read_in(
+            &dir,
+            r#"{"state": {"slide": 0, "mode": "a"}, "items": [
+                {"id": "next", "content": {"kind": "button", "label": "Next"}, "do": [{"step": "mode"}]},
+                {"id": "loop", "content": {"kind": "toggle", "value": "mode"}, "do": [{"toggle": "mode"}]},
+                {"id": "lone", "content": {"kind": "button", "label": "Lone"}},
+                {"id": "words", "content": {"kind": "text", "text": "hi"}, "do": [{"send": "said", "values": ["ghost"]}]}
+            ], "keys": {"Right": [{"step": "slide"}], "ArrowLeft": [{"set": {"slide": "one"}}], "Enter": []},
+            "when": [{"changes": "nothing", "do": [{"toggle": "slide"}]}]}"#,
+        )
+        .unwrap_err();
+        let unread = read_in(&dir, r#"{"keys": [1], "when": {"changes": "a"}}"#).unwrap_err();
+        let read = read_in(
+            &dir,
+            r#"{"state": {"slide": 0}, "items": [
+                {"id": "next", "content": {"kind": "button", "label": "Next"}, "do": [{"step": "slide", "max": 1}]}
+            ], "keys": {"Ctrl+ArrowRight": [{"step": "slide", "max": 1}]},
+            "when": [{"changes": "slide", "do": [{"send": "turned", "values": ["slide"]}]}]}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            places(&failure),
+            [
+                ("items[1]", Some("loop"), Code::BadContent),
+                ("items[2]", Some("lone"), Code::BadContent),
+                ("keys", None, Code::BadDocument),
+                ("keys.Enter", None, Code::BadDocument),
+                ("items[0].do[0].step", Some("next"), Code::BadDocument),
+                ("items[3].do[0].values", Some("words"), Code::NoSuchState),
+                ("keys.ArrowLeft[0].set.slide", None, Code::BadDocument),
+                ("when[0].changes", None, Code::NoSuchState),
+                ("when[0].do[0].toggle", None, Code::BadDocument),
+            ]
+        );
+        assert_eq!(
+            places(&unread),
+            [
+                ("keys", None, Code::BadDocument),
+                ("when", None, Code::BadDocument)
+            ]
+        );
+        assert_eq!(read.items[0].actions.len(), 1);
+        assert!(read.keys.bound("Ctrl+ArrowRight").is_some());
+        assert_eq!(read.when.len(), 1);
+    }
+
+    #[test]
+    fn a_documents_keys_are_told_after_its_controls_values_in_the_canvass_order() {
+        let dir = TestDir::new("document-doing-order");
+
+        let failure = read_in(
+            &dir,
+            r#"{"state": {}, "items": [
+                {"id": "gain", "content": {"kind": "slider", "value": "gain", "min": 0, "max": 1}}
+            ], "keys": {"Foo": [{"send": "foo"}]}}"#,
+        )
+        .unwrap_err();
+
+        // As the canvas's `keep_document` tells them (crates/app/src/items.rs): the values the controls show, then the
+        // keys and whens with their own rules, so that "the first" is the same problem from both.
+        assert_eq!(
+            places(&failure),
+            [
+                ("items[0].content.value", Some("gain"), Code::NoSuchState),
+                ("keys", None, Code::BadDocument),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_item_with_a_fault_in_its_content_and_one_in_its_do_is_refused_for_its_content_as_the_canvas_does()
+     {
+        let dir = TestDir::new("document-content-before-do");
+        let slider = serde_json::json!({"kind": "slider", "value": "gain", "min": 5, "max": 1});
+        let control: symbios_canvas_protocol::Control =
+            serde_json::from_value(slider.clone()).unwrap();
+        let document = serde_json::json!({"state": {"gain": 0}, "items": [
+            {"id": "gain", "content": slider, "do": [{"send": "moved"}]}
+        ]});
+
+        let failure = read_in(&dir, &document.to_string()).unwrap_err();
+
+        // The canvas's `keep_reading` checks the content, then the `do` (crates/app/src/items.rs).
+        let expected = control.check().unwrap_err();
+        assert_eq!(
+            places(&failure),
+            [("items[0]", Some("gain"), expected.code)]
+        );
+        assert_eq!(failure.problems[0].message, expected.message);
+    }
+
     /// The patch `json`, in a file of its own in `dir`, read.
     fn patch_in(dir: &TestDir, json: &str) -> Result<Patch, Failure> {
         let path = dir.join("patch.json");
@@ -1515,6 +1740,7 @@ mod tests {
         assert_eq!(
             patch.changes[0],
             Change::Put(Item {
+                actions: Vec::new(),
                 id: id("fig"),
                 title: None,
                 caption: Some("the figure".into()),

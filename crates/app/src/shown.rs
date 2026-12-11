@@ -362,7 +362,8 @@ impl Shown {
     /// Draws a board's items as its layout places them, or one under another when it has none; the items a layout
     /// does not name follow below it, in the order they were put. Each content not yet asked for is asked for, and
     /// again one that failed [`RETRY_AFTER`] ago or more; an image only while its place is in sight. Each control is
-    /// drawn by `controls`, with the board's values, which takes what the person changes through it.
+    /// drawn by `controls`, with the board's values, which takes what the person changes through it, and each item's
+    /// place is noted there ([`Controls::placed`]).
     pub fn draw(
         &mut self,
         ui: &mut egui::Ui,
@@ -371,20 +372,56 @@ impl Shown {
         loader: &Loader,
         controls: &mut Controls<'_>,
     ) {
+        self.draw_in(ui, items, layout, None, loader, controls);
+    }
+
+    /// Draws a board's items as [`Shown::draw`] does, the layout's root given `room` points of height, as the window
+    /// gives a board whose layout holds a `scroll` node the height below its heading: a column with a height gives
+    /// the nodes in it that hold a `scroll` node the height the others leave ([`Shown::draw_shared_column`]), a row
+    /// with a height gives it to each of its cells, and a `scroll` node with no height given is as tall as its
+    /// content, up to `room`. A root that takes no height ([`takes_room`]) is as tall as its content.
+    pub fn draw_filling(
+        &mut self,
+        ui: &mut egui::Ui,
+        items: &[HeldItem],
+        layout: &Node,
+        room: f32,
+        loader: &Loader,
+        controls: &mut Controls<'_>,
+    ) {
+        self.draw_in(ui, items, Some(layout), Some(room), loader, controls);
+    }
+
+    fn draw_in(
+        &mut self,
+        ui: &mut egui::Ui,
+        items: &[HeldItem],
+        layout: Option<&Node>,
+        room: Option<f32>,
+        loader: &Loader,
+        controls: &mut Controls<'_>,
+    ) {
         self.frame += 1;
         match layout {
             Some(layout) => {
                 let by_id: HashMap<&Id, &HeldItem> =
                     items.iter().map(|item| (&item.id, item)).collect();
-                self.draw_node(ui, layout, &by_id, loader, controls);
+                let path = controls.salt().with("layout");
+                let mut laying = Laying {
+                    items: &by_id,
+                    loader,
+                    window: room.unwrap_or_else(|| ui.ctx().content_rect().height()),
+                    controls,
+                };
+                self.draw_node(ui, layout, room, path, &mut laying);
                 let named: HashSet<&Id> = layout.items().into_iter().collect();
                 for item in items.iter().filter(|item| !named.contains(&item.id)) {
-                    self.draw_item(ui, item, loader, controls);
+                    self.draw_placed(ui, item, loader, laying.controls);
                 }
             }
             None => {
                 for item in items {
-                    self.draw_item(ui, item, loader, controls);
+                    self.draw_placed(ui, item, loader, controls);
                 }
             }
         }
@@ -392,54 +429,223 @@ impl Shown {
     }
 
     /// Draws one node of a layout: a column's nodes one under another, each at the height its content needs, a
-    /// row's side by side, each its share of the width by weight, and an item where it stands. The `ui` a node is
-    /// drawn in lays out top down: the board, or the place of one node of a row.
+    /// row's side by side, each its share of the width by weight, the page of a `pages` node that its value says, a
+    /// scrolling region, layers over one another, and an item where it stands. The `ui` a node is drawn in lays out
+    /// top down: the board, or the place of one node of a row or of layers. `room` is the height the node is given,
+    /// which it takes only when it holds a `scroll` node ([`takes_room`]): the spacing after it within it, so that
+    /// what it draws ends that spacing above `room`, and what follows it in a column starts at `room`. `path` names
+    /// it among the board's nodes, for what it keeps from one pass to the next, such as how far a scrolling region is
+    /// scrolled.
     fn draw_node(
         &mut self,
         ui: &mut egui::Ui,
         node: &Node,
-        items: &HashMap<&Id, &HeldItem>,
-        loader: &Loader,
-        controls: &mut Controls<'_>,
+        room: Option<f32>,
+        path: egui::Id,
+        laying: &mut Laying<'_, '_, '_>,
     ) {
+        let room = room.filter(|_| takes_room(node, laying.controls));
         match &node.part {
             // The board checks a layout as it is set, and removing an item takes it out of the layout; a layout read
             // back from disk is not checked again, so an item it names that the board lacks is passed over.
             Part::Item(id) => {
-                if let Some(item) = items.get(id) {
-                    self.draw_item(ui, item, loader, controls);
+                if let Some(&item) = laying.items.get(id) {
+                    self.draw_placed(ui, item, laying.loader, laying.controls);
                 }
             }
-            Part::Column(children) => {
-                for child in children {
-                    self.draw_node(ui, child, items, loader, controls);
+            Part::Column(children) => match room {
+                Some(room) => self.draw_shared_column(ui, children, room, path, laying),
+                None => {
+                    for (index, child) in children.iter().enumerate() {
+                        self.draw_node(ui, child, None, path.with(index), laying);
+                    }
+                }
+            },
+            Part::Row(children) => self.draw_row(ui, children, room, path, laying),
+            Part::Pages { pages, page } => {
+                let shown = Part::shown_page(laying.controls.page_number(page), pages.len());
+                if let Some(child) = pages.get(shown) {
+                    self.draw_node(ui, child, room, path.with(shown), laying);
                 }
             }
-            Part::Row(children) => self.draw_row(ui, children, items, loader, controls),
+            Part::Scroll(child) => self.draw_scroll(ui, child, room, path, laying),
+            Part::Layers(children) => self.draw_layers(ui, children, room, path, laying),
         }
+    }
+
+    /// Draws a column that has `room` points of height: its nodes one under another, those that hold a `scroll`
+    /// node ([`takes_room`]) sharing by weight the height the others leave, and the others at the height their
+    /// content needs. What the others take is known once they are drawn, and those below a shared node come after
+    /// it: the column keeps what they took in the pass before, and asks egui for another pass, in the same frame,
+    /// when that changed ([`egui::Context::request_discard`]), so that no frame shows them out of place and none is
+    /// added. Each of the others counts by its own height and the spacing after it, and what the shared nodes drew
+    /// never counts: so the figure is right after one pass at any depth, as a column nested in a shared node keeps a
+    /// figure of its own. A share is never below 0: what does not fit then is reached by scrolling the board.
+    fn draw_shared_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        children: &[Node],
+        room: f32,
+        path: egui::Id,
+        laying: &mut Laying<'_, '_, '_>,
+    ) {
+        let shared: Vec<bool> = children
+            .iter()
+            .map(|child| takes_room(child, laying.controls))
+            .collect();
+        let key = path.with("others");
+        let others_took: f32 = ui.data(|data| data.get_temp(key)).unwrap_or(0.0);
+        let left = (room - others_took).max(0.0);
+        let mut shares = shares(
+            children
+                .iter()
+                .zip(&shared)
+                .filter(|(_, shared)| **shared)
+                .map(|(child, _)| child.weight)
+                .collect(),
+        )
+        .into_iter();
+        let mut others = 0.0;
+        for (index, (child, shared)) in children.iter().zip(&shared).enumerate() {
+            if *shared {
+                let height = left * shares.next().unwrap_or(0.0) as f32;
+                self.draw_node(ui, child, Some(height), path.with(index), laying);
+            } else {
+                let top = ui.cursor().min.y;
+                self.draw_node(ui, child, None, path.with(index), laying);
+                others += (ui.cursor().min.y - top).max(0.0);
+            }
+        }
+        if (others - others_took).abs() > 0.5 {
+            ui.data_mut(|data| data.insert_temp(key, others));
+            let ctx = ui.ctx();
+            let passes = ctx.options(|options| options.max_passes.get());
+            if ctx.current_pass_index() + 1 < passes {
+                ctx.request_discard(
+                    "the height a column shares with its scrolling regions changed",
+                );
+            } else {
+                // No pass is left in this frame: the next frame draws the column with what was measured.
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Draws a scrolling region: its node in an area that scrolls up and down, from its top when it was not
+    /// scrolled, as tall as its `room` but for the spacing after it when it is given that, and otherwise as tall as
+    /// its content, up to the window's height. How far it is scrolled is kept by its `path`, so that it stays from
+    /// one pass to the next.
+    fn draw_scroll(
+        &mut self,
+        ui: &mut egui::Ui,
+        child: &Node,
+        room: Option<f32>,
+        path: egui::Id,
+        laying: &mut Laying<'_, '_, '_>,
+    ) {
+        let area = egui::ScrollArea::vertical()
+            .id_salt(path)
+            .auto_shrink([false, room.is_none()]);
+        let area = match room {
+            Some(room) => {
+                let height = within(ui, room);
+                area.min_scrolled_height(height).max_height(height)
+            }
+            None => area.max_height(laying.window),
+        };
+        area.show(ui, |ui| {
+            self.draw_node(ui, child, None, path.with("scroll"), laying);
+        });
+    }
+
+    /// Draws layers: each node in the same place, one after another, so that each later one is drawn over those
+    /// before it. A node with neither `at` nor `size` fills the place, from its top left corner and across its width,
+    /// with the place's `room` when it has one; one with `at` starts there, in points from the place's top left
+    /// corner, and one with `size` is that large, its content cut at its edges. The place is as wide as the room it
+    /// is drawn in, and as tall as the tallest of its nodes, or as its `room` but for the spacing after it.
+    fn draw_layers(
+        &mut self,
+        ui: &mut egui::Ui,
+        children: &[Node],
+        room: Option<f32>,
+        path: egui::Id,
+        laying: &mut Laying<'_, '_, '_>,
+    ) {
+        let top_left = ui.cursor().min;
+        let width = ui.available_width().max(0.0);
+        let right = top_left.x + width;
+        let bottom = ui.max_rect().bottom().max(top_left.y);
+        let clip = ui.clip_rect();
+        let mut lowest = top_left.y + room.map_or(0.0, |room| within(ui, room));
+        for (index, child) in children.iter().enumerate() {
+            let at = child
+                .at
+                .map_or(egui::Vec2::ZERO, |[x, y]| egui::vec2(x as f32, y as f32));
+            let start = top_left + at;
+            let (place, room) = match child.size {
+                // The room of a node in a place of its own size: what it draws ends at the place's bottom.
+                Some([w, h]) => (
+                    egui::Rect::from_min_size(start, egui::vec2(w as f32, h as f32)),
+                    Some(h as f32 + ui.spacing().item_spacing.y),
+                ),
+                None => (
+                    egui::Rect::from_min_max(
+                        start,
+                        egui::pos2(right.max(start.x), bottom.max(start.y)),
+                    ),
+                    room.filter(|_| child.at.is_none()),
+                ),
+            };
+            let mut place_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(place)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            let cut = match child.size {
+                Some(_) => place,
+                None => egui::Rect::from_x_y_ranges(place.x_range(), clip.y_range()),
+            };
+            place_ui.set_clip_rect(cut.intersect(clip));
+            place_ui.set_width(place.width());
+            self.draw_node(&mut place_ui, child, room, path.with(index), laying);
+            lowest = lowest.max(place_ui.min_rect().bottom());
+            if child.size.is_some() {
+                lowest = lowest.max(place.bottom());
+            }
+        }
+        ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+            top_left,
+            egui::pos2(right, lowest),
+        ));
     }
 
     /// Draws a row: each node in a cell of its share of the width, side by side, as egui's own columns are laid out.
     /// A cell's place follows from the shares alone, and what is wider than its cell is cut at the cell's sides, so
-    /// that it never pushes the next cell over the board's edge.
+    /// that it never pushes the next cell over the board's edge. A row given `room`, as one that holds a `scroll`
+    /// node is in a column with a height ([`takes_room`]), is that tall, and gives each cell that height: a node that
+    /// takes it fills its cell, and the others keep the height of their content, at the top of the row.
     fn draw_row(
         &mut self,
         ui: &mut egui::Ui,
         children: &[Node],
-        items: &HashMap<&Id, &HeldItem>,
-        loader: &Loader,
-        controls: &mut Controls<'_>,
+        room: Option<f32>,
+        path: egui::Id,
+        laying: &mut Laying<'_, '_, '_>,
     ) {
         let gap = ui.spacing().item_spacing.x;
         let gaps = gap * children.len().saturating_sub(1) as f32;
         let full = ui.available_width().max(0.0);
-        let room = (full - gaps).max(0.0);
+        let across = (full - gaps).max(0.0);
         let top_left = ui.cursor().min;
-        let bottom = ui.max_rect().bottom().max(top_left.y);
+        let bottom = match room {
+            Some(room) => top_left.y + within(ui, room),
+            None => ui.max_rect().bottom().max(top_left.y),
+        };
         let clip = ui.clip_rect();
-        let (mut left, mut lowest) = (top_left.x, top_left.y);
-        for (child, share) in children.iter().zip(row_shares(children)) {
-            let width = (f64::from(room) * share) as f32;
+        let mut left = top_left.x;
+        let mut lowest = top_left.y + room.map_or(0.0, |room| within(ui, room));
+        for (index, (child, share)) in children.iter().zip(row_shares(children)).enumerate() {
+            let width = (f64::from(across) * share) as f32;
             let cell = egui::Rect::from_min_max(
                 egui::pos2(left, top_left.y),
                 egui::pos2(left + width, bottom),
@@ -453,7 +659,7 @@ impl Shown {
                 egui::Rect::from_x_y_ranges(cell.x_range(), clip.y_range()).intersect(clip),
             );
             cell_ui.set_width(width);
-            self.draw_node(&mut cell_ui, child, items, loader, controls);
+            self.draw_node(&mut cell_ui, child, room, path.with(index), laying);
             lowest = lowest.max(cell_ui.min_rect().bottom());
             left += width + gap;
         }
@@ -463,6 +669,28 @@ impl Shown {
             top_left,
             egui::pos2(top_left.x + full, lowest),
         ));
+    }
+
+    /// Draws one item as [`Shown::draw_item`] does, and notes where it was drawn ([`Controls::placed`]): from where
+    /// it starts to the bottom of what it drew, across the room it was drawn in. An item that is no control and has a
+    /// `do` takes a click there ([`Controls::clickable`]).
+    fn draw_placed(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        loader: &Loader,
+        controls: &mut Controls<'_>,
+    ) {
+        let top_left = ui.cursor().min;
+        let width = ui.available_width().max(0.0);
+        self.draw_item(ui, item, loader, controls);
+        let bottom = ui.min_rect().bottom().max(top_left.y);
+        let rect = egui::Rect::from_min_max(top_left, egui::pos2(top_left.x + width, bottom));
+        controls.placed(&item.id, rect, ui.clip_rect());
+        // An item that is no control runs its `do` as the person clicks anywhere on it.
+        if !matches!(item.content, HeldContent::Control(_)) {
+            controls.clickable(ui, item, rect);
+        }
     }
 
     /// Draws one item: its title, its content or its control, and its caption, one under another.
@@ -501,7 +729,7 @@ impl Shown {
                     }
                 }
             }
-            HeldContent::Control(control) => controls.draw(ui, &item.id, control),
+            HeldContent::Control(control) => controls.draw(ui, item, control),
             _ => draw_entry(ui, self.kept(&item.content, loader), item),
         }
         // A caption at the size of the text, in the quieter colour: the small size, 9 points, was too small to read
@@ -571,22 +799,64 @@ impl Shown {
     }
 }
 
+/// What the nodes of one board's layout are drawn with in a pass ([`Shown::draw_node`]).
+struct Laying<'a, 'c, 'v> {
+    /// The board's items, by id.
+    items: &'a HashMap<&'a Id, &'a HeldItem>,
+    loader: &'a Loader,
+    /// The board's controls, which also note where each item was drawn and give the values `pages` nodes turn on.
+    controls: &'c mut Controls<'v>,
+    /// The height of the board's room, which a scrolling region with no height given is at most.
+    window: f32,
+}
+
+/// Whether `node` takes the height it is given in a column that has one ([`Shown::draw_shared_column`]): a `scroll`
+/// node does, and a column, row, layers or pages that hold one where it takes the height given to them: anywhere in
+/// a column or a row, in a node of layers that fills their place, and in the page that shows, with the values
+/// `controls` show. An item takes the height its content needs.
+fn takes_room(node: &Node, controls: &Controls<'_>) -> bool {
+    match &node.part {
+        Part::Scroll(_) => true,
+        Part::Column(children) | Part::Row(children) => {
+            children.iter().any(|child| takes_room(child, controls))
+        }
+        Part::Layers(children) => children
+            .iter()
+            .any(|child| child.at.is_none() && child.size.is_none() && takes_room(child, controls)),
+        Part::Pages { pages, page } => pages
+            .get(Part::shown_page(controls.page_number(page), pages.len()))
+            .is_some_and(|child| takes_room(child, controls)),
+        Part::Item(_) => false,
+    }
+}
+
+/// The height a node given `room` draws in, in `ui`: `room` but for the spacing after it, never below 0.
+fn within(ui: &egui::Ui, room: f32) -> f32 {
+    (room - ui.spacing().item_spacing.y).max(0.0)
+}
+
 /// Each node's share of its row's width, by weight, each at most 1. A layout read back from disk is not checked
 /// again, so a weight that is not a positive number counts as none, and a row with no weight to go by, or with more
 /// than a number holds, is shared evenly.
 fn row_shares(children: &[Node]) -> Vec<f64> {
-    let weight = |node: &Node| {
-        if node.weight.is_finite() && node.weight > 0.0 {
-            node.weight
+    shares(children.iter().map(|child| child.weight).collect())
+}
+
+/// Each weight's share of their sum, as [`row_shares`] takes them: a weight that is not a positive number counts as
+/// none, and weights with nothing to go by, or with more than a number holds, share evenly.
+fn shares(weights: Vec<f64>) -> Vec<f64> {
+    let weight = |weight: f64| {
+        if weight.is_finite() && weight > 0.0 {
+            weight
         } else {
             0.0
         }
     };
-    let total: f64 = children.iter().map(weight).sum();
+    let total: f64 = weights.iter().copied().map(weight).sum();
     if total.is_finite() && total > 0.0 {
-        children.iter().map(|child| weight(child) / total).collect()
+        weights.iter().map(|each| weight(*each) / total).collect()
     } else {
-        vec![1.0 / children.len().max(1) as f64; children.len()]
+        vec![1.0 / weights.len().max(1) as f64; weights.len()]
     }
 }
 
@@ -701,6 +971,7 @@ mod tests {
         bytes: &[u8],
     ) -> HeldItem {
         HeldItem {
+            actions: Vec::new(),
             id: Id::new(id).unwrap(),
             title: Some(format!("The {id}")),
             caption: Some("a caption".into()),
@@ -1161,7 +1432,7 @@ mod tests {
                 .iter()
                 .map(|weight| Node {
                     weight: *weight,
-                    part: Part::Item(Id::new("a").unwrap()),
+                    ..Node::new(Part::Item(Id::new("a").unwrap()))
                 })
                 .collect()
         };
@@ -1335,5 +1606,257 @@ mod tests {
             matches!(shown.entries[&key].entry, Entry::Loading),
             "one that failed a while ago is asked for again"
         );
+    }
+
+    /// A button on the number `presses` for each of `names`.
+    fn buttons(names: &[String]) -> Vec<HeldItem> {
+        names
+            .iter()
+            .map(|name| {
+                serde_json::from_value(serde_json::json!({
+                    "id": name,
+                    "content": {"kind": "button", "label": name, "value": "presses"}
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn names(prefix: &str, count: usize) -> Vec<String> {
+        (0..count)
+            .map(|number| format!("{prefix}{number}"))
+            .collect()
+    }
+
+    /// Where each of `items` is drawn, laid out by `layout`, with the values `values`, in one run of egui on a
+    /// screen 800 by 600 points, the whole of which is the board: given the screen's height, as the window gives a
+    /// board whose layout holds a `scroll` node, when `filling`.
+    fn places(
+        items: &[HeldItem],
+        layout: serde_json::Value,
+        values: serde_json::Value,
+        filling: bool,
+    ) -> HashMap<Id, crate::controls::Place> {
+        let dir = TestDir::new("shown-places");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let (wake, _wakes) = mpsc::channel();
+        let loader = Loader::start(store, Waker::Headless(wake)).unwrap();
+        let layout: Node = serde_json::from_value(layout).unwrap();
+        layout.check().unwrap();
+        let values: State = serde_json::from_value(values).unwrap();
+        let mut shown = Shown::default();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut drawn = HashMap::new();
+        let mut passes = 0;
+        // One run, as the window's frame is one: a column that shares its height takes what it needs in another
+        // pass of the same run.
+        ctx.run_ui(input, |ui| {
+            passes += 1;
+            let mut controls = Controls::still(&values);
+            if filling {
+                let room = ui.available_height();
+                shown.draw_filling(ui, items, &layout, room, &loader, &mut controls);
+            } else {
+                shown.draw(ui, items, Some(&layout), &loader, &mut controls);
+            }
+            drawn = controls.finish().items;
+        })
+        .textures_delta
+        .clear();
+        assert!(passes <= 2, "{passes} passes");
+        drawn
+    }
+
+    #[test]
+    fn a_pages_node_draws_the_page_its_value_says_the_first_below_0_and_the_last_past_the_end() {
+        let items = buttons(&names("p", 3));
+        let deck = serde_json::json!({
+            "column": [{"pages": [{"item": "p0"}, {"item": "p1"}, {"item": "p2"}], "page": "slide"}]
+        });
+
+        let shown = |slide: f64| -> Vec<String> {
+            let drawn = places(
+                &items,
+                deck.clone(),
+                serde_json::json!({"slide": slide, "presses": 0}),
+                false,
+            );
+            let mut drawn: Vec<String> = drawn.keys().map(|id| id.as_str().to_owned()).collect();
+            drawn.sort();
+            drawn
+        };
+
+        for (slide, page) in [
+            (-1.0, "p0"),
+            (0.0, "p0"),
+            (1.0, "p1"),
+            (1.5, "p1"),
+            (2.0, "p2"),
+            (2.999, "p2"),
+            (3.0, "p2"),
+            (40.0, "p2"),
+        ] {
+            assert_eq!(shown(slide), [page], "a value of {slide}");
+        }
+        // A value the board does not have, as a layout read back from disk could name, shows the first page.
+        let drawn = places(&items, deck, serde_json::json!({"presses": 0}), false);
+        assert_eq!(drawn.keys().map(Id::as_str).collect::<Vec<_>>(), ["p0"]);
+    }
+
+    #[test]
+    fn a_scrolling_region_in_a_column_with_the_windows_height_takes_what_its_header_and_footer_leave()
+     {
+        let feed = names("f", 40);
+        let mut items = buttons(&["head".to_owned()]);
+        items.extend(buttons(&feed));
+        items.extend(buttons(&["foot".to_owned()]));
+        let layout = |feed: &[String]| {
+            let posts: Vec<serde_json::Value> = feed
+                .iter()
+                .map(|name| serde_json::json!({"item": name}))
+                .collect();
+            serde_json::json!({"column": [{"item": "head"}, {"scroll": {"column": posts}}, {"item": "foot"}]})
+        };
+        let values = serde_json::json!({"presses": 0});
+
+        let long = places(&items, layout(&feed), values.clone(), true);
+        let few: Vec<HeldItem> = [0, 1, 2, items.len() - 1]
+            .map(|index| items[index].clone())
+            .to_vec();
+        let short = places(&few, layout(&feed[..2]), values, true);
+
+        for drawn in [&long, &short] {
+            let (head, foot) = (
+                drawn[&Id::new("head").unwrap()],
+                drawn[&Id::new("foot").unwrap()],
+            );
+            assert_eq!(head.rect.top(), 0.0, "the header at the top: {head:?}");
+            // The footer at the bottom, but for the spacing after it.
+            assert!(
+                foot.rect.bottom() <= 600.0 && foot.rect.bottom() > 600.0 - 12.0,
+                "the footer at the bottom: {foot:?}"
+            );
+            assert_eq!(foot.seen, foot.rect, "the footer in sight");
+        }
+        let post = |name: &str| long[&Id::new(name).unwrap()];
+        let foot = long[&Id::new("foot").unwrap()];
+        assert_eq!(post("f0").seen, post("f0").rect, "the first post in sight");
+        assert_eq!(
+            post("f39").seen,
+            egui::Rect::NOTHING,
+            "the last post out of sight"
+        );
+        // The feed is cut above the footer: a post that starts in sight ends past the region.
+        let cut = feed
+            .iter()
+            .map(|name| post(name))
+            .find(|place| place.seen.is_positive() && place.seen != place.rect)
+            .expect("one post is cut at the region's end");
+        assert!(cut.seen.bottom() < foot.rect.top(), "{cut:?} {foot:?}");
+    }
+
+    #[test]
+    fn a_row_that_holds_scrolling_regions_gives_each_cell_the_height_its_column_leaves_it() {
+        let (left, right) = (names("a", 40), names("b", 40));
+        let mut items = buttons(&["head".to_owned(), "side".to_owned(), "foot".to_owned()]);
+        items.extend(buttons(&left));
+        items.extend(buttons(&right));
+        let feed = |feed: &[String]| {
+            let posts: Vec<serde_json::Value> = feed
+                .iter()
+                .map(|name| serde_json::json!({"item": name}))
+                .collect();
+            serde_json::json!({"scroll": {"column": posts}})
+        };
+        let layout = serde_json::json!({"column": [
+            {"item": "head"},
+            {"row": [feed(&left), feed(&right), {"item": "side"}]},
+            {"item": "foot"}
+        ]});
+
+        let drawn = places(&items, layout, serde_json::json!({"presses": 0}), true);
+
+        let place = |name: &str| drawn[&Id::new(name).unwrap()];
+        let (head, side, foot) = (place("head"), place("side"), place("foot"));
+        assert_eq!(head.rect.top(), 0.0, "the header at the top: {head:?}");
+        assert!(
+            foot.rect.bottom() <= 600.0 && foot.rect.bottom() > 600.0 - 12.0,
+            "the footer at the bottom: {foot:?}"
+        );
+        assert_eq!(foot.seen, foot.rect, "the footer in sight");
+        // A cell that takes no height keeps its content's, at the top of the row.
+        assert!(
+            side.rect.top() >= head.rect.bottom() && side.rect.height() < 40.0,
+            "{side:?}"
+        );
+        for (first, last) in [("a0", "a39"), ("b0", "b39")] {
+            assert_eq!(
+                place(first).rect.top(),
+                side.rect.top(),
+                "{first} at the row's top"
+            );
+            // In sight from its top to its bottom; a cell cuts its sides at a fraction of a point.
+            assert_eq!(
+                place(first).seen.y_range(),
+                place(first).rect.y_range(),
+                "{first} in sight"
+            );
+            assert_eq!(place(last).seen, egui::Rect::NOTHING, "{last} out of sight");
+        }
+        // Each feed is cut above the footer.
+        for feed in [&left, &right] {
+            let cut = feed
+                .iter()
+                .map(|name| place(name))
+                .find(|place| place.seen.is_positive() && place.seen.bottom() < place.rect.bottom())
+                .expect("one post is cut at the region's end");
+            assert!(cut.seen.bottom() < foot.rect.top(), "{cut:?} {foot:?}");
+            assert!(
+                cut.seen.bottom() > foot.rect.top() - 12.0,
+                "{cut:?} {foot:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn layers_draw_their_nodes_in_one_place_each_where_its_at_says_and_as_large_as_its_size() {
+        let items = buttons(&[
+            "map".to_owned(),
+            "pin".to_owned(),
+            "tag".to_owned(),
+            "after".to_owned(),
+        ]);
+        let layout = serde_json::json!({"column": [
+            {"layers": [
+                {"item": "map"},
+                {"item": "pin", "at": [40, 30], "size": [100, 50]},
+                {"item": "tag", "at": [300, 5]}
+            ]},
+            {"item": "after"}
+        ]});
+
+        let drawn = places(&items, layout, serde_json::json!({"presses": 0}), false);
+
+        let place = |name: &str| drawn[&Id::new(name).unwrap()].rect;
+        assert_eq!(
+            place("map").min,
+            egui::Pos2::ZERO,
+            "without `at`, from the place's top left"
+        );
+        assert_eq!(place("map").width(), 800.0, "and across its width");
+        assert_eq!(place("pin").min, egui::pos2(40.0, 30.0));
+        assert_eq!(place("pin").width(), 100.0);
+        assert_eq!(place("tag").min, egui::pos2(300.0, 5.0));
+        assert_eq!(place("tag").width(), 500.0, "to the place's right edge");
+        // The place is as tall as its tallest node, the pin's size, and what follows comes below it.
+        assert!(place("map").bottom() < 80.0, "{:?}", place("map"));
+        assert!(place("after").top() >= 80.0, "{:?}", place("after"));
     }
 }

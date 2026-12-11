@@ -14,8 +14,9 @@ fit the result of the call above it, and the tables of codes, kinds and limits m
 The app listens on a Unix socket that only its owner can open: `$XDG_RUNTIME_DIR/symbios-canvas/control.sock`, or
 the path in `CANVAS_SOCKET`, which must be absolute. A client connects, writes one call as one line of JSON (UTF-8,
 ending in a newline), and reads one answer line back. A connection's first line is a call and the first line back is
-its answer; whatever follows is the request's own matter. In version 1 nothing follows, and the connection ends with
-the answer; an `events` call holds it open while it waits for that answer.
+its answer; whatever follows is the request's own matter. In version 1 nothing follows for most requests, and the
+connection ends with the answer; an `events` call holds it open while it waits for that answer, and a
+[watch](#watch) goes on after its answer with one line per event, for as long as it lasts.
 
 While it runs, the canvas holds a lock on a file beside its socket, the socket's path with `.lock` added, with its
 process id written in it, so that one canvas at most listens there. A canvas that starts while another answers on
@@ -59,7 +60,7 @@ its own, such as `canvas start`, which `canvas help` describes. Each request's r
 | --- | --- |
 | `unknown_command` | The command line has no such command. |
 | `bad_arguments` | A command's arguments are missing, unknown or malformed, such as a size that is not `WIDTHxHEIGHT`. |
-| `bad_request` | The canvas could not read the call: not a JSON object, or not the shape of any request. |
+| `bad_request` | The canvas could not read the call: not a JSON object, or not the shape of any request. Also the last line of a [watch](#watch) whose caller closed its sending side of the connection, which a watch needs open both ways while it lasts. |
 | `protocol_mismatch` | The canvas and the client speak different versions. |
 | `older_canvas` | The running canvas is of an older build than the command line and lacks what the call uses, or may lack it: it could not read the call, or does not answer its request. The command line answers it in place of the canvas's refusal, from the canvas's [describe](#describe), and names what the canvas lacks where that shows it. |
 | `not_running` | No canvas answers on the socket. |
@@ -72,9 +73,10 @@ its own, such as `canvas start`, which `canvas help` describes. Each request's r
 | `no_such_content` | The canvas's store has no content of that hash, or only a copy the disk spoiled: put it with [content_put](#content_put), which mends a spoiled copy too. |
 | `bad_content` | Content the canvas cannot show: an image that is neither PNG nor JPEG, or that does not decode, a table whose rows and columns disagree, a snapshot size out of range. |
 | `bad_layout` | A layout the board cannot take: an empty row or column, a weight that is not a positive number, weights in one row or column that add up past what a number can hold, an item named twice or not on the board, rows and columns nested past the cap. |
-| `too_large` | Content, a table, a title, a board's items, a layout, a patch's changes, a board's state or a text value of it, or a call line past its cap ([Content and limits](#content-and-limits)). |
+| `too_large` | Content, a table, a title, a board's items, a layout, a patch's changes, a board's state or a text value of it, or a call line past its cap; or a [watch](#watch) past the watches open at once ([Content and limits](#content-and-limits)). |
 | `bad_document` | A whole board, a patch or a state's values, as [board_apply](#board_apply), [board_patch](#board_patch) or [state_set](#state_set) gives them, or the file of `canvas board apply`, `canvas board patch` or `canvas state set`, has problems, each listed in the error's `problems`; nothing was changed. |
 | `store_full` | The canvas's store has no room for more content. |
+| `fell_behind` | A [watch](#watch) fell behind: its reader read more slowly than its session's events came, and the canvas held 1,000 events for it that it could not send yet. It is the watch's last line, after the events held; watch again from the last `seq` read. |
 | `io` | A file could not be read or written. |
 | `internal` | Something went wrong inside the canvas: a bug. |
 
@@ -163,6 +165,12 @@ JSON object of its `columns` and `rows`, which is what the crate's `Content::sto
 | A layout's nodes: its rows, columns and items together | 4,096 | `too_large` |
 | A layout's depth: its nodes from the outermost to an item, both counted | 32 | `bad_layout` |
 | A patch's changes | 1,000 | `too_large` |
+| A list of actions: an item's `do`, a key's, a `when`'s ([Actions](#actions)) | 32 | `too_large` |
+| The values one action names: a `set`'s, or a `send`'s `values` | 32 | `too_large` |
+| A board's keys | 100 | `too_large` |
+| A board's `when`s | 100 | `too_large` |
+| The actions one trigger runs, with the `when`s it sets off ([Actions](#actions)) | 256 | the rest of its actions do not run |
+| The `send` events one trigger records, and their values' JSON together | 8, and 1 MiB of JSON | the rest of its actions do not run |
 | A board's state: the names its document declares | 1,000 | `too_large` |
 | A text value of a board's state | 65,536 bytes | `too_large` |
 | The text of a board's state: its starting values' texts together, and its values' texts together | 1,048,576 bytes | `too_large` |
@@ -174,6 +182,10 @@ JSON object of its `columns` and `rows`, which is what the crate's `Content::sto
 | Everything the canvas's store keeps: each content its boards show or a client put, once | 2 GiB | `store_full` |
 | How long `events` waits | 110 seconds | waits 110 seconds |
 | How long the canvas takes to answer a call, after the wait of an `events` call | 30 seconds | `internal` |
+| The events the canvas keeps of a session: its newest, by count and by the bytes of its log's lines | 10,000, and 8 MiB | the oldest go, counted in a page's `dropped` |
+| An `events` page: its events, and their JSON together | 1,000 events, and 1 MiB of JSON | the rest from `next` |
+| A watcher's queue: the events the canvas holds for a [watch](#watch) that it could not send yet | 1,000 events | the watch ends with `fell_behind` |
+| Watches open at once, of every session, once those whose readers have gone are dropped | 64 | `too_large` for a new watch |
 | The socket's path | 107 bytes | `bad_arguments` for `CANVAS_SOCKET`, `io` for the runtime directory |
 
 The caps hold for calls. An answer has none: a board's answer describes its items rather than carrying them, and a
@@ -185,7 +197,9 @@ state where it passes its cap, so none costs more than the cap to refuse; the ta
 
 Every item has an `id`, and may have a `title`, shown above it, and a `caption`, shown below. Its `content` is an
 object whose `kind` names the kind, with that kind's fields. A put on an id the board already has replaces that
-item, which keeps its place on the board and in the layout.
+item, which keeps its place on the board and in the layout. A button, a field, a text, a Markdown, an image and a
+table may have a `do` as well, beside `content`: a list of actions the board runs by itself as the person presses,
+sends from or clicks the item ([Actions](#actions)).
 
 In place of the field that carries its content, or a table's `columns` and `rows`, a content can give `hash`: the
 hash of a content the canvas's store holds, as [content_put](#content_put) answers it. The canvas reads it back from
@@ -199,7 +213,7 @@ refused (`bad_request`).
 | `markdown` | `markdown`: rendered. `hash`, optional: in place of `markdown`, a source the store holds. |
 | `image` | `image`: a PNG or JPEG file in base64. `hash`, optional: in place of `image`, a file the store holds. `alt`, optional: words that stand in for the image. |
 | `table` | `columns`: the columns' names. `rows`: one cell per column in each row; a cell is `null`, `true` or `false`, a number, or a string. A whole number within 64 bits stays exact; any other number is read as the nearest 64-bit float. `hash`, optional: in place of `columns` and `rows`, a table the store holds. |
-| `button` | `label`: the words on the button. `value`: the name of a number in the board's state, to which each press adds 1. |
+| `button` | `label`: the words on the button. `value`, optional: the name of a number in the board's state, to which each press adds 1. Each press is a `press` event as well ([Events](#events)), unless the item has a `do`, which runs in its place; a button has `value`, a `do` or both. |
 | `toggle` | `label`, optional: words beside the checkbox. `value`: the name of a `true` or `false` value in the board's state; the checkbox is ticked while it is `true`, and a click flips it. |
 | `choice` | `label`, optional: words above the options. `value`: the name of a number or a string in the board's state, of the options' type. `options`: 1 to 100, each the number or the string it sets, or an object of that `value` and a `label` shown in its place; all numbers or all strings, no two the same. The option equal to the value is selected, none when no option is, and a click on an option sets the value to it. `style`, optional: `buttons`, side by side, the default; or `list`, one per line as radio buttons. |
 | `slider` | `label`, optional: words above the slider. `value`: the name of a number in the board's state. `min`: its left end. `max`: its right end, above `min`. `step`, optional: what a move keeps to, counted from `min`; any value within the range when not given. A value out of the range shows at the nearer end and stays as it is until the person moves the slider, which sets a value within the range. |
@@ -207,7 +221,7 @@ refused (`bad_request`).
 | `field` | `label`, optional: words above the box. `value`: the name of a string in the board's state, which follows the text as the person types. `lines`, optional: 1 to 40, how many lines the box shows, 1 when not given; a box of one line takes no line end. `placeholder`, optional: words shown, greyed, while the text is empty. |
 
 The last six kinds are controls, which the person operates. Each names with `value` a value of the board's
-[state](#state), shows it as it stands, and changes it in the frame the person touches it, without the agent, which
+[state](#state), as a button with a `do` need not, shows it as it stands, and changes it in the frame the person touches it, without the agent, which
 reads what the person set with [state_get](#state_get). Its `value` must be a name the board's `state` declares, of
 the type the control shows: a number for a button, a slider and a number, `true` or `false` for a toggle, a string
 for a field, and for a choice the type of its options. A `board_apply` checks the document as a whole, its items
@@ -226,7 +240,8 @@ the protocol number ([Versions](#versions)).
 `board_get` answers items as the board holds them. It describes each item's content rather than carrying it, so
 that a board's answer stays short: `hash` names the canvas's copy, 32 hexadecimal digits that are the same for the
 same bytes, which an item can name in place of its content, and `size` is its length in bytes, a table's as the
-JSON object of its `columns` and `rows`. The canvas keeps its own copy of everything its boards show, each content
+JSON object of its `columns` and `rows`. An item's `do` comes back as it was put, and the board's `keys` and `when`
+beside its items. The canvas keeps its own copy of everything its boards show, each content
 once, so that a board survives its source changing or going away.
 
 | Kind | Fields in `board_get` |
@@ -235,7 +250,7 @@ once, so that a board survives its source changing or going away.
 | `markdown` | `hash`, `size`. |
 | `image` | `hash`, `format` (`png` or `jpeg`), `size`, `width` and `height` in pixels, and `alt` when it has one. |
 | `table` | `hash`, `size`, `columns`, and `rows`: how many rows it has. |
-| `button` | The fields it was put with: `label` and `value`. |
+| `button` | The fields it was put with: `label`, and `value` when it has one. |
 | `toggle` | The fields it was put with: `value`, and `label` when it has one. |
 | `choice` | The fields it was put with: `value` and `options`, and `label` and `style` when it has them. |
 | `slider` | The fields it was put with: `value`, `min` and `max`, and `label` and `step` when it has them. |
@@ -244,23 +259,77 @@ once, so that a board survives its source changing or going away.
 
 ## Layouts
 
-A board's layout is a tree of rows and columns whose leaves are items. Each node is an object with exactly one of
-`row`, `column` or `item`, and may have a `weight`:
+A board's layout is a tree of nodes whose leaves are items. Each node is an object with exactly one of `row`,
+`column`, `item`, `pages`, `scroll` or `layers`, and may have a `weight` and an `id`:
 
 ```json
 {"row": [{"item": "before"}, {"item": "after"}]}
 {"column": [{"item": "intro"}, {"row": [{"item": "figure", "weight": 2}, {"item": "legend"}]}]}
 ```
 
+| Node | What it is |
+| --- | --- |
+| `{"row": [<node>, ...]}` | Nodes side by side, left to right, which share the row's width by weight. |
+| `{"column": [<node>, ...]}` | Nodes one under another, each the height its content needs. |
+| `{"item": "<item>"}` | An item of the board, placed here. |
+| `{"pages": [<node>, ...], "page": "<name>"}` | Nodes of which one shows at a time: the one whose index, from 0, the number `<name>` of the board's [state](#state) holds. A value below 0 shows the first page, one past the end the last, and a fraction the page below it. |
+| `{"scroll": <node>}` | A region whose node scrolls inside it, up and down. |
+| `{"layers": [<node>, ...]}` | Nodes drawn over one another in one place, each later one over those before it, the place as large as the largest of them. |
+
 A weight is the node's share of its row's width against its siblings' weights: 1 when it is not given. In a column,
 each node takes the height its content needs, one under another, as a board scrolls and so has no height to share;
 a column keeps its nodes' weights for when it has one. Items the layout does not name follow below it, in the order
-they were put. A board without a layout shows its items in one column. A row or column with no nodes, a weight that
-is not a positive number, weights in one row or column that add up past what a number can hold, an item named twice
-or not on the board, and a layout more than 32 nodes deep are refused with `bad_layout`; a layout of more than 4,096
-nodes with `too_large`.
-Removing an item takes it out of the layout too, with any row or column it leaves empty; a layout left with nothing
-is the default again.
+they were put. A board without a layout shows its items in one column.
+
+Turning a page is setting its value, with [state_set](#state_set). The name a `pages` node gives in `page` must be
+one the board's state declares, with a number as its starting value: a document is checked as a whole, as for a
+control's value ([Items](#items)), and a `layout_set` or a patch's `layout` against the board's state as it stands
+then. No change declares that name no more, nor gives it a starting value of another type, while the layout turns on
+it ([board_patch](#board_patch)).
+
+A board whose layout holds a `scroll` node gives the layout's root the window's height below the board's heading,
+when the root holds a `scroll` node that takes it with the values the board has: a column with a height gives the
+nodes in it that hold a `scroll` node the height the others leave, shared by weight, while the others take the height
+their content needs; and a row with a height is that tall, and gives the height to each of its nodes, of which those
+that hold no `scroll` node keep the height of their content, at the top of the row. Such a node may be the `scroll`
+node itself, or a column, row, pages or layers around one: a column and a row pass their height on, the page that
+shows does, and a node of layers that fills their place does. A `scroll` node elsewhere, in a column with no height to
+share, is as tall as its content, up to the window's height. So a feed scrolls between a header and a footer that
+stay, and two feeds side by side in a row do as one does:
+
+```json
+{"column": [{"item": "header"}, {"scroll": {"column": [{"item": "post1"}, {"item": "post2"}, {"item": "post3"}]}, "id": "feed"}, {"item": "footer"}]}
+```
+
+Items the layout does not name follow below its root then. The board scrolls as a whole when what it shows is taller
+than the window, so that nothing on it is out of reach: a root that takes no height, as on a page that holds no
+`scroll` node, is as tall as its content; the parts that do not scroll may be taller than the window, and the
+scrolling regions then have no height left; and items the layout does not name may follow. A
+[snapshot](#snapshot) draws what the window draws: the page that shows, the board and each scrolling region from
+its top.
+
+A node in `layers` with neither `at` nor `size` fills their place, from its top left corner and across its width.
+One may give `"at": [x, y]`, where its top left corner goes, in points from the top left of the layers' place, each
+from 0 to 100,000, and `"size": [width, height]`, in points, each above 0 and at most 100,000, its content cut at its
+edges; a node that gives only `at` is as large as its content, and one that gives only `size` starts at `[0, 0]`:
+
+```json
+{"layers": [{"item": "map"}, {"item": "pin", "at": [120, 40], "size": [24, 24]}]}
+{"pages": [{"item": "title"}, {"item": "agenda"}, {"item": "summary"}], "page": "slide", "id": "deck"}
+```
+
+An `id` names the node among the layout's nodes, for live properties and tracks to reach it; the layout gives each
+node id once, and node ids are names apart from item ids.
+
+A row, column, pages or layers with no nodes, a weight that is not a positive number, weights in one row or column
+that add up past what a number can hold, `at` or `size` on a node that is not in `layers`, a `size` that is not
+positive or a place past its bounds, an item named twice or not on the board, a node id given twice, and a layout more
+than 32 nodes deep are refused with `bad_layout`; a layout of more than 4,096 nodes with `too_large`. Every node
+counts, its items among them. A `pages` node whose `page` the state does not declare is refused with
+`no_such_state`, and one whose `page` is not a number with `bad_document`. A problem in a node says where the node
+is, as `layout.column[1].pages[0]`, or `.scroll` for the node of a scrolling region.
+Removing an item takes it out of the layout too, with any row, column, pages, layers or scrolling region it leaves
+empty; a layout left with nothing is the default again.
 
 ## State
 
@@ -292,16 +361,89 @@ value of another type, starts from its starting value even when a later change d
 document applied again leaves every value as it is. `board_new`, `item_put`, `item_remove` and `layout_set` leave the
 values alone, and a board removed takes its values with it.
 
-## Events
+## Actions
 
-An event is something the person did on a board:
+A board can do things by itself, in the frame the person acts, without its agent. An item's `do`, each key of the
+document's `keys`, and each `when` of the document hold a list of actions, at most 32, run in their order, each on
+the values as the actions before it left them. An action is an object with exactly one of `set`, `toggle`, `step` and
+`send`:
+
+| Action | Does |
+| --- | --- |
+| `{"set": {"<name>": <value>, ...}}` | Sets 1 to 32 values of the board's [state](#state), each to a number, `true` or `false`, or a string, of the name's type. An object in a value's place is an expression, which a later build reads; this one refuses it, `bad_document`. |
+| `{"toggle": "<name>"}` | Flips a `true` or `false` value. |
+| `{"step": "<name>", "by": 1, "min": 0, "max": 3, "wrap": true}` | Adds `by`, a finite number other than 0 and 1 when not given, to a number. The number stops at `min` and `max`, each optional; with `"wrap": true`, which needs both, a number outside them, as an agent may set one, is brought within them first, and then a step past `max` goes to `min`, and one below `min` to `max`. Turning a page is a step of the number its `pages` node shows ([Layouts](#layouts)). |
+| `{"send": "<what>", "values": ["<name>", ...]}` | Records an event of the kind `send` for the board's agent ([Events](#events)), with `what` as the action gives it, each value `values` names, at most 32 and each once, as it stands after the actions before it, and what ran it. |
+
+What runs them:
+
+| Trigger | When its actions run |
+| --- | --- |
+| A button's `do` | As the person presses the button, in place of its `press` event. A button with a `do` may leave out `value`; one with both counts its presses in `value` as well. |
+| A field's `do` | As the person presses Enter in a field of one line, or Ctrl+Enter in a field of several, where Enter starts a new line. |
+| The `do` of a text, a Markdown, an image or a table | As the person clicks the item. |
+| A key of `keys` | `{"<key>": [<action>, ...], ...}`: as the person presses the key while the board is in front and no widget has the keyboard, so that one press does not do two things: a field has it while the person types into it, a number's box while the person types a number, and a button or a slider the person reached with Tab, which takes Space, Enter or the arrows itself, until Escape or a click elsewhere. A click on a button gives it no keyboard. A key is named as egui names it, such as `ArrowRight`, `Enter`, `Space`, `A`, `Num1` or `F5`, with `Ctrl+`, `Shift+` or `Ctrl+Shift+` before it, in that order; [describe](#describe) lists the names in `key_names`. A key held down runs its actions once. |
+| A `when` | `{"changes": "<name>", "do": [<action>, ...]}`: as the value `changes` names changes, whoever changed it: the person, the stand-in, an agent's [state_set](#state_set), or an action. The `when`s of the values that changed run after the frame's other actions, each once, in the document's order; a value that changed and changed back sets off none. A change the actions of a `when` make sets off no `when`, so that no loop can form. |
+
+A digit or a punctuation key, every key named neither a letter nor a key that makes no character (an arrow, `Enter`,
+`Space`, `Escape`, `Tab`, `Backspace`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `F1` to `F35` and
+the like), is the character it makes, and Shift is part of it: one layout makes "?" with Shift and another without,
+and egui names the character made. So such a key runs its actions with Shift held or not, `Questionmark` however the
+layout makes "?", and a binding with `Shift+` before one is `bad_document`, with a hint to bind the character itself:
+`Shift+Num1` would never run where Shift with 1 makes "!", which comes as `Exclamationmark`. A letter and a key that
+makes no character keep Shift: `Shift+N` and `N` are two keys. A board cannot bind the keys egui takes for itself:
+`Tab`, with or without Ctrl or Shift, which moves the keyboard from one widget to the next, and `Ctrl+Plus`,
+`Ctrl+Equals`, `Ctrl+Minus` and `Ctrl+Num0`, which zoom the page; a binding on one is `bad_document`.
+
+One trigger, a press, a click, a key, a field's send, a stand-in's step or an agent's [state_set](#state_set), with
+the `when`s it sets off, runs at most 256 actions, and records at most 8 `send` events, whose values come to at most
+1 MiB of JSON together ([limits](#content-and-limits)), so that no board floods its session's events. Past any of
+them, the rest of that trigger's actions do not run: those before keep what they did, a `send` that would pass a cap
+is not recorded, and the canvas's log says which board and which trigger met which cap. The triggers of one frame's
+input, which are rarely more than one, share the caps.
+
+A toggle, a choice, a slider and a number take no `do`: a `when` on the value each changes does what one would, and a
+`do` on one is refused, `bad_content`, as is a button with neither `value` nor `do`. Every event an action records
+says by whom in `by`: the person, the stand-in, or `agent` for the actions of a `when` that an agent's `state_set` set
+off.
+
+Each name an action uses must be one the board's state declares, `no_such_state` otherwise, of the type the action
+needs, `bad_document` otherwise: a `set`'s value of its name's type, a `toggle`'s a `true` or `false`, a `step`'s a
+number; a `send`'s values and a `when`'s `changes` may be of any type. A document is checked as a whole, as for a
+control's value ([Items](#items)), each problem at its place, such as `items[2].do[0].step`,
+`keys.ArrowRight[0].set.mode` or `when[1].changes`. A key egui does not name, one bound twice, a key or a `when` that
+runs no action, and an action that does not keep its own rules, such as a `wrap` without both ends, are
+`bad_document`, at their places as well. An `item_put` or a patch's put meets the board's state as it stands, and no
+change declares a name an action or a `when` uses no more, or gives it a starting value of another type
+([board_patch](#board_patch)). `keys` and `when` come with a [board_apply](#board_apply), and a patch keeps them.
+
+A deck of two pages that a button, the arrow keys and a `when` turn, and a field that sends its text to the agent as
+the person presses Enter:
 
 ```json
-{"seq": 42, "time": 1765400000, "session": "s1", "board": "plan", "kind": "select", "payload": {"item": "after"}}
+{"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "deck", "title": "The deck", "items": [{"id": "one", "content": {"kind": "markdown", "markdown": "# One"}}, {"id": "two", "content": {"kind": "markdown", "markdown": "# Two"}}, {"id": "next", "content": {"kind": "button", "label": "Next"}, "do": [{"step": "slide", "min": 0, "max": 1, "wrap": true}]}, {"id": "ask", "content": {"kind": "field", "label": "Ask", "value": "question"}, "do": [{"send": "asked", "values": ["question"]}, {"set": {"question": ""}}]}], "layout": {"column": [{"pages": [{"item": "one"}, {"item": "two"}], "page": "slide"}, {"item": "next"}, {"item": "ask"}]}, "state": {"slide": 0, "question": "", "seen": false}, "keys": {"ArrowRight": [{"step": "slide", "max": 1}], "ArrowLeft": [{"step": "slide", "by": -1, "min": 0}]}, "when": [{"changes": "slide", "do": [{"set": {"seen": true}}]}]}}
+{"ok": true, "result": {"board": "deck", "revision": 1, "created": true, "changed": true}}
 ```
 
-`seq` numbers the events from 1 over the log's whole life, across restarts. `time` is in seconds since the Unix
-epoch. `kind` names what happened and `payload` carries its fields:
+## Events
+
+An event is something that happened on a board that its session's agent should hear about. This build sends two
+kinds: `press`, a button pressed, and `send`, a `send` action run ([Actions](#actions)):
+
+```json
+{"seq": 42, "time": 1765400000.125, "session": "s1", "board": "song", "by": "person", "kind": "press", "payload": {"item": "play", "label": "Play"}}
+{"seq": 43, "time": 1765400004.5, "session": "s1", "board": "deck", "by": "person", "kind": "send", "payload": {"what": "asked", "values": {"question": "Why two?"}, "item": "ask", "label": "Ask"}}
+```
+
+| Field | What |
+| --- | --- |
+| `seq` | The event's number in its session's log: from 1, one more for each event, over the log's whole life, across restarts. |
+| `time` | When it happened, in seconds since the Unix epoch, to the millisecond. |
+| `session` | The session whose board it happened on. |
+| `board` | The board. |
+| `by` | What set it off: `person`, the person in the canvas's window; `stand_in`, input in the person's place on a canvas started for tests ([stand_in](#stand_in)); or `agent`, the actions of a `when` that an agent's [state_set](#state_set) set off. Only an event by `person` is the person's. |
+| `kind` | What happened: one of the kinds below. |
+| `payload` | The kind's fields. |
 
 | Kind | Payload |
 | --- | --- |
@@ -309,10 +451,25 @@ epoch. `kind` names what happened and `payload` carries its fields:
 | `point` | `item`, `x`, `y`: a spot on the item, in its own units: pixels of the stored image, values of a chart. |
 | `note` | `text`: what the person wrote. `item`, when the note is on an item rather than on the board. |
 | `answer` | `question`: the id of the question an agent put. `answer`: the choice the person made, or what the person wrote. |
+| `press` | `item`: the button's item. `label`: the button's label, as the board's document gives it. |
+| `send` | `what`: what the action calls it. `values`: each value the action names, with its value as it stood after the actions before it; `{}` for none. One of `item`, `key` and `when`, what ran it: `item`, the item whose `do` ran it, with `label`, the words the person saw on it, a button's or a field's label or another item's title, when it shows any; `key`, the key as the document binds it; `when`, the value whose change the `when` follows. |
 
-The person's channels arrive with milestone M2 and may grow before the first release. Only the canvas writes
-events, from what the person does in its window. In the crate the event types serialize and never deserialize, so
-no request can carry one: a client cannot make up something the person did.
+The canvas of this build sends `press`, each time a button without a `do` is pressed, as a button is how the person
+tells the agent something; the button's count goes up in the board's state as well. It sends `send` each time a `send`
+action runs. `select`, `point`, `note` and `answer` are the
+kinds of the person's channels still to come in milestone M2, and [describe](#describe) lists only the kinds a canvas
+sends, each with its payload's fields. A toggle, a choice, a slider, a number or a field the person changes is
+[state](#state), which the agent reads, and no event, unless a `when` on its value sends one; so is anything an agent
+sets, and a snapshot's controls change nothing.
+
+Each session has its own log, on the canvas's disk, private to its owner, and reads only its own events. An event is
+written to it in the frame it happens, and comes back when the canvas starts again, so its numbers go on. An agent
+reads the log a page at a time with [events](#events), which can wait for the next event, or follows it as it grows
+with [watch](#watch), which sends each event down an open connection in the frame it happens. A session
+keeps its newest 10,000 events and at most 8 MiB of them: older ones go, and a page's `dropped` counts those after
+its `since` that went unread. Only the canvas writes events, from what happens in its window. In the crate the event
+types serialize and never deserialize, so no request can carry one: a client cannot make up something the person
+did.
 
 ## Every request
 
@@ -320,12 +477,13 @@ Each example is a call and its answer. The command line's own commands are in it
 
 ### status
 
-The canvas's versions, how long it has run, how many sessions and boards it holds, and its process id, for a person
-who has to end a canvas that no longer answers. It needs no session and is answered whatever the version.
+The canvas's versions, how long it has run, how many sessions and boards it holds, how many [watch](#watch)
+connections are open (`watchers`), and its process id, for a person who has to end a canvas that no longer answers.
+It needs no session and is answered whatever the version.
 
 ```json
 {"protocol": 1, "request": {"command": "status"}}
-{"ok": true, "result": {"app": "0.1.0", "protocol": 1, "uptime_secs": 5400, "sessions": 2, "boards": 3, "pid": 31337}}
+{"ok": true, "result": {"app": "0.1.0", "protocol": 1, "uptime_secs": 5400, "sessions": 2, "boards": 3, "watchers": 1, "pid": 31337}}
 ```
 
 ### stop
@@ -342,8 +500,11 @@ answers first and ends after that frame; `canvas stop` waits until it has ended 
 
 What the canvas has: the requests it answers, the fields of an item, each kind with what it shows, its fields and
 its limits, the fields of a layout's node, the fields of a `board_apply` (`apply`), the changes of a `board_patch`
-(`changes`), the types a value of a board's [state](#state) may have (`values`), and its limits by name, in bytes,
-pixels, counts and seconds. It needs no session. A request the protocol has that a build does not answer yet is left
+(`changes`), the types a value of a board's [state](#state) may have (`values`), the fields every
+[event](#events) has (`event`), each kind of event it sends with what it means and its payload's fields
+(`events`), the keys of a [stand_in](#stand_in)'s step (`steps`) when it was started for tests, the keys of an
+[action](#actions) (`actions`), what runs actions (`triggers`), the names of the keys a board may bind
+(`key_names`), and its limits by name, in bytes, pixels, counts and seconds. It needs no session. A request the protocol has that a build does not answer yet is left
 out of `requests`, and so is [stand_in](#stand_in) by a canvas with a window, as only a canvas started for tests
 answers it; this page shows a canvas that answers them all. A client reads a description of another build
 leniently: it passes over keys it does not know, as later builds add to it, and takes a list that is missing as one
@@ -351,7 +512,7 @@ that says nothing. The answer, shortened here to one entry of each list but `req
 
 ```json
 {"protocol": 1, "request": {"command": "describe"}}
-{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "content_put", "content_has", "snapshot", "events", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column` and `item`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "limits": {"answer_secs": 30, "board_items": 1000, "content_bytes": 16777216, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "patch_changes": 1000, "small_line_bytes": 1048576, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "wait_secs": 110}}}
+{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "content_put", "content_has", "snapshot", "events", "watch", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label, as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type; an object in a value's place is an expression, which a later build reads; an action has exactly one of `set`, `toggle`, `step` and `send`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image or a table; a button with `do` records no `press`, and may leave out `value`", "since": "0.1.0"}], "key_names": ["ArrowDown"], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "board_items": 1000, "content_bytes": 16777216, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "patch_changes": 1000, "small_line_bytes": 1048576, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
 ```
 
 ### board_new
@@ -367,8 +528,8 @@ new title is a change, and makes a revision; the title the board has already cha
 ### board_apply
 
 A whole board in one call: makes the board, or makes the session's board of that id what the call says, its
-`title`, its `items` in their order, its `layout` and its `state`, the names of its [state](#state) with their
-starting values, as one revision. An item the board has that the call leaves out is taken off it. Without a `title`
+`title`, its `items` in their order, its `layout`, its `state`, the names of its [state](#state) with their
+starting values, and its `keys` and `when` ([Actions](#actions)), as one revision. An item the board has that the call leaves out is taken off it. Without a `title`
 the board takes its id as its title; without a `layout` it shows its items in one column; without a `state` it
 declares no names. Each content comes in the call or is named by its hash ([Items](#items)), and the call is read
 past the small line cap, as [item_put](#item_put) is; the tables it carries hold 250,000 cells together, and its
@@ -404,8 +565,8 @@ problems may stay there, as a content a client put does.
 which a content may give `file`, a path read as `canvas item put --file` reads it, in place of its own field, such as
 `{"kind": "image", "file": "before.png"}`. It sends with [content_put](#content_put) only the files the store lacks,
 as [content_has](#content_has) says, and then the board in one call: the same document again sends no file and
-makes no revision. It checks the document as the canvas does, with the crate's `document_problems` and
-`state_problems`, and answers `bad_document` before anything goes out, so that the canvas has left to find only what
+makes no revision. It checks the document as the canvas does, with the crate's `document_problems`,
+`state_problems`, `doing_problems` and `action_problems`, and answers `bad_document` before anything goes out, so that the canvas has left to find only what
 it alone can see: whether an image decodes, and what a hash names in its store. `--show` asks for `show`, and
 `--reset-state` for `reset_state`. `--snapshot <path>` sends a
 [snapshot](#snapshot) of the board once the board is applied, and adds to the result `snapshot`: what
@@ -426,7 +587,7 @@ as one revision. Each change is an object of one key, which names it:
 | `{"set": {"item": "<item>", ...}}` | Gives an item on the board new words: `title`, `caption`, and for an image `alt`, each a string, or `null` to take it away. A word left out stays as it is, and the item keeps its content and its place. |
 | `{"layout": <node>}` | Sets the layout as [layout_set](#layout_set) does; `null` goes back to the default, one column. |
 | `{"title": "..."}` | Sets the title on the board's tab. |
-| `{"state": {"<name>": <value>, ...}}` | Declares names of the board's [state](#state), each with its starting value, or with `null` declares a name no more; one the board does not declare, declared no more, is no failure. Each value follows the rule of [State](#state), and the board declares at most 1,000 names after the change, their starting values' texts at most 1,048,576 bytes together. |
+| `{"state": {"<name>": <value>, ...}}` | Declares names of the board's [state](#state), each with its starting value, or with `null` declares a name no more; one the board does not declare, declared no more, is no failure. Each value follows the rule of [State](#state), and the board declares at most 1,000 names after the change, their starting values' texts at most 1,048,576 bytes together. A name a control on the board shows, a `pages` node of its layout turns on, or an action or a `when` of the board uses, is not declared no more, nor given a starting value of another type, while that control, node, action or `when` is there. |
 
 Each change meets the board as the changes before it left it, so a `set` or a `layout` may name an item that a `put`
 before it puts. The call is read past the small line cap, as [board_apply](#board_apply) is: its tables hold 250,000
@@ -557,8 +718,9 @@ there is no failure: it answers `removed: false` and leaves the revision as it w
 ### layout_set
 
 Sets a board's layout. A `layout` of `null`, or none, goes back to the default, one column. Every item the layout
-names must be on the board. The layout the board has already makes no revision, and the answer gives the revision
-as it was.
+names must be on the board, and the value each `pages` node turns on must be a number the board's state declares
+([Layouts](#layouts)). The layout the board has already makes no revision, and the answer gives the revision as it
+was.
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "layout_set", "board": "plan", "layout": {"column": [{"item": "intro"}, {"row": [{"item": "before"}, {"item": "after"}]}]}}}
@@ -589,7 +751,9 @@ and the call answers `bad_document` with every problem found, each at its value,
 ([Failures, by example](#failures-by-example)). Values that would leave the texts of the board's values past
 1,048,576 bytes together are refused, `too_large`, at `values`. Values are no revision: the answer says whether a
 value changed, and values set to what they are already change nothing and write nothing. The canvas keeps the values
-on disk before it answers, and leaves the board's tab unmarked. The call is read past the small line cap, as
+on disk before it answers, and leaves the board's tab unmarked. A value it changes that a `when` of the board
+follows runs that `when`'s actions in the same frame, before the answer, by `agent` ([Actions](#actions)); the values
+those actions change are written as the person's changes are. The call is read past the small line cap, as
 [item_put](#item_put) is, so that long text values fit in it.
 
 ```json
@@ -635,8 +799,8 @@ sends it again. It needs no session.
 
 Renders a board, or with `item` one item of it, off screen to a PNG, when it is asked and at no other time. The
 board is drawn as the window draws the board in front, without the tabs: its heading, the line that says where it
-comes from, and its items as its layout places them, from the top. One item is drawn alone, with its title and
-caption. The picture is drawn at the window's scale, so that its text is as large as the person sees it, and in the
+comes from, and its items as its layout places them, from the top, with the page of each `pages` node that the
+board's values say, and each scrolling region from its top. One item is drawn alone, with its title and caption. The picture is drawn at the window's scale, so that its text is as large as the person sees it, and in the
 window's theme, at `size` (16 to 4096 pixels a side) or, when none is given, at the window's size, each side at
 most 4096: 1280x800 when the window reports none, as a minimized one may. It shows the board as it was when the call
 came, and it works while the window is covered or minimized.
@@ -663,20 +827,70 @@ The command line writes the PNG to the file it was given and prints, in place of
 
 ### events
 
-The session's events after `since`, oldest first. When there are none, it waits up to `wait_secs` for one, 110 at
-most. `next` is what to pass as `since` next time. `dropped` counts the events after `since` that the log let go
-unread, as it keeps only the newest. A `since` past the newest event, which a client can hold only when the
-canvas's log was cleared, reads as 0, so that no event is missed.
+The session's events after `since`, oldest first, at most 1,000 and 1 MiB of JSON a page. `next` is what to pass as
+`since` next time: the last event's `seq`, or `since` itself when there is none, so a client reads the log page by
+page from `since` 0 and then waits at its end. `dropped` counts the events after `since` that the log let go unread,
+as it keeps only the newest. A `since` past the newest event, which a client can hold only when the canvas's log
+was cleared, reads as 0, so that no event is missed, and `next` follows it.
+
+When there are none, the call waits up to `wait_secs` for one, 110 at most; a larger wait is taken as 110, and 0
+answers at once. The first event of the session answers every call of the session that waits, in the frame the event
+happens, each with the page after its own `since`. A call that sees no event is answered at its deadline with the
+page it would have had at once, which holds no event. A call that waits costs the canvas no frame and no timer.
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "events", "since": 41, "wait_secs": 100}}
-{"ok": true, "result": {"events": [{"seq": 42, "time": 1765400000, "session": "s1", "board": "plan", "kind": "select", "payload": {"item": "after"}}], "next": 42, "dropped": 0}}
+{"ok": true, "result": {"events": [{"seq": 42, "time": 1765400000.125, "session": "s1", "board": "song", "by": "person", "kind": "press", "payload": {"item": "play", "label": "Play"}}], "next": 42, "dropped": 0}}
+{"protocol": 1, "session": "s1", "request": {"command": "events", "since": 42, "wait_secs": 1}}
+{"ok": true, "result": {"events": [], "next": 42, "dropped": 0}}
 ```
+
+`canvas events [--since N] [--wait S]` sends it for the session and prints the page as it came; a `--wait` over 110
+is refused, `bad_arguments`, before anything is sent.
+
+### watch
+
+Follows the session's events as they come, on a connection that stays open: what an agent harness's monitor reads,
+and what a helper listens on. The first line back is the answer: `since`, the `since` the watch starts after, which
+is the one asked for, or 0 when that is past the newest event, as for [events](#events); and `dropped`, how many of
+the events after it the log let go unread. Then the canvas sends one line per event, each the event as an `events`
+page holds it: first the events after `since` that the log still keeps, oldest first, then each new event of the
+session, in the frame it happens, with no poll between. A watch sees only its own session's events. It costs the
+canvas no timer and no frame while nothing happens.
+
+A watch ends in one of these ways, and watching again from the last `seq` read misses no event the log still keeps:
+
+- The canvas held more than 1,000 new events for it that its connection could not send yet, as when its reader reads
+  more slowly than they come, or not at all: the connection sends the events it held, then a last line that fails
+  with `fell_behind`, and closes.
+- Its caller closed its sending side of the connection, as `socat` and many helpers do after a call: the connection
+  sends the events it has so far, then a last line that fails with `bad_request`, and closes. A watch needs the
+  connection open both ways while it lasts. Closing the whole connection ends the watch the same way, with nobody
+  left to read that line.
+- The canvas ended: no line more, and `canvas watch` says `not_running`.
+
+A watch whose reader has gone is dropped at once, without holding up the canvas, and no longer counts in
+[status](#status)'s `watchers`. A reader that stops reading holds only its own connection's thread, until it reads
+again, closes the connection or the canvas ends. At most 64 watches are open at once, of every session: one more is
+refused with `too_large`, and a watch must end first.
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "watch", "since": 41}}
+{"ok": true, "result": {"since": 41, "dropped": 0}}
+{"seq": 42, "time": 1765400000.125, "session": "s1", "board": "song", "by": "person", "kind": "press", "payload": {"item": "play", "label": "Play"}}
+{"seq": 43, "time": 1765400004.5, "session": "s1", "board": "song", "by": "person", "kind": "press", "payload": {"item": "stop", "label": "Stop"}}
+{"ok": false, "error": {"code": "fell_behind", "message": "the watch fell behind, as the canvas held 1,000 events for it that it could not send yet, and ends; the last event it sent was 43", "hint": "read the lines as they come, and watch again from the last `seq` read, with `canvas watch --since <seq>`"}}
+```
+
+`canvas watch [--since N]` sends it for the session and prints each line as it comes, flushed: the answer, then one
+event a line, until the watch ends. A watch that ends with a last line prints it, and exits with 1; one that ends with
+the canvas, with no line more, prints a `not_running` failure of the command line's own, and exits with 1. A harness
+that can only run a command to its end uses `canvas events --wait` instead.
 
 ### stand_in
 
-For tests: input in the person's place, so that a test presses, drags and types through a board's controls as the
-person would. Only a canvas started for tests, with `CANVAS_HEADLESS` set (`1` or `render`), takes it, and lists it
+For tests: input in the person's place, so that a test presses, drags and types through a board's controls, and
+scrolls its scrolling regions, as the person would. Only a canvas started for tests, with `CANVAS_HEADLESS` set (`1` or `render`), takes it, and lists it
 among the requests its [describe](#describe) answers. A canvas with a window refuses it, as the person's input is the
 person's. No command of the command line sends it: a test sends it with the command line's library.
 
@@ -685,24 +899,34 @@ side; 1280x800 when not given), at 1 pixel per point in the dark theme, and feed
 the person's pointer and keyboard would reach it. What the steps change goes to the board's values as the person's
 changes go: no revision, no mark on the tab. The answer is the board's values after the last step, as
 [state_get](#state_get) gives them. The page keeps what has the keyboard focus from one call to the next, until the
-board goes, so that text typed in one call goes into the field a click in the call before chose.
+board goes, so that text typed in one call goes into the field a click in the call before chose, and how far each
+scrolling region is scrolled.
 
 | Step | What it does |
 | --- | --- |
-| `{"click": "<item>"}` | Presses the primary button at the centre of the item's control and lets it go there; with `"at": [0.25, 0.5]`, at that spot, two fractions of the control's width and height from its top left corner. A click into a field gives it the keyboard focus. |
+| `{"click": "<item>"}` | Presses the primary button at the centre of the item's control, or of an item with a `do`, which runs as it is clicked ([Actions](#actions)), and lets it go there; with `"at": [0.25, 0.5]`, at that spot, two fractions of the control's width and height from its top left corner. A click into a field gives it the keyboard focus. |
 | `{"drag": "<item>", "from": [0.5, 0.5], "to": [0.9, 0.5]}` | Presses at the spot `from` of the item's control, moves to `to` with the button held, and lets go there. |
 | `{"type": "<text>"}` | Types the text into what has the keyboard focus. |
-| `{"key": "<name>"}` | Presses the key and lets it go, with `"ctrl": true` or `"shift": true` held down: a key as egui names it, such as `Enter`, `Tab`, `Backspace`, `ArrowLeft` or `A`. |
+| `{"key": "<name>"}` | Presses the key and lets it go, with `"ctrl": true` or `"shift": true` held down: a key as egui names it, such as `Enter`, `Tab`, `Backspace`, `ArrowLeft` or `A`, or as a board binds it, such as `Num1` ([Actions](#actions)). A key the board binds runs its actions unless a field has the keyboard. |
+| `{"scroll": "<item>", "by": [0, 400]}` | Turns the mouse wheel with the pointer over the item, any item the board draws, at the centre of the part of it in sight, which moves the scrolling region under the pointer, or the board when it scrolls as a whole ([Layouts](#layouts)), by `by`: `[dx, dy]` in points, each from -100,000 to 100,000, a positive `dy` bringing what is further down into sight, as far as the region goes. Every region scrolls up and down only, so `dx` moves nothing yet: it is kept for regions that scroll sideways. Since 0.1.0. |
 
 A call is checked before any step runs: a step that does not read is `bad_request`, as any call that does not read
 is; more than 100 steps are `too_large`; a `size` out of range is `bad_content`; a step that names an item the board
-does not have is `no_such_item`, and one that names an item that is no control, or a key egui does not name,
-`bad_request`. So is a step that aims at a control out of sight on the page, below its bottom, with a `size` that
-reaches it in the hint. A step can still move a later step's control out of sight, as text typed into a field of
-several lines grows the field: the later step then fails the call, `bad_request` as well, after the steps before it
-ran, and what they changed stays; the message names the step, as `input[2]`, and says so.
+does not have is `no_such_item`, and a `click` that names an item that is no control and has no `do`, a `drag` that
+names an item that is no control, or a key egui does not name, `bad_request`. So is a step before the first `scroll` step that aims at a control or an item out of sight on
+the page, below its bottom or outside the scrolling region it is in, with a `size` that reaches it in the hint, and
+one that aims at a control or an item on a page of a `pages` node that does not show. A step can still move a later
+step's control out of sight, as text typed into a field of several lines grows the field, and a `scroll` step moves
+what the steps after it aim at, which are checked as they run: such a step out of sight fails the call, `bad_request`
+as well, after the steps before it ran, and what they changed stays; the message names the step, as `input[2]`, and
+says so. A `click` or a `drag` whose spot is covered by what is drawn over its control, as a node of `layers` drawn
+after it, which a press there would reach in its place, fails the call in the same way, before the press, so that
+nothing is pressed: aim at a spot of the control that nothing covers, with `at`, or change the layout. A scroll to the
+end of a feed and a press of the button there:
 
 ```json
+{"protocol": 1, "session": "s1", "request": {"command": "stand_in", "board": "feed", "input": [{"scroll": "post1", "by": [0, 100000]}, {"click": "more"}]}}
+{"ok": true, "result": {"board": "feed", "state": {"more": 1}}}
 {"protocol": 1, "session": "s1", "request": {"command": "stand_in", "board": "song", "input": [{"click": "play"}, {"click": "tempo", "at": [0.75, 0.5]}, {"click": "notes"}, {"type": "a note"}]}}
 {"ok": true, "result": {"board": "song", "state": {"bpm": 160, "notes": "a note", "plays": 1}}}
 {"protocol": 1, "session": "s1", "request": {"command": "stand_in", "board": "song", "input": [{"click": "play"}]}}

@@ -1,29 +1,49 @@
 //! Layouts: how a board arranges its items.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Code, Failure, Id, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_SMALL_LINE_BYTES};
+use crate::{
+    Code, Failure, Id, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_SMALL_LINE_BYTES, Problem, StateType,
+};
 
-/// One node of a board's layout: a row, a column or an item, with its weight.
+/// One node of a board's layout: a row, a column, pages, a scrolling region, layers or an item, with its weight, and
+/// what else it may carry: an id, and for a child of layers a place of its own.
 ///
-/// On the wire a node is an object with exactly one of `row`, `column` or `item`, and an optional `weight`:
+/// On the wire a node is an object with exactly one of `row`, `column`, `pages`, `scroll`, `layers` or `item`, and
+/// optionally a `weight` and an `id`; a `pages` node names its value in `page`, and a child of `layers` may give `at`
+/// and `size`:
 ///
 /// ```json
 /// {"row": [{"item": "before"}, {"item": "after"}]}
 /// {"column": [{"item": "intro"}, {"row": [{"item": "a", "weight": 2}, {"item": "b"}]}]}
+/// {"pages": [{"item": "one"}, {"item": "two"}], "page": "slide", "id": "deck"}
+/// {"column": [{"item": "head"}, {"scroll": {"column": [{"item": "feed"}]}}, {"item": "foot"}]}
+/// {"layers": [{"item": "map"}, {"item": "pin", "at": [120, 40], "size": [24, 24]}]}
 /// ```
 ///
 /// A weight is the node's share of its row's width against its siblings' weights; 1 when it is not given. In a
 /// column, each node takes the height its content needs, one under another, as a board scrolls and so has no height
-/// to share: a column keeps its nodes' weights for when it has one. Items the layout does not name follow below it,
-/// in the order they were put. A board without a layout shows its items in one column.
+/// to share; a column keeps its nodes' weights for when it has one. A board whose layout holds a `scroll` node gives
+/// its layout's root the window's height when the root takes it: a column with a height gives the nodes in it that
+/// hold a `scroll` node the height the others leave, by weight, and a row with a height gives it to each of its
+/// nodes. The board scrolls as a whole when what it shows is taller than the window. Items the layout does not name
+/// follow below it, in the order they were put. A board without a layout shows its items in one column.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "NodeWire", into = "NodeWire")]
 pub struct Node {
     /// The node's share of its parent, against its siblings.
     pub weight: f64,
+    /// Its name among the layout's node ids, apart from the board's item ids, for live properties and tracks to
+    /// reach it; none when not given.
+    pub id: Option<Id>,
+    /// For a child of layers: where its top left corner goes, `[x, y]` in points from the top left of the layers'
+    /// place; none for a node that fills the place.
+    pub at: Option<[f64; 2]>,
+    /// For a child of layers: its width and height in points; none for its content's size, or the place's when it
+    /// has no `at` either.
+    pub size: Option<[f64; 2]>,
     /// What the node is.
     pub part: Part,
 }
@@ -37,12 +57,78 @@ pub enum Part {
     Column(Vec<Node>),
     /// The item of this id.
     Item(Id),
+    /// Nodes of which one shows at a time: the one whose index, from 0, the number `page` of the board's state
+    /// holds ([`Part::shown_page`]).
+    Pages {
+        /// The pages, in their order.
+        pages: Vec<Node>,
+        /// The name of the number of the board's state that says which page shows.
+        page: Id,
+    },
+    /// A region whose node scrolls inside it.
+    Scroll(Box<Node>),
+    /// Nodes drawn over one another in one place, each later one over those before it, the place as large as the
+    /// largest of them.
+    Layers(Vec<Node>),
+}
+
+impl Part {
+    /// The keys that name a part on the wire, of which a node gives exactly one.
+    pub const NAMES: [&'static str; 6] = ["row", "column", "item", "pages", "scroll", "layers"];
+
+    /// Its key on the wire.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Row(_) => "row",
+            Self::Column(_) => "column",
+            Self::Item(_) => "item",
+            Self::Pages { .. } => "pages",
+            Self::Scroll(_) => "scroll",
+            Self::Layers(_) => "layers",
+        }
+    }
+
+    /// Which of `pages` pages shows when the value its `page` names is `value`, none for a value that is no number:
+    /// the one of that index, from 0; the first for a value below 0 or none, the last for one past the end, and the
+    /// page below for a fraction.
+    pub fn shown_page(value: Option<f64>, pages: usize) -> usize {
+        let last = pages.saturating_sub(1);
+        match value {
+            // `as` saturates: a value past what an index holds is past the end.
+            Some(value) if value >= 1.0 => (value.floor() as usize).min(last),
+            _ => 0,
+        }
+    }
 }
 
 impl Node {
-    /// A node of weight 1.
+    /// The most points an `at` or a `size` may give on either axis.
+    pub const MOST_POINTS: f64 = 100_000.0;
+
+    /// A node of weight 1, with no id and no place of its own.
     pub fn new(part: Part) -> Self {
-        Self { weight: 1.0, part }
+        Self {
+            weight: 1.0,
+            id: None,
+            at: None,
+            size: None,
+            part,
+        }
+    }
+
+    /// Its children: a row's, a column's, the pages, the layers, and the one node of a scrolling region; an item has
+    /// none.
+    pub fn children(&self) -> &[Node] {
+        match &self.part {
+            Part::Row(children)
+            | Part::Column(children)
+            | Part::Layers(children)
+            | Part::Pages {
+                pages: children, ..
+            } => children,
+            Part::Scroll(child) => std::slice::from_ref(&**child),
+            Part::Item(_) => &[],
+        }
     }
 
     /// The item ids the layout names, depth first, in the order they appear.
@@ -54,13 +140,78 @@ impl Node {
 
     fn collect_items<'a>(&'a self, found: &mut Vec<&'a Id>) {
         match &self.part {
-            Part::Row(children) | Part::Column(children) => {
-                for child in children {
+            Part::Item(id) => found.push(id),
+            _ => {
+                for child in self.children() {
                     child.collect_items(found);
                 }
             }
-            Part::Item(id) => found.push(id),
         }
+    }
+
+    /// Whether the layout holds a `scroll` node anywhere, which makes its board fill the window rather than scroll
+    /// as a whole.
+    pub fn has_scroll(&self) -> bool {
+        matches!(self.part, Part::Scroll(_)) || self.children().iter().any(Self::has_scroll)
+    }
+
+    /// Each node of the layout, depth first, with its place: `layout` for the root, then the key of its parent's
+    /// part and its index there, as `layout.column[1].pages[0]`, or `.scroll` for the node of a scrolling region.
+    fn walk<'a>(&'a self, place: &str, found: &mut impl FnMut(&str, &'a Node)) {
+        found(place, self);
+        let name = self.part.name();
+        match &self.part {
+            Part::Scroll(child) => child.walk(&format!("{place}.scroll"), found),
+            _ => {
+                for (index, child) in self.children().iter().enumerate() {
+                    child.walk(&format!("{place}.{name}[{index}]"), found);
+                }
+            }
+        }
+    }
+
+    /// The names of the board's state the layout's `pages` nodes turn on, each once, with the place of the first
+    /// `pages` node that names it, depth first.
+    pub fn pages_names(&self) -> Vec<(String, &Id)> {
+        let mut found: Vec<(String, &Id)> = Vec::new();
+        let mut seen = HashSet::new();
+        self.walk("layout", &mut |place, node| {
+            if let Part::Pages { page, .. } = &node.part
+                && seen.insert(page)
+            {
+                found.push((place.to_owned(), page));
+            }
+        });
+        found
+    }
+
+    /// The names of the board's state the layout's `pages` nodes turn on, depth first, a name once for each `pages`
+    /// node that names it: [`Node::pages_names`] without the places, which cost a text for each node to make.
+    pub fn page_names(&self) -> Vec<&Id> {
+        let mut found = Vec::new();
+        self.collect_page_names(&mut found);
+        found
+    }
+
+    fn collect_page_names<'a>(&'a self, found: &mut Vec<&'a Id>) {
+        if let Part::Pages { page, .. } = &self.part {
+            found.push(page);
+        }
+        for child in self.children() {
+            child.collect_page_names(found);
+        }
+    }
+
+    /// Whether every `pages` node of the layout turns on a number the board's state declares: `declared` gives the
+    /// type of a name's starting value, `None` for a name the state does not declare. The first that does not is the
+    /// failure ([`page_failure`]).
+    pub fn check_pages(&self, declared: impl Fn(&Id) -> Option<StateType>) -> Result<(), Failure> {
+        for (place, name) in self.pages_names() {
+            if let Some(failure) = page_failure(&place, name, declared(name)) {
+                return Err(failure);
+            }
+        }
+        Ok(())
     }
 
     /// Whether a layout's JSON of `len` bytes is read at all where a call carries it beside content, as a
@@ -80,29 +231,22 @@ impl Node {
         ))
     }
 
-    /// How many nodes the layout has: its rows, its columns and its items.
+    /// How many nodes the layout has: every node of it, its items among them.
     pub fn nodes(&self) -> usize {
-        match &self.part {
-            Part::Row(children) | Part::Column(children) => {
-                1 + children.iter().map(Self::nodes).sum::<usize>()
-            }
-            Part::Item(_) => 1,
-        }
+        1 + self.children().iter().map(Self::nodes).sum::<usize>()
     }
 
     /// How deep the layout goes: its nodes from the outermost to an item, both counted, on the longest way down.
     pub fn depth(&self) -> usize {
-        match &self.part {
-            Part::Row(children) | Part::Column(children) => {
-                1 + children.iter().map(Self::depth).max().unwrap_or(0)
-            }
-            Part::Item(_) => 1,
-        }
+        1 + self.children().iter().map(Self::depth).max().unwrap_or(0)
     }
 
     /// Whether the layout's shape holds: at most [`MAX_LAYOUT_NODES`] nodes and [`MAX_LAYOUT_DEPTH`] deep, no empty
-    /// row or column, every weight a positive number, the weights of each row and column adding up to a number, no
-    /// item named twice. Whether every item it names is on the board, the canvas checks against the board.
+    /// row, column, pages or layers, every weight a positive number, the weights of each row and column adding up to
+    /// a number, `at` and `size` only on a child of layers, each within [`Node::MOST_POINTS`] and a size above 0, no
+    /// item named twice and no node id given twice. Whether every item it names is on the board, and whether each
+    /// `pages` node turns on a number its state declares ([`Node::check_pages`]), the canvas checks against the
+    /// board.
     pub fn check(&self) -> Result<(), Failure> {
         let nodes = self.nodes();
         if nodes > MAX_LAYOUT_NODES {
@@ -119,47 +263,130 @@ impl Node {
                 "the layout goes {depth} nodes deep, past the cap of {MAX_LAYOUT_DEPTH}"
             )));
         }
-        self.check_node()?;
+        self.check_node("layout", false)?;
         let mut seen = HashSet::new();
         if let Some(twice) = self.items().into_iter().find(|id| !seen.insert(*id)) {
             return Err(bad_layout(format!(
                 "the layout names the item `{twice}` twice"
             )));
         }
+        let mut ids: HashMap<&Id, String> = HashMap::new();
+        let mut twice = None;
+        self.walk("layout", &mut |place, node| {
+            if let Some(id) = &node.id
+                && twice.is_none()
+            {
+                match ids.get(id) {
+                    Some(first) => twice = Some((id, first.clone(), place.to_owned())),
+                    None => {
+                        ids.insert(id, place.to_owned());
+                    }
+                }
+            }
+        });
+        if let Some((id, first, second)) = twice {
+            return Err(bad_layout_hinted(
+                format!(
+                    "the layout gives the node id `{id}` to the nodes at {first} and at {second}"
+                ),
+                "give each node id once in a layout: a node id names one node, apart from the board's item ids",
+            ));
+        }
         Ok(())
     }
 
-    fn check_node(&self) -> Result<(), Failure> {
+    /// Checks the node at `place` and every node in it; `in_layers` says whether it is a child of layers, which
+    /// alone may give `at` and `size`.
+    fn check_node(&self, place: &str, in_layers: bool) -> Result<(), Failure> {
         if !(self.weight.is_finite() && self.weight > 0.0) {
             return Err(bad_layout(format!(
                 "a weight of {} is not a positive number",
                 self.weight
             )));
         }
+        self.check_place(place, in_layers)?;
+        let name = self.part.name();
         match &self.part {
             Part::Row(children) | Part::Column(children) if children.is_empty() => {
-                Err(bad_layout("the layout has an empty row or column".into()))
+                return Err(bad_layout("the layout has an empty row or column".into()));
             }
-            Part::Row(children) | Part::Column(children) => {
+            Part::Pages { pages, .. } if pages.is_empty() => {
+                return Err(bad_layout_hinted(
+                    format!("the pages node at {place} has no pages"),
+                    "give a `pages` node at least one node, each a page of which one shows at a time",
+                ));
+            }
+            Part::Layers(children) if children.is_empty() => {
+                return Err(bad_layout_hinted(
+                    format!("the layers node at {place} has no nodes"),
+                    "give a `layers` node at least one node to draw in its place",
+                ));
+            }
+            Part::Row(children) | Part::Column(children)
                 if !children
                     .iter()
                     .map(|child| child.weight)
                     .sum::<f64>()
-                    .is_finite()
-                {
-                    return Err(bad_layout(
-                        "the weights of one row or column add up to more than a number can hold"
-                            .into(),
-                    ));
-                }
-                children.iter().try_for_each(Self::check_node)
+                    .is_finite() =>
+            {
+                return Err(bad_layout(
+                    "the weights of one row or column add up to more than a number can hold".into(),
+                ));
             }
-            Part::Item(_) => Ok(()),
+            _ => {}
         }
+        if let Part::Scroll(child) = &self.part {
+            return child.check_node(&format!("{place}.scroll"), false);
+        }
+        let layers = matches!(self.part, Part::Layers(_));
+        for (index, child) in self.children().iter().enumerate() {
+            child.check_node(&format!("{place}.{name}[{index}]"), layers)?;
+        }
+        Ok(())
     }
 
-    /// The layout as removing the item `id` from the board leaves it: without that item, and without a row or
-    /// column that it leaves empty. `None` when nothing is left, which means the default layout, one column.
+    /// Whether the node's `at` and `size` are where they may be, on a child of layers, and within their bounds.
+    fn check_place(&self, place: &str, in_layers: bool) -> Result<(), Failure> {
+        let given = [("at", self.at), ("size", self.size)];
+        for (key, value) in given {
+            let Some(value) = value else {
+                continue;
+            };
+            if !in_layers {
+                return Err(bad_layout_hinted(
+                    format!(
+                        "the node at {place} gives `{key}`, and only a child of a `layers` node is placed by `at` \
+                         and `size`"
+                    ),
+                    "put the node in a `layers` node to place it by coordinates, or leave out `at` and `size`",
+                ));
+            }
+            let most = Self::MOST_POINTS;
+            let fits = |number: f64| match key {
+                "at" => (0.0..=most).contains(&number),
+                _ => number > 0.0 && number <= most,
+            };
+            if !value.iter().all(|number| fits(*number)) {
+                let what = if key == "at" {
+                    "two numbers from 0"
+                } else {
+                    "two numbers above 0"
+                };
+                return Err(bad_layout_hinted(
+                    format!(
+                        "the node at {place} gives `{key}` as {value:?}, and `{key}` is {what}, each at most {most} \
+                         points"
+                    ),
+                    "give `at` as [x, y] from the top left of the layers' place, and `size` as [width, height], in \
+                     points",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The layout as removing the item `id` from the board leaves it: without that item, and without a node that it
+    /// leaves empty. `None` when nothing is left, which means the default layout, one column.
     pub fn without_item(self, id: &Id) -> Option<Self> {
         self.without(&|own| own == id)
     }
@@ -170,18 +397,22 @@ impl Node {
         self.without(&|own| ids.contains(own))
     }
 
-    /// The layout without the items `gone` picks, and without a row or column they leave empty.
+    /// The layout without the items `gone` picks, and without a row, column, pages, layers or scrolling region they
+    /// leave empty.
     fn without(self, gone: &impl Fn(&Id) -> bool) -> Option<Self> {
         let part = match self.part {
             Part::Item(own) if gone(&own) => return None,
             Part::Item(own) => Part::Item(own),
             Part::Row(children) => Part::Row(Self::children_without(children, gone)?),
             Part::Column(children) => Part::Column(Self::children_without(children, gone)?),
+            Part::Layers(children) => Part::Layers(Self::children_without(children, gone)?),
+            Part::Pages { pages, page } => Part::Pages {
+                pages: Self::children_without(pages, gone)?,
+                page,
+            },
+            Part::Scroll(child) => Part::Scroll(Box::new(child.without(gone)?)),
         };
-        Some(Self {
-            weight: self.weight,
-            part,
-        })
+        Some(Self { part, ..self })
     }
 
     fn children_without(children: Vec<Self>, gone: &impl Fn(&Id) -> bool) -> Option<Vec<Self>> {
@@ -193,9 +424,70 @@ impl Node {
     }
 }
 
+/// The failure of a `pages` node at `place` that turns on the name `name`, of the type `declared` in the board's
+/// state, or not declared when that is `None`; none when it is a number. [`Code::NoSuchState`] for a name the state
+/// does not declare, and [`Code::BadDocument`] for one of another type, as for a control's value.
+pub fn page_failure(place: &str, name: &Id, declared: Option<StateType>) -> Option<Failure> {
+    match declared {
+        None => Some(Failure::new(
+            Code::NoSuchState,
+            format!(
+                "the pages node at {place} turns on `{name}`, which the board's state does not declare"
+            ),
+            format!(
+                "declare `{name}` in the board's `state` with a starting value, a number, such as 0 for the first \
+                 page, or turn on a number it declares"
+            ),
+        )),
+        Some(StateType::Number) => None,
+        Some(declared) => Some(Failure::new(
+            Code::BadDocument,
+            format!(
+                "the pages node at {place} turns on `{name}`, which is {}, and a pages node turns on a number",
+                declared.a_value()
+            ),
+            format!(
+                "turn on a number, or declare `{name}` with a starting value that is a number: a name keeps the type \
+                 of its starting value"
+            ),
+        )),
+    }
+}
+
+/// The problems of a document's layout with its state: each `pages` node must turn on a number the document's
+/// `state` declares ([`page_failure`]), each name told once, at `layout`. `declared` gives the type of a name's
+/// starting value, `None` for a name the state does not declare, and `Some(None)` for one it declares with a starting
+/// value that does not read, which is a problem of its own already. A layout past [`MAX_LAYOUT_NODES`] is not read for
+/// its names, as it is a problem of its own. The canvas and the command line check a document with it after the
+/// values its controls show ([`control_problems`](crate::control_problems)), so that both tell the same problems in
+/// the same order.
+pub fn page_problems(
+    layout: &Node,
+    declared: impl Fn(&Id) -> Option<Option<StateType>>,
+) -> Vec<Problem> {
+    if layout.nodes() > MAX_LAYOUT_NODES {
+        return Vec::new();
+    }
+    layout
+        .pages_names()
+        .into_iter()
+        .filter_map(|(place, name)| {
+            let declared = match declared(name) {
+                None => None,
+                Some(None) => return None,
+                Some(Some(declared)) => Some(declared),
+            };
+            Some(Problem::new(
+                "layout",
+                None,
+                page_failure(&place, name, declared)?,
+            ))
+        })
+        .collect()
+}
+
 fn bad_layout(message: String) -> Failure {
-    Failure::new(
-        Code::BadLayout,
+    bad_layout_hinted(
         message,
         format!(
             "give every row and column at least one node and every weight a positive number, name each item once, \
@@ -204,7 +496,15 @@ fn bad_layout(message: String) -> Failure {
     )
 }
 
-/// The wire shape of a [`Node`]: the three keys it may use, and its weight.
+fn bad_layout_hinted(message: String, hint: impl Into<String>) -> Failure {
+    Failure::new(Code::BadLayout, message, hint)
+}
+
+/// What a node that gives none or several of the keys that name a part is told.
+const EXACTLY_ONE: &str =
+    "a layout node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`";
+
+/// The wire shape of a [`Node`]: the keys it may use.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeWire {
@@ -216,6 +516,20 @@ struct NodeWire {
     column: Option<Vec<Node>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     item: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pages: Option<Vec<Node>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scroll: Option<Box<Node>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layers: Option<Vec<Node>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<[f64; 2]>,
 }
 
 impl From<Node> for NodeWire {
@@ -226,11 +540,24 @@ impl From<Node> for NodeWire {
             row: None,
             column: None,
             item: None,
+            pages: None,
+            page: None,
+            scroll: None,
+            layers: None,
+            id: node.id,
+            at: node.at,
+            size: node.size,
         };
         match node.part {
             Part::Row(children) => wire.row = Some(children),
             Part::Column(children) => wire.column = Some(children),
             Part::Item(id) => wire.item = Some(id),
+            Part::Pages { pages, page } => {
+                wire.pages = Some(pages);
+                wire.page = Some(page);
+            }
+            Part::Scroll(child) => wire.scroll = Some(child),
+            Part::Layers(children) => wire.layers = Some(children),
         }
         wire
     }
@@ -240,14 +567,39 @@ impl TryFrom<NodeWire> for Node {
     type Error = &'static str;
 
     fn try_from(wire: NodeWire) -> Result<Self, Self::Error> {
-        let part = match (wire.row, wire.column, wire.item) {
-            (Some(children), None, None) => Part::Row(children),
-            (None, Some(children), None) => Part::Column(children),
-            (None, None, Some(id)) => Part::Item(id),
-            _ => return Err("a layout node has exactly one of `row`, `column` and `item`"),
+        let given = [
+            wire.row.is_some(),
+            wire.column.is_some(),
+            wire.item.is_some(),
+            wire.pages.is_some(),
+            wire.scroll.is_some(),
+            wire.layers.is_some(),
+        ];
+        if given.iter().filter(|given| **given).count() != 1 {
+            return Err(EXACTLY_ONE);
+        }
+        let part = match (wire.pages, wire.page) {
+            (Some(pages), Some(page)) => Part::Pages { pages, page },
+            (Some(_), None) => {
+                return Err(
+                    "a `pages` node names in `page` the value of the board's state that says which page shows",
+                );
+            }
+            (None, Some(_)) => return Err("only a `pages` node has `page`"),
+            (None, None) => match (wire.row, wire.column, wire.item, wire.scroll, wire.layers) {
+                (Some(children), ..) => Part::Row(children),
+                (_, Some(children), ..) => Part::Column(children),
+                (_, _, Some(id), ..) => Part::Item(id),
+                (.., Some(child), _) => Part::Scroll(child),
+                (.., Some(children)) => Part::Layers(children),
+                (None, None, None, None, None) => return Err(EXACTLY_ONE),
+            },
         };
         Ok(Self {
             weight: wire.weight.unwrap_or(1.0),
+            id: wire.id,
+            at: wire.at,
+            size: wire.size,
             part,
         })
     }
@@ -274,7 +626,7 @@ mod tests {
             Node::new(Part::Row(vec![
                 Node {
                     weight: 2.0,
-                    part: Part::Item(Id::new("figure").unwrap()),
+                    ..item("figure")
                 },
                 item("legend"),
             ])),
@@ -320,7 +672,7 @@ mod tests {
             serde_json::from_value(json!({ "row": [{ "item": "a" }, { "item": "a" }] })).unwrap();
         let not_a_number = Node {
             weight: f64::NAN,
-            part: Part::Item(Id::new("a").unwrap()),
+            ..item("a")
         };
         let too_heavy: Node = serde_json::from_value(
             json!({ "row": [{ "item": "a", "weight": 1e308 }, { "item": "b", "weight": 1e308 }] }),
@@ -459,5 +811,363 @@ mod tests {
                 }]
             }))
         );
+    }
+
+    fn read(wire: serde_json::Value) -> Node {
+        serde_json::from_value(wire.clone()).unwrap_or_else(|error| panic!("{wire}: {error}"))
+    }
+
+    /// Reads `wire`, writes it back the same, and checks it.
+    fn round_trip(wire: serde_json::Value) -> Node {
+        let node = read(wire.clone());
+        assert_eq!(serde_json::to_value(&node).unwrap(), wire);
+        assert_eq!(node.check(), Ok(()), "{wire}");
+        node
+    }
+
+    #[test]
+    fn pages_a_scrolling_region_layers_and_a_node_id_read_back_the_same() {
+        let deck = round_trip(json!({
+            "pages": [{ "item": "one" }, { "column": [{ "item": "two" }, { "item": "notes" }] }, { "item": "three" }],
+            "page": "slide",
+            "id": "deck"
+        }));
+        assert_eq!(deck.id, Some(Id::new("deck").unwrap()));
+        let Part::Pages { pages, page } = &deck.part else {
+            panic!("{deck:?}");
+        };
+        assert_eq!((pages.len(), page.as_str()), (3, "slide"));
+
+        let feed = round_trip(json!({
+            "column": [{ "item": "head" }, { "scroll": { "column": [{ "item": "a" }, { "item": "b" }] }, "id": "feed" }, { "item": "foot" }]
+        }));
+        assert!(feed.has_scroll() && !deck.has_scroll());
+        assert!(matches!(feed.children()[1].part, Part::Scroll(_)));
+
+        let map = round_trip(json!({
+            "layers": [{ "item": "map" }, { "item": "pin", "at": [120.0, 40.5], "size": [24.0, 24.0] }, { "item": "tag", "at": [0.0, 0.0] }]
+        }));
+        let pin = &map.children()[1];
+        assert_eq!(
+            (pin.at, pin.size),
+            (Some([120.0, 40.5]), Some([24.0, 24.0]))
+        );
+        assert_eq!(map.children()[0].at, None);
+
+        let names: Vec<&str> = [&deck, &feed, &map]
+            .iter()
+            .flat_map(|node| node.items())
+            .map(Id::as_str)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "one", "two", "notes", "three", "head", "a", "b", "foot", "map", "pin", "tag"
+            ]
+        );
+        // The new nodes count among the layout's nodes, and a scrolling region is one node deeper.
+        assert_eq!((deck.nodes(), deck.depth()), (6, 3));
+        assert_eq!((feed.nodes(), feed.depth()), (7, 4));
+        assert_eq!((map.nodes(), map.depth()), (4, 2));
+    }
+
+    #[test]
+    fn a_node_of_two_parts_pages_without_its_page_or_a_page_without_pages_does_not_read() {
+        for (wrong, says) in [
+            (json!({ "pages": [{ "item": "a" }] }), "names in `page`"),
+            (
+                json!({ "item": "a", "page": "slide" }),
+                "only a `pages` node",
+            ),
+            (
+                json!({ "scroll": { "item": "a" }, "layers": [] }),
+                "exactly one of",
+            ),
+            (
+                json!({ "layers": [{ "item": "a" }], "item": "b" }),
+                "exactly one of",
+            ),
+            (json!({ "scroll": [{ "item": "a" }] }), "invalid type"),
+            (json!({ "item": "a", "at": [1, 2, 3] }), "invalid length"),
+            (json!({ "item": "a", "id": "not an id" }), "id"),
+        ] {
+            let error = serde_json::from_value::<Node>(wrong.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(says), "{wrong}: {error}");
+        }
+    }
+
+    /// The failure `wire` is refused with, which must be `bad_layout`.
+    fn refused(wire: serde_json::Value) -> Failure {
+        let failure = read(wire.clone()).check().unwrap_err();
+        assert_eq!(failure.code, Code::BadLayout, "{wire}: {failure:?}");
+        failure
+    }
+
+    #[test]
+    fn a_pages_node_with_no_pages_is_refused_at_its_place() {
+        let failure =
+            refused(json!({ "column": [{ "item": "a" }, { "pages": [], "page": "slide" }] }));
+        assert_eq!(
+            failure.message,
+            "the pages node at layout.column[1] has no pages"
+        );
+        let layers = refused(json!({ "scroll": { "layers": [] } }));
+        assert_eq!(
+            layers.message,
+            "the layers node at layout.scroll has no nodes"
+        );
+    }
+
+    #[test]
+    fn at_or_size_on_a_node_that_is_no_child_of_layers_is_refused_at_its_place() {
+        let at = refused(json!({ "row": [{ "item": "a", "at": [1, 2] }] }));
+        let size =
+            refused(json!({ "layers": [{ "column": [{ "item": "a", "size": [10, 10] }] }] }));
+        let root = refused(json!({ "item": "a", "at": [0, 0] }));
+
+        assert!(
+            at.message.starts_with(
+                "the node at layout.row[0] gives `at`, and only a child of a `layers` node"
+            ),
+            "{}",
+            at.message
+        );
+        assert!(
+            size.message
+                .starts_with("the node at layout.layers[0].column[0] gives `size`"),
+            "{}",
+            size.message
+        );
+        assert!(
+            root.message.starts_with("the node at layout gives `at`"),
+            "{}",
+            root.message
+        );
+    }
+
+    #[test]
+    fn a_size_that_is_not_positive_or_a_place_past_its_bounds_is_refused_at_its_place() {
+        let zero =
+            refused(json!({ "layers": [{ "item": "a" }, { "item": "b", "size": [0, 10] }] }));
+        let negative =
+            refused(json!({ "layers": [{ "item": "a", "at": [5, 5], "size": [10, -1] }] }));
+        let left = refused(json!({ "layers": [{ "item": "a", "at": [-1, 0] }] }));
+        let far = refused(json!({ "layers": [{ "item": "a", "at": [0, 100_001] }] }));
+
+        assert!(
+            zero.message.starts_with("the node at layout.layers[1] gives `size` as [0.0, 10.0], and `size` is two numbers above 0"),
+            "{}",
+            zero.message
+        );
+        assert!(
+            negative
+                .message
+                .starts_with("the node at layout.layers[0] gives `size`"),
+            "{}",
+            negative.message
+        );
+        assert!(
+            left.message.contains("`at` is two numbers from 0"),
+            "{}",
+            left.message
+        );
+        assert!(
+            far.message.contains("at most 100000 points"),
+            "{}",
+            far.message
+        );
+        assert_eq!(
+            read(
+                json!({ "layers": [{ "item": "a", "at": [100_000, 0], "size": [100_000, 0.5] }] })
+            )
+            .check(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_node_id_given_twice_is_refused_with_both_places_and_node_ids_are_apart_from_item_ids() {
+        let failure = refused(json!({
+            "column": [{ "item": "a", "id": "x" }, { "scroll": { "item": "b", "id": "x" } }]
+        }));
+        assert_eq!(
+            failure.message,
+            "the layout gives the node id `x` to the nodes at layout.column[0] and at layout.column[1].scroll"
+        );
+        // A node may have the id of an item, its own or another's.
+        assert_eq!(
+            read(json!({ "row": [{ "item": "a", "id": "a" }, { "item": "b", "id": "c" }], "id": "b" })).check(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_caps_of_depth_and_nodes_count_pages_scrolling_regions_and_layers() {
+        // A scrolling region around pages around layers, and so on, around one item: as deep as there are nodes.
+        let nested = |depth: usize| {
+            (1..depth).fold(item("a"), |inner, level| match level % 3 {
+                0 => Node::new(Part::Scroll(Box::new(inner))),
+                1 => Node::new(Part::Pages {
+                    pages: vec![inner],
+                    page: Id::new("slide").unwrap(),
+                }),
+                _ => Node::new(Part::Layers(vec![inner])),
+            })
+        };
+        assert_eq!(nested(MAX_LAYOUT_DEPTH).depth(), MAX_LAYOUT_DEPTH);
+        assert!(nested(MAX_LAYOUT_DEPTH).check().is_ok());
+        let deep = nested(MAX_LAYOUT_DEPTH + 1).check().unwrap_err();
+        assert_eq!(deep.code, Code::BadLayout);
+        assert!(deep.message.contains("deep"), "{}", deep.message);
+        // At the cap, it still reads inside a call.
+        let call = json!({
+            "protocol": 1,
+            "session": "s1",
+            "request": {"command": "layout_set", "board": "plan", "layout": nested(MAX_LAYOUT_DEPTH)}
+        });
+        assert!(crate::read_call(&call.to_string()).is_ok());
+
+        // Layers of one scrolling region each: 2 nodes for every item, and the layers.
+        let wide = |items: usize| {
+            Node::new(Part::Layers(
+                (0..items)
+                    .map(|number| Node::new(Part::Scroll(Box::new(item(&format!("i{number}"))))))
+                    .collect(),
+            ))
+        };
+        let most = (MAX_LAYOUT_NODES - 1) / 2;
+        assert_eq!(wide(most).nodes(), MAX_LAYOUT_NODES - 1);
+        assert!(wide(most).check().is_ok());
+        assert_eq!(wide(most + 1).check().unwrap_err().code, Code::TooLarge);
+    }
+
+    #[test]
+    fn a_pages_node_turns_on_a_number_the_state_declares_and_each_name_is_told_once() {
+        let layout = read(json!({
+            "column": [
+                { "pages": [{ "item": "a" }], "page": "slide" },
+                { "row": [{ "pages": [{ "item": "b" }], "page": "tab" }, { "pages": [{ "item": "c" }], "page": "slide" }] },
+                { "scroll": { "pages": [{ "item": "d" }], "page": "mood" } },
+                { "pages": [{ "item": "e" }], "page": "broken" }
+            ]
+        }));
+        let names: Vec<(String, &str)> = layout
+            .pages_names()
+            .into_iter()
+            .map(|(place, name)| (place, name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("layout.column[0]".to_owned(), "slide"),
+                ("layout.column[1].row[0]".to_owned(), "tab"),
+                ("layout.column[2].scroll".to_owned(), "mood"),
+                ("layout.column[3]".to_owned(), "broken"),
+            ]
+        );
+        // The names alone, without the places, a name once for each node that names it.
+        assert_eq!(
+            layout
+                .page_names()
+                .into_iter()
+                .map(Id::as_str)
+                .collect::<Vec<_>>(),
+            ["slide", "tab", "slide", "mood", "broken"]
+        );
+        // `slide` a number, `tab` not declared, `mood` text, and `broken` declared with a value that did not read.
+        let declared = |name: &Id| match name.as_str() {
+            "slide" => Some(Some(StateType::Number)),
+            "mood" => Some(Some(StateType::Text)),
+            "broken" => Some(None),
+            _ => None,
+        };
+
+        let problems = page_problems(&layout, declared);
+
+        let found: Vec<(&str, Code, &str)> = problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code, problem.message.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "layout",
+                    Code::NoSuchState,
+                    "the pages node at layout.column[1].row[0] turns on `tab`, which the board's state does not declare"
+                ),
+                (
+                    "layout",
+                    Code::BadDocument,
+                    "the pages node at layout.column[2].scroll turns on `mood`, which is text, and a pages node turns \
+                     on a number"
+                ),
+            ]
+        );
+        let first = layout
+            .check_pages(|name| declared(name).flatten())
+            .unwrap_err();
+        assert_eq!(first.code, Code::NoSuchState);
+        assert!(first.message.contains("`tab`"), "{}", first.message);
+        assert_eq!(layout.check_pages(|_| Some(StateType::Number)), Ok(()));
+    }
+
+    #[test]
+    fn removing_items_takes_the_pages_layers_and_scrolling_regions_they_empty_out_of_the_layout() {
+        let layout = read(json!({
+            "column": [
+                { "pages": [{ "item": "one" }, { "item": "two" }], "page": "slide", "id": "deck" },
+                { "scroll": { "item": "feed" }, "weight": 2 },
+                { "layers": [{ "item": "map" }, { "item": "pin", "at": [4, 4], "size": [8, 8] }] }
+            ]
+        }));
+        let without = |names: &[&str]| {
+            let ids: HashSet<Id> = names.iter().map(|name| Id::new(*name).unwrap()).collect();
+            layout
+                .clone()
+                .without_items(&ids)
+                .map(|node| serde_json::to_value(node).unwrap())
+        };
+
+        assert_eq!(
+            without(&["one", "feed", "map"]),
+            Some(json!({
+                "column": [
+                    { "pages": [{ "item": "two" }], "page": "slide", "id": "deck" },
+                    { "layers": [{ "item": "pin", "at": [4.0, 4.0], "size": [8.0, 8.0] }] }
+                ]
+            }))
+        );
+        assert_eq!(
+            without(&["one", "two", "map", "pin"]),
+            Some(json!({ "column": [{ "scroll": { "item": "feed" }, "weight": 2.0 }] }))
+        );
+        assert_eq!(without(&["one", "two", "feed", "map", "pin"]), None);
+    }
+
+    #[test]
+    fn the_page_shown_is_the_first_below_0_the_last_past_the_end_and_the_one_below_a_fraction() {
+        let shown = |value: f64| Part::shown_page(Some(value), 3);
+        assert_eq!(
+            [
+                -2.0,
+                -0.5,
+                0.0,
+                0.99,
+                1.0,
+                1.7,
+                2.0,
+                3.0,
+                1e300,
+                f64::INFINITY
+            ]
+            .map(shown),
+            [0, 0, 0, 0, 1, 1, 2, 2, 2, 2]
+        );
+        assert_eq!(Part::shown_page(None, 3), 0);
+        assert_eq!(Part::shown_page(Some(f64::NAN), 3), 0);
+        assert_eq!(Part::shown_page(Some(5.0), 0), 0);
     }
 }

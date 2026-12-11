@@ -1,11 +1,14 @@
 //! What a canvas knows, for a client to learn it from rather than from a page: each kind of item with what it shows,
 //! its fields and their types, and its limits; the fields of an item and of a layout's node; the fields of a
-//! `board_apply`, the changes of a `board_patch`, and the types of a board's state; the requests it answers and its
-//! limits by name ([`Description`]). A canvas started for tests lists the requests for tests ([`FOR_TESTS`]) among
-//! those it answers; a canvas with a window does not answer them. A canvas answers `describe` with it, and
-//! `canvas kinds` prints the running canvas's, or the command line's own when none answers. Its tests read and
-//! write every field it names through the types it describes, and compare it with the lists of fields and kinds that
-//! serde derives from those types, so it cannot fall behind them.
+//! `board_apply`, the changes of a `board_patch`, and the types of a board's state; the fields of an event and the
+//! kinds of event it sends, each with its payload; the requests it answers and its limits by name ([`Description`]). A
+//! canvas describes too what a board does by itself: the keys of an action ([`action_fields`]), what runs a list of
+//! them ([`trigger_fields`]) and the keys a document may bind ([`KEY_NAMES`]). A
+//! canvas started for tests lists the requests for tests ([`FOR_TESTS`]) among those it answers; a canvas with a window
+//! does not answer them. A canvas answers `describe` with it, and `canvas kinds` prints the running canvas's, or the
+//! command line's own when none answers. Its tests read and write every field it names through the types it describes,
+//! and compare it with the lists of fields and kinds that serde derives from those types, so it cannot fall behind
+//! them.
 //!
 //! A new kind, field or request never raises [`PROTOCOL_VERSION`]. Each kind and field says instead the first build
 //! of the canvas that has it, its `since`, to compare with the `app` version that a running canvas's `status`
@@ -16,20 +19,33 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::action::KEY_NAMES;
 use crate::{
-    Id, MAX_ANSWER_SECS, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
-    MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES,
-    MAX_SMALL_LINE_BYTES, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
-    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_WAIT_SECS, PROTOCOL_VERSION, Request,
+    By, Id, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES,
+    MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES,
+    MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
+    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_STATE_BYTES,
+    MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
+    MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE,
+    MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
 };
 
 /// The build of the canvas this crate belongs to, as `status` reports a running canvas's in `app`.
 pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 
 /// The requests the protocol has that the canvas of this build does not answer yet, each with the issue or the
-/// milestone that brings it. The canvas refuses them with [`Code::Internal`](crate::Code::Internal) and that reason,
-/// and its description leaves them out of the requests it lists.
-pub const NOT_YET: &[(&str, &str)] = &[("events", "events arrive with milestone M2")];
+/// milestone that brings it, which its description leaves out of the requests it lists. This build answers every
+/// request the protocol has.
+pub const NOT_YET: &[(&str, &str)] = &[];
+
+/// The kinds of event the protocol has that the canvas of this build does not send yet, each with the issues that
+/// bring it. Its description lists the kinds it sends ([`event_kinds`]), and leaves these out.
+pub const EVENTS_LATER: &[(&str, &str)] = &[
+    ("select", "the person's picks, canvas #18 to #20"),
+    ("point", "the person's picks, canvas #18 to #20"),
+    ("note", "the person's notes, canvas #18 to #20"),
+    ("answer", "the person's answers, canvas #18 to #20"),
+];
 
 /// The requests that only a canvas started for tests answers: `stand_in`, input in the person's place. A canvas
 /// started for tests lists them among the requests it answers; a canvas with a window refuses them, as the person's
@@ -91,6 +107,23 @@ pub struct FieldInfo {
     pub since: String,
 }
 
+/// One kind of event the canvas sends, as [`event_kinds`] describes it. A client reads one leniently, as it reads a
+/// [`KindInfo`]: every field but `kind` reads as empty when it is missing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventInfo {
+    /// Its name, as an event carries it in `kind`.
+    pub kind: String,
+    /// What happened when the canvas sends it.
+    #[serde(default)]
+    pub means: String,
+    /// The first build of the canvas that sends it; empty when a description does not say.
+    #[serde(default)]
+    pub since: String,
+    /// The fields of its `payload`.
+    #[serde(default)]
+    pub payload: Vec<FieldInfo>,
+}
+
 /// What a canvas knows, as it answers `describe`. A client reads one with fields it does not know and without fields
 /// it knows, as with [`KindInfo`]: every field but `build` reads as empty when it is missing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +154,27 @@ pub struct Description {
     /// The types a value of a board's state may have, each named as a message names it.
     #[serde(default)]
     pub values: Vec<FieldInfo>,
+    /// The fields every event has, as `events` answers it.
+    #[serde(default)]
+    pub event: Vec<FieldInfo>,
+    /// Every kind of event it sends, each with the fields of its payload.
+    #[serde(default)]
+    pub events: Vec<EventInfo>,
+    /// The keys an action may give ([`action_fields`]): the one that names it, `set`, `toggle`, `step` or `send`, and
+    /// what it takes beside it.
+    #[serde(default)]
+    pub actions: Vec<FieldInfo>,
+    /// What runs a list of actions ([`trigger_fields`]): an item's `do`, and a document's `keys` and `when`.
+    #[serde(default)]
+    pub triggers: Vec<FieldInfo>,
+    /// The names of the keys a document's `keys` may bind, as egui names them, each with `Ctrl+`, `Shift+` or
+    /// `Ctrl+Shift+` before it or none.
+    #[serde(default)]
+    pub key_names: Vec<String>,
+    /// The keys of a step of a `stand_in` ([`step_fields`]): listed by a canvas started for tests, which alone takes
+    /// one, and left out by a canvas with a window.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<FieldInfo>,
     /// Its limits by name, as [`limits`] writes them: each a whole number of bytes, pixels, items or seconds. A limit
     /// that is not one, as a later build might give, is passed over when a description is read.
     #[serde(default, deserialize_with = "whole_limits")]
@@ -161,7 +215,7 @@ fn kind(name: &str, shows: &str, fields: Vec<FieldInfo>, limits: Vec<String>) ->
     }
 }
 
-/// The fields every item has, whatever its kind: `id`, `title`, `caption` and `content`.
+/// The fields every item has, whatever its kind: `id`, `title`, `caption`, `content` and `do`.
 pub fn item_fields() -> Vec<FieldInfo> {
     vec![
         field(
@@ -198,13 +252,26 @@ pub fn item_fields() -> Vec<FieldInfo> {
             true,
             "what the item shows: `kind`, which names one of the kinds, and that kind's fields",
         ),
+        field(
+            "do",
+            "action[]",
+            false,
+            format!(
+                "what the item does by itself, a list of at most {MAX_ACTIONS} actions run in their order: a button's \
+                 as it is pressed, in place of its `press` event; a field's as the person presses Enter in a field of \
+                 one line or Ctrl+Enter in one of several; a text's, a Markdown's, an image's or a table's as the \
+                 person clicks it. A toggle, a choice, a slider and a number take none: a `when` on their value does \
+                 what one would"
+            ),
+        ),
     ]
 }
 
-/// The fields a node of a layout may have: `row`, `column` and `item`, of which a node has exactly one, and
-/// `weight`.
+/// The fields a node of a layout may have: `row`, `column`, `item`, `pages`, `scroll` and `layers`, of which a node
+/// has exactly one; `page`, which a `pages` node has; and `weight`, `id`, `at` and `size`.
 pub fn layout_fields() -> Vec<FieldInfo> {
-    let one = "a node has exactly one of `row`, `column` and `item`";
+    let one = "a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`";
+    let most = thousands(Node::MOST_POINTS);
     vec![
         field(
             "row",
@@ -216,7 +283,11 @@ pub fn layout_fields() -> Vec<FieldInfo> {
             "column",
             "node[]",
             false,
-            format!("nodes one under another, each the height its content needs; {one}"),
+            format!(
+                "nodes one under another, each the height its content needs; a column that has a height, as the \
+                 layout's root has the window's on a board whose layout holds a `scroll` node, gives the nodes in it \
+                 that hold one the height the others leave, by weight; {one}"
+            ),
         ),
         field(
             "item",
@@ -225,17 +296,166 @@ pub fn layout_fields() -> Vec<FieldInfo> {
             format!("an item of the board, placed here; {one}"),
         ),
         field(
+            "pages",
+            "node[]",
+            false,
+            format!(
+                "nodes of which one shows at a time: the one whose index, from 0, the number `page` names holds; \
+                 the first for a value below 0, the last for one past the end, the one below for a fraction; {one}"
+            ),
+        ),
+        field(
+            "page",
+            "id",
+            false,
+            "with `pages`, and only there: the name of a number the board's state declares, which says the page \
+             that shows; no change declares it no more or gives it another type while the layout turns on it",
+        ),
+        field(
+            "scroll",
+            "node",
+            false,
+            format!(
+                "a region whose node scrolls inside it, up and down, from its top. A board whose layout holds one \
+                 gives the layout's root the window's height when the root holds a region that takes it, and a \
+                 column or a row there passes it on; the board scrolls as a whole only when what it shows is taller \
+                 than the window. A region that has no height given is as tall as its content, up to the window's \
+                 height; {one}"
+            ),
+        ),
+        field(
+            "layers",
+            "node[]",
+            false,
+            format!(
+                "nodes drawn over one another in one place, each later one over those before it, the place as \
+                 large as the largest of them; {one}"
+            ),
+        ),
+        field(
             "weight",
             "number",
             false,
             "the node's share of its row's width against its siblings' weights, a positive number; 1 when not \
              given",
         ),
+        field(
+            "id",
+            "id",
+            false,
+            "a name for the node, for live properties and tracks to reach it: each given once in a layout, and \
+             apart from the board's item ids, which may be the same words",
+        ),
+        field(
+            "at",
+            "number[]",
+            false,
+            format!(
+                "on a child of `layers`, and only there: [x, y], where its top left corner goes, in points from the \
+                 top left of the layers' place, each from 0 to {most}; [0, 0] when only `size` is given, and a \
+                 child with neither fills the place"
+            ),
+        ),
+        field(
+            "size",
+            "number[]",
+            false,
+            format!(
+                "on a child of `layers`, and only there: [width, height] in points, each above 0 and at most \
+                 {most}; its content's size when only `at` is given"
+            ),
+        ),
     ]
 }
 
-/// The fields a `board_apply` carries beside `command` and `board`: the document's `title`, `items`, `layout` and
-/// `state`, and `show` and `reset_state`, which say what to do with it.
+/// The keys of a step of a `stand_in`, which only a canvas started for tests takes: `click`, `drag`, `type`, `key`
+/// and `scroll`, of which a step has exactly one, and what each takes beside it.
+pub fn step_fields() -> Vec<FieldInfo> {
+    let one = "a step has exactly one of `click`, `drag`, `type`, `key` and `scroll`";
+    vec![
+        field(
+            "click",
+            "id",
+            false,
+            format!(
+                "a press and a release of the primary button on the item's control, at its centre or at `at`; {one}"
+            ),
+        ),
+        field(
+            "at",
+            "number[]",
+            false,
+            "with `click`: the spot, two fractions of the control's width and height from its top left corner, each \
+             from 0 to 1; the centre when not given",
+        ),
+        field(
+            "drag",
+            "id",
+            false,
+            format!(
+                "a press at `from` on the item's control, a move to `to` with the button held, and a release there; \
+                 {one}"
+            ),
+        ),
+        field(
+            "from",
+            "number[]",
+            true,
+            "with `drag`: where the press is, two fractions as `at` gives them",
+        ),
+        field(
+            "to",
+            "number[]",
+            true,
+            "with `drag`: where the release is, two fractions as `at` gives them",
+        ),
+        field(
+            "type",
+            "string",
+            false,
+            format!("text typed into what has the keyboard focus; {one}"),
+        ),
+        field(
+            "key",
+            "string",
+            false,
+            format!(
+                "a key pressed and let go, named as egui names it, such as `Enter`, `Tab` or `ArrowLeft`; {one}"
+            ),
+        ),
+        field("ctrl", "boolean", false, "with `key`: whether Ctrl is held"),
+        field(
+            "shift",
+            "boolean",
+            false,
+            "with `key`: whether Shift is held",
+        ),
+        field(
+            "scroll",
+            "id",
+            false,
+            format!(
+                "the mouse wheel turned with the pointer over the item, any item the board draws, at the centre of \
+                 the part of it in sight, which moves the scrolling region under the pointer by `by`, as far as it \
+                 goes; {one}"
+            ),
+        ),
+        field(
+            "by",
+            "number[]",
+            true,
+            format!(
+                "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -{most} to {most}: \
+                 a positive dy brings what is further down into sight; every region scrolls up and down only, so dx \
+                 moves nothing yet",
+                most = thousands(Step::MOST_SCROLL)
+            ),
+        ),
+    ]
+}
+
+/// The fields a `board_apply` carries beside `command` and `board`: the document's `title`, `items`, `layout`,
+/// `state`, `keys` and `when`, and `show` and `reset_state`, which say what to do with it.
 pub fn apply_fields() -> Vec<FieldInfo> {
     vec![
         field(
@@ -274,6 +494,26 @@ pub fn apply_fields() -> Vec<FieldInfo> {
                  not declared is taken away",
                 thousands(MAX_STATE_NAMES),
                 thousands(MAX_STATE_BYTES)
+            ),
+        ),
+        field(
+            "keys",
+            "object",
+            false,
+            format!(
+                "the keys the board binds, at most {MAX_KEYS}, each named as egui names it, with `Ctrl+`, `Shift+` or \
+                 `Ctrl+Shift+` before it, and the list of actions it runs as the person presses it while the board \
+                 is in front and no widget has the keyboard: {{\"ArrowRight\": [{{\"step\": \"slide\"}}]}}"
+            ),
+        ),
+        field(
+            "when",
+            "when[]",
+            false,
+            format!(
+                "the values the board follows, at most {MAX_WHENS}, each `changes`, a name its `state` declares, and \
+                 `do`, the actions run as that value changes, whoever changed it; a change the actions of a `when` \
+                 make sets off no `when`"
             ),
         ),
         field(
@@ -364,6 +604,224 @@ pub fn value_types() -> Vec<FieldInfo> {
     ]
 }
 
+/// The fields every event has, as `events` answers it: `seq`, `time`, `session`, `board`, `by`, `kind` and
+/// `payload`, in the order an event writes them.
+pub fn event_fields() -> Vec<FieldInfo> {
+    let causes: Vec<String> = By::ALL
+        .iter()
+        .map(|by| format!("`{}`", by.name()))
+        .collect();
+    vec![
+        field(
+            "seq",
+            "number",
+            true,
+            "the event's number in its session's log, from 1, one more for each event, across restarts; pass the              last one seen as `since`",
+        ),
+        field(
+            "time",
+            "number",
+            true,
+            "when it happened, in seconds since the Unix epoch, to the millisecond",
+        ),
+        field(
+            "session",
+            "id",
+            true,
+            "the session whose board it happened on",
+        ),
+        field("board", "id", true, "the board it happened on"),
+        field(
+            "by",
+            "string",
+            true,
+            format!(
+                "what set it off, one of {}: `person`, the person in the canvas's window, whose alone it is; \
+                 `stand_in`, input in the person's place on a canvas started for tests; or `agent`, an agent's \
+                 `state_set` that changed a value a `when` of the board follows",
+                causes.join(", ")
+            ),
+        ),
+        field(
+            "kind",
+            "string",
+            true,
+            "what happened: one of the kinds `events` lists",
+        ),
+        field("payload", "object", true, "the fields of its kind"),
+    ]
+}
+
+/// The kinds of event the canvas of this build sends, each with the fields of its payload: those the protocol has
+/// but [`EVENTS_LATER`].
+pub fn event_kinds() -> Vec<EventInfo> {
+    vec![
+        EventInfo {
+            kind: "press".to_owned(),
+            means: "a button without `do` was pressed; each press is one, and its count goes up in the board's \
+                    state as well"
+                .to_owned(),
+            since: FIRST.to_owned(),
+            payload: vec![
+                field("item", "id", true, "the button's item"),
+                field(
+                    "label",
+                    "string",
+                    true,
+                    "the button's label, as the board's document gives it",
+                ),
+            ],
+        },
+        EventInfo {
+            kind: "send".to_owned(),
+            means: "a `send` action ran, of an item's `do`, a key's or a `when`'s, with the values it names; one of \
+                    `item`, `key` and `when` says what ran it"
+                .to_owned(),
+            since: FIRST.to_owned(),
+            payload: vec![
+                field("what", "id", true, "what the board calls it, as the action gives it"),
+                field(
+                    "values",
+                    "object",
+                    true,
+                    "the values the action names, each with its value as it stood after the actions before it",
+                ),
+                field(
+                    "item",
+                    "id",
+                    false,
+                    "the item whose `do` ran it, as the person pressed, clicked or sent from it",
+                ),
+                field(
+                    "label",
+                    "string",
+                    false,
+                    "with `item`: the words the person saw on it, a button's or a field's label, or another item's \
+                     title; left out when it shows none",
+                ),
+                field(
+                    "key",
+                    "string",
+                    false,
+                    "the key whose actions ran it, as the document binds it",
+                ),
+                field(
+                    "when",
+                    "id",
+                    false,
+                    "the value whose change a `when` follows, whose actions ran it",
+                ),
+            ],
+        },
+    ]
+}
+
+/// The keys an action may give, in the order of [`Action::KEYS`](crate::Action::KEYS): `set`, `toggle`, `step` and
+/// `send`, of which an action has exactly one, and what each takes beside it.
+pub fn action_fields() -> Vec<FieldInfo> {
+    let one = "an action has exactly one of `set`, `toggle`, `step` and `send`";
+    vec![
+        field(
+            "set",
+            "object",
+            false,
+            format!(
+                "values of the board's state, 1 to {MAX_ACTION_NAMES}, each a name with the value it is set to, a \
+                 number, true or false, or a string of the name's type; an object in a value's place is an \
+                 expression, which a later build reads; {one}"
+            ),
+        ),
+        field(
+            "toggle",
+            "id",
+            false,
+            format!("a true or false of the board's state, which it flips; {one}"),
+        ),
+        field(
+            "step",
+            "id",
+            false,
+            format!(
+                "a number of the board's state, to which it adds `by`, kept within `min` and `max`; turning a page is \
+                 a step of the number a `pages` node shows; {one}"
+            ),
+        ),
+        field(
+            "by",
+            "number",
+            false,
+            "with `step`: what is added, a finite number other than 0; 1 when not given",
+        ),
+        field(
+            "min",
+            "number",
+            false,
+            "with `step`: the lowest the number goes; no end below when not given",
+        ),
+        field(
+            "max",
+            "number",
+            false,
+            "with `step`: the highest the number goes, at least `min`; no end above when not given",
+        ),
+        field(
+            "wrap",
+            "boolean",
+            false,
+            "with `step`: whether a step past `max` goes to `min`, and one below `min` to `max`, rather than stop at \
+             the end; it needs both",
+        ),
+        field(
+            "send",
+            "id",
+            false,
+            format!(
+                "what the board calls an event of the kind `send` that it records for its agent, with the values \
+                 `values` names and what ran it; {one}"
+            ),
+        ),
+        field(
+            "values",
+            "string[]",
+            false,
+            format!(
+                "with `send`: the names of the values it carries, at most {MAX_ACTION_NAMES}, each once, as they \
+                 stand after the actions before it; none when not given"
+            ),
+        ),
+    ]
+}
+
+/// What runs a list of actions: `do`, an item's own; and `keys` and `when`, a document's. Each list runs in its order,
+/// in the frame it is set off, and every event its `send`s record says in `by` what set it off.
+pub fn trigger_fields() -> Vec<FieldInfo> {
+    vec![
+        field(
+            "do",
+            "action[]",
+            false,
+            "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one \
+             of several, or clicks a text, a Markdown, an image or a table; a button with `do` records no `press`, \
+             and may leave out `value`",
+        ),
+        field(
+            "keys",
+            "object",
+            false,
+            "a document's: each key with the actions it runs as the person presses it while the board is in front, \
+             the canvas has the keyboard and no widget has it",
+        ),
+        field(
+            "when",
+            "when[]",
+            false,
+            "a document's: each `changes`, a value, with `do`, the actions run as that value changes, whoever \
+             changed it, the person, the stand-in, an agent's `state_set` or an action; a change the actions of a \
+             `when` make sets off no `when`, so that no loop can form",
+        ),
+    ]
+}
+
 /// The field every kind has besides its own: `hash`, which names a content the store holds in place of `what`, the
 /// field or fields that carry the kind's content.
 fn hash_field(what: &str, holds: &str) -> FieldInfo {
@@ -415,10 +873,17 @@ fn control_kinds() -> Vec<KindInfo> {
         kind(
             "button",
             "a button with its label; each press adds 1 to its value, so that the agent sees a press as the count \
-             going up",
+             going up, and is a `press` event, which `events` brings the agent; a button whose item has `do` runs \
+             its actions in place of the event",
             vec![
                 label_field(true, "the words on the button"),
-                value_field("a number", "counts the presses in"),
+                field(
+                    "value",
+                    "id",
+                    false,
+                    "the name of the value it counts the presses in, which the board's `state` declares, a number; \
+                     it may be left out when the item has `do`, and then it counts none",
+                ),
             ],
             control_limits("a number", "`label`", vec![]),
         ),
@@ -693,8 +1158,21 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("state_bytes", count(MAX_STATE_BYTES)),
         ("state_text_bytes", count(MAX_STATE_TEXT_BYTES)),
         ("wait_secs", u64::from(MAX_WAIT_SECS)),
+        ("events_kept", count(MAX_EVENTS_KEPT)),
+        ("events_kept_bytes", count(MAX_EVENTS_KEPT_BYTES)),
+        ("events_page", count(MAX_EVENTS_PAGE)),
+        ("events_page_bytes", count(MAX_EVENTS_PAGE_BYTES)),
+        ("watch_queue", count(MAX_WATCH_QUEUE)),
+        ("watches", count(MAX_WATCHES)),
         ("answer_secs", u64::from(MAX_ANSWER_SECS)),
         ("id_bytes", count(Id::MAX_LEN)),
+        ("actions", count(MAX_ACTIONS)),
+        ("keys", count(MAX_KEYS)),
+        ("whens", count(MAX_WHENS)),
+        ("action_names", count(MAX_ACTION_NAMES)),
+        ("trigger_actions", count(MAX_TRIGGER_ACTIONS)),
+        ("trigger_sends", count(MAX_TRIGGER_SENDS)),
+        ("trigger_send_bytes", count(MAX_TRIGGER_SEND_BYTES)),
     ]
     .into_iter()
     .map(|(name, cap)| (name.to_owned(), cap))
@@ -724,7 +1202,7 @@ pub fn description() -> Description {
 }
 
 /// What the canvas of this build knows, as it answers `describe`, started for tests or not: one started for tests
-/// lists the requests for tests among those it answers.
+/// lists the requests for tests among those it answers, and the steps of a `stand_in`.
 pub fn description_when(for_tests: bool) -> Description {
     Description {
         build: BUILD.to_owned(),
@@ -739,6 +1217,12 @@ pub fn description_when(for_tests: bool) -> Description {
         apply: apply_fields(),
         changes: change_fields(),
         values: value_types(),
+        event: event_fields(),
+        events: event_kinds(),
+        actions: action_fields(),
+        triggers: trigger_fields(),
+        key_names: KEY_NAMES.iter().map(|name| (*name).to_owned()).collect(),
+        steps: if for_tests { step_fields() } else { Vec::new() },
         limits: limits(),
     }
 }
@@ -850,12 +1334,19 @@ mod tests {
             "node[]" => value
                 .as_array()
                 .is_some_and(|nodes| nodes.iter().all(Value::is_object)),
+            "node" => value.is_object(),
+            "number[]" => value
+                .as_array()
+                .is_some_and(|numbers| numbers.iter().all(Value::is_number)),
             "string[]" => value
                 .as_array()
                 .is_some_and(|items| items.iter().all(Value::is_string)),
             "cell[][]" => value
                 .as_array()
                 .is_some_and(|rows| rows.iter().all(Value::is_array)),
+            "action[]" | "when[]" => value
+                .as_array()
+                .is_some_and(|actions| actions.iter().all(Value::is_object)),
             "option[]" => value.as_array().is_some_and(|options| {
                 options
                     .iter()
@@ -1069,7 +1560,8 @@ mod tests {
             "id": "intro",
             "title": "Where we are",
             "caption": "as of today",
-            "content": every_field("markdown")
+            "content": every_field("markdown"),
+            "do": [{"toggle": "open"}]
         });
         check_fields::<Item>("an item", &full, &[], &item_fields());
     }
@@ -1081,10 +1573,16 @@ mod tests {
         let fields: Vec<FieldInfo> = item_fields()
             .into_iter()
             .chain(layout_fields())
+            .chain(step_fields())
             .chain(apply_fields())
             .chain(change_fields())
             .chain(value_types())
+            .chain(event_fields())
+            .chain(event_kinds().into_iter().flat_map(|info| info.payload))
+            .chain(action_fields())
+            .chain(trigger_fields())
             .collect();
+        let events = event_kinds();
         let since = infos
             .iter()
             .map(|info| (info.kind.as_str(), info.since.as_str()))
@@ -1097,6 +1595,11 @@ mod tests {
                 fields
                     .iter()
                     .map(|field| (field.name.as_str(), field.since.as_str())),
+            )
+            .chain(
+                events
+                    .iter()
+                    .map(|info| (info.kind.as_str(), info.since.as_str())),
             );
         for (what, since) in since {
             assert!(
@@ -1148,12 +1651,19 @@ mod tests {
         let described: BTreeSet<String> = fields.iter().map(|field| field.name.clone()).collect();
         assert_eq!(listed, described);
 
-        let node = json!({"row": [{"item": "a"}], "weight": 2});
+        let node = json!({"row": [{"item": "a"}], "weight": 2, "id": "top"});
         let column = json!({"column": [{"item": "b"}]});
+        let deck = json!({"pages": [{"item": "c"}], "page": "slide"});
+        let feed = json!({"scroll": {"item": "d"}});
+        let map = json!({"layers": [{"item": "e", "at": [1, 2], "size": [3, 4]}]});
         for field in &fields {
             let sample = match field.name.as_str() {
                 "column" => &column["column"],
                 "item" => &node["row"][0]["item"],
+                "pages" | "page" => &deck[&field.name],
+                "scroll" => &feed["scroll"],
+                "layers" => &map["layers"],
+                "at" | "size" => &map["layers"][0][&field.name],
                 name => &node[name],
             };
             assert!(
@@ -1162,9 +1672,61 @@ mod tests {
                 field.name,
                 field.r#type
             );
+            assert_eq!(field.since, FIRST, "{field:?}");
         }
-        assert!(serde_json::from_value::<crate::Node>(node).is_ok());
-        assert!(serde_json::from_value::<crate::Node>(column).is_ok());
+        let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+        for part in crate::Part::NAMES {
+            assert!(names.contains(&part), "`{part}` is not described");
+        }
+        for wire in [node, column, deck, feed, map] {
+            let read = serde_json::from_value::<crate::Node>(wire.clone())
+                .unwrap_or_else(|error| panic!("{wire}: {error}"));
+            assert_eq!(read.check(), Ok(()), "{wire}");
+        }
+    }
+
+    #[test]
+    fn a_stand_in_steps_keys_are_the_ones_the_crate_reads_with_their_types() {
+        let error = serde_json::from_value::<crate::Step>(json!({"click": "a", "undescribed": 1}))
+            .unwrap_err()
+            .to_string();
+        let listed: BTreeSet<String> = listed_after(&error, "expected one of ")
+            .into_iter()
+            .collect();
+        let fields = step_fields();
+        let described: BTreeSet<String> = fields.iter().map(|field| field.name.clone()).collect();
+        assert_eq!(listed, described);
+        let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+        assert_eq!(names, crate::Step::KEYS);
+        let samples = [
+            json!({"click": "a", "at": [0.5, 0.5]}),
+            json!({"drag": "a", "from": [0, 0], "to": [1, 1]}),
+            json!({"type": "words"}),
+            json!({"key": "Enter", "ctrl": true, "shift": true}),
+            json!({"scroll": "feed", "by": [0, 400]}),
+        ];
+        for field in &fields {
+            let sample = samples
+                .iter()
+                .find_map(|step| step.get(&field.name))
+                .unwrap_or_else(|| panic!("no sample gives `{}`", field.name));
+            assert!(
+                is_of(sample, &field.r#type),
+                "`{}` is not a {}",
+                field.name,
+                field.r#type
+            );
+            assert_eq!(field.since, FIRST, "{field:?}");
+            assert!(!field.means.is_empty());
+        }
+        for step in samples {
+            assert!(
+                serde_json::from_value::<crate::Step>(step.clone()).is_ok(),
+                "{step}"
+            );
+        }
+        let scroll = fields.iter().find(|field| field.name == "by").unwrap();
+        assert!(scroll.means.contains("100,000"), "{}", scroll.means);
     }
 
     #[test]
@@ -1190,6 +1752,8 @@ mod tests {
             "items": [{"id": "intro", "content": every_field("text")}],
             "layout": {"item": "intro"},
             "state": {"bpm": 90},
+            "keys": {"ArrowRight": [{"step": "bpm"}]},
+            "when": [{"changes": "bpm", "do": [{"send": "tempo", "values": ["bpm"]}]}],
             "show": true,
             "reset_state": true
         });
@@ -1285,12 +1849,27 @@ mod tests {
                     .any(|answered| answered == command)
             );
         }
+        assert_eq!(for_tests.steps, step_fields());
+        assert!(described.steps.is_empty());
+        let written = serde_json::to_value(&for_tests).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Description>(written).unwrap(),
+            for_tests
+        );
         assert_eq!(
             Description {
                 requests: described.requests.clone(),
+                steps: Vec::new(),
                 ..for_tests
             },
             described
+        );
+        assert!(
+            serde_json::to_value(&described)
+                .unwrap()
+                .get("steps")
+                .is_none(),
+            "a canvas with a window says nothing of the stand-in's steps"
         );
         assert_eq!(described.kinds, kinds());
         assert_eq!(described.item, item_fields());
@@ -1298,7 +1877,23 @@ mod tests {
         assert_eq!(described.apply, apply_fields());
         assert_eq!(described.changes, change_fields());
         assert_eq!(described.values, value_types());
-        assert_eq!(described.limits.len(), 19);
+        assert_eq!(described.event, event_fields());
+        assert_eq!(described.events, event_kinds());
+        assert_eq!(described.limits.len(), 32);
+        assert_eq!(described.limits["trigger_actions"], 256);
+        assert_eq!(described.limits["trigger_sends"], 8);
+        assert_eq!(described.limits["trigger_send_bytes"], 1024 * 1024);
+        assert_eq!(described.limits["watch_queue"], 1_000);
+        assert_eq!(described.limits["watches"], 64);
+        assert!(
+            described.requests.iter().any(|command| command == "watch"),
+            "a canvas lists `watch` among the requests it answers"
+        );
+        assert_eq!(described.limits["events_kept"], 10_000);
+        assert_eq!(described.limits["events_kept_bytes"], 8 * 1024 * 1024);
+        assert_eq!(described.limits["events_page"], 1_000);
+        assert_eq!(described.limits["events_page_bytes"], 1024 * 1024);
+        assert_eq!(described.limits["wait_secs"], 110);
         assert_eq!(described.limits["content_bytes"], 16 * 1024 * 1024);
         assert_eq!(described.limits["state_names"], 1_000);
         assert_eq!(described.limits["state_text_bytes"], 65_536);
@@ -1311,13 +1906,16 @@ mod tests {
         let read: Description = serde_json::from_value(written).unwrap();
         assert_eq!(read, described);
         // A description of another build, with a field this one does not know and without the ones it lacks.
-        let other: Description = serde_json::from_value(
-            json!({"build": "0.0.9", "requests": ["status"], "actions": []}),
-        )
-        .unwrap();
+        let other: Description =
+            serde_json::from_value(json!({"build": "0.0.9", "requests": ["status"], "clocks": []}))
+                .unwrap();
         assert_eq!(other.build, "0.0.9");
         assert!(other.kinds.is_empty() && other.limits.is_empty());
         assert!(other.apply.is_empty() && other.changes.is_empty() && other.values.is_empty());
+        assert!(other.event.is_empty() && other.events.is_empty());
+        assert!(
+            other.actions.is_empty() && other.triggers.is_empty() && other.key_names.is_empty()
+        );
         // A limit in a shape this build does not read is passed over, and the rest of the description reads.
         let shaped: Description = serde_json::from_value(json!({
             "build": "0.9.0",
@@ -1332,6 +1930,225 @@ mod tests {
             ])
         );
         assert!(serde_json::from_value::<Description>(json!({"requests": []})).is_err());
+    }
+
+    /// An event of every kind the protocol has, as the canvas would write it, with every field its payload may have.
+    fn every_event_kind() -> Vec<crate::EventKind> {
+        use crate::EventKind;
+        let item = Id::new("play").unwrap();
+        let every = vec![
+            EventKind::Select { item: item.clone() },
+            EventKind::Point {
+                item: item.clone(),
+                x: 1.5,
+                y: 2.0,
+            },
+            EventKind::Note {
+                item: Some(item.clone()),
+                text: "louder".into(),
+            },
+            EventKind::Answer {
+                question: item.clone(),
+                answer: "yes".into(),
+            },
+            EventKind::Press {
+                item: item.clone(),
+                label: "Play".into(),
+            },
+            // Every field given, so that the payload shows each.
+            EventKind::Send {
+                what: Id::new("note").unwrap(),
+                values: crate::State::from([(
+                    Id::new("text").unwrap(),
+                    crate::StateValue::Text("hi".into()),
+                )]),
+                item: Some(item),
+                label: Some("Note".into()),
+                key: Some("Ctrl+Enter".into()),
+                when: Some(Id::new("text").unwrap()),
+            },
+        ];
+        for kind in &every {
+            // No wildcard: a kind added to the crate stops this compiling until the list above has it.
+            match kind {
+                EventKind::Select { .. }
+                | EventKind::Point { .. }
+                | EventKind::Note { .. }
+                | EventKind::Answer { .. }
+                | EventKind::Press { .. }
+                | EventKind::Send { .. } => {}
+            }
+        }
+        every
+    }
+
+    #[test]
+    fn describe_lists_the_event_kinds_the_canvas_sends_each_with_its_payloads_fields_and_types() {
+        let every = every_event_kind();
+        let written: Vec<Value> = every
+            .iter()
+            .map(|kind| serde_json::to_value(kind).unwrap())
+            .collect();
+        let names: Vec<&str> = written
+            .iter()
+            .map(|wire| wire["kind"].as_str().unwrap())
+            .collect();
+        let described = event_kinds();
+        // The kinds sent and the kinds still to come are the protocol's, each once.
+        let mut listed: Vec<&str> = described
+            .iter()
+            .map(|info| info.kind.as_str())
+            .chain(EVENTS_LATER.iter().map(|(kind, _)| *kind))
+            .collect();
+        listed.sort_unstable();
+        let mut all = names.clone();
+        all.sort_unstable();
+        assert_eq!(listed, all);
+        assert!(EVENTS_LATER.iter().all(|(_, brings)| !brings.is_empty()));
+        for info in &described {
+            let wire = &written[names.iter().position(|name| *name == info.kind).unwrap()];
+            let keys: BTreeSet<&str> = wire["payload"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            let fields: BTreeSet<&str> = info
+                .payload
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect();
+            assert_eq!(keys, fields, "the payload of `{}`", info.kind);
+            for field in &info.payload {
+                assert!(
+                    is_of(&wire["payload"][&field.name], &field.r#type),
+                    "`{}` of `{}` is not a {}",
+                    field.name,
+                    info.kind,
+                    field.r#type
+                );
+            }
+            assert!(!info.means.is_empty() && info.since == FIRST, "{info:?}");
+        }
+        assert_eq!(
+            described
+                .iter()
+                .map(|info| info.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["press", "send"]
+        );
+    }
+
+    #[test]
+    fn an_actions_keys_and_what_runs_actions_are_the_crates_with_their_types() {
+        // serde names every key an action reads when it meets one it does not.
+        let error =
+            serde_json::from_value::<crate::Action>(json!({"toggle": "a", "undescribed": 1}))
+                .unwrap_err()
+                .to_string();
+        let listed: BTreeSet<String> = listed_after(&error, "expected one of ")
+            .into_iter()
+            .collect();
+        let fields = action_fields();
+        let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+        assert_eq!(names, crate::Action::KEYS);
+        assert_eq!(
+            listed,
+            names.iter().map(|name| (*name).to_owned()).collect()
+        );
+        let samples = [
+            json!({"set": {"mode": "edit"}}),
+            json!({"toggle": "on"}),
+            json!({"step": "slide", "by": 1, "min": 0, "max": 2, "wrap": true}),
+            json!({"send": "note", "values": ["text"]}),
+        ];
+        for field in &fields {
+            let sample = samples
+                .iter()
+                .find_map(|action| action.get(&field.name))
+                .unwrap_or_else(|| panic!("no sample gives `{}`", field.name));
+            assert!(
+                is_of(sample, &field.r#type),
+                "`{}` is not a {}",
+                field.name,
+                field.r#type
+            );
+            assert!(
+                !field.required && field.since == FIRST && !field.means.is_empty(),
+                "{field:?}"
+            );
+        }
+        for action in samples {
+            let read: crate::Action = serde_json::from_value(action.clone()).unwrap();
+            assert_eq!(read.check(), Ok(()), "{action}");
+        }
+        let triggers = trigger_fields();
+        let names: Vec<&str> = triggers.iter().map(|field| field.name.as_str()).collect();
+        assert_eq!(names, ["do", "keys", "when"]);
+        // An item's `do` and the document's `keys` and `when` are described where they are given as well.
+        let item_do = item_fields()
+            .into_iter()
+            .find(|field| field.name == "do")
+            .unwrap();
+        assert_eq!(item_do.r#type, triggers[0].r#type);
+        for name in ["keys", "when"] {
+            let given = apply_fields()
+                .into_iter()
+                .find(|field| field.name == name)
+                .unwrap();
+            let trigger = triggers.iter().find(|field| field.name == name).unwrap();
+            assert_eq!(given.r#type, trigger.r#type, "{name}");
+        }
+        let described = description();
+        assert_eq!(described.actions, fields);
+        assert_eq!(described.triggers, triggers);
+        assert_eq!(described.key_names, KEY_NAMES);
+        assert_eq!(described.limits["actions"], 32);
+        assert_eq!(described.limits["keys"], 100);
+        assert_eq!(described.limits["whens"], 100);
+        assert_eq!(described.limits["action_names"], 32);
+    }
+
+    #[test]
+    fn the_fields_of_an_event_are_described_in_the_order_an_event_writes_them() {
+        let event = crate::Event {
+            seq: 3,
+            time: 1_765_400_000.125,
+            session: Id::new("s1").unwrap(),
+            board: Id::new("song").unwrap(),
+            by: By::StandIn,
+            what: crate::EventKind::Press {
+                item: Id::new("play").unwrap(),
+                label: "Play".into(),
+            },
+        };
+        let wire = serde_json::to_value(&event).unwrap();
+        let keys: BTreeSet<&str> = wire
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let fields = event_fields();
+        let names: BTreeSet<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+        assert_eq!(keys, names);
+        // In the order the line writes them, which a JSON value read back does not keep.
+        let line = serde_json::to_string(&event).unwrap();
+        let at: Vec<usize> = fields
+            .iter()
+            .map(|field| line.find(&format!("\"{}\":", field.name)).unwrap())
+            .collect();
+        assert!(at.is_sorted(), "{line}");
+        for field in &fields {
+            assert!(
+                is_of(&wire[&field.name], &field.r#type),
+                "`{}` is not a {}",
+                field.name,
+                field.r#type
+            );
+        }
+        let by = &fields[4].means;
+        assert!(by.contains("`person`") && by.contains("`stand_in`"), "{by}");
     }
 
     #[test]

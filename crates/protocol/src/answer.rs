@@ -167,7 +167,9 @@ pub enum Code {
     UnknownCommand,
     /// A command's arguments are missing, unknown or malformed.
     BadArguments,
-    /// The canvas could not read the request: not JSON, or not the shape of any request this protocol has.
+    /// The canvas could not read the request: not JSON, or not the shape of any request this protocol has. Also the
+    /// last line of a `watch` whose caller closed its sending side of the connection, which a watch needs open both
+    /// ways while it lasts.
     BadRequest,
     /// The canvas and the client speak different protocol versions.
     ProtocolMismatch,
@@ -199,8 +201,8 @@ pub enum Code {
     /// A layout the board cannot take: an empty row or column, a weight that is not a positive number, weights in
     /// one row or column that add up past what a number can hold, an item named twice or not on the board.
     BadLayout,
-    /// Content past [`MAX_CONTENT_BYTES`](crate::MAX_CONTENT_BYTES), a table past its caps, or a call line past
-    /// its cap.
+    /// Content past [`MAX_CONTENT_BYTES`](crate::MAX_CONTENT_BYTES), a table past its caps, a call line past
+    /// its cap, or a `watch` past the [`MAX_WATCHES`](crate::MAX_WATCHES) open at once.
     TooLarge,
     /// A document with problems, such as a `board_apply` or a `board_patch` call, a `state_set` whose values have
     /// problems, or an `item_put` whose control shows a value its board's state does not declare, or one of another
@@ -209,6 +211,10 @@ pub enum Code {
     BadDocument,
     /// The canvas's store has no room for more content.
     StoreFull,
+    /// A `watch` fell behind: its reader read more slowly than the session's events came, and the canvas held
+    /// [`MAX_WATCH_QUEUE`](crate::MAX_WATCH_QUEUE) events for it that its connection could not send yet. The watch
+    /// ends with it, as its last line, after the events it held; watching again from the last `seq` read misses none.
+    FellBehind,
     /// A file could not be read or written.
     Io,
     /// Something went wrong inside the canvas: a bug.
@@ -220,7 +226,7 @@ pub enum Code {
 
 impl Code {
     /// Every code a failure carries, from the canvas or from the command line: all but [`Code::Unknown`].
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::UnknownCommand,
         Self::BadArguments,
         Self::BadRequest,
@@ -239,6 +245,7 @@ impl Code {
         Self::TooLarge,
         Self::BadDocument,
         Self::StoreFull,
+        Self::FellBehind,
         Self::Io,
         Self::Internal,
     ];
@@ -264,6 +271,7 @@ impl Code {
             Self::TooLarge => "too_large",
             Self::BadDocument => "bad_document",
             Self::StoreFull => "store_full",
+            Self::FellBehind => "fell_behind",
             Self::Io => "io",
             Self::Internal => "internal",
             Self::Unknown => "unknown",
@@ -445,6 +453,7 @@ mod tests {
             (Code::TooLarge, "too_large"),
             (Code::BadDocument, "bad_document"),
             (Code::StoreFull, "store_full"),
+            (Code::FellBehind, "fell_behind"),
             (Code::Io, "io"),
             (Code::Internal, "internal"),
         ];

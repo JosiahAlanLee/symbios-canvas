@@ -1,21 +1,30 @@
 //! The controls the person operates (canvas #41), as a board's page draws them ([`Controls`]): each shows a value of
 //! the board's state as it stands, and what the person changes through one in a pass is collected, for the caller to
-//! apply to the board's values after the pass, in the same frame ([`crate::boards::Boards::operate`]). The window's
+//! apply to the board's values after the pass, in the same frame ([`crate::boards::Boards::operate`]), with each
+//! button pressed, which the caller adds to the session's events ([`crate::ui::take`]). The window's
 //! page takes the person's changes and the stand-in's page those of the stand-in in the person's place; a snapshot's
 //! page draws the controls as they stand and takes none.
+//!
+//! An item's `do` (canvas #42) is collected too, as a list of actions to run after the pass ([`crate::actions::Run`]):
+//! a button's as it is pressed, in place of its press; a field's as the person presses the key that sends, Enter in a
+//! field of one line and Ctrl+Enter in one of several; and another item's as the person clicks it
+//! ([`Controls::clickable`]). So are the actions of the keys the board binds, pressed while no widget has the keyboard
+//! ([`Controls::press_keys`]).
 //!
 //! A slider shows its value within its range without changing it, and a move sets a value within the range, on the
 //! step counted from `min`; a number keeps to its range and step as well ([`Range`]), and takes a number typed into it
 //! whole, as Enter is pressed or the box is left, never a part of it typed so far.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy_egui::egui;
+use symbios_canvas_protocol::action::key_binding;
 use symbios_canvas_protocol::control::{
     Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, shown,
 };
-use symbios_canvas_protocol::{Control, Id, State, StateValue};
+use symbios_canvas_protocol::{Control, HeldItem, Id, Keys, State, StateValue};
 
+use crate::actions::{Run, Trigger};
 use crate::shown::{SHOWN_LABEL_CHARS, cut};
 
 /// The room a slider leaves beside it for its value, in points.
@@ -39,25 +48,68 @@ pub struct Controls<'v> {
     salt: egui::Id,
     /// The values the controls changed in the pass, by name: later controls in the pass show them already.
     changed: State,
-    /// Where each control was drawn in the pass, by its item's id.
+    /// The buttons pressed in the pass, in order.
+    pressed: Vec<Press>,
+    /// The keys the board binds, whose actions a key pressed in the pass runs; none for a page that takes no keys.
+    keys: Option<&'v Keys>,
+    /// The lists of actions set off in the pass, in order: items' `do` and keys'.
+    runs: Vec<Run>,
+    /// Where each control was drawn in the pass, by its item's id, and each other item with a `do`.
     places: HashMap<Id, Place>,
+    /// Where each item was drawn in the pass, controls and the rest alike, by its id.
+    items: HashMap<Id, Place>,
+    /// The controls a press at the pointer would reach in the pass, by their items' ids ([`reaches`]).
+    pointed: HashSet<Id>,
 }
 
-/// Where a control was drawn: its rect, and the part of it that shows, inside what the page shows of itself.
+/// Where a control, or an item, was drawn: its rect, and the part of it that shows, inside what the page shows of
+/// itself.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Place {
-    /// The control's rect, in points: a slider's track, a number's box, a field's box, a choice's options together.
+    /// The control's rect, in points: a slider's track, a number's box, a field's box, a choice's options together;
+    /// or an item's, its title and caption with it, as wide as the room it was drawn in.
     pub rect: egui::Rect,
     /// The part of it in sight; empty when none is.
     pub seen: egui::Rect,
+}
+
+impl Place {
+    /// The place of `rect` drawn in a `ui` whose clip is `clip`.
+    fn of(rect: egui::Rect, clip: egui::Rect) -> Self {
+        let seen = rect.intersect(clip);
+        let seen = if seen.is_positive() {
+            seen
+        } else {
+            egui::Rect::NOTHING
+        };
+        Self { rect, seen }
+    }
+}
+
+/// A button pressed, as its event says it ([`crate::events::Happened::Press`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Press {
+    /// The button's item.
+    pub item: Id,
+    /// The button's label, as the board's document gives it.
+    pub label: String,
 }
 
 /// What the controls of a page did in a pass ([`Controls::finish`]).
 pub struct Drawn {
     /// The values they changed, by name.
     pub changed: State,
-    /// Where each was drawn, by its item's id.
+    /// The buttons pressed, in order.
+    pub pressed: Vec<Press>,
+    /// The lists of actions set off, in order: items' `do` and keys'.
+    pub runs: Vec<Run>,
+    /// Where each was drawn, by its item's id, and each other item with a `do`, which a click reaches as a control.
     pub places: HashMap<Id, Place>,
+    /// Where each item of the page was drawn, controls and the rest alike, by its id.
+    pub items: HashMap<Id, Place>,
+    /// The controls a press at the pointer would reach, by their items' ids: those the pointer is over with nothing
+    /// drawn over them that a press would reach in their place ([`reaches`]).
+    pub pointed: HashSet<Id>,
 }
 
 impl<'v> Controls<'v> {
@@ -69,7 +121,12 @@ impl<'v> Controls<'v> {
             live: true,
             salt,
             changed: State::new(),
+            pressed: Vec::new(),
+            keys: None,
+            runs: Vec::new(),
             places: HashMap::new(),
+            items: HashMap::new(),
+            pointed: HashSet::new(),
         }
     }
 
@@ -81,31 +138,135 @@ impl<'v> Controls<'v> {
         }
     }
 
+    /// The controls, which take as well the keys `keys` binds, pressed while no widget has the keyboard
+    /// ([`Controls::press_keys`]).
+    pub fn with_keys(self, keys: &'v Keys) -> Self {
+        Self {
+            keys: Some(keys),
+            ..self
+        }
+    }
+
     /// What the controls changed in the pass, and where each was drawn.
     pub fn finish(self) -> Drawn {
         Drawn {
             changed: self.changed,
+            pressed: self.pressed,
+            runs: self.runs,
             places: self.places,
+            items: self.items,
+            pointed: self.pointed,
         }
     }
 
+    /// What sets the board's widgets apart from those of other boards in the same egui context.
+    pub fn salt(&self) -> egui::Id {
+        self.salt
+    }
+
+    /// Notes where the item `item` was drawn in the pass, its rect `rect` in a `ui` whose clip is `clip`.
+    pub fn placed(&mut self, item: &Id, rect: egui::Rect, clip: egui::Rect) {
+        self.items.insert(item.clone(), Place::of(rect, clip));
+    }
+
+    /// The number `name` holds in the pass, as a `pages` node turns on it; none when it holds no number.
+    pub fn page_number(&self, name: &Id) -> Option<f64> {
+        self.number_of(name)
+    }
+
     /// Draws a control, the item `item`'s, with the value it shows, and takes what the person changes through it.
-    pub fn draw(&mut self, ui: &mut egui::Ui, item: &Id, control: &Control) {
-        let rect = match control {
-            Control::Button(button) => self.button(ui, button),
+    pub fn draw(&mut self, ui: &mut egui::Ui, item: &HeldItem, control: &Control) {
+        let (rect, reached) = match control {
+            Control::Button(button) => self.button(ui, item, button),
             Control::Toggle(toggle) => self.toggle(ui, toggle),
             Control::Choice(choice) => self.choice(ui, choice),
             Control::Slider(slider) => self.slider(ui, slider),
             Control::Number(number) => self.number(ui, number),
             Control::Field(field) => self.field(ui, item, field),
         };
-        let seen = rect.intersect(ui.clip_rect());
-        let seen = if seen.is_positive() {
-            seen
-        } else {
-            egui::Rect::NOTHING
+        self.places
+            .insert(item.id.clone(), Place::of(rect, ui.clip_rect()));
+        if reached {
+            self.pointed.insert(item.id.clone());
+        }
+    }
+
+    /// Lets the person click `item`, an item that is no control, drawn at `rect`, when it has a `do`, on a page whose
+    /// controls are live: a click runs its actions, with the item's title as the words the person saw. It is noted
+    /// where it was drawn, as a control is, so that the stand-in clicks it as the person would. An item without a
+    /// `do` takes no click.
+    pub fn clickable(&mut self, ui: &mut egui::Ui, item: &HeldItem, rect: egui::Rect) {
+        if !self.live || item.actions.is_empty() {
+            return;
+        }
+        let response = ui
+            .interact(
+                rect,
+                self.salt.with(("do", item.id.as_str())),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        self.places
+            .insert(item.id.clone(), Place::of(rect, ui.clip_rect()));
+        if reaches(&response) {
+            self.pointed.insert(item.id.clone());
+        }
+        if response.clicked() {
+            self.ran(item, item.title.clone());
+        }
+    }
+
+    /// Takes the keys the board binds that were pressed in the pass, in the order they were pressed, each with Ctrl
+    /// and Shift as they were held and Alt not, when the controls are live: each runs its actions. Shift is left out
+    /// for a character, which comes with Shift as the layout needs it ([`key_binding`]). The caller asks only when no
+    /// widget had the keyboard as the pass began, so that a key typed into a field, the Enter that sends from it, or
+    /// a key a focused button or slider takes, runs nothing more. A key held down runs its actions once, not again as
+    /// it repeats.
+    pub fn press_keys(&mut self, ctx: &egui::Context) {
+        let Some(keys) = self.keys.filter(|keys| self.live && !keys.is_empty()) else {
+            return;
         };
-        self.places.insert(item.clone(), Place { rect, seen });
+        let pressed: Vec<String> = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if !modifiers.alt => Some(key_binding(
+                        modifiers.ctrl,
+                        modifiers.shift,
+                        &format!("{key:?}"),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        });
+        for key in pressed {
+            if let Some(actions) = keys.bound(&key) {
+                self.runs.push(Run {
+                    trigger: Trigger::Key(key),
+                    actions: actions.to_vec(),
+                });
+            }
+        }
+    }
+
+    /// Takes the actions of `item`'s `do`, run by the person through it, who saw `label` on it.
+    fn ran(&mut self, item: &HeldItem, label: Option<String>) {
+        if self.live && !item.actions.is_empty() {
+            self.runs.push(Run {
+                trigger: Trigger::Item {
+                    item: item.id.clone(),
+                    label,
+                },
+                actions: item.actions.clone(),
+            });
+        }
     }
 
     /// The value of `name` as the pass has it: as a control changed it earlier in the pass, or as it was.
@@ -128,23 +289,40 @@ impl<'v> Controls<'v> {
         }
     }
 
-    /// A button: each press adds 1 to the number it counts.
-    fn button(&mut self, ui: &mut egui::Ui, button: &Button) -> egui::Rect {
-        let count = self.number_of(&button.value);
+    /// A button, the item `item`'s: each press adds 1 to the number it counts, when it counts one, and is a press for
+    /// the session's events; or, when the item has a `do`, runs its actions in place of the press.
+    fn button(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        button: &Button,
+    ) -> (egui::Rect, bool) {
+        let count = button
+            .value
+            .as_ref()
+            .map(|value| (value, self.number_of(value)));
         let response = ui.add_enabled(
-            count.is_some(),
+            count.is_none_or(|(_, count)| count.is_some()),
             egui::Button::new(cut(&button.label, SHOWN_LABEL_CHARS)),
         );
-        if response.clicked()
-            && let Some(count) = count
-        {
-            self.set(&button.value, StateValue::Number(count + 1.0));
+        if response.clicked() {
+            if let Some((value, Some(count))) = count {
+                self.set(value, StateValue::Number(count + 1.0));
+            }
+            if !item.actions.is_empty() {
+                self.ran(item, Some(button.label.clone()));
+            } else if self.live {
+                self.pressed.push(Press {
+                    item: item.id.clone(),
+                    label: button.label.clone(),
+                });
+            }
         }
-        response.rect
+        (response.rect, reaches(&response))
     }
 
     /// A toggle: a checkbox, ticked while its value is true; a click flips the value.
-    fn toggle(&mut self, ui: &mut egui::Ui, toggle: &Toggle) -> egui::Rect {
+    fn toggle(&mut self, ui: &mut egui::Ui, toggle: &Toggle) -> (egui::Rect, bool) {
         let held = match self.value(&toggle.value) {
             Some(StateValue::Bool(on)) => Some(*on),
             _ => None,
@@ -158,12 +336,12 @@ impl<'v> Controls<'v> {
         if response.changed() {
             self.set(&toggle.value, StateValue::Bool(on));
         }
-        response.rect
+        (response.rect, reaches(&response))
     }
 
     /// A choice: its options side by side as buttons, or one per line as radio buttons, the one equal to its value
     /// selected; a click on an option sets the value to the option's.
-    fn choice(&mut self, ui: &mut egui::Ui, choice: &Choice) -> egui::Rect {
+    fn choice(&mut self, ui: &mut egui::Ui, choice: &Choice) -> (egui::Rect, bool) {
         if let Some(label) = &choice.label {
             ui.label(cut(label, SHOWN_LABEL_CHARS));
         }
@@ -172,11 +350,12 @@ impl<'v> Controls<'v> {
             .filter(|value| value.type_of() == choice.needs())
             .cloned();
         let list = choice.style == Some(ChoiceStyle::List);
-        let (picked, rect) = ui
+        let (picked, rect, reached) = ui
             .add_enabled_ui(held.is_some(), |ui| {
                 let options = |ui: &mut egui::Ui| {
                     let mut picked = None;
                     let mut rect = egui::Rect::NOTHING;
+                    let mut reached = false;
                     for option in &choice.options {
                         let words = match &option.label {
                             Some(label) => cut(label, SHOWN_LABEL_CHARS).into_owned(),
@@ -189,11 +368,12 @@ impl<'v> Controls<'v> {
                             ui.selectable_label(selected, words)
                         };
                         rect = rect.union(response.rect);
+                        reached |= reaches(&response);
                         if response.clicked() {
                             picked = Some(option.value.clone());
                         }
                     }
-                    (picked, rect)
+                    (picked, rect, reached)
                 };
                 if list {
                     options(ui)
@@ -205,12 +385,12 @@ impl<'v> Controls<'v> {
         if let Some(picked) = picked {
             self.set(&choice.value, picked);
         }
-        rect
+        (rect, reached)
     }
 
     /// A slider from `min` to `max`, with its value beside it as it stands. The track shows the value within the
     /// range and on the step, without changing it; a move sets a value there.
-    fn slider(&mut self, ui: &mut egui::Ui, slider: &Slider) -> egui::Rect {
+    fn slider(&mut self, ui: &mut egui::Ui, slider: &Slider) -> (egui::Rect, bool) {
         if let Some(label) = &slider.label {
             ui.label(cut(label, SHOWN_LABEL_CHARS));
         }
@@ -220,7 +400,7 @@ impl<'v> Controls<'v> {
             max: Some(slider.max),
             step: slider.step,
         };
-        let (moved, rect) = ui
+        let (moved, rect, reached) = ui
             .horizontal(|ui| {
                 // As egui keeps a value within the range and on the step itself, before the person moves it, the
                 // value given it is one already: so only a move changes it.
@@ -236,27 +416,31 @@ impl<'v> Controls<'v> {
                 if let Some(held) = held {
                     ui.label(shown(&StateValue::Number(held)));
                 }
-                (response.changed().then_some(value), response.rect)
+                (
+                    response.changed().then_some(value),
+                    response.rect,
+                    reaches(&response),
+                )
             })
             .inner;
         if let Some(value) = moved {
             self.set(&slider.value, StateValue::Number(range.keep(value)));
         }
-        rect
+        (rect, reached)
     }
 
     /// A number: its value in a box the person drags left or right, or clicks to type into, within its range and on
     /// its step; the step is also how much a drag of one point changes it, 1 without one. A number typed counts once
     /// Enter is pressed or the box is left: egui would otherwise take each keystroke's number, as "1" on the way to
     /// "15", which the range and the step then change, and egui drops the text typed once its value is changed.
-    fn number(&mut self, ui: &mut egui::Ui, number: &Number) -> egui::Rect {
+    fn number(&mut self, ui: &mut egui::Ui, number: &Number) -> (egui::Rect, bool) {
         let held = self.number_of(&number.value);
         let range = Range {
             min: number.min,
             max: number.max,
             step: number.step,
         };
-        let (moved, rect) = ui
+        let (moved, rect, reached) = ui
             .horizontal(|ui| {
                 if let Some(label) = &number.label {
                     ui.label(cut(label, SHOWN_LABEL_CHARS));
@@ -271,18 +455,24 @@ impl<'v> Controls<'v> {
                             ..=number.max.unwrap_or(f64::INFINITY),
                     );
                 let response = ui.add_enabled(held.is_some(), drag);
-                (response.changed().then_some(value), response.rect)
+                (
+                    response.changed().then_some(value),
+                    response.rect,
+                    reaches(&response),
+                )
             })
             .inner;
         if let Some(value) = moved {
             self.set(&number.value, StateValue::Number(range.keep(value)));
         }
-        rect
+        (rect, reached)
     }
 
     /// A field: a box the person types text into, of one line or several, whose value follows the text as it is
-    /// typed. The board takes no text past the caps of its state, and the box shows what the board took.
-    fn field(&mut self, ui: &mut egui::Ui, item: &Id, field: &Field) -> egui::Rect {
+    /// typed. The board takes no text past the caps of its state, and the box shows what the board took. A field
+    /// whose item has a `do` runs its actions as the person presses the key that sends: Enter in a field of one line,
+    /// which egui takes as the end of the input, and Ctrl+Enter in one of several, where Enter starts a new line.
+    fn field(&mut self, ui: &mut egui::Ui, item: &HeldItem, field: &Field) -> (egui::Rect, bool) {
         if let Some(label) = &field.label {
             ui.label(cut(label, SHOWN_LABEL_CHARS));
         }
@@ -298,7 +488,7 @@ impl<'v> Controls<'v> {
         } else {
             egui::TextEdit::singleline(&mut text)
         }
-        .id(self.salt.with(("field", item.as_str())))
+        .id(self.salt.with(("field", item.id.as_str())))
         .desired_width(f32::INFINITY);
         if let Some(placeholder) = &field.placeholder {
             edit = edit.hint_text(cut(placeholder, SHOWN_LABEL_CHARS).into_owned());
@@ -307,7 +497,45 @@ impl<'v> Controls<'v> {
         if response.changed() {
             self.set(&field.value, StateValue::Text(text));
         }
-        response.rect
+        // Enter as it is pressed, not as it repeats while held, as the board's keys are read: so a held Ctrl+Enter
+        // sends once.
+        let enter = ui.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if lines == 1 || modifiers.ctrl
+                )
+            })
+        });
+        let sent = enter
+            && if lines > 1 {
+                response.has_focus()
+            } else {
+                response.lost_focus()
+            };
+        if sent {
+            self.ran(item, field.label.clone());
+        }
+        (response.rect, reaches(&response))
+    }
+}
+
+/// Whether a press at the pointer, as it is in this pass, would reach the widget that answered `response`: egui hovers
+/// only the widget on top that a press there would reach, so one under another widget drawn over it is not hovered
+/// ([`egui::Response::hovered`]). egui's `contains_pointer` would not do: it holds for every widget under the pointer
+/// in the same layer, the one drawn over the other among them. A disabled widget, which no press reaches and egui
+/// never hovers, counts as reached when the pointer is over it, and nothing of another layer covers it.
+fn reaches(response: &egui::Response) -> bool {
+    if response.enabled() {
+        response.hovered()
+    } else {
+        response.contains_pointer()
     }
 }
 
@@ -379,6 +607,19 @@ fn decimals(value: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_key_names_a_board_binds_are_egui_s_keys_as_its_code_names_them() {
+        let names: Vec<String> = egui::Key::ALL
+            .iter()
+            .map(|key| format!("{key:?}"))
+            .collect();
+        assert_eq!(
+            names,
+            symbios_canvas_protocol::action::KEY_NAMES,
+            "the protocol's key names follow the egui this build has"
+        );
+    }
 
     fn range(min: Option<f64>, max: Option<f64>, step: Option<f64>) -> Range {
         Range { min, max, step }

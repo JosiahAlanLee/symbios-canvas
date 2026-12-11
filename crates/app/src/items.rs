@@ -8,9 +8,10 @@ use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 
 use image::{DynamicImage, ImageReader, Limits};
 use symbios_canvas_protocol::{
-    Change, Code, Content, ContentHash, Failure, HeldContent, HeldItem, ImageFormat, Item, Kind,
-    MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node, State,
-    control_problems, document_problems, read_table, state_problems,
+    Change, Code, Content, ContentHash, Failure, HeldContent, HeldItem, ImageFormat, Item, Keys,
+    Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node, State, When,
+    action_problems, control_problems, document_problems, doing_problems, page_problems,
+    read_table, state_problems,
 };
 
 use crate::store::Store;
@@ -103,7 +104,8 @@ pub fn keep(store: &Store, item: &Item) -> Result<HeldItem, Failure> {
 }
 
 /// Keeps an item's content as [`keep`] does, a content named by its hash read back once for all the items of the
-/// call that name it ([`ReadBack`]).
+/// call that name it ([`ReadBack`]). Its words are checked first, then its content, then its `do`, as the command line
+/// checks them, so that an item with more than one fault is refused with the same one on both sides.
 fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldItem, Failure> {
     item.check_labels()?;
     let content = match &item.content {
@@ -114,26 +116,31 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
         }
         carried => keep_carried(store, carried)?,
     };
+    item.check_do()?;
     Ok(HeldItem {
         id: item.id.clone(),
         title: item.title.clone(),
         caption: item.caption.clone(),
         content,
+        actions: item.actions.clone(),
     })
 }
 
 /// Checks a document, as `board_apply` carries it, as a board takes it, and keeps each item's content in the store
 /// as [`keep`] does: its items as the board will hold them, in its order; or every problem found, each with its
 /// place ([`Failure::document`]), as [`document_problems`] finds them, each item checked as [`keep`] checks it, then
-/// as [`state_problems`] finds them in its state, and last as [`control_problems`] finds them in the values its
-/// controls show. A failure that is the canvas's rather than the document's, a
-/// store that is full or a disk that fails, ends the check: no item after it is kept, and the call fails with it.
+/// as [`state_problems`] finds them in its state, then as [`control_problems`] finds them in the values its controls
+/// show, as [`page_problems`] finds them in the values its layout's pages turn on, as [`doing_problems`] finds them
+/// in its keys and whens, and last as [`action_problems`] finds them in the values its actions and whens name. A
+/// failure that is the canvas's rather than the document's, a store that is full or a disk that fails, ends the check:
+/// no item after it is kept, and the call fails with it.
 pub fn keep_document(
     store: &Store,
     title: Option<&str>,
     items: &[Item],
     layout: Option<&Node>,
     state: &State,
+    (keys, when): (&Keys, &[When]),
 ) -> Result<Vec<HeldItem>, Failure> {
     let mut held = Vec::with_capacity(items.len().min(MAX_BOARD_ITEMS));
     // Where each item kept is among the document's items, for the checks of its controls.
@@ -169,9 +176,23 @@ pub fn keep_document(
     problems.extend(state_problems(
         state.iter().map(|(name, start)| (name.as_str(), Ok(start))),
     ));
+    let declared =
+        |name: &symbios_canvas_protocol::Id| state.get(name).map(|start| Some(start.type_of()));
     problems.extend(control_problems(
-        held_at.into_iter().map(|index| (index, &items[index])),
-        |name| state.get(name).map(|start| Some(start.type_of())),
+        held_at.iter().map(|index| (*index, &items[*index])),
+        declared,
+    ));
+    if let Some(layout) = layout {
+        problems.extend(page_problems(layout, declared));
+    }
+    problems.extend(doing_problems(keys, when));
+    problems.extend(action_problems(
+        held_at
+            .iter()
+            .map(|index| (*index, &items[*index].id, items[*index].actions.as_slice())),
+        keys,
+        when,
+        declared,
     ));
     if problems.is_empty() {
         Ok(held)
@@ -521,6 +542,7 @@ pub(crate) mod tests {
 
     fn item(id: &str, content: Content) -> Item {
         Item {
+            actions: Vec::new(),
             id: Id::new(id).unwrap(),
             title: Some("A title".into()),
             caption: None,
@@ -917,6 +939,7 @@ pub(crate) mod tests {
                 Id::new("bpm").unwrap(),
                 symbios_canvas_protocol::StateValue::Number(90.0),
             )]),
+            (&Default::default(), &[]),
         )
         .unwrap();
         let refused = keep_document(
@@ -943,6 +966,7 @@ pub(crate) mod tests {
                     "w".repeat(symbios_canvas_protocol::MAX_STATE_TEXT_BYTES + 1),
                 ),
             )]),
+            (&Default::default(), &[]),
         )
         .unwrap_err();
 
@@ -1004,6 +1028,7 @@ pub(crate) mod tests {
             &[control("tempo", &tempo)],
             None,
             &State::from([bpm.clone()]),
+            (&Default::default(), &[]),
         )
         .unwrap();
         let refused = keep_document(
@@ -1032,6 +1057,7 @@ pub(crate) mod tests {
                     StateValue::Text("w".repeat(MAX_STATE_TEXT_BYTES + 1)),
                 ),
             ]),
+            (&Default::default(), &[]),
         )
         .unwrap_err();
 
@@ -1069,6 +1095,116 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_item_with_a_fault_in_its_content_and_one_in_its_do_is_refused_for_its_content_as_the_command_line_does()
+     {
+        let dir = TestDir::new("items-content-before-do");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let wire = serde_json::json!({"kind": "slider", "value": "gain", "min": 5, "max": 1});
+        let control: symbios_canvas_protocol::Control =
+            serde_json::from_value(wire.clone()).unwrap();
+        let mut slider = item("gain", serde_json::from_value(wire).unwrap());
+        slider.actions = serde_json::from_value(serde_json::json!([{"send": "moved"}])).unwrap();
+
+        let failure = keep(&store, &slider).unwrap_err();
+
+        // The command line's `item` checks the content, then the `do` (crates/cli/src/document.rs): a slider's range,
+        // and not "a slider takes no `do`".
+        assert_eq!(failure, control.check().unwrap_err());
+    }
+
+    #[test]
+    fn a_documents_keys_are_told_after_its_controls_values_as_the_command_line_tells_them() {
+        let dir = TestDir::new("items-document-doing-order");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let gain = item(
+            "gain",
+            serde_json::from_value(
+                serde_json::json!({"kind": "slider", "value": "gain", "min": 0, "max": 1}),
+            )
+            .unwrap(),
+        );
+        let keys: Keys =
+            serde_json::from_value(serde_json::json!({"Foo": [{"send": "foo"}]})).unwrap();
+
+        let refused =
+            keep_document(&store, None, &[gain], None, &State::new(), (&keys, &[])).unwrap_err();
+
+        let found: Vec<(&str, Code)> = refused
+            .problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("items[0].content.value", Code::NoSuchState),
+                ("keys", Code::BadDocument)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_documents_pages_turn_on_numbers_its_state_declares_told_at_the_layout_last() {
+        let dir = TestDir::new("items-document-pages");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let name = |name: &str| Id::new(name).unwrap();
+        let items = [
+            item("one", Content::Text { text: "one".into() }),
+            item("two", Content::Text { text: "two".into() }),
+        ];
+        let layout: Node = serde_json::from_value(serde_json::json!({"row": [
+            {"pages": [{"item": "one"}], "page": "slide"},
+            {"scroll": {"pages": [{"item": "two"}], "page": "mood"}}
+        ]}))
+        .unwrap();
+
+        let refused = keep_document(
+            &store,
+            None,
+            &items,
+            Some(&layout),
+            &State::from([(name("mood"), StateValue::Bool(true))]),
+            (&Default::default(), &[]),
+        )
+        .unwrap_err();
+        let kept = keep_document(
+            &store,
+            None,
+            &items,
+            Some(&layout),
+            &State::from([
+                (name("mood"), StateValue::Number(1.0)),
+                (name("slide"), StateValue::Number(0.0)),
+            ]),
+            (&Default::default(), &[]),
+        )
+        .unwrap();
+
+        let found: Vec<(&str, Code, &str)> = refused
+            .problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code, problem.message.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    "layout",
+                    Code::NoSuchState,
+                    "the pages node at layout.row[0] turns on `slide`, which the board's state does not declare"
+                ),
+                (
+                    "layout",
+                    Code::BadDocument,
+                    "the pages node at layout.row[1].scroll turns on `mood`, which is true or false, and a pages \
+                     node turns on a number"
+                ),
+            ]
+        );
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
     fn too_many_items_are_not_read_and_a_full_store_ends_a_document_as_the_canvas_failing() {
         let dir = TestDir::new("items-document-limits");
         let store = Store::open(&dir.join("store"), 4).unwrap();
@@ -1083,8 +1219,24 @@ pub(crate) mod tests {
             })
             .collect();
 
-        let too_many = keep_document(&store, None, &many, None, &State::new()).unwrap_err();
-        let full = keep_document(&store, None, &many[..1], None, &State::new()).unwrap_err();
+        let too_many = keep_document(
+            &store,
+            None,
+            &many,
+            None,
+            &State::new(),
+            (&Default::default(), &[]),
+        )
+        .unwrap_err();
+        let full = keep_document(
+            &store,
+            None,
+            &many[..1],
+            None,
+            &State::new(),
+            (&Default::default(), &[]),
+        )
+        .unwrap_err();
 
         assert_eq!(too_many.code, Code::BadDocument);
         let problem = &too_many.problems[..];

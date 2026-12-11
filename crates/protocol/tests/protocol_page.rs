@@ -1,7 +1,8 @@
 //! docs/protocol.md against the crate, so that the page cannot drift from the types it shows.
 //!
 //! In every `json` block, a call must be one the canvas reads, and the answer below it must fit that call's result,
-//! field for field. Events must be ones the crate writes, and layout nodes must read as layouts. A call in a `text`
+//! field for field; a `watch`'s events may follow its answer, and a last line that fails with `fell_behind` may end
+//! them. Events must be ones the crate writes, and layout nodes must read as layouts. A call in a `text`
 //! block may be refused, and then the answer below it must be the very failure the crate gives. A `json printed`
 //! block holds what the command line prints in place of an answer. Every request must have an example, the tables
 //! of codes, kinds and limits must say what the crate says, and each kind's fields must be those the crate describes.
@@ -15,13 +16,16 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use symbios_canvas_protocol::{
     Answer, Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
-    Code, Content, ContentKept, ContentLacking, Event, EventKind, EventPage, Id, ItemRemoved,
-    ItemWritten, LayoutWritten, MAX_ANSWER_SECS, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES,
-    MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES,
-    MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES,
-    MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS,
-    MAX_TABLE_COLUMNS, MAX_WAIT_SECS, Node, PROTOCOL_VERSION, Request, Size, SnapshotSaved,
-    SnapshotTaken, StateRead, StateWritten, Status, describe, read_call,
+    By, Code, Content, ContentKept, ContentLacking, Event, EventKind, EventPage, Id, ItemRemoved,
+    ItemWritten, LayoutWritten, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_ITEMS,
+    MAX_CONTENT_BYTES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
+    MAX_EVENTS_PAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES,
+    MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES,
+    MAX_SOCKET_PATH_BYTES, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
+    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES,
+    MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node,
+    PROTOCOL_VERSION, Request, Size, SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status,
+    Watching, describe, read_call,
 };
 
 const PAGE: &str = include_str!("../../../docs/protocol.md");
@@ -102,6 +106,7 @@ fn check_result(command: &str, result: &Value) {
         "content_has" => fits::<ContentLacking>(result),
         "snapshot" => fits::<SnapshotTaken>(result),
         "stand_in" => fits::<StateRead>(result),
+        "watch" => fits::<Watching>(result),
         "events" => {
             let events = result["events"]
                 .as_array()
@@ -122,8 +127,8 @@ fn check_result(command: &str, result: &Value) {
 }
 
 /// That a description on the page fits [`describe::Description`] and says what the crate says: all of the crate's
-/// limits, every request of the protocol in its order, and each field, kind, change and type of a value it shows, of
-/// which the page shows a few, as the crate describes it.
+/// limits, every request of the protocol in its order, and each field, kind, change, type of a value, field of an
+/// event and kind of event it shows, of which the page shows a few, as the crate describes it.
 fn check_description(result: &Value) {
     fits::<describe::Description>(result);
     let shown: describe::Description = serde_json::from_value(result.clone()).unwrap();
@@ -145,6 +150,9 @@ fn check_description(result: &Value) {
         describe::change_fields(),
         describe::value_types(),
     );
+    let (event, events) = (describe::event_fields(), describe::event_kinds());
+    let steps = describe::step_fields();
+    let (actions, triggers) = (describe::action_fields(), describe::trigger_fields());
     for (field, of) in shown
         .item
         .iter()
@@ -153,6 +161,10 @@ fn check_description(result: &Value) {
         .chain(shown.apply.iter().map(|field| (field, &apply)))
         .chain(shown.changes.iter().map(|field| (field, &changes)))
         .chain(shown.values.iter().map(|field| (field, &values)))
+        .chain(shown.event.iter().map(|field| (field, &event)))
+        .chain(shown.steps.iter().map(|field| (field, &steps)))
+        .chain(shown.actions.iter().map(|field| (field, &actions)))
+        .chain(shown.triggers.iter().map(|field| (field, &triggers)))
     {
         assert!(
             of.contains(field),
@@ -165,6 +177,16 @@ fn check_description(result: &Value) {
             "{kind:?} is not as the crate describes it"
         );
     }
+    for kind in &shown.events {
+        assert!(
+            events.contains(kind),
+            "{kind:?} is not as the crate describes it"
+        );
+    }
+    assert!(
+        !shown.event.is_empty() && !shown.events.is_empty(),
+        "the page shows a field of an event and a kind of event"
+    );
     assert!(
         !shown.item.is_empty() && !shown.kinds.is_empty() && !shown.layout.is_empty(),
         "the page shows a field of an item, a kind and a field of a node"
@@ -172,6 +194,21 @@ fn check_description(result: &Value) {
     assert!(
         !shown.apply.is_empty() && !shown.changes.is_empty() && !shown.values.is_empty(),
         "the page shows a field of an apply, a change of a patch and a type of a value"
+    );
+    assert!(
+        !shown.actions.is_empty() && !shown.triggers.is_empty(),
+        "the page shows a key of an action and what runs actions"
+    );
+    for name in &shown.key_names {
+        assert!(
+            describe::description().key_names.contains(name),
+            "`{name}` is no key the crate names"
+        );
+    }
+    // The page shows a canvas started for tests, which lists the keys of a stand-in's step.
+    assert!(
+        !shown.steps.is_empty(),
+        "the page shows a key of a stand-in's step"
     );
 }
 
@@ -196,13 +233,31 @@ fn rebuild_event(event: &Value) -> Event {
             question: id(&payload["question"]),
             answer: text(&payload["answer"]),
         },
+        Some("press") => EventKind::Press {
+            item: id(&payload["item"]),
+            label: text(&payload["label"]),
+        },
+        Some("send") => EventKind::Send {
+            what: id(&payload["what"]),
+            values: serde_json::from_value(payload["values"].clone())
+                .unwrap_or_else(|error| panic!("{event}: {error}")),
+            item: payload.get("item").map(id),
+            label: payload.get("label").map(text),
+            key: payload.get("key").map(text),
+            when: payload.get("when").map(id),
+        },
         _ => panic!("an event of no kind the crate has: {event}"),
     };
+    let by = By::ALL
+        .into_iter()
+        .find(|by| event["by"] == by.name())
+        .unwrap_or_else(|| panic!("an event set off by no cause the crate has: {event}"));
     let rebuilt = Event {
         seq: whole(&event["seq"]),
-        time: whole(&event["time"]),
+        time: number(&event["time"]),
         session: id(&event["session"]),
         board: id(&event["board"]),
+        by,
         what,
     };
     let back = serde_json::to_value(&rebuilt).unwrap();
@@ -249,8 +304,20 @@ fn event_kinds() -> Vec<String> {
             text: String::new(),
         },
         EventKind::Answer {
-            question: item,
+            question: item.clone(),
             answer: String::new(),
+        },
+        EventKind::Press {
+            item: item.clone(),
+            label: String::new(),
+        },
+        EventKind::Send {
+            what: item,
+            values: Default::default(),
+            item: None,
+            label: None,
+            key: None,
+            when: None,
         },
     ];
     for kind in &every {
@@ -259,7 +326,9 @@ fn event_kinds() -> Vec<String> {
             EventKind::Select { .. }
             | EventKind::Point { .. }
             | EventKind::Note { .. }
-            | EventKind::Answer { .. } => {}
+            | EventKind::Answer { .. }
+            | EventKind::Press { .. }
+            | EventKind::Send { .. } => {}
         }
     }
     every
@@ -351,6 +420,8 @@ fn every_example_on_the_page_is_one_the_crate_reads_and_answers_so() {
             _ => continue,
         }
         let mut call = None;
+        // Whether the lines go on with a watch's stream: its events, and a last line that may end it.
+        let mut watching = false;
         for line in block.lines {
             let Ok(value) = serde_json::from_str::<Value>(line) else {
                 assert_ne!(
@@ -360,6 +431,7 @@ fn every_example_on_the_page_is_one_the_crate_reads_and_answers_so() {
                 continue;
             };
             if value.get("protocol").is_some() {
+                watching = false;
                 let read = read_call(line);
                 if block.language == "json" {
                     let read = read
@@ -371,9 +443,22 @@ fn every_example_on_the_page_is_one_the_crate_reads_and_answers_so() {
             } else if value.get("ok").is_some() {
                 let answer: Answer =
                     serde_json::from_str(line).unwrap_or_else(|error| panic!("{line}: {error}"));
+                if call.is_none() && watching {
+                    // A watch's last line, after its events.
+                    let Answer::Failed(failure) = &answer else {
+                        panic!("a watch ends with a failure, if with a line at all: {line}");
+                    };
+                    assert_eq!(failure.code, Code::FellBehind, "{line}");
+                    watching = false;
+                    continue;
+                }
                 let read = call
                     .take()
                     .unwrap_or_else(|| panic!("an answer with no call above it: {line}"));
+                watching = matches!(
+                    (&read, &answer),
+                    (Ok(read), Answer::Done(_)) if matches!(read.request, Request::Watch { .. })
+                );
                 pairs += 1;
                 match (read, answer) {
                     (Ok(read), Answer::Done(result)) => {
@@ -478,6 +563,22 @@ fn the_limits_on_the_page_are_the_crates() {
         ("A layout's nodes", thousands(MAX_LAYOUT_NODES)),
         ("A layout's depth", thousands(MAX_LAYOUT_DEPTH)),
         ("A patch's changes", thousands(MAX_PATCH_CHANGES)),
+        ("A list of actions", thousands(MAX_ACTIONS)),
+        ("The values one action names", thousands(MAX_ACTION_NAMES)),
+        ("A board's keys", thousands(MAX_KEYS)),
+        ("A board's `when`s", thousands(MAX_WHENS)),
+        (
+            "The actions one trigger runs",
+            thousands(MAX_TRIGGER_ACTIONS),
+        ),
+        (
+            "The `send` events one trigger records",
+            format!(
+                "{}, and {} of JSON",
+                thousands(MAX_TRIGGER_SENDS),
+                mib(MAX_TRIGGER_SEND_BYTES)
+            ),
+        ),
         ("A board's state", thousands(MAX_STATE_NAMES)),
         (
             "A text value of a board's state",
@@ -513,6 +614,27 @@ fn the_limits_on_the_page_are_the_crates() {
             "How long the canvas takes to answer",
             format!("{MAX_ANSWER_SECS} seconds"),
         ),
+        (
+            "The events the canvas keeps of a session",
+            format!(
+                "{}, and {}",
+                thousands(MAX_EVENTS_KEPT),
+                mib(MAX_EVENTS_KEPT_BYTES)
+            ),
+        ),
+        (
+            "An `events` page",
+            format!(
+                "{} events, and {} of JSON",
+                thousands(MAX_EVENTS_PAGE),
+                mib(MAX_EVENTS_PAGE_BYTES)
+            ),
+        ),
+        (
+            "A watcher's queue",
+            format!("{} events", thousands(MAX_WATCH_QUEUE)),
+        ),
+        ("Watches open at once", thousands(MAX_WATCHES)),
         (
             "The socket's path",
             format!("{MAX_SOCKET_PATH_BYTES} bytes"),

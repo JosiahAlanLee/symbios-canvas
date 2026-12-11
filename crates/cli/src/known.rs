@@ -22,8 +22,8 @@ use crate::client;
 /// What the running canvas says it knows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Described {
-    /// Its answer to `describe`.
-    Canvas(Description),
+    /// Its answer to `describe`, boxed, as it is far larger than the others.
+    Canvas(Box<Description>),
     /// No canvas answers on the socket.
     NoCanvas,
     /// A canvas that cannot read `describe`: one of a build from before it, older than this command line.
@@ -50,7 +50,7 @@ fn describe_within(socket: &Path, within: Duration) -> Described {
     };
     match reply.answer {
         Answer::Done(result) => match serde_json::from_value(result) {
-            Ok(description) => Described::Canvas(description),
+            Ok(description) => Described::Canvas(Box::new(description)),
             Err(error) => Described::Failed(Failure::new(
                 Code::Internal,
                 format!("the canvas's description does not read: {error}"),
@@ -228,7 +228,8 @@ fn push_once(lacks: &mut Vec<String>, lack: String) {
 
 /// What this command line's build knows that `canvas` lacks, each named as [`missing`] names it: the requests its
 /// canvas answers, the fields of an item, the kinds and each kind's fields, the keys of a layout's node, the fields of
-/// a `board_apply`, the changes of a `board_patch`, and the types of a state value. A list the description leaves
+/// a `board_apply`, the changes of a `board_patch`, the types of a state value, the fields of an event, and the kinds
+/// of event it sends with their payloads' fields. A list the description leaves
 /// empty is not checked against, as there.
 pub fn known_only_here(canvas: &Description) -> Vec<String> {
     let own = describe::description();
@@ -281,6 +282,28 @@ pub fn known_only_here(canvas: &Description) -> Vec<String> {
     for field in &own.values {
         if lacks_field(&canvas.values, &field.name) {
             lacks.push(format!("the type `{}` of a state value", field.name));
+        }
+    }
+    for field in &own.event {
+        if lacks_field(&canvas.event, &field.name) {
+            lacks.push(format!("the event's field `{}`", field.name));
+        }
+    }
+    if !canvas.events.is_empty() {
+        for info in &own.events {
+            match canvas.events.iter().find(|known| known.kind == info.kind) {
+                Some(known) => {
+                    for field in &info.payload {
+                        if lacks_field(&known.payload, &field.name) {
+                            lacks.push(format!(
+                                "the field `{}` of the event `{}`",
+                                field.name, info.kind
+                            ));
+                        }
+                    }
+                }
+                None => lacks.push(format!("the event `{}`", info.kind)),
+            }
         }
     }
     lacks
@@ -499,6 +522,7 @@ pub(crate) mod tests {
             Request::ItemPut {
                 board: Id::new("plan").unwrap(),
                 item: Item {
+                    actions: Vec::new(),
                     id: Id::new("intro").unwrap(),
                     title: title.map(str::to_owned),
                     caption: None,
@@ -511,7 +535,7 @@ pub(crate) mod tests {
     fn item(name: &str, weight: f64) -> Node {
         Node {
             weight,
-            part: Part::Item(Id::new(name).unwrap()),
+            ..Node::new(Part::Item(Id::new(name).unwrap()))
         }
     }
 
@@ -536,6 +560,8 @@ pub(crate) mod tests {
         before.values.clear();
         let call = |request| Call::new(Some(id("s1")), request);
         let apply = call(Request::BoardApply {
+            keys: Default::default(),
+            when: Vec::new(),
             board: id("song"),
             title: None,
             items: vec![],
@@ -739,6 +765,7 @@ pub(crate) mod tests {
     #[test]
     fn a_document_names_once_what_its_items_and_its_layout_use_that_the_canvas_lacks() {
         let table = |id: &str| Item {
+            actions: Vec::new(),
             id: Id::new(id).unwrap(),
             title: None,
             caption: None,
@@ -748,6 +775,7 @@ pub(crate) mod tests {
             },
         };
         let image = Item {
+            actions: Vec::new(),
             id: Id::new("fig").unwrap(),
             title: None,
             caption: None,
@@ -763,6 +791,8 @@ pub(crate) mod tests {
         let apply = Call::new(
             Some(Id::new("s1").unwrap()),
             Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
                 board: Id::new("plan").unwrap(),
                 title: None,
                 items: vec![table("one"), image, table("two")],
@@ -838,6 +868,22 @@ pub(crate) mod tests {
             ]
         );
         assert!(known_only_here(&describe::description()).is_empty());
+        // A canvas that sends events of another kind, and one whose press lacks a field and whose events lack `by`.
+        let mut other = describe::description();
+        other.events[0].kind = "chime".into();
+        assert_eq!(known_only_here(&other), ["the event `press`"]);
+        let mut fewer = describe::description();
+        fewer.events[0]
+            .payload
+            .retain(|field| field.name != "label");
+        fewer.event.retain(|field| field.name != "by");
+        assert_eq!(
+            known_only_here(&fewer),
+            [
+                "the event's field `by`",
+                "the field `label` of the event `press`"
+            ]
+        );
     }
 
     /// What [`lacking`] makes of `refusal` of `call` from a stand-in canvas, in a directory `name` of its own, that
@@ -909,6 +955,8 @@ pub(crate) mod tests {
             Call::new(
                 Some(id("s1")),
                 Request::BoardApply {
+                    keys: Default::default(),
+                    when: Vec::new(),
                     board: id("song"),
                     title: None,
                     items: vec![],
