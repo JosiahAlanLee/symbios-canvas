@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::action::check_actions;
 use crate::control::{Button, ChoiceOption, ChoiceStyle, Control, Field, Number, Slider, Toggle};
 use crate::{
-    Action, Bytes, Code, ContentHash, Failure, Id, MAX_CONTENT_BYTES, MAX_LABEL_BYTES,
+    Action, Bytes, Code, ContentHash, Failure, Id, Live, MAX_CONTENT_BYTES, MAX_LABEL_BYTES,
     MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
 };
 
@@ -34,9 +34,20 @@ pub struct Item {
     /// not given; a toggle, a choice, a slider and a number take none ([`Item::check_do`]).
     #[serde(rename = "do", default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// Its live properties, `live` on the wire: each property it gives as an expression the board's values decide as
+    /// the board is drawn, in place of what the item says without it ([`Live`]). None when not given.
+    #[serde(default, skip_serializing_if = "Live::is_empty")]
+    pub live: Live,
 }
 
 impl Item {
+    /// Whether its `live` keeps its own rules, whatever the board declares: each property one its kind has, and each
+    /// expression within its caps ([`Live::check`]). Whether the board declares the values they name, of the types
+    /// they need, the board checks ([`live_problems`](crate::live_problems)).
+    pub fn check_live(&self) -> Result<(), Failure> {
+        self.live.check(self.content.kind())
+    }
+
     /// Whether its `do` keeps its rules, whatever the board declares: only a kind that takes one has it, a button,
     /// a field, a text, a Markdown, an image or a table; a button has `value`, `do` or both; and the list holds at
     /// most [`MAX_ACTIONS`](crate::MAX_ACTIONS) actions, each as [`Action::check`] checks it. Whether the board
@@ -938,6 +949,9 @@ pub struct HeldItem {
     /// What it does by itself, `do` on the wire, as it was put ([`Item::actions`]).
     #[serde(rename = "do", default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// Its live properties, `live` on the wire, as they were put ([`Item::live`]).
+    #[serde(default, skip_serializing_if = "Live::is_empty")]
+    pub live: Live,
 }
 
 /// What a held item shows, by its `kind`: the canvas's copy of the content, named by a hash of it, with its size,
@@ -1030,6 +1044,7 @@ mod tests {
         round_trip(
             &Item {
                 actions: Vec::new(),
+                live: Default::default(),
                 id: id("intro"),
                 title: None,
                 caption: None,
@@ -1042,6 +1057,7 @@ mod tests {
         round_trip(
             &Item {
                 actions: Vec::new(),
+                live: Default::default(),
                 id: id("notes"),
                 title: Some("Notes".into()),
                 caption: None,
@@ -1054,6 +1070,7 @@ mod tests {
         round_trip(
             &Item {
                 actions: Vec::new(),
+                live: Default::default(),
                 id: id("before"),
                 title: None,
                 caption: Some("Before the change".into()),
@@ -1071,6 +1088,7 @@ mod tests {
         round_trip(
             &Item {
                 actions: Vec::new(),
+                live: Default::default(),
                 id: id("times"),
                 title: None,
                 caption: None,
@@ -1231,6 +1249,7 @@ mod tests {
         }
         let stored_alt = Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: id("figure"),
             title: None,
             caption: None,
@@ -1533,6 +1552,7 @@ mod tests {
     fn a_title_caption_or_alt_past_its_cap_is_refused_and_one_at_the_cap_is_not() {
         let item = |title: usize, caption: usize, alt: usize| Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: Id::new("figure").unwrap(),
             title: Some("t".repeat(title)),
             caption: Some("c".repeat(caption)),
@@ -1643,6 +1663,7 @@ mod tests {
         ] {
             let held = HeldItem {
                 actions: Vec::new(),
+                live: Default::default(),
                 id: id("a"),
                 title: None,
                 caption: None,

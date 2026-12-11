@@ -195,6 +195,7 @@ mod tests {
     fn every_change_is_an_object_of_one_key_that_names_it_and_reads_back_the_same() {
         let put = Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: id("intro"),
             title: None,
             caption: Some("Where we are".into()),

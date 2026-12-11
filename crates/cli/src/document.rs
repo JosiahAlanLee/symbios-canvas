@@ -18,11 +18,11 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use symbios_canvas_protocol::{
-    Action, Change, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind,
+    Action, Change, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind, Live,
     MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Node, Problem,
-    SharedCells, State, StateType, StateValue, When, action_problems, check_label,
-    check_layouts_len, check_state_change, control_problems, document_problems, doing_problems,
-    page_problems, state_problems, table_cap_failure,
+    SharedCells, State, StateType, StateValue, When, action_problems, board_expression_problem,
+    check_label, check_layouts_len, check_state_change, control_problems, document_problems,
+    doing_problems, live_problems, page_problems, state_problems, table_cap_failure,
 };
 
 use crate::Env;
@@ -179,6 +179,8 @@ struct FileItem {
     content: FileContent,
     #[serde(default, rename = "do")]
     actions: Vec<Action>,
+    #[serde(default)]
+    live: Live,
 }
 
 /// A content that names a file: its kind, the path, and for an image its words.
@@ -369,9 +371,9 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
             .ok(),
     };
     let doing = (keys.unwrap_or_default(), when.unwrap_or_default());
-    // The values the controls show, the values the pages turn on, the keys and whens with their own rules, and the
-    // values the actions name, last, as the canvas checks them: a state that does not read says nothing of the
-    // values, and the keys and whens follow its problems.
+    // The values the controls show, the values the pages turn on, the keys and whens with their own rules, the
+    // values the actions name, and the expressions of the live properties, as the canvas checks them: a state that
+    // does not read says nothing of the values, and the keys and whens follow its problems.
     if let Some(declared) = declared {
         let declared = |name: &Id| declared.get(name.as_str()).copied();
         problems.extend(control_problems(
@@ -391,9 +393,27 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
             &doing.1,
             declared,
         ));
+        problems.extend(live_problems(
+            read_at
+                .iter()
+                .zip(&items)
+                .map(|(index, item)| (*index, &item.id, &item.live)),
+            layout.as_ref(),
+            declared,
+        ));
     } else {
         problems.extend(doing_problems(&doing.0, &doing.1));
     }
+    // The board's expressions together, last, as the canvas checks them, whatever the state declares.
+    problems.extend(board_expression_problem(
+        read_at
+            .iter()
+            .zip(&items)
+            .map(|(index, item)| (*index, &item.id, item.actions.as_slice(), &item.live)),
+        layout.as_ref(),
+        &doing.0,
+        &doing.1,
+    ));
     if !problems.is_empty() {
         return Err(Failure::document(problems));
     }
@@ -892,6 +912,7 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         item.check_labels()?;
         item.content.check()?;
         item.check_do()?;
+        item.check_live()?;
         return Ok(ItemRead { item, file: None });
     };
     if !file.is_string() {
@@ -907,6 +928,7 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         caption,
         content: FileContent { kind, file, alt },
         actions,
+        live,
     } = serde_json::from_str(text).map_err(|error| unread(&error))?;
     // The words first, as the canvas checks them, and before the file is read.
     for (what, label) in [("title", &title), ("caption", &caption), ("alt", &alt)] {
@@ -951,8 +973,10 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
             alt,
         },
         actions,
+        live,
     };
     item.check_do()?;
+    item.check_live()?;
     Ok(ItemRead {
         item,
         file: Some((hash, kind, file)),
@@ -1597,6 +1621,110 @@ mod tests {
     }
 
     #[test]
+    fn an_items_live_properties_are_read_and_checked_beside_a_file_as_beside_its_own_content_last_of_all()
+     {
+        let dir = TestDir::new("document-live");
+        let notes = dir.join("notes.md");
+        std::fs::write(&notes, "# Notes").unwrap();
+        let notes = notes.to_str().unwrap();
+
+        let failure = read_in(
+            &dir,
+            &format!(
+                r##"{{"state": {{"count": 0}}, "items": [
+                {{"id": "doc", "content": {{"kind": "markdown", "file": "{notes}"}},
+                  "live": {{"markdown": {{"format": ["# {{}}", {{"value": "ghost"}}]}}}}}},
+                {{"id": "file", "content": {{"kind": "markdown", "file": "{notes}"}}, "live": {{"label": "x"}}}},
+                {{"id": "own", "content": {{"kind": "text", "text": "t"}}, "live": {{"text": {{"value": "count"}}}}}},
+                {{"id": "go", "content": {{"kind": "button", "label": "Go"}}, "do": [{{"step": "ghost"}}]}}
+            ], "layout": {{"column": [{{"item": "own", "live": {{"shown": {{"value": "count"}}}}}}]}}}}"##
+            ),
+        )
+        .unwrap_err();
+        let read = read_in(
+            &dir,
+            &format!(
+                r##"{{"state": {{"count": 0}}, "items": [
+                {{"id": "doc", "content": {{"kind": "markdown", "file": "{notes}"}},
+                  "live": {{"markdown": {{"format": ["# {{}}", {{"value": "count"}}]}}}}}}
+            ], "layout": {{"column": [{{"item": "doc", "live": {{"shown": {{"ge": [{{"value": "count"}}, 1]}}}}}}]}}}}"##
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            places(&failure),
+            [
+                ("items[1]", Some("file"), Code::BadContent),
+                ("items[3].do[0].step", Some("go"), Code::NoSuchState),
+                ("items[0].live.markdown", Some("doc"), Code::NoSuchState),
+                ("items[2].live.text", Some("own"), Code::BadDocument),
+                ("layout", None, Code::BadDocument),
+            ]
+        );
+        assert!(read.items[0].live.markdown.is_some());
+        assert!(read.layout.unwrap().has_shown());
+    }
+
+    #[test]
+    fn a_documents_expressions_keep_to_their_cap_together_told_last_at_the_one_that_passes_it_as_the_canvas_does()
+     {
+        // As the canvas's test of `keep_document` has them (crates/app/src/items.rs): 16 texts, each with a `shown` of
+        // 256 nodes, 4,096 together, the cap; one node more, a 17th item with a `shown` of 1; then a 17th item whose
+        // title of 2 nodes takes them past it, and whose caption names a value the state lacks.
+        let shown = serde_json::json!({"and": vec![serde_json::json!({"value": "on"}); 255]});
+        let mut items: Vec<serde_json::Value> = (0..16)
+            .map(|number| {
+                serde_json::json!({
+                    "id": format!("t{number}"), "content": {"kind": "text", "text": "t"}, "live": {"shown": shown}
+                })
+            })
+            .collect();
+        let full = serde_json::json!({"state": {"on": true}, "items": items});
+        let read = read_text(&full.to_string(), &env()).unwrap();
+        assert_eq!(read.items.len(), 16, "at the cap");
+
+        let mut one_more = items.clone();
+        one_more.push(serde_json::json!({
+            "id": "more", "content": {"kind": "text", "text": "m"}, "live": {"shown": {"value": "on"}}
+        }));
+        let failure = read_text(
+            &serde_json::json!({"state": {"on": true}, "items": one_more}).to_string(),
+            &env(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            places(&failure),
+            [("items[16].live.shown", Some("more"), Code::TooLarge)]
+        );
+        assert_eq!(
+            failure.problems[0].message,
+            "the board's expressions hold 4097 nodes together, past the 4096 a board's expressions hold, and this \
+             one, of 1, takes them past it"
+        );
+
+        items.push(serde_json::json!({
+            "id": "past", "content": {"kind": "text", "text": "p"},
+            "live": {"title": {"format": ["{}", {"value": "on"}]}, "caption": {"value": "gone"}}
+        }));
+        let past = serde_json::json!({"state": {"on": true}, "items": items});
+        let failure = read_text(&past.to_string(), &env()).unwrap_err();
+
+        assert_eq!(
+            places(&failure),
+            [
+                ("items[16].live.caption", Some("past"), Code::NoSuchState),
+                ("items[16].live.title", Some("past"), Code::TooLarge),
+            ]
+        );
+        assert_eq!(
+            failure.problems[1].message,
+            "the board's expressions hold 4099 nodes together, past the 4096 a board's expressions hold, and this \
+             one, of 2, takes them past it"
+        );
+    }
+
+    #[test]
     fn a_documents_keys_are_told_after_its_controls_values_in_the_canvass_order() {
         let dir = TestDir::new("document-doing-order");
 
@@ -1741,6 +1869,7 @@ mod tests {
             patch.changes[0],
             Change::Put(Item {
                 actions: Vec::new(),
+                live: Default::default(),
                 id: id("fig"),
                 title: None,
                 caption: Some("the figure".into()),

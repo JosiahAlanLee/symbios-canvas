@@ -4,16 +4,18 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::expression::{live_failure, node_failure};
 use crate::{
-    Code, Failure, Id, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_SMALL_LINE_BYTES, Problem, StateType,
+    Code, Failure, Id, Live, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_SMALL_LINE_BYTES, Problem,
+    StateType,
 };
 
 /// One node of a board's layout: a row, a column, pages, a scrolling region, layers or an item, with its weight, and
 /// what else it may carry: an id, and for a child of layers a place of its own.
 ///
 /// On the wire a node is an object with exactly one of `row`, `column`, `pages`, `scroll`, `layers` or `item`, and
-/// optionally a `weight` and an `id`; a `pages` node names its value in `page`, and a child of `layers` may give `at`
-/// and `size`:
+/// optionally a `weight`, an `id` and `live`, whose `shown` hides the node and every item in it while it is false; a
+/// `pages` node names its value in `page`, and a child of `layers` may give `at` and `size`:
 ///
 /// ```json
 /// {"row": [{"item": "before"}, {"item": "after"}]}
@@ -21,6 +23,7 @@ use crate::{
 /// {"pages": [{"item": "one"}, {"item": "two"}], "page": "slide", "id": "deck"}
 /// {"column": [{"item": "head"}, {"scroll": {"column": [{"item": "feed"}]}}, {"item": "foot"}]}
 /// {"layers": [{"item": "map"}, {"item": "pin", "at": [120, 40], "size": [24, 24]}]}
+/// {"row": [{"item": "tools"}], "live": {"shown": {"value": "editing"}}}
 /// ```
 ///
 /// A weight is the node's share of its row's width against its siblings' weights; 1 when it is not given. In a
@@ -44,6 +47,9 @@ pub struct Node {
     /// For a child of layers: its width and height in points; none for its content's size, or the place's when it
     /// has no `at` either.
     pub size: Option<[f64; 2]>,
+    /// Its live properties, `live` on the wire: `shown` alone, which hides the node, and every item in it, while it
+    /// is false, so that it takes no room ([`Live`]). None when not given.
+    pub live: Live,
     /// What the node is.
     pub part: Part,
 }
@@ -112,6 +118,7 @@ impl Node {
             id: None,
             at: None,
             size: None,
+            live: Live::default(),
             part,
         }
     }
@@ -157,7 +164,7 @@ impl Node {
 
     /// Each node of the layout, depth first, with its place: `layout` for the root, then the key of its parent's
     /// part and its index there, as `layout.column[1].pages[0]`, or `.scroll` for the node of a scrolling region.
-    fn walk<'a>(&'a self, place: &str, found: &mut impl FnMut(&str, &'a Node)) {
+    pub(crate) fn walk<'a>(&'a self, place: &str, found: &mut impl FnMut(&str, &'a Node)) {
         found(place, self);
         let name = self.part.name();
         match &self.part {
@@ -243,10 +250,11 @@ impl Node {
 
     /// Whether the layout's shape holds: at most [`MAX_LAYOUT_NODES`] nodes and [`MAX_LAYOUT_DEPTH`] deep, no empty
     /// row, column, pages or layers, every weight a positive number, the weights of each row and column adding up to
-    /// a number, `at` and `size` only on a child of layers, each within [`Node::MOST_POINTS`] and a size above 0, no
-    /// item named twice and no node id given twice. Whether every item it names is on the board, and whether each
-    /// `pages` node turns on a number its state declares ([`Node::check_pages`]), the canvas checks against the
-    /// board.
+    /// a number, `at` and `size` only on a child of layers, each within [`Node::MOST_POINTS`] and a size above 0, a
+    /// `live` of `shown` alone that keeps its own rules, no item named twice and no node id given twice. Whether
+    /// every item it names is on the board, whether each `pages` node turns on a number its state declares
+    /// ([`Node::check_pages`]), and whether each `shown` reads values it declares ([`Node::check_shown`]), the canvas
+    /// checks against the board.
     pub fn check(&self) -> Result<(), Failure> {
         let nodes = self.nodes();
         if nodes > MAX_LAYOUT_NODES {
@@ -305,6 +313,7 @@ impl Node {
             )));
         }
         self.check_place(place, in_layers)?;
+        self.check_live(place)?;
         let name = self.part.name();
         match &self.part {
             Part::Row(children) | Part::Column(children) if children.is_empty() => {
@@ -343,6 +352,70 @@ impl Node {
             child.check_node(&format!("{place}.{name}[{index}]"), layers)?;
         }
         Ok(())
+    }
+
+    /// Whether the node's `live` keeps its own rules: `shown` alone, [`Code::BadLayout`] otherwise, an expression that
+    /// keeps its own ([`crate::Expression::check`]).
+    fn check_live(&self, place: &str) -> Result<(), Failure> {
+        if let Some((property, _)) = self
+            .live
+            .given()
+            .into_iter()
+            .find(|(property, _)| *property != "shown")
+        {
+            return Err(bad_layout_hinted(
+                format!(
+                    "the node at {place} gives the live property `{property}`, and a node has `shown` alone"
+                ),
+                "give the property on the item in the node, whose kind has it, or leave it out of the node's `live`",
+            ));
+        }
+        if let Some(shown) = &self.live.shown {
+            shown
+                .check()
+                .map_err(|failure| node_failure(place, failure))?;
+        }
+        Ok(())
+    }
+
+    /// Whether every node's `shown` names values the board's state declares, of the types its operators take, and
+    /// gives true or false ([`live_failure`]): `declared` gives the type of a name's starting value, `None` for a name
+    /// the state does not declare. The first that does not is the failure, which names the node's place.
+    pub fn check_shown(&self, declared: impl Fn(&Id) -> Option<StateType>) -> Result<(), Failure> {
+        let types = |name: &Id| declared(name).map(Some);
+        let mut failed = None;
+        self.walk("layout", &mut |place, node| {
+            if failed.is_none()
+                && let Some(shown) = &node.live.shown
+                && let Some(failure) = live_failure("shown", shown, &types)
+            {
+                failed = Some(node_failure(place, failure));
+            }
+        });
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// The names of the board's state the layout's nodes' `shown` read, depth first, with the place of the node that
+    /// reads each, a name once for each place that names it.
+    pub fn shown_names(&self) -> Vec<(String, &Id)> {
+        let mut found = Vec::new();
+        self.walk("layout", &mut |place, node| {
+            if let Some(shown) = &node.live.shown {
+                found.extend(
+                    shown
+                        .names()
+                        .into_iter()
+                        .map(|name| (place.to_owned(), name)),
+                );
+            }
+        });
+        found
+    }
+
+    /// Whether the layout's nodes read any value of the board's state through their `shown`: so that a layout without
+    /// one costs no places to find the names.
+    pub fn has_shown(&self) -> bool {
+        self.live.shown.is_some() || self.children().iter().any(Self::has_shown)
     }
 
     /// Whether the node's `at` and `size` are where they may be, on a child of layers, and within their bounds.
@@ -530,6 +603,8 @@ struct NodeWire {
     at: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     size: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<Live>,
 }
 
 impl From<Node> for NodeWire {
@@ -547,6 +622,7 @@ impl From<Node> for NodeWire {
             id: node.id,
             at: node.at,
             size: node.size,
+            live: (!node.live.is_empty()).then_some(node.live),
         };
         match node.part {
             Part::Row(children) => wire.row = Some(children),
@@ -600,6 +676,7 @@ impl TryFrom<NodeWire> for Node {
             id: wire.id,
             at: wire.at,
             size: wire.size,
+            live: wire.live.unwrap_or_default(),
             part,
         })
     }
@@ -642,6 +719,79 @@ mod tests {
         assert!(document.check().is_ok());
         let names: Vec<&str> = document.items().iter().map(|id| id.as_str()).collect();
         assert_eq!(names, ["intro", "figure", "legend"]);
+    }
+
+    #[test]
+    fn a_nodes_live_shown_reads_back_keeps_its_rules_and_is_checked_against_the_state() {
+        let wire = json!({"column": [
+            {"item": "a", "live": {"shown": {"value": "on"}}},
+            {"row": [{"item": "b"}], "live": {"shown": {"gt": [{"value": "count"}, 2]}}}
+        ]});
+        let layout: Node = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&layout).unwrap(), wire);
+        assert_eq!(layout.check(), Ok(()));
+        assert!(layout.has_shown() && !item("a").has_shown());
+        let names: Vec<(String, &str)> = layout
+            .shown_names()
+            .into_iter()
+            .map(|(place, name)| (place, name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("layout.column[0]".to_owned(), "on"),
+                ("layout.column[1]".to_owned(), "count")
+            ]
+        );
+        let declared = |name: &Id| match name.as_str() {
+            "on" => Some(StateType::Bool),
+            "count" => Some(StateType::Text),
+            _ => None,
+        };
+        let failure = layout.check_shown(declared).unwrap_err();
+        assert_eq!(failure.code, Code::BadDocument);
+        assert!(
+            failure
+                .message
+                .starts_with("the node at layout.column[1]: live.shown: `gt` takes numbers"),
+            "{}",
+            failure.message
+        );
+        let fine = |name: &Id| {
+            (name.as_str() == "on")
+                .then_some(StateType::Bool)
+                .or(Some(StateType::Number))
+        };
+        assert_eq!(layout.check_shown(fine), Ok(()));
+
+        let label: Node =
+            serde_json::from_value(json!({"row": [{"item": "a", "live": {"label": "x"}}]}))
+                .unwrap();
+        let failure = label.check().unwrap_err();
+        assert_eq!(failure.code, Code::BadLayout);
+        assert!(
+            failure
+                .message
+                .contains("the node at layout.row[0] gives the live property `label`, and a node has `shown` alone"),
+            "{}",
+            failure.message
+        );
+        let broken: Node = serde_json::from_value(
+            json!({"row": [{"item": "a"}], "live": {"shown": {"format": ["{}"]}}}),
+        )
+        .unwrap();
+        let failure = broken.check().unwrap_err();
+        assert_eq!(failure.code, Code::BadDocument);
+        assert!(
+            failure
+                .message
+                .starts_with("the node at layout: live.shown: the template"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            serde_json::from_value::<Node>(json!({"item": "a", "live": {"colour": 1}})).is_err()
+        );
     }
 
     #[test]

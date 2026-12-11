@@ -14,6 +14,13 @@
 //! whole content, and the item says how much more there is.
 //!
 //! A control has no content to make ready: it is drawn at once, with the board's values ([`Controls`]).
+//!
+//! An item's live properties (canvas #42) are evaluated as it is drawn, with the values of the pass: an item or a
+//! layout's node whose `shown` gives false, or no value, draws nothing and takes no room, a live title or caption is
+//! drawn as the item's own would be, and a live `text` or `markdown` is drawn in place of the item's content, which is
+//! then not asked for. A node's `shown` is worked out once a pass, and every part of the pass that lays the node out
+//! takes that one answer ([`Laying::shows`]). Each item keeps the live document it gave last, parsed, which it parses
+//! again only as its text changes, while it is drawn ([`LIVE_KEPT_FRAMES`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -27,7 +34,7 @@ use bevy_egui::egui;
 use symbios_canvas_protocol::{Cell, HeldContent, HeldItem, Id, Node, Part, StoredTable};
 
 use crate::control::Waker;
-use crate::controls::Controls;
+use crate::controls::{Controls, Guard};
 use crate::items;
 use crate::markdown::{self, Block};
 use crate::store::Store;
@@ -299,6 +306,34 @@ fn first_chars(mut text: String, most: usize) -> (String, usize) {
     (text, more)
 }
 
+/// How many boards drawn ago, at most, an item's live document was last drawn for it to be kept.
+const LIVE_KEPT_FRAMES: u64 = 64;
+
+/// The document an item's live `markdown` gave last ([`Shown::draw_live`]): its text, its first [`SHOWN_CHARS`]
+/// characters parsed, how many bytes follow them, and the frame that last drew it.
+struct LiveDocument {
+    text: String,
+    blocks: Vec<Block>,
+    more: usize,
+    drawn: u64,
+}
+
+impl LiveDocument {
+    /// The document `text`, parsed, as the frame `frame` draws it.
+    fn of(text: &str, frame: u64) -> Self {
+        let (source, more) = first_chars(text.to_owned(), SHOWN_CHARS);
+        let blocks = markdown::parse(&source);
+        // Kept once, as a text of a board's state is shown whole.
+        let text = if more == 0 { source } else { text.to_owned() };
+        Self {
+            text,
+            blocks,
+            more,
+            drawn: frame,
+        }
+    }
+}
+
 /// A content as the window has it, about how many bytes it holds, and the frame that last drew it.
 struct Kept {
     entry: Entry,
@@ -310,6 +345,9 @@ struct Kept {
 #[derive(Resource, Default)]
 pub struct Shown {
     entries: HashMap<Key, Kept>,
+    /// The document each item's live `markdown` gave last, by its board, as the salt of the board's controls names
+    /// it ([`Controls::salt`]), and its id: one for each item drawn, however often its text changes.
+    live: HashMap<(egui::Id, Id), LiveDocument>,
     frame: u64,
 }
 
@@ -412,6 +450,7 @@ impl Shown {
                     loader,
                     window: room.unwrap_or_else(|| ui.ctx().content_rect().height()),
                     controls,
+                    shown: HashMap::new(),
                 };
                 self.draw_node(ui, layout, room, path, &mut laying);
                 let named: HashSet<&Id> = layout.items().into_iter().collect();
@@ -444,7 +483,15 @@ impl Shown {
         path: egui::Id,
         laying: &mut Laying<'_, '_, '_>,
     ) {
-        let room = room.filter(|_| takes_room(node, laying.controls));
+        let guard = laying.shows(node);
+        if !guard.holds() {
+            // A node its `shown` hides draws nothing, nor any item in it, which is noted as not drawn.
+            for id in node.items() {
+                laying.controls.hide(id, guard);
+            }
+            return;
+        }
+        let room = room.filter(|_| takes_room(node, laying));
         match &node.part {
             // The board checks a layout as it is set, and removing an item takes it out of the layout; a layout read
             // back from disk is not checked again, so an item it names that the board lacks is passed over.
@@ -491,7 +538,7 @@ impl Shown {
     ) {
         let shared: Vec<bool> = children
             .iter()
-            .map(|child| takes_room(child, laying.controls))
+            .map(|child| takes_room(child, laying))
             .collect();
         let key = path.with("others");
         let others_took: f32 = ui.data(|data| data.get_temp(key)).unwrap_or(0.0);
@@ -578,6 +625,11 @@ impl Shown {
         let clip = ui.clip_rect();
         let mut lowest = top_left.y + room.map_or(0.0, |room| within(ui, room));
         for (index, child) in children.iter().enumerate() {
+            if !laying.shows(child).holds() {
+                // A node its `shown` hides takes no place, even one with a size of its own.
+                self.draw_node(ui, child, None, path.with(index), laying);
+                continue;
+            }
             let at = child
                 .at
                 .map_or(egui::Vec2::ZERO, |[x, y]| egui::vec2(x as f32, y as f32));
@@ -632,8 +684,16 @@ impl Shown {
         path: egui::Id,
         laying: &mut Laying<'_, '_, '_>,
     ) {
+        // A node its `shown` hides takes no cell: the others share the row as though it were not there.
+        let (shown, hidden): (Vec<_>, Vec<_>) = children
+            .iter()
+            .enumerate()
+            .partition(|(_, child)| laying.shows(child).holds());
+        for (index, child) in hidden {
+            self.draw_node(ui, child, None, path.with(index), laying);
+        }
         let gap = ui.spacing().item_spacing.x;
-        let gaps = gap * children.len().saturating_sub(1) as f32;
+        let gaps = gap * shown.len().saturating_sub(1) as f32;
         let full = ui.available_width().max(0.0);
         let across = (full - gaps).max(0.0);
         let top_left = ui.cursor().min;
@@ -644,7 +704,8 @@ impl Shown {
         let clip = ui.clip_rect();
         let mut left = top_left.x;
         let mut lowest = top_left.y + room.map_or(0.0, |room| within(ui, room));
-        for (index, (child, share)) in children.iter().zip(row_shares(children)).enumerate() {
+        let weights = shown.iter().map(|(_, child)| child.weight).collect();
+        for ((index, child), share) in shown.into_iter().zip(shares(weights)) {
             let width = (f64::from(across) * share) as f32;
             let cell = egui::Rect::from_min_max(
                 egui::pos2(left, top_left.y),
@@ -681,6 +742,12 @@ impl Shown {
         loader: &Loader,
         controls: &mut Controls<'_>,
     ) {
+        let guard = controls.shows(&item.live);
+        if !guard.holds() {
+            // An item its `shown` hides draws nothing and takes no room; it is noted as not drawn.
+            controls.hide(&item.id, guard);
+            return;
+        }
         let top_left = ui.cursor().min;
         let width = ui.available_width().max(0.0);
         self.draw_item(ui, item, loader, controls);
@@ -693,7 +760,8 @@ impl Shown {
         }
     }
 
-    /// Draws one item: its title, its content or its control, and its caption, one under another.
+    /// Draws one item: its title, its content or its control, and its caption, one under another, each as its live
+    /// property gives it when it has one ([`Controls::title_of`], [`Shown::draw_live`]).
     fn draw_item(
         &mut self,
         ui: &mut egui::Ui,
@@ -702,7 +770,7 @@ impl Shown {
         controls: &mut Controls<'_>,
     ) {
         ui.add_space(8.0);
-        if let Some(title) = &item.title {
+        if let Some(title) = &controls.title_of(item) {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(cut(title, SHOWN_LABEL_CHARS))
@@ -730,16 +798,59 @@ impl Shown {
                 }
             }
             HeldContent::Control(control) => controls.draw(ui, item, control),
-            _ => draw_entry(ui, self.kept(&item.content, loader), item),
+            _ => {
+                if !self.draw_live(ui, item, controls) {
+                    draw_entry(ui, self.kept(&item.content, loader), item);
+                }
+            }
         }
         // A caption at the size of the text, in the quieter colour: the small size, 9 points, was too small to read
         // on the dark theme, in the window and in a snapshot alike.
-        if let Some(caption) = &item.caption {
+        if let Some(caption) = &controls.caption_of(item) {
             ui.add(
                 egui::Label::new(egui::RichText::new(cut(caption, SHOWN_LABEL_CHARS)).weak())
                     .wrap(),
             );
         }
+    }
+
+    /// Draws what the live `text` or `markdown` of `item` gives in place of its content, as the content would be
+    /// drawn, up to as many characters ([`SHOWN_CHARS`]); whether it did. One that gives no value, or an item with
+    /// neither, draws nothing here, and the item's own content is drawn.
+    fn draw_live(&mut self, ui: &mut egui::Ui, item: &HeldItem, controls: &Controls<'_>) -> bool {
+        match &item.content {
+            HeldContent::Text { .. } => {
+                let Some(text) = controls.live_text(item.live.text.as_ref()) else {
+                    return false;
+                };
+                let (shown, more) = first_chars(text.into_owned(), SHOWN_CHARS);
+                draw_entry(ui, &Entry::Text { shown, more }, item);
+            }
+            HeldContent::Markdown { .. } => {
+                let Some(text) = controls.live_text(item.live.markdown.as_ref()) else {
+                    return false;
+                };
+                let frame = self.frame;
+                // The item's one entry, parsed again only when its text is not the one it gave last.
+                let kept = self
+                    .live
+                    .entry((controls.salt(), item.id.clone()))
+                    .or_insert_with(|| LiveDocument::of(&text, frame));
+                if kept.text != *text {
+                    *kept = LiveDocument::of(&text, frame);
+                }
+                kept.drawn = frame;
+                markdown::draw(ui, &kept.blocks, SHOWN_BLOCKS);
+                if kept.more > 0 {
+                    ui.weak(format!(
+                        "… {} more bytes; the whole document is kept",
+                        kept.more
+                    ));
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// A content as the window has it, now drawn: asked for when it was not yet, or when it failed [`RETRY_AFTER`]
@@ -772,6 +883,8 @@ impl Shown {
     /// Lets go of the contents drawn longest ago, past [`KEPT_BYTES`], but never one this frame drew.
     fn trim(&mut self) {
         let frame = self.frame;
+        self.live
+            .retain(|_, kept| kept.drawn + LIVE_KEPT_FRAMES >= frame);
         let old = |kept: &Kept| kept.drawn < frame && !matches!(kept.entry, Entry::Loading);
         let mut held: usize = self
             .entries
@@ -808,24 +921,50 @@ struct Laying<'a, 'c, 'v> {
     controls: &'c mut Controls<'v>,
     /// The height of the board's room, which a scrolling region with no height given is at most.
     window: f32,
+    /// What each node's `shown` gave in the pass, by the node's address in the layout, which stays as it is through
+    /// the pass ([`Laying::shows`]).
+    shown: HashMap<*const Node, Guard>,
+}
+
+impl Laying<'_, '_, '_> {
+    /// Whether `node` is drawn in the pass, as its `shown` gives it ([`Controls::shows`]): worked out the first time
+    /// the pass asks, and that answer given every time after, so that `takes_room`, a row's cells, layers and
+    /// [`Shown::draw_node`] lay the node out alike, and the expression costs its work once a pass.
+    fn shows(&mut self, node: &Node) -> Guard {
+        if node.live.shown.is_none() {
+            return Guard::Holds;
+        }
+        let controls = &*self.controls;
+        *self
+            .shown
+            .entry(std::ptr::from_ref(node))
+            .or_insert_with(|| controls.shows(&node.live))
+    }
 }
 
 /// Whether `node` takes the height it is given in a column that has one ([`Shown::draw_shared_column`]): a `scroll`
 /// node does, and a column, row, layers or pages that hold one where it takes the height given to them: anywhere in
 /// a column or a row, in a node of layers that fills their place, and in the page that shows, with the values
-/// `controls` show. An item takes the height its content needs.
-fn takes_room(node: &Node, controls: &Controls<'_>) -> bool {
+/// `laying`'s controls show. An item takes the height its content needs.
+fn takes_room(node: &Node, laying: &mut Laying<'_, '_, '_>) -> bool {
+    if !laying.shows(node).holds() {
+        // A node its `shown` hides draws nothing, and takes no room.
+        return false;
+    }
     match &node.part {
         Part::Scroll(_) => true,
         Part::Column(children) | Part::Row(children) => {
-            children.iter().any(|child| takes_room(child, controls))
+            children.iter().any(|child| takes_room(child, laying))
         }
         Part::Layers(children) => children
             .iter()
-            .any(|child| child.at.is_none() && child.size.is_none() && takes_room(child, controls)),
+            .any(|child| child.at.is_none() && child.size.is_none() && takes_room(child, laying)),
         Part::Pages { pages, page } => pages
-            .get(Part::shown_page(controls.page_number(page), pages.len()))
-            .is_some_and(|child| takes_room(child, controls)),
+            .get(Part::shown_page(
+                laying.controls.page_number(page),
+                pages.len(),
+            ))
+            .is_some_and(|child| takes_room(child, laying)),
         Part::Item(_) => false,
     }
 }
@@ -835,15 +974,17 @@ fn within(ui: &egui::Ui, room: f32) -> f32 {
     (room - ui.spacing().item_spacing.y).max(0.0)
 }
 
-/// Each node's share of its row's width, by weight, each at most 1. A layout read back from disk is not checked
-/// again, so a weight that is not a positive number counts as none, and a row with no weight to go by, or with more
-/// than a number holds, is shared evenly.
+/// Each node's share of its row's width, by weight, each at most 1, as [`Shown::draw_row`] shares it among the nodes
+/// it draws, for the tests. A layout read back from disk is not checked again, so a weight that is not a positive
+/// number counts as none, and a row with no weight to go by, or with more than a number holds, is shared evenly.
+#[cfg(test)]
 fn row_shares(children: &[Node]) -> Vec<f64> {
     shares(children.iter().map(|child| child.weight).collect())
 }
 
-/// Each weight's share of their sum, as [`row_shares`] takes them: a weight that is not a positive number counts as
-/// none, and weights with nothing to go by, or with more than a number holds, share evenly.
+/// Each weight's share of their sum, as a row's nodes and a column's take them ([`Shown::draw_row`],
+/// [`Shown::draw_shared_column`]): a weight that is not a positive number counts as none, and weights with nothing to
+/// go by, or with more than a number holds, share evenly.
 fn shares(weights: Vec<f64>) -> Vec<f64> {
     let weight = |weight: f64| {
         if weight.is_finite() && weight > 0.0 {
@@ -972,6 +1113,7 @@ mod tests {
     ) -> HeldItem {
         HeldItem {
             actions: Vec::new(),
+            live: Default::default(),
             id: Id::new(id).unwrap(),
             title: Some(format!("The {id}")),
             caption: Some("a caption".into()),
@@ -1606,6 +1748,290 @@ mod tests {
             matches!(shown.entries[&key].entry, Entry::Loading),
             "one that failed a while ago is asked for again"
         );
+    }
+
+    /// The texts one run of egui draws of `items`, laid out by `layout` when given, with the values `values`, on a
+    /// screen 800 by 600 points, and what the controls noted of the pass.
+    fn drawn_live(
+        items: &[HeldItem],
+        layout: Option<serde_json::Value>,
+        values: serde_json::Value,
+    ) -> (Vec<String>, crate::controls::Drawn) {
+        let dir = TestDir::new("shown-live");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let (wake, _wakes) = mpsc::channel();
+        let loader = Loader::start(store, Waker::Headless(wake)).unwrap();
+        let layout: Option<Node> = layout.map(|layout| serde_json::from_value(layout).unwrap());
+        let values: State = serde_json::from_value(values).unwrap();
+        let mut shown = Shown::default();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut drawn = None;
+        let mut output = ctx.run_ui(input, |ui| {
+            let mut controls = Controls::still(&values);
+            shown.draw(ui, items, layout.as_ref(), &loader, &mut controls);
+            drawn = Some(controls.finish());
+        });
+        output.textures_delta.clear();
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        (texts, drawn.unwrap())
+    }
+
+    fn item(json: serde_json::Value) -> HeldItem {
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn each_live_property_is_drawn_as_its_expression_gives_it_with_the_boards_values() {
+        let v = |name: &str| serde_json::json!({"value": name});
+        let items = [
+            item(serde_json::json!({
+                "id": "note", "title": "Note", "caption": "its caption",
+                "content": {"kind": "text", "hash": "00000000000000000000000000000000", "size": 3},
+                "live": {
+                    "shown": v("more"),
+                    "title": {"format": ["Note {}", v("count")]},
+                    "caption": {"choose": [{"gt": [v("count"), 5]}, "many", ""]},
+                    "text": {"format": ["{} so far", v("count")]},
+                },
+            })),
+            item(serde_json::json!({
+                "id": "doc",
+                "content": {"kind": "markdown", "hash": "00000000000000000000000000000000", "size": 3},
+                "live": {"markdown": {"format": ["# Count {}", v("count")]}},
+            })),
+            item(serde_json::json!({
+                "id": "add", "content": {"kind": "button", "label": "Add", "value": "count"},
+                "live": {
+                    "label": {"format": ["Add ({})", v("count")]},
+                    "enabled": {"lt": [v("count"), 5]},
+                },
+            })),
+            item(serde_json::json!({
+                "id": "name", "content": {"kind": "field", "label": "Name", "value": "name"},
+                "live": {"label": {"choose": [{"eq": [v("name"), ""]}, "", "Your name"]}},
+            })),
+        ];
+
+        let (texts, drawn) = drawn_live(
+            &items,
+            None,
+            serde_json::json!({"more": false, "count": 3, "name": ""}),
+        );
+        assert!(!texts.iter().any(|text| text.contains("Note")), "{texts:?}");
+        assert!(drawn.hidden.contains(&Id::new("note").unwrap()));
+        assert!(!drawn.items.contains_key(&Id::new("note").unwrap()));
+        for text in ["Count 3", "Add (3)"] {
+            assert!(
+                texts.iter().any(|drawn| drawn == text),
+                "`{text}` in {texts:?}"
+            );
+        }
+        assert!(drawn.disabled.is_empty(), "3 is below 5: enabled");
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Name" || text == "Your name"),
+            "an empty live label draws none: {texts:?}"
+        );
+
+        let (texts, drawn) = drawn_live(
+            &items,
+            None,
+            serde_json::json!({"more": true, "count": 6, "name": "Ada"}),
+        );
+        for text in [
+            "Note 6",
+            "many",
+            "6 so far",
+            "Count 6",
+            "Add (6)",
+            "Your name",
+        ] {
+            assert!(
+                texts.iter().any(|drawn| drawn == text),
+                "`{text}` in {texts:?}"
+            );
+        }
+        for text in ["Note", "its caption", "Add", "Name"] {
+            assert!(
+                !texts.iter().any(|drawn| drawn == text),
+                "`{text}` in {texts:?}"
+            );
+        }
+        assert!(drawn.hidden.is_empty());
+        assert_eq!(
+            drawn.disabled.iter().map(Id::as_str).collect::<Vec<_>>(),
+            ["add"],
+            "6 is not below 5: drawn greyed"
+        );
+        assert!(
+            drawn.places.contains_key(&Id::new("add").unwrap()),
+            "still drawn"
+        );
+    }
+
+    #[test]
+    fn a_node_its_shown_hides_draws_nothing_nor_its_items_and_takes_no_cell_of_its_row() {
+        let items = buttons(&names("b", 4));
+        let layout = serde_json::json!({"column": [
+            {"item": "b0"},
+            {"row": [{"item": "b1"}, {"item": "b2", "live": {"shown": {"value": "wide"}}}]},
+            {"column": [{"item": "b3"}], "live": {"shown": {"not": {"value": "wide"}}}},
+        ]});
+
+        let (_, wide) = drawn_live(
+            &items,
+            Some(layout.clone()),
+            serde_json::json!({"wide": true, "presses": 0}),
+        );
+        let (_, narrow) = drawn_live(
+            &items,
+            Some(layout),
+            serde_json::json!({"wide": false, "presses": 0}),
+        );
+
+        let ids = |drawn: &crate::controls::Drawn| {
+            let mut ids: Vec<&str> = drawn.items.keys().map(Id::as_str).collect();
+            ids.sort_unstable();
+            ids.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&wide), ["b0", "b1", "b2"]);
+        assert_eq!(
+            wide.hidden.iter().map(Id::as_str).collect::<Vec<_>>(),
+            ["b3"]
+        );
+        assert_eq!(ids(&narrow), ["b0", "b1", "b3"]);
+        assert_eq!(
+            narrow.hidden.iter().map(Id::as_str).collect::<Vec<_>>(),
+            ["b2"]
+        );
+        let b1 = |drawn: &crate::controls::Drawn| drawn.items[&Id::new("b1").unwrap()].rect.width();
+        assert!(
+            b1(&narrow) > b1(&wide) * 1.9,
+            "alone in its row, `b1` takes the whole width: {} and {}",
+            b1(&narrow),
+            b1(&wide)
+        );
+    }
+
+    #[test]
+    fn a_shown_or_an_enabled_that_gives_no_value_holds_as_false_does() {
+        let v = |name: &str| serde_json::json!({"value": name});
+        // Past the 65,536 bytes of a text value: no value.
+        let long = serde_json::json!({"format": ["{}{}", v("long"), v("long")]});
+        let button = |id: &str, live: serde_json::Value| {
+            item(serde_json::json!({
+                "id": id, "content": {"kind": "button", "label": id, "value": "count"}, "live": live,
+            }))
+        };
+        let items = [
+            item(serde_json::json!({
+                "id": "note",
+                "content": {"kind": "text", "hash": "00000000000000000000000000000000", "size": 3},
+                "live": {"shown": {"eq": [long, ""]}},
+            })),
+            // The board the critic confirmed: a sum past the largest number is that number, past the budget.
+            button(
+                "buy",
+                serde_json::json!({"enabled": {"le": [{"add": [v("a"), v("b")]}, v("budget")]}}),
+            ),
+            button("send", serde_json::json!({"enabled": {"ne": [long, ""]}})),
+            button("inner", serde_json::json!({})),
+        ];
+        let layout = serde_json::json!({"column": [
+            {"item": "note"}, {"item": "buy"}, {"item": "send"},
+            {"column": [{"item": "inner"}], "live": {"shown": {"ne": [long, "x"]}}},
+        ]});
+
+        let (texts, drawn) = drawn_live(
+            &items,
+            Some(layout),
+            serde_json::json!({
+                "long": "w".repeat(40_000), "count": 0, "a": 1e308, "b": 1e308, "budget": 1e308,
+            }),
+        );
+
+        let sorted = |ids: &HashSet<Id>| {
+            let mut ids: Vec<String> = ids.iter().map(Id::to_string).collect();
+            ids.sort_unstable();
+            ids
+        };
+        assert_eq!(sorted(&drawn.hidden), ["inner", "note"]);
+        assert_eq!(sorted(&drawn.disabled), ["buy", "send"]);
+        assert_eq!(
+            sorted(&drawn.no_value),
+            ["inner", "note", "send"],
+            "`buy` gives false"
+        );
+        assert!(!texts.iter().any(|text| text == "inner"), "{texts:?}");
+        assert!(drawn.places.contains_key(&Id::new("send").unwrap()));
+    }
+
+    #[test]
+    fn an_items_live_markdown_keeps_one_entry_however_often_its_text_changes() {
+        let dir = TestDir::new("shown-live-markdown");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let (wake, _wakes) = mpsc::channel();
+        let loader = Loader::start(store, Waker::Headless(wake)).unwrap();
+        let doc = item(serde_json::json!({
+            "id": "doc",
+            "content": {"kind": "markdown", "hash": "00000000000000000000000000000000", "size": 3},
+            "live": {"markdown": {"format": ["# Count {}", {"value": "count"}]}},
+        }));
+        let mut shown = Shown::default();
+        let ctx = egui::Context::default();
+        let draw = |shown: &mut Shown, items: &[HeldItem], count: u32| {
+            let values: State =
+                serde_json::from_value(serde_json::json!({ "count": count })).unwrap();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut controls = Controls::still(&values);
+                shown.draw(ui, items, None, &loader, &mut controls);
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<String>>()
+        };
+
+        for count in 0..200 {
+            let texts = draw(&mut shown, std::slice::from_ref(&doc), count);
+            assert!(
+                texts.iter().any(|text| *text == format!("Count {count}")),
+                "{texts:?}"
+            );
+            assert_eq!(shown.live.len(), 1, "one entry for the item");
+        }
+        // An item no longer drawn lets its entry go, as before.
+        for _ in 0..=LIVE_KEPT_FRAMES {
+            draw(&mut shown, &[], 0);
+        }
+        assert!(shown.live.is_empty());
     }
 
     /// A button on the number `presses` for each of `names`.

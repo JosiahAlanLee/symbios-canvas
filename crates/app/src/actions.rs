@@ -2,7 +2,8 @@
 //! agent attached. A list of actions comes from an item's `do`, as the person presses a button, presses the key that
 //! sends in a field, or clicks another item; from a key the board binds, pressed while it is in front and no widget has
 //! the keyboard; or from a `when` of the board, as a value it follows changes ([`Run`]). Each list runs in its order,
-//! each action meeting the values as the actions before it left them ([`perform`]).
+//! each action meeting the values as the actions before it left them ([`perform`]): a `set` to an expression computes
+//! its value from them as it runs.
 //!
 //! The actions of the lists run together change one copy of the board's values, checked as the person's changes are
 //! ([`Boards::change_values`]), which the board then takes, marked with where the lists came from ([`Source`]), as it
@@ -155,12 +156,23 @@ pub fn perform(
                 break 'runs;
             }
             let change: State = match action {
+                // Each expression reads the values as the actions before this one left them: all of a `set`'s are
+                // computed before any is set, so that one may swap two values.
                 Action::Set(names) => names
                     .iter()
                     .filter_map(|(name, to)| match to {
                         SetTo::Value(value) => Some((name.clone(), value.clone())),
-                        // Refused by the checks, as expressions come in a later build.
-                        SetTo::Expression(_) => None,
+                        SetTo::Expression(expression) => {
+                            let computed = expression.eval(&|name| values.get(name));
+                            if computed.is_none() {
+                                debug!(
+                                    "board {session}/{board}: the expression a `set` that {} set off sets `{name}` \
+                                     to has no value, and `{name}` is left as it is",
+                                    source.who()
+                                );
+                            }
+                            Some((name.clone(), computed?))
+                        }
                     })
                     .collect(),
                 Action::Toggle(name) => match values.get(name) {
@@ -408,6 +420,41 @@ mod tests {
         assert!(
             boards.has_unsaved(),
             "written at the end of the frame, as the person's changes are"
+        );
+    }
+
+    #[test]
+    fn a_set_to_an_expression_reads_the_values_as_the_actions_before_it_left_them_before_it_sets_any()
+     {
+        let long = "x".repeat(40_000);
+        let (mut boards, mut events) = board(
+            json!({"a": 1, "b": 2, "count": 3, "label": "", "ratio": 5, "long": long}),
+            json!([]),
+        );
+
+        perform_on(
+            &mut boards,
+            &mut events,
+            Source::Person,
+            &run(
+                key("N"),
+                json!([
+                    {"set": {"count": {"add": [{"value": "count"}, 2]}}},
+                    // Both read the values before the `set`, so the two swap.
+                    {"set": {"a": {"value": "b"}, "b": {"value": "a"}}},
+                    {"set": {
+                        "label": {"format": ["{} of {{{}}}", {"value": "count"}, {"div": [{"value": "a"}, 4]}]},
+                        "ratio": {"div": [{"value": "ratio"}, 0]},
+                    }},
+                    // Past a text value's cap: no value, and `long` is left as it is.
+                    {"set": {"long": {"format": ["{}{}", {"value": "long"}, {"value": "long"}]}}},
+                ]),
+            ),
+        );
+
+        assert_eq!(
+            values(&boards),
+            json!({"a": 2, "b": 1, "count": 5, "label": "5 of {0.5}", "ratio": 0, "long": long})
         );
     }
 

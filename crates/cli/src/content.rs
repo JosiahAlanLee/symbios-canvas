@@ -110,8 +110,9 @@ pub fn kinds(described: &Described) -> Value {
                   `changes` the changes of a `board_patch`, `values` the types of a value of a board's state, `event` \
                   the fields every event has, and `events` the kinds of event it sends, each with its payload's \
                   fields, which `canvas events` prints; `actions` the keys of an action a board runs by itself, \
-                  `triggers` what runs actions, an item's `do` and a document's `keys` and `when`, and `key_names` \
-                  the keys a document's `keys` may bind; `limits` are its caps by name. `from` says what the command line reads a kind from, and `options` \
+                  `triggers` what runs actions, an item's `do` and a document's `keys` and `when`, `key_names` \
+                  the keys a document's `keys` may bind, and `operators` the operators of an expression, which an \
+                  item's `live` and each kind's `live` properties are worked out by; `limits` are its caps by name. `from` says what the command line reads a kind from, and `options` \
                   what `canvas item put` takes for it; a control has no `options`, as only a document or a patch puts \
                   one, and a kind with neither is one this command line cannot put. A kind or a field is in a canvas \
                   from the build its `since` names on. `only_command_line_knows` lists what this command line has \
@@ -129,6 +130,7 @@ pub fn kinds(described: &Described) -> Value {
         "actions": description.actions,
         "triggers": description.triggers,
         "key_names": description.key_names,
+        "operators": description.operators,
         "limits": description.limits,
     });
     match note {

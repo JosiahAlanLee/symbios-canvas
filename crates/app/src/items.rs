@@ -10,8 +10,8 @@ use image::{DynamicImage, ImageReader, Limits};
 use symbios_canvas_protocol::{
     Change, Code, Content, ContentHash, Failure, HeldContent, HeldItem, ImageFormat, Item, Keys,
     Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node, State, When,
-    action_problems, control_problems, document_problems, doing_problems, page_problems,
-    read_table, state_problems,
+    action_problems, board_expression_problem, control_problems, document_problems, doing_problems,
+    live_problems, page_problems, read_table, state_problems,
 };
 
 use crate::store::Store;
@@ -104,8 +104,8 @@ pub fn keep(store: &Store, item: &Item) -> Result<HeldItem, Failure> {
 }
 
 /// Keeps an item's content as [`keep`] does, a content named by its hash read back once for all the items of the
-/// call that name it ([`ReadBack`]). Its words are checked first, then its content, then its `do`, as the command line
-/// checks them, so that an item with more than one fault is refused with the same one on both sides.
+/// call that name it ([`ReadBack`]). Its words are checked first, then its content, then its `do`, then its `live`, as
+/// the command line checks them, so that an item with more than one fault is refused with the same one on both sides.
 fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldItem, Failure> {
     item.check_labels()?;
     let content = match &item.content {
@@ -117,12 +117,14 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
         carried => keep_carried(store, carried)?,
     };
     item.check_do()?;
+    item.check_live()?;
     Ok(HeldItem {
         id: item.id.clone(),
         title: item.title.clone(),
         caption: item.caption.clone(),
         content,
         actions: item.actions.clone(),
+        live: item.live.clone(),
     })
 }
 
@@ -131,9 +133,11 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
 /// place ([`Failure::document`]), as [`document_problems`] finds them, each item checked as [`keep`] checks it, then
 /// as [`state_problems`] finds them in its state, then as [`control_problems`] finds them in the values its controls
 /// show, as [`page_problems`] finds them in the values its layout's pages turn on, as [`doing_problems`] finds them
-/// in its keys and whens, and last as [`action_problems`] finds them in the values its actions and whens name. A
-/// failure that is the canvas's rather than the document's, a store that is full or a disk that fails, ends the check:
-/// no item after it is kept, and the call fails with it.
+/// in its keys and whens, as [`action_problems`] finds them in the values its actions and whens name, as
+/// [`live_problems`] finds them in the expressions of its items' and its layout's live properties, and last as
+/// [`board_expression_problem`] finds its expressions past their cap together. A failure that is the canvas's rather
+/// than the document's, a store that is full or a disk that fails, ends the check: no item after it is kept, and the
+/// call fails with it.
 pub fn keep_document(
     store: &Store,
     title: Option<&str>,
@@ -193,6 +197,22 @@ pub fn keep_document(
         keys,
         when,
         declared,
+    ));
+    problems.extend(live_problems(
+        held_at
+            .iter()
+            .map(|index| (*index, &items[*index].id, &items[*index].live)),
+        layout,
+        declared,
+    ));
+    problems.extend(board_expression_problem(
+        held_at.iter().map(|index| {
+            let item = &items[*index];
+            (*index, &item.id, item.actions.as_slice(), &item.live)
+        }),
+        layout,
+        keys,
+        when,
     ));
     if problems.is_empty() {
         Ok(held)
@@ -543,6 +563,7 @@ pub(crate) mod tests {
     fn item(id: &str, content: Content) -> Item {
         Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: Id::new(id).unwrap(),
             title: Some("A title".into()),
             caption: None,
@@ -1202,6 +1223,111 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(kept.len(), 2);
+    }
+
+    /// 16 texts, each with a `shown` of 256 nodes, 4,096 together: a board's expressions at their cap.
+    pub(crate) fn at_the_expressions_cap() -> Vec<Item> {
+        let shown = serde_json::json!({"and": vec![serde_json::json!({"value": "on"}); 255]});
+        (0..16)
+            .map(|number| Item {
+                live: serde_json::from_value(serde_json::json!({ "shown": shown })).unwrap(),
+                ..item(&format!("t{number}"), Content::Text { text: "t".into() })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_documents_expressions_keep_to_their_cap_together_told_last_at_the_one_that_passes_it() {
+        let dir = TestDir::new("items-document-expressions");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let state = State::from([(Id::new("on").unwrap(), StateValue::Bool(true))]);
+        let full = at_the_expressions_cap();
+        let kept = keep_document(
+            &store,
+            None,
+            &full,
+            None,
+            &state,
+            (&Default::default(), &[]),
+        )
+        .unwrap();
+        assert_eq!(kept.len(), 16, "at the cap");
+
+        // One node more: a 17th item with a `shown` of 1 node.
+        let mut one_more = full.clone();
+        one_more.push(Item {
+            live: serde_json::from_value(serde_json::json!({"shown": {"value": "on"}})).unwrap(),
+            ..item("more", Content::Text { text: "m".into() })
+        });
+        let refused = keep_document(
+            &store,
+            None,
+            &one_more,
+            None,
+            &state,
+            (&Default::default(), &[]),
+        )
+        .unwrap_err();
+        assert_eq!(refused.problems.len(), 1);
+        let problem = &refused.problems[0];
+        assert_eq!(
+            (
+                problem.at.as_str(),
+                problem.item.as_ref().map(Id::as_str),
+                problem.code
+            ),
+            ("items[16].live.shown", Some("more"), Code::TooLarge)
+        );
+        assert_eq!(
+            problem.message,
+            "the board's expressions hold 4097 nodes together, past the 4096 a board's expressions hold, and this \
+             one, of 1, takes them past it"
+        );
+
+        // A 17th item: a title of 2 nodes, which takes them past the cap, and a caption of 1 that names a value the
+        // state lacks, which is told first.
+        let mut past = full;
+        past.push(Item {
+            live: serde_json::from_value(serde_json::json!({
+                "title": {"format": ["{}", {"value": "on"}]},
+                "caption": {"value": "gone"},
+            }))
+            .unwrap(),
+            ..item("past", Content::Text { text: "p".into() })
+        });
+        let refused = keep_document(
+            &store,
+            None,
+            &past,
+            None,
+            &state,
+            (&Default::default(), &[]),
+        )
+        .unwrap_err();
+
+        let found: Vec<(&str, Option<&str>, Code)> = refused
+            .problems
+            .iter()
+            .map(|problem| {
+                (
+                    problem.at.as_str(),
+                    problem.item.as_ref().map(Id::as_str),
+                    problem.code,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("items[16].live.caption", Some("past"), Code::NoSuchState),
+                ("items[16].live.title", Some("past"), Code::TooLarge),
+            ]
+        );
+        assert_eq!(
+            refused.problems[1].message,
+            "the board's expressions hold 4099 nodes together, past the 4096 a board's expressions hold, and this \
+             one, of 2, takes them past it"
+        );
     }
 
     #[test]

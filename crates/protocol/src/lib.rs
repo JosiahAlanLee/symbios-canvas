@@ -36,6 +36,11 @@
 //!   steps values of its state, or sends its agent an event. A button's or another item's `do`, a key the document
 //!   binds ([`Keys`]) and a value that changes ([`When`]) run them; each value they name must be one the state
 //!   declares, of the type each needs ([`action_problems`]).
+//! - A property of an item, or whether a layout's node shows, can follow the board's state through an [`Expression`],
+//!   a JSON tree of a fixed list of operators with no loop: an item's `live` ([`Live`]). A `set` can set a value to
+//!   one. The values an expression names must be ones the state declares, of the types its operators take, and it
+//!   must give its property's type ([`live_problems`]); a board's expressions hold at most
+//!   [`MAX_BOARD_EXPRESSION_NODES`] nodes together ([`board_expression_problem`]).
 //! - A canvas started for tests takes input in the person's place, `stand_in`, each a [`Step`]: a click, a drag, text
 //!   typed, a key or a turn of the mouse wheel. No other canvas takes it.
 //! - An [`Event`] is something that happened on a board that its session's agent should hear about, such as a
@@ -55,6 +60,7 @@ pub mod control;
 pub mod describe;
 mod document;
 mod event;
+pub mod expression;
 mod hash;
 mod id;
 mod item;
@@ -73,6 +79,7 @@ pub use bytes::Bytes;
 pub use control::{Control, Shows, control_problems};
 pub use document::document_problems;
 pub use event::{By, Event, EventKind};
+pub use expression::{Expression, Live, Operator, board_expression_problem, live_problems};
 pub use hash::{ContentHash, HashError};
 pub use id::{Id, IdError};
 pub use item::{
@@ -199,6 +206,21 @@ pub const MAX_TRIGGER_SENDS: usize = 8;
 /// The most bytes of JSON the values of one trigger's `send` events carry together, as for [`MAX_TRIGGER_SENDS`].
 /// Past it, the `send` that would pass it is not recorded, and the rest of the trigger's actions do not run.
 pub const MAX_TRIGGER_SEND_BYTES: usize = 1024 * 1024;
+
+/// The most nodes one expression has ([`Expression`]): its operators, its literals and the values it names, counted
+/// together. Past it, the document or the patch is refused with [`Code::TooLarge`].
+pub const MAX_EXPRESSION_NODES: usize = 256;
+
+/// The deepest one expression goes ([`Expression`]): its nodes from its operator down to a literal or a value, both
+/// counted, so that evaluating it as a board is drawn costs little. Past it, the document or the patch is refused with
+/// [`Code::TooLarge`].
+pub const MAX_EXPRESSION_DEPTH: usize = 16;
+
+/// The most nodes a board's expressions have together ([`board_expression_problem`]): those of its items' and its
+/// layout's live properties and those its actions' `set`s set values to, in its items' `do`, its keys and its whens;
+/// as many as its layout's nodes, so that evaluating them all as a board is drawn costs little. Past it, the document
+/// or the patch is refused with [`Code::TooLarge`], at the expression that takes them past it.
+pub const MAX_BOARD_EXPRESSION_NODES: usize = 4_096;
 
 /// The longest an `events` request waits for something to happen, in seconds: under the two minutes after which an
 /// agent harness typically gives up on a command.

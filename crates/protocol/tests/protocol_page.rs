@@ -17,9 +17,10 @@ use serde_json::Value;
 use symbios_canvas_protocol::{
     Answer, Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
     By, Code, Content, ContentKept, ContentLacking, Event, EventKind, EventPage, Id, ItemRemoved,
-    ItemWritten, LayoutWritten, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_ITEMS,
-    MAX_CONTENT_BYTES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
-    MAX_EVENTS_PAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES,
+    ItemWritten, LayoutWritten, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS,
+    MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_EVENTS_KEPT,
+    MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH,
+    MAX_EXPRESSION_NODES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES,
     MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES,
     MAX_SOCKET_PATH_BYTES, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
     MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES,
@@ -153,6 +154,7 @@ fn check_description(result: &Value) {
     let (event, events) = (describe::event_fields(), describe::event_kinds());
     let steps = describe::step_fields();
     let (actions, triggers) = (describe::action_fields(), describe::trigger_fields());
+    let operators = describe::operator_fields();
     for (field, of) in shown
         .item
         .iter()
@@ -165,6 +167,7 @@ fn check_description(result: &Value) {
         .chain(shown.steps.iter().map(|field| (field, &steps)))
         .chain(shown.actions.iter().map(|field| (field, &actions)))
         .chain(shown.triggers.iter().map(|field| (field, &triggers)))
+        .chain(shown.operators.iter().map(|field| (field, &operators)))
     {
         assert!(
             of.contains(field),
@@ -196,8 +199,8 @@ fn check_description(result: &Value) {
         "the page shows a field of an apply, a change of a patch and a type of a value"
     );
     assert!(
-        !shown.actions.is_empty() && !shown.triggers.is_empty(),
-        "the page shows a key of an action and what runs actions"
+        !shown.actions.is_empty() && !shown.triggers.is_empty() && !shown.operators.is_empty(),
+        "the page shows a key of an action, what runs actions and an operator"
     );
     for name in &shown.key_names {
         assert!(
@@ -567,6 +570,12 @@ fn the_limits_on_the_page_are_the_crates() {
         ("The values one action names", thousands(MAX_ACTION_NAMES)),
         ("A board's keys", thousands(MAX_KEYS)),
         ("A board's `when`s", thousands(MAX_WHENS)),
+        ("An expression's nodes", thousands(MAX_EXPRESSION_NODES)),
+        ("An expression's depth", thousands(MAX_EXPRESSION_DEPTH)),
+        (
+            "A board's expressions",
+            thousands(MAX_BOARD_EXPRESSION_NODES),
+        ),
         (
             "The actions one trigger runs",
             thousands(MAX_TRIGGER_ACTIONS),

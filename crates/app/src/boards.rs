@@ -23,8 +23,11 @@
 //! or a `when` names, or gives it another type, fails ([`Draft::shows`], [`Draft::declare`]). What the person changes
 //! through a control comes in one way, with where it came from ([`Boards::operate`]), and is written at the end of the
 //! frame, at most every [`WRITE_EVERY`] while the person keeps changing it.
+//!
+//! A board's expressions keep to their cap together as a change leaves the board, counted after those it leaves as they
+//! were, so that the one a change brings past the cap is told at that change ([`Draft::past_cap`]).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -35,12 +38,13 @@ use bevy::prelude::{MessageReader, Res, ResMut, Resource};
 use serde::{Deserialize, Serialize};
 use symbios_canvas_protocol::action::{Use, check_uses};
 use symbios_canvas_protocol::control::Shows;
+use symbios_canvas_protocol::expression::{Holder, PastCap, live_failure, past_board_cap};
 use symbios_canvas_protocol::{
     Board as BoardAnswer, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved,
     BoardSummary, By, Change, Code, Failure, HeldContent, HeldItem, Id, ItemRemoved, ItemSet,
-    ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_STATE_NAMES, Node, Problem, State,
-    StateRead, StateType, StateValue, StateWritten, When, check_label, check_state_change,
-    check_state_len,
+    ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_KEYS, MAX_STATE_NAMES, MAX_WHENS, Node,
+    Problem, State, StateRead, StateType, StateValue, StateWritten, When, check_label,
+    check_state_change, check_state_len,
 };
 
 use crate::control::Waker;
@@ -320,7 +324,8 @@ impl Boards {
     /// revision, or not at all. A patch that leaves the board as it was makes no revision. One with problems changes
     /// nothing, and fails with every problem found, each at its change ([`Failure::patch`]); each change is checked
     /// as if those before it had worked, so that a put with a problem is not told again as a problem of a later
-    /// change that names its item.
+    /// change that names its item. The board's expressions together are checked last, as the patch leaves the board
+    /// ([`Draft::past_cap`]).
     pub fn patch(
         &mut self,
         session: &Id,
@@ -340,6 +345,12 @@ impl Boards {
         }
         let mut draft = Draft::of(found, board);
         let mut problems = Vec::new();
+        // The items the puts put and the layout the changes set, each with its last change, in their order.
+        let mut brought: Vec<(usize, Brought)> = Vec::new();
+        let mut bring = |index: usize, what: Brought| {
+            brought.retain(|(_, before)| *before != what);
+            brought.push((index, what));
+        };
         for (index, (change, kept)) in changes.iter().zip(kept).enumerate() {
             let mut problem = |failure| {
                 problems.push(Problem::new(
@@ -351,9 +362,12 @@ impl Boards {
             match (change, kept) {
                 (Change::Put(item), Ok(Some(held))) => {
                     let shown = draft.shows(&held).map_err(|(_, failure)| failure);
-                    if let Err(failure) = shown.and_then(|()| draft.put(held)) {
-                        draft.stand_in(&item.id, item.content.kind());
-                        problem(failure);
+                    match shown.and_then(|()| draft.put(held)) {
+                        Ok(_) => bring(index, Brought::Item(item.id.clone())),
+                        Err(failure) => {
+                            draft.stand_in(&item.id, item.content.kind());
+                            problem(failure);
+                        }
                     }
                 }
                 // A put with a problem of its own is told as well when the board has no room for it, which is to
@@ -378,11 +392,10 @@ impl Boards {
                         problem(failure);
                     }
                 }
-                (Change::Layout(layout), _) => {
-                    if let Err(failure) = draft.lay_out(layout.clone()) {
-                        problem(failure);
-                    }
-                }
+                (Change::Layout(layout), _) => match draft.lay_out(layout.clone()) {
+                    Ok(()) => bring(index, Brought::Layout),
+                    Err(failure) => problem(failure),
+                },
                 (Change::Title(title), _) => {
                     if let Err(failure) = draft.retitle(title) {
                         problem(failure);
@@ -394,6 +407,17 @@ impl Boards {
                     }
                 }
             }
+        }
+        if let Some((index, item, past)) = draft.past_cap(&brought) {
+            // A node's failure says its place already, and an item's says it after the item.
+            let failure = match item {
+                Some(_) => Failure {
+                    message: format!("{}: {}", past.at, past.failure.message),
+                    ..past.failure
+                },
+                None => past.failure,
+            };
+            problems.push(Problem::new(format!("changes[{index}]"), item, failure));
         }
         if !problems.is_empty() {
             return Err(Failure::patch(problems));
@@ -531,8 +555,9 @@ impl Boards {
 
     /// Puts an item, its content already kept, on the session's board: a new id at the end, and one the board has
     /// already in its place, which keeps its place in the layout too. A put that changes nothing makes no revision.
-    /// A board that holds [`MAX_BOARD_ITEMS`] takes no new item, but its items can still be replaced. It is a patch
-    /// of one change, `put`.
+    /// A board that holds [`MAX_BOARD_ITEMS`] takes no new item, but its items can still be replaced, and the item
+    /// must leave the board's expressions within their cap together ([`Draft::past_cap`]). It is a patch of one
+    /// change, `put`.
     pub fn put_item(
         &mut self,
         session: &Id,
@@ -550,6 +575,13 @@ impl Boards {
             Failure::values(vec![Problem::new(format!("item.{at}"), Some(&id), failure)])
         })?;
         let replaced = draft.put(item)?;
+        if let Some((_, _, past)) = draft.past_cap(&[(0, Brought::Item(id.clone()))]) {
+            return Err(Failure::values(vec![Problem::new(
+                format!("item.{}", past.at),
+                Some(&id),
+                past.failure,
+            )]));
+        }
         let (revision, _) = self.keep(session, board, draft, false)?;
         Ok(ItemWritten {
             board: board.clone(),
@@ -582,8 +614,9 @@ impl Boards {
     }
 
     /// Sets the layout of the session's board, or with none goes back to the default, one column. The layout's
-    /// shape is checked ([`Node::check`]), and every item it names must be on the board. The layout the board has
-    /// already changes nothing, and makes no revision. It is a patch of one change, `layout`.
+    /// shape is checked ([`Node::check`]), every item it names must be on the board, and it must leave the board's
+    /// expressions within their cap together ([`Draft::past_cap`]). The layout the board has already changes nothing,
+    /// and makes no revision. It is a patch of one change, `layout`.
     pub fn set_layout(
         &mut self,
         session: &Id,
@@ -595,6 +628,9 @@ impl Boards {
             .ok_or_else(|| no_such_board(board))?;
         let mut draft = Draft::of(found, board);
         draft.lay_out(layout)?;
+        if let Some((_, _, past)) = draft.past_cap(&[(0, Brought::Layout)]) {
+            return Err(past.failure);
+        }
         let (revision, _) = self.keep(session, board, draft, false)?;
         Ok(LayoutWritten {
             board: board.clone(),
@@ -1282,22 +1318,33 @@ impl<'b> Draft<'b> {
     }
 
     /// Whether the board's state, as the draft has it, declares the value that `item` shows, when it is a control, of
-    /// the control's type ([`Shows::check`]), and every value its `do` names, of the type each action needs
-    /// ([`check_uses`]). The failure comes with its place in the item: `content.value` or `do`.
-    fn shows(&self, item: &HeldItem) -> Result<(), (&'static str, Failure)> {
+    /// the control's type ([`Shows::check`]); every value its `do` names, of the type each action needs, and the type
+    /// of each expression a `set` sets ([`check_uses`]); and every value its live properties' expressions read, of the
+    /// types they need, each giving its property's type ([`live_failure`]). The failure comes with its place in the
+    /// item: `content.value`, `do` or `live.<property>`.
+    fn shows(&self, item: &HeldItem) -> Result<(), (String, Failure)> {
         let declared = |name: &Id| self.state.get(name).map(StateValue::type_of);
         if let HeldContent::Control(control) = &item.content
             && let Some(shows) = control.shows()
         {
             shows
                 .check(declared(shows.name))
-                .map_err(|failure| ("content.value", failure))?;
+                .map_err(|failure| ("content.value".to_owned(), failure))?;
         }
-        check_uses("do", &item.actions, declared).map_err(|failure| ("do", failure))
+        check_uses("do", &item.actions, declared).map_err(|failure| ("do".to_owned(), failure))?;
+        let types = |name: &Id| declared(name).map(Some);
+        for (property, expression) in item.live.given() {
+            if let Some(failure) = live_failure(property, expression, &types) {
+                return Err((format!("live.{property}"), failure));
+            }
+        }
+        Ok(())
     }
 
-    /// Every value the board's actions and whens name, as the draft has them, each with what names it, as a failure
-    /// says it: the actions of each item's `do`, of each key, and of each `when`, and the value each `when` follows.
+    /// Every value the board's actions, whens and items' live properties name, as the draft has them, each with what
+    /// names it, as a failure says it: the actions of each item's `do`, of each key, and of each `when`, the values
+    /// the expressions their `set`s set read, the value each `when` follows, and the values each item's live
+    /// properties read. The layout's are the layout's ([`Draft::keeps_layout`]).
     fn used(&self) -> Vec<(String, Use<'_>)> {
         fn of(what: String, actions: &[symbios_canvas_protocol::Action]) -> Vec<(String, Use<'_>)> {
             actions
@@ -1305,9 +1352,22 @@ impl<'b> Draft<'b> {
                 .enumerate()
                 .flat_map(|(index, action)| {
                     let what = format!("{what}[{index}]");
+                    let read: Vec<Use<'_>> = action
+                        .expressions()
+                        .into_iter()
+                        .flat_map(|(set, expression)| {
+                            expression.names().into_iter().map(move |name| Use {
+                                action: "set",
+                                at: format!("set.{set}"),
+                                name,
+                                needs: None,
+                            })
+                        })
+                        .collect();
                     action
                         .uses()
                         .into_iter()
+                        .chain(read)
                         .map(move |used| (what.clone(), used))
                 })
                 .collect()
@@ -1318,6 +1378,19 @@ impl<'b> Draft<'b> {
                 format!("the `do` of the item `{}`, at do", held.id),
                 &held.actions,
             ));
+            for (property, expression) in held.live.given() {
+                used.extend(expression.names().into_iter().map(|name| {
+                    (
+                        format!("the live `{property}` of the item `{}`", held.id),
+                        Use {
+                            action: "live",
+                            at: format!("live.{property}"),
+                            name,
+                            needs: None,
+                        },
+                    )
+                }));
+            }
         }
         for (key, actions) in &self.keys.0 {
             used.extend(of(format!("the key `{key}`, at keys.{key}"), actions));
@@ -1405,8 +1478,9 @@ impl<'b> Draft<'b> {
     }
 
     /// Sets the layout, or with none goes back to the default, one column. Its shape is checked ([`Node::check`]),
-    /// every item it names must be on the board, and each `pages` node must turn on a number the board's state
-    /// declares ([`Node::check_pages`]).
+    /// every item it names must be on the board, each `pages` node must turn on a number the board's state declares
+    /// ([`Node::check_pages`]), and each node's `shown` read values it declares, of the types it needs
+    /// ([`Node::check_shown`]).
     fn lay_out(&mut self, layout: Option<Node>) -> Result<(), Failure> {
         if let Some(layout) = &layout {
             layout.check()?;
@@ -1428,6 +1502,7 @@ impl<'b> Draft<'b> {
                 ));
             }
             layout.check_pages(|name| self.state.get(name).map(StateValue::type_of))?;
+            layout.check_shown(|name| self.state.get(name).map(StateValue::type_of))?;
         }
         // The new layout names only items the draft has now, among them one a change before it removed and put
         // again, which stays in it.
@@ -1450,10 +1525,11 @@ impl<'b> Draft<'b> {
     /// declare, declared no more, is no failure. A name it declares, declared no more or with a starting value of
     /// another type, starts again ([`Draft::restarted`]); a name a control on the board shows cannot be declared no
     /// more, nor given a starting value of another type than the control shows, while the control is there; nor can
-    /// a name a `pages` node of the layout turns on, given another type than a number, while the layout turns on it.
+    /// a name a `pages` node of the layout turns on, given another type than a number, while the layout turns on it;
+    /// nor can a name an action, a `when` or a live property of an item or of a node reads, given another type.
     fn declare(&mut self, names: &BTreeMap<Id, Option<StateValue>>) -> Result<(), Failure> {
         check_state_change(names)?;
-        self.keeps_pages(names)?;
+        self.keeps_layout(names)?;
         for (what, used) in self.used() {
             let Some(start) = names.get(used.name) else {
                 continue;
@@ -1537,10 +1613,99 @@ impl<'b> Draft<'b> {
     }
 }
 
+/// What a change brought to a draft that holds expressions ([`Draft::past_cap`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Brought {
+    /// The item a put put, by its id.
+    Item(Id),
+    /// The layout.
+    Layout,
+}
+
 impl Draft<'_> {
-    /// Whether a `state` change leaves every name the layout's `pages` nodes turn on declared, a number: the layout as
-    /// the changes before it left it, without the items they removed, which takes out a `pages` node they emptied.
-    fn keeps_pages(&self, names: &BTreeMap<Id, Option<StateValue>>) -> Result<(), Failure> {
+    /// The expression that takes the board's expressions past
+    /// [`MAX_BOARD_EXPRESSION_NODES`](symbios_canvas_protocol::MAX_BOARD_EXPRESSION_NODES) together as the draft
+    /// leaves the board ([`past_board_cap`]), with the change that brought it and its item, none for the layout. Those
+    /// of what `brought` names, each with the change that brought it, are counted after all the others, in the order
+    /// of their changes, so that what is told is something the changes brought: an item that is still on the board, or
+    /// the layout, without the items the changes removed. None while they keep within the cap, or when the changes
+    /// brought nothing that holds an expression, so a board past the cap already, which no change could make, can
+    /// still have items removed.
+    fn past_cap(&self, brought: &[(usize, Brought)]) -> Option<(usize, Option<&Id>, PastCap)> {
+        if brought.is_empty() {
+            return None;
+        }
+        let layout_brought = brought.iter().any(|(_, what)| *what == Brought::Layout);
+        let items_brought: HashSet<&Id> = brought
+            .iter()
+            .filter_map(|(_, what)| match what {
+                Brought::Item(id) => Some(id),
+                Brought::Layout => None,
+            })
+            .collect();
+        // Only a layout with a node's `shown` can lose an expression to the items removed: no other is copied.
+        let left;
+        let layout = match &self.layout {
+            Some(layout) if !self.removed.is_empty() && layout.has_shown() => {
+                left = layout.clone().without_items(&self.removed);
+                left.as_ref()
+            }
+            layout => layout.as_ref(),
+        };
+        let mut kept: Vec<Holder<'_>> = self
+            .items
+            .iter()
+            .filter(|held| !items_brought.contains(&held.id))
+            .map(|held| Holder::Item(&held.actions, &held.live))
+            .collect();
+        if !layout_brought && let Some(layout) = layout {
+            kept.push(Holder::Layout(layout));
+        }
+        if self.keys.0.len() <= MAX_KEYS {
+            kept.extend(
+                self.keys
+                    .0
+                    .iter()
+                    .map(|(_, actions)| Holder::Actions(actions)),
+            );
+        }
+        if self.when.len() <= MAX_WHENS {
+            kept.extend(
+                self.when
+                    .iter()
+                    .map(|follows| Holder::Actions(&follows.actions)),
+            );
+        }
+        let before = kept.iter().map(|holder| holder.nodes()).sum();
+        let by_id: HashMap<&Id, &HeldItem> =
+            self.items.iter().map(|held| (&held.id, held)).collect();
+        let mut holders = Vec::new();
+        let mut whose = Vec::new();
+        for (index, what) in brought {
+            match what {
+                Brought::Item(id) => {
+                    if let Some(&held) = by_id.get(id) {
+                        holders.push(Holder::Item(&held.actions, &held.live));
+                        whose.push((*index, Some(&held.id)));
+                    }
+                }
+                Brought::Layout => {
+                    if let Some(layout) = layout {
+                        holders.push(Holder::Layout(layout));
+                        whose.push((*index, None));
+                    }
+                }
+            }
+        }
+        let past = past_board_cap(before, &holders)?;
+        let (index, item) = whose[past.holder];
+        Some((index, item, past))
+    }
+
+    /// Whether a `state` change leaves every name the layout's `pages` nodes turn on declared, a number, and every
+    /// name its nodes' `shown` read declared, of its type: the layout as the changes before it left it, without the
+    /// items they removed, which takes out a node they emptied.
+    fn keeps_layout(&self, names: &BTreeMap<Id, Option<StateValue>>) -> Result<(), Failure> {
         let touches = |name: &Id| {
             names.get(name).is_some_and(|start| {
                 start
@@ -1548,10 +1713,25 @@ impl Draft<'_> {
                     .is_none_or(|start| start.type_of() != StateType::Number)
             })
         };
+        let retypes = |name: &Id| {
+            names.get(name).is_some_and(|start| {
+                self.state.get(name).is_some_and(|before| {
+                    start
+                        .as_ref()
+                        .is_none_or(|start| start.type_of() != before.type_of())
+                })
+            })
+        };
         let Some(layout) = &self.layout else {
             return Ok(());
         };
-        if !layout.page_names().into_iter().any(touches) {
+        let pages = layout.page_names().into_iter().any(touches);
+        let shown = layout.has_shown()
+            && layout
+                .shown_names()
+                .into_iter()
+                .any(|(_, name)| retypes(name));
+        if !pages && !shown {
             return Ok(());
         }
         // Only now, as it costs a copy of the layout and a place for each node: one whose items a change before
@@ -1564,19 +1744,53 @@ impl Draft<'_> {
         let Some(left) = left else {
             return Ok(());
         };
-        match left
+        if let Some((place, name)) = left
             .pages_names()
             .into_iter()
             .find(|(_, name)| touches(name))
         {
-            Some((place, name)) => Err(turned_on(
+            return Err(turned_on(
                 &place,
                 name,
                 names[name].as_ref().map(StateValue::type_of),
-            )),
-            None => Ok(()),
+            ));
         }
+        if let Some((place, name)) = left
+            .shown_names()
+            .into_iter()
+            .find(|(_, name)| retypes(name))
+        {
+            return Err(read_by_node(
+                &place,
+                name,
+                names[name].as_ref().map(StateValue::type_of),
+            ));
+        }
+        Ok(())
     }
+}
+
+/// The failure for a `state` change that declares a name no more, when `given` is `None`, or gives it a starting value
+/// of another type, `given`, while the `shown` of the layout's node at `place` reads it.
+fn read_by_node(place: &str, name: &Id, given: Option<StateType>) -> Failure {
+    let message = match given {
+        None => format!(
+            "the change declares `{name}` no more, and the `shown` of the node at {place} reads it"
+        ),
+        Some(given) => format!(
+            "the change makes `{name}` {}, and the `shown` of the node at {place} reads it as it is: a name an \
+             expression reads keeps its type",
+            given.a_value()
+        ),
+    };
+    Failure::new(
+        Code::BadDocument,
+        message,
+        format!(
+            "set a layout whose nodes' `shown` read another value, or none, before this change; or keep `{name}` \
+             declared, of its type"
+        ),
+    )
 }
 
 /// The failure for a `state` change that declares a name no more, when `given` is `None`, or gives it a starting value
@@ -1607,26 +1821,27 @@ fn turned_on(place: &str, name: &Id, given: Option<StateType>) -> Failure {
 }
 
 /// The failure for a `state` change that declares a name no more, when `given` is `None`, or gives it a starting value
-/// of another type, `given`, while `what`, an action or a `when` of the board, names it as `used` says.
+/// of another type, `given`, while `what`, an action, a `when` or a live property of the board, names it as `used`
+/// says.
 fn named_by(what: &str, used: &Use<'_>, given: Option<StateType>) -> Failure {
     let name = used.name;
     let (message, hint) = match given {
         None => (
             format!("the change declares `{name}` no more, and {what} names it"),
             format!(
-                "apply the board's document without the action or the `when` that names `{name}`, or keep `{name}` \
-                 declared"
+                "apply the board's document without the action, the `when` or the live property that names `{name}`, \
+                 or keep `{name}` declared"
             ),
         ),
         Some(given) => (
             format!(
-                "the change makes `{name}` {}, and {what} names it as it is: a name an action or a `when` names \
-                 keeps its type",
+                "the change makes `{name}` {}, and {what} names it as it is: a name an action, a `when` or a live \
+                 property names keeps its type",
                 given.a_value()
             ),
             format!(
-                "keep `{name}` of its type, or apply the board's document without the action or the `when` that \
-                 names it"
+                "keep `{name}` of its type, or apply the board's document without the action, the `when` or the live \
+                 property that names it"
             ),
         ),
     };
@@ -1855,6 +2070,7 @@ mod tests {
     fn held(item: &str, text: &str) -> HeldItem {
         HeldItem {
             actions: Vec::new(),
+            live: Default::default(),
             id: id(item),
             title: None,
             caption: None,
@@ -2253,6 +2469,7 @@ mod tests {
     fn picture(item: &str) -> HeldItem {
         HeldItem {
             actions: Vec::new(),
+            live: Default::default(),
             id: id(item),
             title: None,
             caption: None,
@@ -2279,6 +2496,7 @@ mod tests {
     fn put(item: &str) -> Change {
         Change::Put(Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: id(item),
             title: None,
             caption: None,
@@ -2297,6 +2515,119 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn a_change_that_takes_the_boards_expressions_past_their_cap_is_refused_at_that_change() {
+        let mut boards = Boards::default();
+        let (s1, plan) = (id("s1"), id("plan"));
+        let with = |item: &str, live: serde_json::Value| HeldItem {
+            live: serde_json::from_value(live).unwrap(),
+            ..held(item, item)
+        };
+        // 16 items, each with a `shown` of 256 nodes: the board's expressions at their cap.
+        let full: Vec<HeldItem> = (0..16)
+            .map(|number| {
+                with(
+                    &format!("t{number}"),
+                    json!({"shown": {"and": vec![json!(true); 255]}}),
+                )
+            })
+            .collect();
+        boards
+            .apply(&s1, &plan, document("The plan", full, None), false)
+            .unwrap();
+        // A title of 2 nodes, and a layout whose node's `shown` has 1.
+        let titled = || with("more", json!({"title": {"format": ["{}", 1]}}));
+        let shown = || layout(json!({"column": [{"item": "t0", "live": {"shown": true}}]}));
+        let past = |nodes: usize, of: usize| {
+            format!(
+                "the board's expressions hold {nodes} nodes together, past the 4096 a board's expressions hold, and \
+                 this one, of {of}, takes them past it"
+            )
+        };
+
+        let changes = [
+            Change::Title("Still the plan".into()),
+            put("more"),
+            Change::Layout(Some(shown())),
+        ];
+        let refused = boards
+            .patch(
+                &s1,
+                &plan,
+                &changes,
+                vec![Ok(None), Ok(Some(titled())), Ok(None)],
+            )
+            .unwrap_err();
+        let told: Vec<(&str, Option<&str>, Code, &str)> = refused
+            .problems
+            .iter()
+            .map(|problem| {
+                (
+                    problem.at.as_str(),
+                    problem.item.as_ref().map(Id::as_str),
+                    problem.code,
+                    problem.message.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [(
+                "changes[1]",
+                Some("more"),
+                Code::TooLarge,
+                format!("live.title: {}", past(4099, 2)).as_str()
+            )],
+            "the first expression the patch brings past the cap, counted after those it left"
+        );
+        let layout_only = [Change::Layout(Some(shown()))];
+        let refused = boards
+            .patch(&s1, &plan, &layout_only, vec![Ok(None)])
+            .unwrap_err();
+        assert_eq!(refused.problems[0].at, "changes[0]");
+        assert_eq!(
+            refused.problems[0].message,
+            format!(
+                "the node at layout.column[0]: live.shown: {}",
+                past(4097, 1)
+            )
+        );
+        // An `item_put` and a `layout_set` are patches of one change.
+        let put_refused = boards.put_item(&s1, &plan, titled()).unwrap_err();
+        assert_eq!(put_refused.code, Code::BadDocument);
+        assert_eq!(
+            (
+                put_refused.problems[0].at.as_str(),
+                put_refused.problems[0].code
+            ),
+            ("item.live.title", Code::TooLarge)
+        );
+        let set_refused = boards.set_layout(&s1, &plan, Some(shown())).unwrap_err();
+        assert_eq!(set_refused.code, Code::TooLarge);
+        assert_eq!(
+            set_refused.message,
+            format!(
+                "the node at layout.column[0]: live.shown: {}",
+                past(4097, 1)
+            )
+        );
+        assert_eq!(
+            boards.find(&s1, &plan).unwrap().revision,
+            1,
+            "nothing changed"
+        );
+
+        // Counted as the patch leaves the board: an item it removes makes room, and a patch that brings no
+        // expression is never refused for them.
+        let room = [Change::Remove(id("t0")), put("more")];
+        boards
+            .patch(&s1, &plan, &room, vec![Ok(None), Ok(Some(titled()))])
+            .unwrap();
+        let none = [Change::Title("The plan, v2".into())];
+        boards.patch(&s1, &plan, &none, vec![Ok(None)]).unwrap();
+        assert_eq!(boards.find(&s1, &plan).unwrap().revision, 3);
     }
 
     #[test]
@@ -3448,6 +3779,7 @@ mod tests {
     fn control(item: &str, wire: serde_json::Value) -> HeldItem {
         HeldItem {
             actions: Vec::new(),
+            live: Default::default(),
             id: id(item),
             title: None,
             caption: None,
@@ -3462,6 +3794,7 @@ mod tests {
     ) -> (Change, Result<Option<HeldItem>, Failure>) {
         let put = Change::Put(Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: id(item),
             title: None,
             caption: None,
@@ -3781,6 +4114,156 @@ mod tests {
         assert_eq!(board.items.len(), 0);
         assert_eq!(board.keys.0.len(), 1);
         assert_eq!(board.when.len(), 1);
+    }
+
+    #[test]
+    fn no_change_takes_away_or_retypes_a_name_an_expression_reads_and_a_put_or_a_layout_meets_the_state()
+     {
+        let mut boards = Boards::default();
+        let (s1, deck) = (id("s1"), id("deck"));
+        let live = |item: &str, wire: serde_json::Value| HeldItem {
+            live: serde_json::from_value(wire).unwrap(),
+            ..held(item, "words")
+        };
+        boards
+            .apply(
+                &s1,
+                &deck,
+                stated(
+                    "Deck",
+                    state_of([
+                        ("on", StateValue::Bool(false)),
+                        ("count", number(0.0)),
+                        ("step", number(1.0)),
+                        ("wide", StateValue::Bool(true)),
+                        ("free", number(1.0)),
+                    ]),
+                ),
+                false,
+            )
+            .unwrap();
+        boards
+            .put_item(&s1, &deck, live("note", json!({"shown": {"value": "on"}})))
+            .unwrap();
+        boards
+            .put_item(
+                &s1,
+                &deck,
+                HeldItem {
+                    actions: serde_json::from_value(
+                        json!([{"set": {"count": {"add": [{"value": "count"}, {"value": "step"}]}}}]),
+                    )
+                    .unwrap(),
+                    ..held("go", "words")
+                },
+            )
+            .unwrap();
+        boards
+            .set_layout(
+                &s1,
+                &deck,
+                Some(
+                    serde_json::from_value(json!({"column": [
+                        {"item": "note"},
+                        {"item": "go", "live": {"shown": {"value": "wide"}}}
+                    ]}))
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+        let mut patch = |changes: Vec<Change>| {
+            let kept = kept(&changes);
+            boards.patch(&s1, &deck, &changes, kept)
+        };
+        let state =
+            |name: &str, start: Option<StateValue>| Change::State([(id(name), start)].into());
+
+        let by_live = patch(vec![state("on", None)]).unwrap_err();
+        let by_set = patch(vec![state("step", Some(text("one")))]).unwrap_err();
+        let by_node = patch(vec![state("wide", None)]).unwrap_err();
+        let retyped_by_node = patch(vec![state("wide", Some(number(1.0)))]).unwrap_err();
+        let unused = patch(vec![state("free", None)]).unwrap();
+        // Once the item is removed, which takes it out of the layout, nothing reads `wide` any more.
+        let removed_first = patch(vec![Change::Remove(id("go")), state("wide", None)]).unwrap();
+        let undeclared = boards
+            .put_item(
+                &s1,
+                &deck,
+                live("ghost", json!({"shown": {"value": "ghost"}})),
+            )
+            .unwrap_err();
+        let mistyped = boards
+            .put_item(
+                &s1,
+                &deck,
+                live("tally", json!({"title": {"value": "count"}})),
+            )
+            .unwrap_err();
+        let set_mistyped = boards
+            .put_item(
+                &s1,
+                &deck,
+                HeldItem {
+                    actions: serde_json::from_value(json!([{"set": {"on": {"value": "count"}}}]))
+                        .unwrap(),
+                    ..held("again", "words")
+                },
+            )
+            .unwrap_err();
+        let node_undeclared = boards
+            .set_layout(
+                &s1,
+                &deck,
+                Some(
+                    serde_json::from_value(
+                        json!({"item": "note", "live": {"shown": {"value": "ghost"}}}),
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap_err();
+
+        assert_eq!(places(&by_live), [("changes[0]", Code::BadDocument)]);
+        assert_eq!(
+            by_live.problems[0].message,
+            "the change declares `on` no more, and the live `shown` of the item `note` names it"
+        );
+        assert_eq!(places(&by_set), [("changes[0]", Code::BadDocument)]);
+        assert!(
+            by_set.problems[0].message.contains("the item `go`"),
+            "{}",
+            by_set.problems[0].message
+        );
+        assert_eq!(places(&by_node), [("changes[0]", Code::BadDocument)]);
+        assert_eq!(
+            by_node.problems[0].message,
+            "the change declares `wide` no more, and the `shown` of the node at layout.column[1] reads it"
+        );
+        assert_eq!(
+            places(&retyped_by_node),
+            [("changes[0]", Code::BadDocument)]
+        );
+        assert_eq!((unused.changed, removed_first.changed), (true, true));
+        assert_eq!(
+            places(&undeclared),
+            [("item.live.shown", Code::NoSuchState)]
+        );
+        assert_eq!(places(&mistyped), [("item.live.title", Code::BadDocument)]);
+        assert_eq!(places(&set_mistyped), [("item.do", Code::BadDocument)]);
+        assert_eq!(
+            node_undeclared.code,
+            Code::NoSuchState,
+            "{node_undeclared:?}"
+        );
+        let board = boards.find(&s1, &deck).unwrap();
+        assert_eq!(
+            board
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["note"]
+        );
     }
 
     #[test]

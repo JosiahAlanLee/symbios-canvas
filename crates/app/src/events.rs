@@ -150,7 +150,7 @@ pub enum Happened {
     Press {
         /// The button's item.
         item: Id,
-        /// The button's label, as the board's document gives it.
+        /// The button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it.
         label: String,
     },
     /// A `send` action ran, with the values it names and what ran it.

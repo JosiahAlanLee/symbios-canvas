@@ -210,7 +210,7 @@ fn prepare(call: &Call, store: &Store) -> Result<Option<Kept>, Failure> {
     match &call.request {
         Request::ItemPut { item, .. } => {
             call.require_session()?;
-            items::keep(store, item).map(|held| Some(Kept::Item(held)))
+            items::keep(store, item).map(|held| Some(Kept::Item(Box::new(held))))
         }
         Request::BoardApply {
             title,
@@ -642,6 +642,7 @@ mod tests {
         });
         let text = |name: &str| Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: Id::new(name).unwrap(),
             title: None,
             caption: None,
@@ -739,6 +740,7 @@ mod tests {
         });
         let item = symbios_canvas_protocol::Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: symbios_canvas_protocol::Id::new("note").unwrap(),
             title: None,
             caption: None,

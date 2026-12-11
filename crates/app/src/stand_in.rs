@@ -92,6 +92,14 @@ struct Page {
     items: HashMap<Id, Place>,
     /// The controls a press at the pointer would have reached in the last pass, by their items' ids.
     pointed: HashSet<Id>,
+    /// The items the last pass did not draw as their `shown`, or a node's they are in, is false or gives no value,
+    /// by their ids.
+    hidden: HashSet<Id>,
+    /// The controls the last pass drew greyed as their `enabled` is false or gives no value, by their items' ids.
+    disabled: HashSet<Id>,
+    /// The items of `hidden` and `disabled` whose `shown` or `enabled`, or a node's `shown`, gave no value rather
+    /// than false, by their ids.
+    no_value: HashSet<Id>,
 }
 
 impl Page {
@@ -116,7 +124,19 @@ impl Page {
             places: HashMap::new(),
             items: HashMap::new(),
             pointed: HashSet::new(),
+            hidden: HashSet::new(),
+            disabled: HashSet::new(),
+            no_value: HashSet::new(),
         })
+    }
+
+    /// What the `shown` or the `enabled` that keeps the item `item` from the steps gave, as a failure says it.
+    fn gave(&self, item: &Id) -> &'static str {
+        if self.no_value.contains(item) {
+            "no value"
+        } else {
+            "false"
+        }
     }
 }
 
@@ -178,6 +198,9 @@ impl Pass<'_> {
         page.places = drawn.places;
         page.items = drawn.items;
         page.pointed = drawn.pointed;
+        page.hidden = drawn.hidden;
+        page.disabled = drawn.disabled;
+        page.no_value = drawn.no_value;
         if drawn.changed.is_empty() && drawn.pressed.is_empty() && drawn.runs.is_empty() {
             return Ok(());
         }
@@ -223,6 +246,7 @@ impl Pass<'_> {
         match step {
             Step::Click { item, at } => {
                 let spot = self.spot_now(page, index, item, at.unwrap_or([0.5, 0.5]))?;
+                self.enabled(page, index, item)?;
                 self.draw(world, page, vec![egui::Event::PointerMoved(spot)])?;
                 self.reached(page, index, item)?;
                 self.draw(world, page, vec![button(spot, true)])?;
@@ -231,6 +255,7 @@ impl Pass<'_> {
             Step::Drag { item, from, to } => {
                 let start = self.spot_now(page, index, item, *from)?;
                 let end = self.spot_now(page, index, item, *to)?;
+                self.enabled(page, index, item)?;
                 self.draw(world, page, vec![egui::Event::PointerMoved(start)])?;
                 self.reached(page, index, item)?;
                 self.draw(world, page, vec![button(start, true)])?;
@@ -316,7 +341,7 @@ impl Pass<'_> {
         let place = page
             .places
             .get(item)
-            .ok_or_else(|| self.not_drawn(index, "control", item))?;
+            .ok_or_else(|| self.not_drawn(page, index, "control", item))?;
         // Inside the control's rect by half a point, so that a spot on its edge is on it.
         let rect = place.rect.shrink(0.5);
         let spot = rect.min + egui::vec2(at[0] as f32 * rect.width(), at[1] as f32 * rect.height());
@@ -332,7 +357,7 @@ impl Pass<'_> {
         let place = page
             .items
             .get(item)
-            .ok_or_else(|| self.not_drawn(index, "item", item))?;
+            .ok_or_else(|| self.not_drawn(page, index, "item", item))?;
         if place.seen.is_positive() {
             return Ok(place.seen.center());
         }
@@ -342,9 +367,38 @@ impl Pass<'_> {
     /// [`Self::centre`] for a step about to run, as [`Self::spot_now`] is to [`Self::spot`].
     fn centre_now(&self, page: &Page, index: usize, item: &Id) -> Result<egui::Pos2, Failure> {
         if !page.items.contains_key(item) {
-            return Err(self.not_drawn_now(index, "item", item));
+            return Err(self.not_drawn_now(page, index, "item", item));
         }
         self.centre(page, index, item).map_err(moved_by_a_step)
+    }
+
+    /// Whether the item's control takes input, as the last pass drew it: one whose live `enabled` is false, or gives
+    /// no value, is drawn greyed and takes none, so a step aimed at it fails, before the pointer moves; the steps
+    /// before it ran, and what they changed stays. Checked as the step runs, not before the call's first step, as a
+    /// step before it, such as text typed into a field, can change what `enabled` gives.
+    fn enabled(&self, page: &Page, index: usize, item: &Id) -> Result<(), Failure> {
+        if !page.disabled.contains(item) {
+            return Ok(());
+        }
+        let ran = if index > 0 {
+            "; the steps before it ran, and what they changed stays"
+        } else {
+            ""
+        };
+        Err(Failure::new(
+            Code::BadRequest,
+            format!(
+                "input[{index}]: the control `{item}` is not enabled on the stand-in's page of {}, as its live \
+                 `enabled` gives {}, and it takes no input{ran}",
+                self.size,
+                page.gave(item)
+            ),
+            format!(
+                "set the values its `enabled` reads so that it gives true, with steps before it or with `canvas state \
+                 set`; `canvas board get {}` shows its `live`",
+                self.board
+            ),
+        ))
     }
 
     /// Whether a press at the spot the pointer was moved to in the last pass reaches the item's control, and is not
@@ -395,8 +449,12 @@ impl Pass<'_> {
     }
 
     /// The failure for a step whose `what`, the control or the item `item`, the page did not draw: the board has it,
-    /// so it is on a page of a `pages` node that does not show.
-    fn not_drawn(&self, index: usize, what: &str, item: &Id) -> Failure {
+    /// so its live `shown`, or that of a layout's node it is in, gives false or no value ([`Self::hidden`]), or it is
+    /// on a page of a `pages` node that does not show.
+    fn not_drawn(&self, page: &Page, index: usize, what: &str, item: &Id) -> Failure {
+        if page.hidden.contains(item) {
+            return self.hidden(page, index, what, item, "");
+        }
         Failure::new(
             Code::BadRequest,
             format!(
@@ -409,9 +467,19 @@ impl Pass<'_> {
     }
 
     /// [`Self::not_drawn`] for a step about to run, after the steps before it ran: one of them may have turned the
-    /// page, as a press of a button that counts the value a `pages` node turns on does, or the page never showed, as
-    /// a step after a `scroll` step is checked only as it runs.
-    fn not_drawn_now(&self, index: usize, what: &str, item: &Id) -> Failure {
+    /// page, as a press of a button that counts the value a `pages` node turns on does, or hidden it, or none of them
+    /// showed it, as a step after the first whose control the page did not draw, and a step after a `scroll` step,
+    /// are checked only as they run.
+    fn not_drawn_now(&self, page: &Page, index: usize, what: &str, item: &Id) -> Failure {
+        if page.hidden.contains(item) {
+            return self.hidden(
+                page,
+                index,
+                what,
+                item,
+                " after the steps before it; those steps ran, and what they changed stays",
+            );
+        }
         Failure::new(
             Code::BadRequest,
             format!(
@@ -423,19 +491,40 @@ impl Pass<'_> {
         )
     }
 
+    /// The failure for a step whose `what`, the control or the item `item`, is not drawn as its live `shown`, or that
+    /// of a layout's node it is in, gives false or no value, as `page` noted it; `after` says when, for a step about to
+    /// run.
+    fn hidden(&self, page: &Page, index: usize, what: &str, item: &Id, after: &str) -> Failure {
+        Failure::new(
+            Code::BadRequest,
+            format!(
+                "input[{index}]: the {what} `{item}` is not drawn on the stand-in's page of {}: its live `shown`, or \
+                 that of a layout node it is in, gives {}{after}",
+                self.size,
+                page.gave(item)
+            ),
+            format!(
+                "set the values its `shown` reads so that it gives true, with steps before it or with `canvas state \
+                 set`; `canvas board get {}` shows its `live` and the layout",
+                self.board
+            ),
+        )
+    }
+
     /// The hint of [`Self::not_drawn`] and [`Self::not_drawn_now`].
     fn not_drawn_hint(&self) -> String {
         format!(
-            "set the value its `pages` node turns on to the page it is on, with `canvas state set`, then send the \
-             step; `canvas board get {}` shows the layout",
+            "set the value its `pages` node turns on to the page it is on, with steps before it or with `canvas \
+             state set`; `canvas board get {}` shows the layout",
             self.board
         )
     }
 
-    /// [`Self::spot`] for a step about to run. Its control was in sight before the call's first step ran, or it comes
-    /// after a `scroll` step, so a failure here means that a step before it moved the control out of sight, as text
-    /// typed into a field of several lines grows the field, or left it on a page that does not show: the failure says
-    /// that those steps ran, as what they changed stays.
+    /// [`Self::spot`] for a step about to run. Its control was in sight before the call's first step ran, or the page
+    /// did not draw it then, or it comes after a `scroll` step, so a failure here means that the steps before it moved
+    /// the control out of sight, as text typed into a field of several lines grows the field, or left it where the page
+    /// does not draw it, hidden or on a page that does not show: the failure says that those steps ran, as what they
+    /// changed stays.
     fn spot_now(
         &self,
         page: &Page,
@@ -444,7 +533,7 @@ impl Pass<'_> {
         at: [f64; 2],
     ) -> Result<egui::Pos2, Failure> {
         if !page.places.contains_key(item) {
-            return Err(self.not_drawn_now(index, "control", item));
+            return Err(self.not_drawn_now(page, index, "control", item));
         }
         self.spot(page, index, item, at).map_err(moved_by_a_step)
     }
@@ -513,7 +602,9 @@ fn refused() -> Failure {
 /// several lines grows the field, and a `scroll` step moves what is after it: the later step's aim is checked as it
 /// runs, and one out of sight fails the call, after the steps before it ran, and what they changed stays
 /// ([`Pass::spot_now`]). So does a click or a drag whose spot is covered by what is drawn over its control, which a
-/// press there would reach in its place, before the press ([`Pass::reached`]).
+/// press there would reach in its place, before the press ([`Pass::reached`]). A step at an item that a live `shown`
+/// hides fails as not drawn, and says why ([`Pass::hidden`]); a click or a drag at a control whose live `enabled` is
+/// false fails as it runs, before the pointer moves ([`Pass::enabled`]).
 pub fn answer(
     world: &mut World,
     session: &Id,
@@ -603,18 +694,27 @@ pub fn answer(
         };
         pass.settle(world, page)?;
         // Each control or item a step aims at is in sight on the page as it stands before any step runs, up to the
-        // first `scroll` step, which moves what the steps after it aim at.
+        // first `scroll` step, which moves what the steps after it aim at. One that the page does not draw, hidden by
+        // a live `shown` or on a page of a `pages` node that does not show, is refused here only for the first step:
+        // a step before a later one can show it, as a toggle that a `shown` reads or a press that turns the page
+        // does, so a later one is checked as it runs ([`Pass::spot_now`]).
         for (index, step) in input.iter().enumerate() {
             match step {
                 Step::Click { item, at } => {
-                    pass.spot(page, index, item, at.unwrap_or([0.5, 0.5]))?;
+                    if index == 0 || page.places.contains_key(item) {
+                        pass.spot(page, index, item, at.unwrap_or([0.5, 0.5]))?;
+                    }
                 }
                 Step::Drag { item, from, to } => {
-                    pass.spot(page, index, item, *from)?;
-                    pass.spot(page, index, item, *to)?;
+                    if index == 0 || page.places.contains_key(item) {
+                        pass.spot(page, index, item, *from)?;
+                        pass.spot(page, index, item, *to)?;
+                    }
                 }
                 Step::Scroll { item, .. } => {
-                    pass.centre(page, index, item)?;
+                    if index == 0 || page.items.contains_key(item) {
+                        pass.centre(page, index, item)?;
+                    }
                     break;
                 }
                 Step::Type { .. } | Step::Key { .. } => {}
@@ -709,6 +809,7 @@ mod tests {
     fn control(item: &str, wire: serde_json::Value) -> HeldItem {
         HeldItem {
             actions: Vec::new(),
+            live: Default::default(),
             id: id(item),
             title: None,
             caption: None,
@@ -829,6 +930,93 @@ mod tests {
     }
 
     #[test]
+    fn a_guard_that_gives_no_value_holds_as_false_and_live_words_keep_to_a_controls_cap() {
+        use symbios_canvas_protocol::{EventKind, MAX_LABEL_BYTES};
+
+        let dir = TestDir::new("stand-in-live-guards");
+        let live = |item: HeldItem, live: serde_json::Value| HeldItem {
+            live: serde_json::from_value(live).unwrap(),
+            ..item
+        };
+        let v = |name: &str| json!({"value": name});
+        // Past the 65,536 bytes of a text value: no value.
+        let long = json!({"format": ["{}{}", v("long"), v("long")]});
+        // A word of 4,098 bytes, whose last character, of three bytes, crosses the cap of a control's words.
+        let words = "€".repeat(MAX_LABEL_BYTES / 3 + 1);
+        let items = vec![
+            // The board the critic confirmed, a = b = budget = 1e308: the sum is the largest number, past the budget.
+            live(
+                button("buy", "buys"),
+                json!({"enabled": {"le": [{"add": [v("a"), v("b")]}, v("budget")]}}),
+            ),
+            live(
+                button("send", "sends"),
+                json!({"enabled": {"ne": [long, ""]}}),
+            ),
+            live(
+                button("secret", "sends"),
+                json!({"shown": {"eq": [long, ""]}}),
+            ),
+            live(button("say", "says"), json!({"label": v("words")})),
+        ];
+        let state = json!({
+            "a": 1e308, "b": 1e308, "budget": 1e308, "buys": 0, "sends": 0, "says": 0,
+            "long": "w".repeat(40_000), "words": words,
+        });
+        let mut world = canvas(&dir, items, &state);
+
+        let buy = run(&mut world, json!([{"click": "buy"}]), None).unwrap_err();
+        let send = run(&mut world, json!([{"click": "send"}]), None).unwrap_err();
+        let secret = run(&mut world, json!([{"click": "secret"}]), None).unwrap_err();
+        // The button is as wide as its first 500 characters: its left end is in sight.
+        let said = run(
+            &mut world,
+            json!([{"click": "say", "at": [0.01, 0.5]}]),
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            buy.message
+                .starts_with("input[0]: the control `buy` is not enabled")
+                && buy.message.contains("as its live `enabled` gives false,"),
+            "{}",
+            buy.message
+        );
+        assert!(
+            send.message
+                .contains("as its live `enabled` gives no value, and it takes no input"),
+            "{}",
+            send.message
+        );
+        assert!(
+            secret
+                .message
+                .contains("its live `shown`, or that of a layout node it is in, gives no value"),
+            "{}",
+            secret.message
+        );
+        assert_eq!(said[&id("buys")], StateValue::Number(0.0));
+        assert_eq!(said[&id("says")], StateValue::Number(1.0));
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let labels: Vec<&str> = page
+            .events
+            .iter()
+            .filter_map(|event| match &event.what {
+                EventKind::Press { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        let cut = "€".repeat(MAX_LABEL_BYTES / 3);
+        assert_eq!(
+            labels,
+            [cut.as_str()],
+            "cut where a character ends, at or below the cap"
+        );
+        assert!(cut.len() <= MAX_LABEL_BYTES && words.len() > MAX_LABEL_BYTES);
+    }
+
+    #[test]
     fn a_button_the_stand_in_clicks_is_a_press_event_by_the_stand_in_and_no_other_control_is_one() {
         use symbios_canvas_protocol::{By, EventKind};
 
@@ -897,6 +1085,7 @@ mod tests {
         state["story"] = json!("");
         items.push(HeldItem {
             actions: serde_json::from_value(json!([{"toggle": "looped"}])).unwrap(),
+            live: Default::default(),
             id: id("words"),
             title: Some("Words".into()),
             caption: None,
@@ -1001,6 +1190,7 @@ mod tests {
         let mut items = controls();
         items.push(HeldItem {
             actions: Vec::new(),
+            live: Default::default(),
             id: id("words"),
             title: None,
             caption: None,
@@ -1180,6 +1370,7 @@ mod tests {
                 store.put(words.as_bytes()).unwrap();
                 items.push(HeldItem {
                     actions: Vec::new(),
+                    live: Default::default(),
                     id: id(&format!("line{number}")),
                     title: None,
                     caption: None,
@@ -1434,6 +1625,91 @@ mod tests {
         assert_eq!(
             board.find(&id("s1"), &id("song")).unwrap().values[&id("page")],
             StateValue::Number(1.0)
+        );
+    }
+
+    #[test]
+    fn a_step_after_the_first_reaches_a_control_that_a_step_before_it_shows() {
+        let dir = TestDir::new("stand-in-shown-by-a-step");
+        let go = HeldItem {
+            live: serde_json::from_value(json!({"shown": {"value": "more"}})).unwrap(),
+            ..button("go", "goes")
+        };
+        let items = vec![
+            control(
+                "more",
+                json!({"kind": "toggle", "label": "More", "value": "more"}),
+            ),
+            go,
+            button("next", "page"),
+            button("back", "backs"),
+        ];
+        let layout = json!({"column": [
+            {"item": "more"},
+            {"item": "go"},
+            {"pages": [{"item": "next"}, {"item": "back"}], "page": "page"},
+        ]});
+        let state = json!({"more": false, "goes": 0, "page": 0, "backs": 0});
+        let mut world = laid_out(&dir, items, &state, Some(layout));
+        let number = |values: &State, name: &str| values[&id(name)].clone();
+
+        // The first step is checked before any step runs: nothing before it can show its control.
+        let first = run(&mut world, json!([{"click": "go"}]), None).unwrap_err();
+        // A press of `next` turns the page to `back`, which the steps after it then reach.
+        let turned = run(
+            &mut world,
+            json!([{"click": "next"}, {"click": "back"}]),
+            None,
+        )
+        .unwrap();
+        // A control that no step before it shows fails as it runs, after them.
+        let still = run(
+            &mut world,
+            json!([{"click": "back"}, {"click": "go"}]),
+            None,
+        )
+        .unwrap_err();
+        // The toggle that `go`'s `shown` reads shows it, and the step after it presses it.
+        let shown = run(
+            &mut world,
+            json!([{"click": "more"}, {"click": "go"}]),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(first.code, Code::BadRequest);
+        assert!(
+            first.message.starts_with(
+                "input[0]: the control `go` is not drawn on the stand-in's page of 1280x800: its live `shown`"
+            ) && first.message.ends_with("gives false"),
+            "{}",
+            first.message
+        );
+        assert_eq!(
+            (number(&turned, "page"), number(&turned, "backs")),
+            (StateValue::Number(1.0), StateValue::Number(1.0))
+        );
+        assert_eq!(still.code, Code::BadRequest);
+        assert!(
+            still.message.starts_with("input[1]: the control `go` is not drawn")
+                && still.message.ends_with(
+                    "gives false after the steps before it; those steps ran, and what they changed stays"
+                ),
+            "{}",
+            still.message
+        );
+        assert_eq!(
+            (
+                number(&shown, "more"),
+                number(&shown, "goes"),
+                number(&shown, "backs")
+            ),
+            (
+                StateValue::Bool(true),
+                StateValue::Number(1.0),
+                StateValue::Number(2.0)
+            ),
+            "the press of `back` before the refused step stays"
         );
     }
 }

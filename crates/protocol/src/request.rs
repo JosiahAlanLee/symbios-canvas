@@ -911,7 +911,8 @@ struct StateSetRequest {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ChangeWire<'a> {
-    Put(Item),
+    /// Boxed, as an item with its live properties is far larger than any other change.
+    Put(Box<Item>),
     Remove(Id),
     Set(ItemSet),
     Layout(#[serde(borrow)] &'a RawValue),
@@ -963,7 +964,7 @@ fn read_changes(changes: Vec<ChangeWire<'_>>) -> Result<Vec<Change>, Failure> {
         .enumerate()
         .map(|(index, change)| {
             Ok(match change {
-                ChangeWire::Put(item) => Change::Put(item),
+                ChangeWire::Put(item) => Change::Put(*item),
                 ChangeWire::Remove(id) => Change::Remove(id),
                 ChangeWire::Set(set) => Change::Set(set),
                 ChangeWire::Layout(text) => {
@@ -1056,6 +1057,7 @@ mod tests {
                 title: Some("The plan".into()),
                 items: vec![Item {
                     actions: Vec::new(),
+                    live: Default::default(),
                     id: id("figure"),
                     title: None,
                     caption: Some("0.26.1".into()),
@@ -1110,6 +1112,7 @@ mod tests {
                 board: id("plan"),
                 item: Item {
                     actions: Vec::new(),
+                    live: Default::default(),
                     id: id("intro"),
                     title: None,
                     caption: None,
@@ -1730,6 +1733,7 @@ mod tests {
                     board: id("plan"),
                     item: Item {
                         actions: Vec::new(),
+                        live: Default::default(),
                         id: id("a"),
                         title: None,
                         caption: None,
@@ -1825,6 +1829,7 @@ mod tests {
     fn an_image_at_the_content_cap_fits_in_a_line() {
         let item = Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: id("big"),
             title: None,
             caption: None,
@@ -1861,6 +1866,7 @@ mod tests {
                 title: Some("The plan".into()),
                 items: vec![Item {
                     actions: Vec::new(),
+                    live: Default::default(),
                     id: id("long"),
                     title: None,
                     caption: None,
@@ -1994,6 +2000,7 @@ mod tests {
                 changes: vec![
                     Change::Put(Item {
                         actions: Vec::new(),
+                        live: Default::default(),
                         id: id("long"),
                         title: None,
                         caption: None,

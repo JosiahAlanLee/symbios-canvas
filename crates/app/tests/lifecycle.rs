@@ -2561,3 +2561,238 @@ fn a_board_turns_its_pages_and_sends_by_itself_as_the_stand_in_clicks_types_and_
         "no press for a button with a `do`, and each send by what set it off"
     );
 }
+
+#[test]
+fn live_properties_follow_the_values_as_the_stand_in_drives_them_and_a_faulty_one_is_told_alike_by_both_sides()
+ {
+    let place = Place::rendering("live");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let v = |name: &str| json!({"value": name});
+    let document = json!({
+        "title": "Live",
+        "items": [
+            {"id": "more", "content": {"kind": "toggle", "label": "More", "value": "more"}},
+            {"id": "note", "content": {"kind": "text", "text": "A note that shows while More is ticked."},
+             "do": [{"toggle": "more"}], "live": {"shown": v("more")}},
+            {"id": "add", "content": {"kind": "button", "label": "Add", "value": "count"},
+             "live": {"label": {"format": ["Add ({} so far)", v("count")]}}},
+            {"id": "extra", "content": {"kind": "markdown", "markdown": "# Two or more"}},
+            {"id": "name", "content": {"kind": "field", "label": "Name", "value": "name"}},
+            {"id": "send", "content": {"kind": "button", "label": "Send"},
+             "do": [{"send": "named", "values": ["name"]}, {"set": {"sent": {"add": [v("sent"), 1]}}}],
+             "live": {"enabled": {"ne": [v("name"), ""]}}}
+        ],
+        "layout": {"column": [
+            {"item": "more"}, {"item": "note"}, {"item": "add"},
+            {"row": [{"item": "extra"}], "live": {"shown": {"ge": [v("count"), 2]}}},
+            {"item": "name"}, {"item": "send"}
+        ]},
+        "state": {"more": false, "count": 0, "name": "", "sent": 0}
+    });
+    let file = place.dir.join("live.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "live",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+
+    let start = board_shot(&place, "live", "start.png");
+    let hidden = stand_in_fails(&place, "live", json!([{"click": "note"}]));
+    let disabled = stand_in_fails(&place, "live", json!([{"click": "send"}]));
+    let shown = stand_in(&place, "live", json!([{"click": "more"}]));
+    let with_note = board_shot(&place, "live", "note.png");
+    let counted = stand_in(&place, "live", json!([{"click": "add"}, {"click": "add"}]));
+    let two = board_shot(&place, "live", "two.png");
+    // A step before it enables the button, as the stand-in types the name: the click is checked as it runs.
+    let named = stand_in(
+        &place,
+        "live",
+        json!([{"click": "name"}, {"type": "Ada"}, {"click": "send"}]),
+    );
+    let enabled = board_shot(&place, "live", "enabled.png");
+    // A click on the note hides it, and a click after that one meets it not drawn.
+    let hidden_after = stand_in_fails(
+        &place,
+        "live",
+        json!([{"click": "note"}, {"click": "note"}]),
+    );
+    let again = board_shot(&place, "live", "again.png");
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+
+    assert_eq!(hidden.code, Code::BadRequest);
+    assert!(
+        hidden.message.starts_with(
+            "input[0]: the control `note` is not drawn on the stand-in's page of 1280x800: its live `shown`"
+        ),
+        "{}",
+        hidden.message
+    );
+    assert_eq!(disabled.code, Code::BadRequest);
+    assert!(
+        disabled
+            .message
+            .starts_with("input[0]: the control `send` is not enabled"),
+        "{}",
+        disabled.message
+    );
+    assert_eq!(
+        shown,
+        json!({"more": true, "count": 0, "name": "", "sent": 0})
+    );
+    assert_eq!(
+        counted,
+        json!({"more": true, "count": 2, "name": "", "sent": 0})
+    );
+    assert_eq!(
+        named,
+        json!({"more": true, "count": 2, "name": "Ada", "sent": 1})
+    );
+    assert!(
+        hidden_after
+            .message
+            .starts_with("input[1]: the control `note` is not drawn")
+            && hidden_after.message.contains("its live `shown`"),
+        "{}",
+        hidden_after.message
+    );
+    let values = result(&place.run(&["state", "get", "live", "--session", "s1"]))["state"].clone();
+    assert_eq!(values["more"], false, "the first click ran: {values}");
+    for (one, other, what) in [
+        (&start, &with_note, "the note shown"),
+        (
+            &with_note,
+            &two,
+            "the label at 2 and the row of two or more",
+        ),
+        (&two, &enabled, "the name typed and the button enabled"),
+        (&enabled, &again, "the note hidden again"),
+    ] {
+        let differs = differ(one, other);
+        assert!(differs > 100, "{differs} pixels differ with {what}");
+    }
+    let said: Vec<(Value, Value)> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| (event["kind"].clone(), event["payload"]["label"].clone()))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (json!("press"), json!("Add (0 so far)")),
+            (json!("press"), json!("Add (1 so far)")),
+            (json!("send"), json!("Send")),
+        ],
+        "a press carries the label it showed: {events}"
+    );
+
+    // A document with faulty live properties and expressions: the command line tells the problems it finds before
+    // it sends, and the canvas, sent the same document, tells the same ones in the same order.
+    let mut deep = v("more");
+    for _ in 0..16 {
+        deep = json!({"not": deep});
+    }
+    let faulty = json!({
+        "title": "Faulty",
+        "items": [
+            {"id": "a", "content": {"kind": "text", "text": "a"}, "live": {"label": "x"}},
+            {"id": "b", "content": {"kind": "button", "label": "B", "value": "count"}, "live": {"label": {"add": [1, 2]}}},
+            {"id": "c", "content": {"kind": "toggle", "value": "more"}, "live": {"enabled": v("ghost")}},
+            {"id": "d", "content": {"kind": "text", "text": "d"}, "live": {"title": {"format": ["{} {}", 1]}}},
+            {"id": "e", "content": {"kind": "text", "text": "e"}, "live": {"shown": deep}},
+            {"id": "f", "content": {"kind": "button", "label": "F"}, "do": [{"set": {"count": {"format": ["{}", 1]}}}]},
+            {"id": "g", "content": {"kind": "text", "text": "g"}, "live": {"caption": {"choose": [v("count"), "a", "b"]}}}
+        ],
+        "layout": {"column": [{"item": "a"}, {"item": "b"}, {"item": "g", "live": {"shown": v("name")}}]},
+        "state": {"more": false, "count": 0, "name": ""}
+    });
+    // And 16 items of a `shown` of 256 nodes each, which take the board's expressions past their cap together, 4,096,
+    // at the last of them: told last, after every other problem.
+    let mut faulty = faulty;
+    let wide = json!({"and": vec![v("more"); 255]});
+    for number in 0..16 {
+        faulty["items"].as_array_mut().unwrap().push(json!({
+            "id": format!("h{number}"), "content": {"kind": "text", "text": "h"}, "live": {"shown": wide}
+        }));
+    }
+    let faulty_file = place.dir.join("faulty.json");
+    fs::write(&faulty_file, faulty.to_string()).unwrap();
+    let told = |failure: &symbios_canvas_protocol::Failure| -> Vec<(String, Option<String>, Code, String)> {
+        failure
+            .problems
+            .iter()
+            .map(|problem| {
+                (
+                    problem.at.clone(),
+                    problem.item.as_ref().map(|item| item.as_str().to_owned()),
+                    problem.code,
+                    problem.message.clone(),
+                )
+            })
+            .collect()
+    };
+    let by_command_line = place.run(&[
+        "board",
+        "apply",
+        "faulty",
+        "--file",
+        faulty_file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    let by_command_line = match by_command_line.answer() {
+        Answer::Failed(failure) => told(failure),
+        Answer::Done(result) => panic!("done: {result}"),
+    };
+    let mut request = faulty.clone();
+    request["command"] = json!("board_apply");
+    request["board"] = json!("faulty");
+    let call: Call = serde_json::from_value(
+        json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": request}),
+    )
+    .unwrap();
+    let by_canvas = match client::call(&place.socket(), &call).unwrap().answer {
+        Answer::Failed(failure) => told(&failure),
+        Answer::Done(result) => panic!("done: {result}"),
+    };
+
+    let places: Vec<(&str, Code)> = by_canvas
+        .iter()
+        .map(|(at, _, code, _)| (at.as_str(), *code))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            ("items[0]", Code::BadContent),
+            ("items[3]", Code::BadDocument),
+            ("items[4]", Code::TooLarge),
+            ("items[5].do[0].set.count", Code::BadDocument),
+            ("items[1].live.label", Code::BadDocument),
+            ("items[2].live.enabled", Code::NoSuchState),
+            ("items[6].live.caption", Code::BadDocument),
+            ("layout", Code::BadDocument),
+            ("items[22].live.shown", Code::TooLarge),
+        ],
+        "{by_canvas:#?}"
+    );
+    assert_eq!(
+        by_canvas.last().unwrap().3,
+        "the board's expressions hold 4107 nodes together, past the 4096 a board's expressions hold, and this one, \
+         of 256, takes them past it",
+        "those of the items with no problem of their own, the layout's node's among them"
+    );
+    assert_eq!(by_command_line, by_canvas);
+    let boards = result(&place.run(&["board", "list", "--session", "s1"]))["boards"].clone();
+    assert_eq!(
+        boards.as_array().unwrap().len(),
+        1,
+        "the faulty board was not made: {boards}"
+    );
+}

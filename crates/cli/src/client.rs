@@ -413,6 +413,7 @@ pub(crate) mod tests {
                 board: Id::new("b").unwrap(),
                 item: Item {
                     actions: Vec::new(),
+                    live: Default::default(),
                     id: Id::new("i").unwrap(),
                     title: None,
                     caption: None,
@@ -444,6 +445,7 @@ pub(crate) mod tests {
                 board: Id::new("b").unwrap(),
                 item: Item {
                     actions: Vec::new(),
+                    live: Default::default(),
                     id: Id::new("i").unwrap(),
                     title: None,
                     caption: None,

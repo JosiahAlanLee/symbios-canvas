@@ -523,6 +523,7 @@ mod tests {
             layout: None,
             items: vec![HeldItem {
                 actions: Vec::new(),
+                live: Default::default(),
                 id: id("note"),
                 title: None,
                 caption: None,

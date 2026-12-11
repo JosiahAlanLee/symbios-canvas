@@ -5,7 +5,7 @@
 //! An action is an object of one key that names it, with what that action takes beside it ([`Action`]):
 //!
 //! ```json
-//! {"set": {"mode": "edit", "count": 0}}
+//! {"set": {"mode": "edit", "count": {"add": [{"value": "count"}, 1]}}}
 //! {"toggle": "looping"}
 //! {"step": "slide", "by": 1, "min": 0, "max": 2, "wrap": true}
 //! {"send": "note", "values": ["text"]}
@@ -18,29 +18,29 @@
 //! ([`When`]). A change that the actions of a `when` make sets off no `when`, so that no loop can form.
 //!
 //! A document is checked as a whole: the shape of its keys and whens ([`doing_problems`]), and the values every
-//! action and every `when` names, which its state must declare, of the type each needs ([`action_problems`]). A change
-//! to a board meets them as the changes before it left them: no change takes away a name one uses, or gives it another
-//! type.
+//! action and every `when` names, which its state must declare, of the type each needs, and the expressions a `set`
+//! sets values to ([`Expression`]), of their names' types ([`action_problems`]). A change to a board meets them as the
+//! changes before it left them: no change takes away a name one uses, or gives it another type.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use serde::de::{self, Deserializer, MapAccess, Visitor};
+use crate::control::write_some_number;
+use crate::expression::set_failure;
+use crate::{
+    Code, Expression, Failure, Id, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_KEYS, MAX_WHENS, Problem,
+    StateType, StateValue,
+};
+use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
-
-use crate::control::write_some_number;
-use crate::{
-    Code, Failure, Id, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_KEYS, MAX_WHENS, Problem, StateType,
-    StateValue,
-};
 
 /// One action, by the key that names it: `set`, `toggle`, `step` or `send`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "ActionWire", into = "ActionWire")]
 pub enum Action {
-    /// Set values of the board's state, each to a value of its name's type: `{"set": {"<name>": <value>, ...}}`.
+    /// Set values of the board's state, each to a value of its name's type, or to an expression that gives one:
+    /// `{"set": {"<name>": <value or expression>, ...}}`.
     Set(BTreeMap<Id, SetTo>),
     /// Flip a true or false value: `{"toggle": "<name>"}`.
     Toggle(Id),
@@ -70,15 +70,14 @@ pub enum Action {
     },
 }
 
-/// What a `set` sets a value to: a value of the board's state, a number, true or false, or a string. An object is
-/// kept for the expressions of a later build, which compute a value from others: this build refuses it, with a
-/// problem that says so ([`Action::check`]).
+/// What a `set` sets a value to: a value of the board's state, a number, true or false, or a string, as written; or
+/// an expression, an object, which computes the value from the board's values as the action runs ([`Expression`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SetTo {
     /// The value, as written.
     Value(StateValue),
-    /// An object: an expression, which a later build reads. Refused by this one.
-    Expression(serde_json::Map<String, Value>),
+    /// An expression, which gives a value of the name's type ([`set_failure`]).
+    Expression(Expression),
 }
 
 impl Serialize for SetTo {
@@ -90,21 +89,13 @@ impl Serialize for SetTo {
     }
 }
 
+/// Read as an expression is, with no copy first: a literal is the value, and anything else an expression.
 impl<'de> Deserialize<'de> for SetTo {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let what = "a value set is a number, true or false, or a string";
-        match Value::deserialize(deserializer)? {
-            Value::Bool(value) => Ok(Self::Value(StateValue::Bool(value))),
-            Value::String(text) => Ok(Self::Value(StateValue::Text(text))),
-            Value::Number(number) => number
-                .as_f64()
-                .filter(|number| number.is_finite())
-                .map(|number| Self::Value(StateValue::Number(number)))
-                .ok_or_else(|| de::Error::custom(format!("{what}, and a number is finite"))),
-            Value::Object(object) => Ok(Self::Expression(object)),
-            Value::Null => Err(de::Error::custom(format!("{what}, not null"))),
-            Value::Array(_) => Err(de::Error::custom(format!("{what}, not an array"))),
-        }
+        Ok(match Expression::deserialize(deserializer)? {
+            Expression::Literal(value) => Self::Value(value),
+            expression => Self::Expression(expression),
+        })
     }
 }
 
@@ -128,9 +119,9 @@ impl Action {
     }
 
     /// Whether it keeps its own rules, whatever the board declares: a `set` names 1 to [`MAX_ACTION_NAMES`] values,
-    /// each set to a value within its caps and none to an expression, which a later build reads; a `step`'s numbers
-    /// are finite, `by` is not 0, `min` is at most `max`, and `wrap` has both; a `send` names at most
-    /// [`MAX_ACTION_NAMES`] values, each once. Whether the board declares the values it names, of the types it needs
+    /// each set to a value within its caps or to an expression that keeps its own ([`Expression::check`]); a
+    /// `step`'s numbers are finite, `by` is not 0, `min` is at most `max`, and `wrap` has both; a `send` names at
+    /// most [`MAX_ACTION_NAMES`] values, each once. Whether the board declares the values it names, of the types it needs
     /// ([`Action::uses`]), is checked against the board.
     pub fn check(&self) -> Result<(), Failure> {
         match self {
@@ -155,18 +146,11 @@ impl Action {
                 for (name, to) in names {
                     match to {
                         SetTo::Value(value) => value.check(name.as_str())?,
-                        SetTo::Expression(_) => {
-                            return Err(Failure::new(
-                                Code::BadDocument,
-                                format!(
-                                    "the `set` gives `{name}` an object, which would be an expression, and \
-                                     expressions come in a later build"
-                                ),
-                                format!(
-                                    "set `{name}` to a number, true or false, or a string, written as it is; `step` \
-                                     adds to a number and `toggle` flips true or false"
-                                ),
-                            ));
+                        SetTo::Expression(expression) => {
+                            expression.check().map_err(|failure| Failure {
+                                message: format!("set.{name}: {}", failure.message),
+                                ..failure
+                            })?;
                         }
                     }
                 }
@@ -244,8 +228,9 @@ impl Action {
 
     /// The values of the board's state it names, in its order, each with where in the action it is named and the type
     /// it needs: a value a `set` gives must be of its name's type, a `toggle` flips true or false, a `step` adds to a
-    /// number, and a `send` carries a value of any type, `None`. A value set to an expression, which this build
-    /// refuses, needs none.
+    /// number, and a `send` carries a value of any type, `None`. A value set to an expression needs none here: the
+    /// expression gives the type, which [`set_failure`] holds to the name's. The names the expression reads are
+    /// [`Action::expressions`]'.
     pub fn uses(&self) -> Vec<Use<'_>> {
         match self {
             Self::Set(names) => names
@@ -281,6 +266,21 @@ impl Action {
                     needs: None,
                 })
                 .collect(),
+        }
+    }
+
+    /// The expressions a `set` sets values to, each with the name it sets, in the order of the names; none for any
+    /// other action.
+    pub fn expressions(&self) -> Vec<(&Id, &Expression)> {
+        match self {
+            Self::Set(names) => names
+                .iter()
+                .filter_map(|(name, to)| match to {
+                    SetTo::Expression(expression) => Some((name, expression)),
+                    SetTo::Value(_) => None,
+                })
+                .collect(),
+            _ => Vec::new(),
         }
     }
 }
@@ -847,20 +847,33 @@ pub fn check_actions(what: &str, actions: &[Action]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Whether every value `actions` names is one the board declares, of the type each needs ([`Use::check`]), where
-/// `declared` gives the type of a name's starting value, `None` for a name the board does not declare; the first that
-/// is not is the failure, which names its action by its place in the list `what`.
+/// Whether every value `actions` names is one the board declares, of the type each needs ([`Use::check`]), and every
+/// expression a `set` sets a value to gives the type of its name ([`set_failure`]), where `declared` gives the type of
+/// a name's starting value, `None` for a name the board does not declare; the first that is not is the failure, which
+/// names its action by its place in the list `what`, and the name an expression sets.
 pub fn check_uses(
     what: &str,
     actions: &[Action],
     declared: impl Fn(&Id) -> Option<StateType>,
 ) -> Result<(), Failure> {
+    let types = |name: &Id| declared(name).map(Some);
     for (index, action) in actions.iter().enumerate() {
+        let at = |failure: Failure| Failure {
+            message: format!("{what}[{index}]: {}", failure.message),
+            ..failure
+        };
         for used in action.uses() {
-            used.check(declared(used.name)).map_err(|failure| Failure {
-                message: format!("{what}[{index}]: {}", failure.message),
-                ..failure
-            })?;
+            used.check(declared(used.name)).map_err(at)?;
+        }
+        for (name, expression) in action.expressions() {
+            if let Some(type_of) = declared(name)
+                && let Some(failure) = set_failure(name, type_of, expression, &types)
+            {
+                return Err(at(Failure {
+                    message: format!("set.{name}: {}", failure.message),
+                    ..failure
+                }));
+            }
         }
     }
     Ok(())
@@ -953,8 +966,10 @@ fn not_empty(at: &str, actions: &[Action]) -> Result<(), Failure> {
 
 /// The problems of a document's actions and whens with its state: each value an action names must be one the
 /// document's `state` declares, of the type the action needs ([`Use::check`]), and so must the value each `when`
-/// follows, of any type. `items` are the document's items that have no problem of their own, each with its place
-/// among the document's items, its id and its `do`; `declared` gives the type of a name's starting value, `None` for
+/// follows, of any type; and each expression a `set` sets a declared name to must give the name's type, naming values
+/// the state declares, of the types its operators take ([`set_failure`]), told at the name it sets, unless it breaks
+/// its own rules, which is a problem of its own. `items` are the document's items that have no problem of their own,
+/// each with its place among the document's items, its id and its `do`; `declared` gives the type of a name's starting value, `None` for
 /// a name the state does not declare, and `Some(None)` for one it declares with a starting value that does not read,
 /// which is a problem of its own already. Each problem is at its action's place and the name's place in it, such as
 /// `items[2].do[0].step`, `keys.ArrowRight[1].set.mode` or `when[0].changes`. Keys and whens past their caps, and lists
@@ -980,6 +995,18 @@ pub fn action_problems<'a>(
                 if let Err(failure) = used.check(declared) {
                     problems.push(Problem::new(
                         format!("{at}[{index}].{}", used.at),
+                        item,
+                        failure,
+                    ));
+                }
+            }
+            for (name, expression) in action.expressions() {
+                if let Some(Some(type_of)) = declared(name)
+                    && expression.check().is_ok()
+                    && let Some(failure) = set_failure(name, type_of, expression, &declared)
+                {
+                    problems.push(Problem::new(
+                        format!("{at}[{index}].set.{name}"),
                         item,
                         failure,
                     ));
@@ -1033,7 +1060,7 @@ pub fn action_problems<'a>(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -1134,18 +1161,94 @@ mod tests {
     }
 
     #[test]
-    fn a_set_value_that_is_an_object_reads_and_is_refused_as_an_expression_of_a_later_build() {
-        let action = round_trip(json!({"set": {"total": {"add": [{"value": "a"}, 1]}}}));
-        let failure = action.check().unwrap_err();
+    fn a_set_value_that_is_an_object_is_an_expression_that_keeps_its_own_rules() {
+        let action =
+            round_trip(json!({"set": {"total": {"add": [{"value": "a"}, 1]}, "mode": "edit"}}));
+        assert_eq!(action.check(), Ok(()));
+        assert_eq!(
+            action.uses()[1].needs,
+            None,
+            "the expression gives the type"
+        );
+        let [(name, expression)] = action.expressions()[..] else {
+            panic!("{action:?}")
+        };
+        assert_eq!(
+            (name.as_str(), expression.names()),
+            ("total", vec![&id("a")])
+        );
+        let broken = read(json!({"set": {"total": {"format": ["{}"]}}})).unwrap();
+        let failure = broken.check().unwrap_err();
         assert_eq!(failure.code, Code::BadDocument);
         assert!(
             failure
                 .message
-                .contains("expressions come in a later build"),
+                .starts_with("set.total: the template of the format has 1"),
             "{}",
             failure.message
         );
-        assert_eq!(action.uses()[0].needs, None);
+        // An object of no operator does not read.
+        assert!(read(json!({"set": {"total": {"plus": [1, 2]}}})).is_err());
+    }
+
+    #[test]
+    fn an_expression_a_set_sets_a_value_to_names_declared_values_and_gives_the_names_type() {
+        let go: Vec<Action> = serde_json::from_value(json!([
+            {"set": {"count": {"add": [{"value": "count"}, 1]}}},
+            {"set": {"count": {"format": ["{}", {"value": "count"}]}}},
+            {"set": {"mode": {"choose": [{"value": "gone"}, "a", "b"]}}},
+            {"set": {"lost": {"value": "count"}}},
+            {"set": {"count": {"value": "odd"}}}
+        ]))
+        .unwrap();
+        let state = crate::State::from([
+            (id("mode"), StateValue::Text("edit".into())),
+            (id("count"), StateValue::Number(0.0)),
+        ]);
+        let declared = |name: &Id| {
+            if name.as_str() == "odd" {
+                Some(None)
+            } else {
+                state.get(name).map(|value| Some(value.type_of()))
+            }
+        };
+        let button = id("go");
+
+        let problems = action_problems(
+            [(1, &button, go.as_slice())],
+            &Keys::default(),
+            &[],
+            declared,
+        );
+
+        assert_eq!(
+            told(&problems),
+            [
+                ("items[1].do[1].set.count", Some("go"), Code::BadDocument),
+                ("items[1].do[2].set.mode", Some("go"), Code::NoSuchState),
+                ("items[1].do[3].set.lost", Some("go"), Code::NoSuchState),
+            ]
+        );
+        assert_eq!(
+            problems[0].message,
+            "the `set` names `count`, which is a number, and the expression it sets it to gives text"
+        );
+        assert!(
+            problems[1].message.contains("names `gone` at `choose[0]`"),
+            "{}",
+            problems[1].message
+        );
+        let failure = check_uses("do", &go[..2], |name| {
+            state.get(name).map(StateValue::type_of)
+        })
+        .unwrap_err();
+        assert!(
+            failure
+                .message
+                .starts_with("do[1]: set.count: the `set` names `count`"),
+            "{}",
+            failure.message
+        );
     }
 
     #[test]

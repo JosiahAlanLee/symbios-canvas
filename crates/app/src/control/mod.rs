@@ -170,8 +170,8 @@ impl WatchState {
 /// store already, so that neither holds up a frame.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kept {
-    /// For an `item_put`: its item.
-    Item(HeldItem),
+    /// For an `item_put`: its item, boxed, as an item with its live properties is far larger than the others.
+    Item(Box<HeldItem>),
     /// For a `board_apply`: the document's items, in its order, which the document as a whole has been checked
     /// with.
     Items(Vec<HeldItem>),

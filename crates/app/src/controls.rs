@@ -11,10 +11,18 @@
 //! ([`Controls::clickable`]). So are the actions of the keys the board binds, pressed while no widget has the keyboard
 //! ([`Controls::press_keys`]).
 //!
+//! An item's live properties (canvas #42) are read here as well, with the values as the pass has them: whether an
+//! item or a layout's node is drawn ([`Controls::shows`]), its title and caption, and a control's label and whether
+//! it is enabled. A `shown` or an `enabled` that gives no value holds as false does ([`Guard`]), and live words keep to
+//! the cap of an item's own ([`MAX_LABEL_BYTES`]). A control not enabled is drawn greyed and takes no input, and the
+//! items not drawn and the controls not enabled are noted, for the stand-in to say why a step cannot reach them
+//! ([`Drawn::hidden`], [`Drawn::disabled`], [`Drawn::no_value`]).
+//!
 //! A slider shows its value within its range without changing it, and a move sets a value within the range, on the
 //! step counted from `min`; a number keeps to its range and step as well ([`Range`]), and takes a number typed into it
 //! whole, as Enter is pressed or the box is left, never a part of it typed so far.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use bevy_egui::egui;
@@ -22,7 +30,9 @@ use symbios_canvas_protocol::action::key_binding;
 use symbios_canvas_protocol::control::{
     Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, shown,
 };
-use symbios_canvas_protocol::{Control, HeldItem, Id, Keys, State, StateValue};
+use symbios_canvas_protocol::{
+    Control, Expression, HeldItem, Id, Keys, Live, MAX_LABEL_BYTES, State, StateValue,
+};
 
 use crate::actions::{Run, Trigger};
 use crate::shown::{SHOWN_LABEL_CHARS, cut};
@@ -60,6 +70,33 @@ pub struct Controls<'v> {
     items: HashMap<Id, Place>,
     /// The controls a press at the pointer would reach in the pass, by their items' ids ([`reaches`]).
     pointed: HashSet<Id>,
+    /// The items not drawn in the pass, as their `shown`, or a node's they are in, is false or gives no value, by
+    /// their ids.
+    hidden: HashSet<Id>,
+    /// The controls drawn in the pass that are not enabled, as their `enabled` is false or gives no value, by their
+    /// items' ids.
+    disabled: HashSet<Id>,
+    /// The items of `hidden` and `disabled` whose `shown` or `enabled`, or a node's `shown`, gave no value.
+    no_value: HashSet<Id>,
+}
+
+/// What a guard, a live `shown` or `enabled`, gives in a pass ([`Controls::shows`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guard {
+    /// It gives true, or there is none: the item or the node is drawn, the control enabled.
+    Holds,
+    /// It gives false.
+    False,
+    /// It gives no value ([`Expression::eval`]), and holds as false does: an expression that cannot be worked out
+    /// never shows what it guards, nor lets it take input.
+    NoValue,
+}
+
+impl Guard {
+    /// Whether what it guards is drawn, or takes input.
+    pub fn holds(self) -> bool {
+        self == Self::Holds
+    }
 }
 
 /// Where a control, or an item, was drawn: its rect, and the part of it that shows, inside what the page shows of
@@ -91,7 +128,7 @@ impl Place {
 pub struct Press {
     /// The button's item.
     pub item: Id,
-    /// The button's label, as the board's document gives it.
+    /// The button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it.
     pub label: String,
 }
 
@@ -110,6 +147,15 @@ pub struct Drawn {
     /// The controls a press at the pointer would reach, by their items' ids: those the pointer is over with nothing
     /// drawn over them that a press would reach in their place ([`reaches`]).
     pub pointed: HashSet<Id>,
+    /// The items not drawn, as their `shown`, or that of a layout's node they are in, is false or gives no value, by
+    /// their ids.
+    pub hidden: HashSet<Id>,
+    /// The controls drawn greyed, as their `enabled` is false or gives no value, which take no input, by their
+    /// items' ids.
+    pub disabled: HashSet<Id>,
+    /// The items of `hidden` and `disabled` that are so as their `shown` or `enabled`, or a node's `shown`, gave no
+    /// value rather than false ([`Guard::NoValue`]).
+    pub no_value: HashSet<Id>,
 }
 
 impl<'v> Controls<'v> {
@@ -127,6 +173,9 @@ impl<'v> Controls<'v> {
             places: HashMap::new(),
             items: HashMap::new(),
             pointed: HashSet::new(),
+            hidden: HashSet::new(),
+            disabled: HashSet::new(),
+            no_value: HashSet::new(),
         }
     }
 
@@ -156,6 +205,9 @@ impl<'v> Controls<'v> {
             places: self.places,
             items: self.items,
             pointed: self.pointed,
+            hidden: self.hidden,
+            disabled: self.disabled,
+            no_value: self.no_value,
         }
     }
 
@@ -174,15 +226,117 @@ impl<'v> Controls<'v> {
         self.number_of(name)
     }
 
+    /// The value of `expression` with the values as the pass has them: as a control changed them earlier in the
+    /// pass, or as they were; borrowed where it can be ([`Expression::evaluate`]). None when it has none.
+    fn eval<'e>(&'e self, expression: &'e Expression) -> Option<Cow<'e, StateValue>> {
+        expression.evaluate(&|name| self.value(name))
+    }
+
+    /// The text `expression` gives, when there is one and it gives text: borrowed where it can be, as a value of the
+    /// board's is.
+    pub fn live_text<'e>(&'e self, expression: Option<&'e Expression>) -> Option<Cow<'e, str>> {
+        match self.eval(expression?)? {
+            Cow::Borrowed(StateValue::Text(text)) => Some(Cow::Borrowed(text.as_str())),
+            Cow::Owned(StateValue::Text(text)) => Some(Cow::Owned(text)),
+            _ => None,
+        }
+    }
+
+    /// The words a live title, caption or label gives ([`Controls::live_text`]), cut to [`MAX_LABEL_BYTES`] where a
+    /// character ends, as an item's own words keep to it: they are drawn, and go into the event of a press or of a
+    /// `send`, no longer than its own could be.
+    fn live_words(&self, expression: Option<&Expression>) -> Option<String> {
+        let text = self.live_text(expression)?;
+        Some(text[..text.floor_char_boundary(MAX_LABEL_BYTES)].to_owned())
+    }
+
+    /// What the guard `expression`, a live `shown` or `enabled`, gives: it holds without one, and while it gives
+    /// true; it gives no value, which holds as false does, when it cannot be worked out, or gives no true or false.
+    fn guard(&self, expression: Option<&Expression>) -> Guard {
+        let Some(expression) = expression else {
+            return Guard::Holds;
+        };
+        match self.eval(expression).as_deref() {
+            Some(StateValue::Bool(true)) => Guard::Holds,
+            Some(StateValue::Bool(false)) => Guard::False,
+            _ => Guard::NoValue,
+        }
+    }
+
+    /// Whether what `live` belongs to, an item or a layout's node, is drawn: while its `shown` gives true, or it has
+    /// none ([`Guard`]).
+    pub fn shows(&self, live: &Live) -> Guard {
+        self.guard(live.shown.as_ref())
+    }
+
+    /// Notes that the item `item` is not drawn, as its `shown`, or that of a node it is in, gave false or no value,
+    /// as `why` says.
+    pub fn hide(&mut self, item: &Id, why: Guard) {
+        self.hidden.insert(item.clone());
+        if why == Guard::NoValue {
+            self.no_value.insert(item.clone());
+        }
+    }
+
+    /// The words an item shows in place of `given`, its own title or caption, when `live` is its live property for
+    /// them: the live words ([`Controls::live_words`]), none when they are empty, so that an expression can take them
+    /// away; and the item's own when it has no such property, or one that gives no value.
+    fn words_of(&self, live: Option<&Expression>, given: Option<&String>) -> Option<String> {
+        match self.live_words(live) {
+            Some(text) => (!text.is_empty()).then_some(text),
+            None => given.cloned(),
+        }
+    }
+
+    /// The title `item` shows ([`Controls::words_of`]).
+    pub fn title_of(&self, item: &HeldItem) -> Option<String> {
+        self.words_of(item.live.title.as_ref(), item.title.as_ref())
+    }
+
+    /// The caption `item` shows ([`Controls::words_of`]).
+    pub fn caption_of(&self, item: &HeldItem) -> Option<String> {
+        self.words_of(item.live.caption.as_ref(), item.caption.as_ref())
+    }
+
     /// Draws a control, the item `item`'s, with the value it shows, and takes what the person changes through it.
+    /// Its label is its live `label`'s when it has one ([`Controls::live_words`]), a button's even when empty, and its
+    /// own otherwise; a control whose live `enabled` is false, or gives no value, is drawn greyed, and takes nothing.
+    /// A control without a live `enabled` is drawn as it always was, in no scope of its own.
     pub fn draw(&mut self, ui: &mut egui::Ui, item: &HeldItem, control: &Control) {
-        let (rect, reached) = match control {
-            Control::Button(button) => self.button(ui, item, button),
-            Control::Toggle(toggle) => self.toggle(ui, toggle),
-            Control::Choice(choice) => self.choice(ui, choice),
-            Control::Slider(slider) => self.slider(ui, slider),
-            Control::Number(number) => self.number(ui, number),
-            Control::Field(field) => self.field(ui, item, field),
+        let own = match control {
+            Control::Button(button) => Some(&button.label),
+            Control::Toggle(Toggle { label, .. })
+            | Control::Choice(Choice { label, .. })
+            | Control::Slider(Slider { label, .. })
+            | Control::Number(Number { label, .. })
+            | Control::Field(Field { label, .. }) => label.as_ref(),
+        };
+        let label = match self.live_words(item.live.label.as_ref()) {
+            Some(text) if text.is_empty() && !matches!(control, Control::Button(_)) => None,
+            Some(text) => Some(text),
+            None => own.cloned(),
+        };
+        let label = label.as_deref();
+        let draw = |controls: &mut Self, ui: &mut egui::Ui| match control {
+            Control::Button(button) => controls.button(ui, item, button, label.unwrap_or_default()),
+            Control::Toggle(toggle) => controls.toggle(ui, toggle, label),
+            Control::Choice(choice) => controls.choice(ui, choice, label),
+            Control::Slider(slider) => controls.slider(ui, slider, label),
+            Control::Number(number) => controls.number(ui, number, label),
+            Control::Field(field) => controls.field(ui, item, field, label),
+        };
+        let (rect, reached) = match &item.live.enabled {
+            None => draw(self, ui),
+            Some(enabled) => {
+                let guard = self.guard(Some(enabled));
+                if !guard.holds() {
+                    self.disabled.insert(item.id.clone());
+                    if guard == Guard::NoValue {
+                        self.no_value.insert(item.id.clone());
+                    }
+                }
+                ui.add_enabled_ui(guard.holds(), |ui| draw(self, ui)).inner
+            }
         };
         self.places
             .insert(item.id.clone(), Place::of(rect, ui.clip_rect()));
@@ -212,7 +366,7 @@ impl<'v> Controls<'v> {
             self.pointed.insert(item.id.clone());
         }
         if response.clicked() {
-            self.ran(item, item.title.clone());
+            self.ran(item, self.title_of(item));
         }
     }
 
@@ -289,13 +443,15 @@ impl<'v> Controls<'v> {
         }
     }
 
-    /// A button, the item `item`'s: each press adds 1 to the number it counts, when it counts one, and is a press for
-    /// the session's events; or, when the item has a `do`, runs its actions in place of the press.
+    /// A button, the item `item`'s, that shows `label`: each press adds 1 to the number it counts, when it counts one,
+    /// and is a press for the session's events, which carries the label; or, when the item has a `do`, runs its
+    /// actions in place of the press.
     fn button(
         &mut self,
         ui: &mut egui::Ui,
         item: &HeldItem,
         button: &Button,
+        label: &str,
     ) -> (egui::Rect, bool) {
         let count = button
             .value
@@ -303,32 +459,37 @@ impl<'v> Controls<'v> {
             .map(|value| (value, self.number_of(value)));
         let response = ui.add_enabled(
             count.is_none_or(|(_, count)| count.is_some()),
-            egui::Button::new(cut(&button.label, SHOWN_LABEL_CHARS)),
+            egui::Button::new(cut(label, SHOWN_LABEL_CHARS)),
         );
         if response.clicked() {
             if let Some((value, Some(count))) = count {
                 self.set(value, StateValue::Number(count + 1.0));
             }
             if !item.actions.is_empty() {
-                self.ran(item, Some(button.label.clone()));
+                self.ran(item, Some(label.to_owned()));
             } else if self.live {
                 self.pressed.push(Press {
                     item: item.id.clone(),
-                    label: button.label.clone(),
+                    label: label.to_owned(),
                 });
             }
         }
         (response.rect, reaches(&response))
     }
 
-    /// A toggle: a checkbox, ticked while its value is true; a click flips the value.
-    fn toggle(&mut self, ui: &mut egui::Ui, toggle: &Toggle) -> (egui::Rect, bool) {
+    /// A toggle: a checkbox, ticked while its value is true, with `label` beside it; a click flips the value.
+    fn toggle(
+        &mut self,
+        ui: &mut egui::Ui,
+        toggle: &Toggle,
+        label: Option<&str>,
+    ) -> (egui::Rect, bool) {
         let held = match self.value(&toggle.value) {
             Some(StateValue::Bool(on)) => Some(*on),
             _ => None,
         };
         let mut on = held.unwrap_or(false);
-        let checkbox = match &toggle.label {
+        let checkbox = match label {
             Some(label) => egui::Checkbox::new(&mut on, cut(label, SHOWN_LABEL_CHARS)),
             None => egui::Checkbox::without_text(&mut on),
         };
@@ -340,9 +501,14 @@ impl<'v> Controls<'v> {
     }
 
     /// A choice: its options side by side as buttons, or one per line as radio buttons, the one equal to its value
-    /// selected; a click on an option sets the value to the option's.
-    fn choice(&mut self, ui: &mut egui::Ui, choice: &Choice) -> (egui::Rect, bool) {
-        if let Some(label) = &choice.label {
+    /// selected, under `label`; a click on an option sets the value to the option's.
+    fn choice(
+        &mut self,
+        ui: &mut egui::Ui,
+        choice: &Choice,
+        label: Option<&str>,
+    ) -> (egui::Rect, bool) {
+        if let Some(label) = label {
             ui.label(cut(label, SHOWN_LABEL_CHARS));
         }
         let held = self
@@ -389,9 +555,14 @@ impl<'v> Controls<'v> {
     }
 
     /// A slider from `min` to `max`, with its value beside it as it stands. The track shows the value within the
-    /// range and on the step, without changing it; a move sets a value there.
-    fn slider(&mut self, ui: &mut egui::Ui, slider: &Slider) -> (egui::Rect, bool) {
-        if let Some(label) = &slider.label {
+    /// range and on the step, without changing it; a move sets a value there. `label` is above it.
+    fn slider(
+        &mut self,
+        ui: &mut egui::Ui,
+        slider: &Slider,
+        label: Option<&str>,
+    ) -> (egui::Rect, bool) {
+        if let Some(label) = label {
             ui.label(cut(label, SHOWN_LABEL_CHARS));
         }
         let held = self.number_of(&slider.value);
@@ -433,7 +604,13 @@ impl<'v> Controls<'v> {
     /// its step; the step is also how much a drag of one point changes it, 1 without one. A number typed counts once
     /// Enter is pressed or the box is left: egui would otherwise take each keystroke's number, as "1" on the way to
     /// "15", which the range and the step then change, and egui drops the text typed once its value is changed.
-    fn number(&mut self, ui: &mut egui::Ui, number: &Number) -> (egui::Rect, bool) {
+    /// `label` is beside it.
+    fn number(
+        &mut self,
+        ui: &mut egui::Ui,
+        number: &Number,
+        label: Option<&str>,
+    ) -> (egui::Rect, bool) {
         let held = self.number_of(&number.value);
         let range = Range {
             min: number.min,
@@ -442,7 +619,7 @@ impl<'v> Controls<'v> {
         };
         let (moved, rect, reached) = ui
             .horizontal(|ui| {
-                if let Some(label) = &number.label {
+                if let Some(label) = label {
                     ui.label(cut(label, SHOWN_LABEL_CHARS));
                 }
                 // Within the range already, as egui would otherwise bring it there and take that for a change.
@@ -472,8 +649,15 @@ impl<'v> Controls<'v> {
     /// typed. The board takes no text past the caps of its state, and the box shows what the board took. A field
     /// whose item has a `do` runs its actions as the person presses the key that sends: Enter in a field of one line,
     /// which egui takes as the end of the input, and Ctrl+Enter in one of several, where Enter starts a new line.
-    fn field(&mut self, ui: &mut egui::Ui, item: &HeldItem, field: &Field) -> (egui::Rect, bool) {
-        if let Some(label) = &field.label {
+    /// `label` is above it, and the event a `send` records carries it.
+    fn field(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        field: &Field,
+        label: Option<&str>,
+    ) -> (egui::Rect, bool) {
+        if let Some(label) = label {
             ui.label(cut(label, SHOWN_LABEL_CHARS));
         }
         let held = match self.value(&field.value) {
@@ -520,7 +704,7 @@ impl<'v> Controls<'v> {
                 response.lost_focus()
             };
         if sent {
-            self.ran(item, field.label.clone());
+            self.ran(item, label.map(str::to_owned));
         }
         (response.rect, reaches(&response))
     }
@@ -607,6 +791,113 @@ fn decimals(value: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_operator_is_worked_out_with_the_values_of_the_pass_as_a_control_changed_them() {
+        let values: State = serde_json::from_value(serde_json::json!({
+            "count": 7, "half": 2.5, "on": true, "name": "Ada", "empty": ""
+        }))
+        .unwrap();
+        let mut controls = Controls::live(&values, egui::Id::new("operators"));
+        let eval = |controls: &Controls<'_>, expression: serde_json::Value| {
+            let expression: Expression = serde_json::from_value(expression).unwrap();
+            controls.eval(&expression).map(Cow::into_owned)
+        };
+        let value =
+            |json: serde_json::Value| Some(serde_json::from_value::<StateValue>(json).unwrap());
+        let v = |name: &str| serde_json::json!({"value": name});
+        for (expression, gives) in [
+            (v("count"), serde_json::json!(7)),
+            (
+                serde_json::json!({"eq": [v("name"), "Ada"]}),
+                serde_json::json!(true),
+            ),
+            (
+                serde_json::json!({"ne": [v("on"), true]}),
+                serde_json::json!(false),
+            ),
+            (
+                serde_json::json!({"lt": [v("half"), v("count")]}),
+                serde_json::json!(true),
+            ),
+            (
+                serde_json::json!({"le": [v("count"), 7]}),
+                serde_json::json!(true),
+            ),
+            (
+                serde_json::json!({"gt": [v("count"), 7]}),
+                serde_json::json!(false),
+            ),
+            (
+                serde_json::json!({"ge": [v("half"), 3]}),
+                serde_json::json!(false),
+            ),
+            (
+                serde_json::json!({"and": [v("on"), true, {"ne": [v("empty"), ""]}]}),
+                serde_json::json!(false),
+            ),
+            (
+                serde_json::json!({"or": [false, v("on")]}),
+                serde_json::json!(true),
+            ),
+            (
+                serde_json::json!({"not": v("on")}),
+                serde_json::json!(false),
+            ),
+            (
+                serde_json::json!({"add": [v("count"), v("half"), 1]}),
+                serde_json::json!(10.5),
+            ),
+            (
+                serde_json::json!({"sub": [v("count"), 10]}),
+                serde_json::json!(-3),
+            ),
+            (
+                serde_json::json!({"mul": [v("count"), v("half")]}),
+                serde_json::json!(17.5),
+            ),
+            (
+                serde_json::json!({"div": [v("count"), 2]}),
+                serde_json::json!(3.5),
+            ),
+            (
+                serde_json::json!({"div": [v("count"), 0]}),
+                serde_json::json!(0),
+            ),
+            (
+                serde_json::json!({"mod": [v("count"), 3]}),
+                serde_json::json!(1),
+            ),
+            (serde_json::json!({"mod": [-1, 3]}), serde_json::json!(2)),
+            (
+                serde_json::json!({"mod": [v("count"), 0]}),
+                serde_json::json!(0),
+            ),
+            (
+                serde_json::json!({"choose": [v("on"), "yes", "no"]}),
+                serde_json::json!("yes"),
+            ),
+            (
+                serde_json::json!({"format": ["{} has {} ({}) {{{}}}", v("name"), v("count"), v("half"), v("on")]}),
+                serde_json::json!("Ada has 7 (2.5) {true}"),
+            ),
+        ] {
+            assert_eq!(
+                eval(&controls, expression.clone()),
+                value(gives),
+                "{expression}"
+            );
+        }
+        // A value a control changed earlier in the pass is what the expressions read from then on.
+        controls.set(&Id::new("count").unwrap(), StateValue::Number(8.0));
+        assert_eq!(
+            eval(
+                &controls,
+                serde_json::json!({"format": ["{} so far", v("count")]})
+            ),
+            value(serde_json::json!("8 so far"))
+        );
+    }
 
     #[test]
     fn the_key_names_a_board_binds_are_egui_s_keys_as_its_code_names_them() {

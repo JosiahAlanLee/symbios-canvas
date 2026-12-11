@@ -101,7 +101,7 @@ pub enum EventKind {
     Press {
         /// The button's item.
         item: Id,
-        /// The button's label, as the board's document gives it.
+        /// The button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it.
         label: String,
     },
     /// A `send` action ran ([`Action::Send`](crate::Action::Send)), with the values it names as they stood after the

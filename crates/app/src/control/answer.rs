@@ -228,7 +228,7 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             };
             let written = world
                 .resource_mut::<Boards>()
-                .put_item(session, board, item)?;
+                .put_item(session, board, *item)?;
             retab(world, session, board);
             Answer::done(written)
         }
@@ -434,6 +434,7 @@ mod tests {
     ) -> Answer {
         let item = Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: id("note"),
             title: None,
             caption: None,
@@ -447,7 +448,7 @@ mod tests {
         answer(
             world,
             &Call::new(Some(id(session)), request),
-            Some(Kept::Item(kept)),
+            Some(Kept::Item(Box::new(kept))),
         )
     }
 
@@ -773,6 +774,7 @@ mod tests {
     fn every_request() -> Vec<Request> {
         let item = Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: id("note"),
             title: None,
             caption: None,
@@ -1003,6 +1005,7 @@ mod tests {
         let apply = |world: &mut World, caption: &str| {
             let items = vec![Item {
                 actions: Vec::new(),
+                live: Default::default(),
                 id: id("note"),
                 title: None,
                 caption: Some(caption.into()),
@@ -1095,6 +1098,7 @@ mod tests {
         };
         let note = Change::Put(Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: id("note"),
             title: None,
             caption: None,
@@ -1494,6 +1498,7 @@ mod tests {
         world.init_resource::<StandIn>();
         let play = symbios_canvas_protocol::HeldItem {
             actions: Vec::new(),
+            live: Default::default(),
             id: id("play"),
             title: None,
             caption: None,
@@ -1509,6 +1514,7 @@ mod tests {
             title: None,
             items: vec![Item {
                 actions: Vec::new(),
+                live: Default::default(),
                 id: id("play"),
                 title: None,
                 caption: None,

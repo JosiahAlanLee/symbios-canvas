@@ -3,7 +3,8 @@
 //! `board_apply`, the changes of a `board_patch`, and the types of a board's state; the fields of an event and the
 //! kinds of event it sends, each with its payload; the requests it answers and its limits by name ([`Description`]). A
 //! canvas describes too what a board does by itself: the keys of an action ([`action_fields`]), what runs a list of
-//! them ([`trigger_fields`]) and the keys a document may bind ([`KEY_NAMES`]). A
+//! them ([`trigger_fields`]) and the keys a document may bind ([`KEY_NAMES`]); and the operators of an expression
+//! ([`operator_fields`]), with each kind's live properties ([`live_fields`]). A
 //! canvas started for tests lists the requests for tests ([`FOR_TESTS`]) among those it answers; a canvas with a window
 //! does not answer them. A canvas answers `describe` with it, and `canvas kinds` prints the running canvas's, or the
 //! command line's own when none answers. Its tests read and write every field it names through the types it describes,
@@ -21,13 +22,14 @@ use serde_json::Value;
 
 use crate::action::KEY_NAMES;
 use crate::{
-    By, Id, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES,
-    MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES,
-    MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
-    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_STATE_BYTES,
-    MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
-    MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE,
-    MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
+    By, Id, Live, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_EXPRESSION_NODES,
+    MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
+    MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_IMAGE_PIXELS,
+    MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES,
+    MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_STATE_BYTES, MAX_STATE_NAMES,
+    MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
+    MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES,
+    MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
 };
 
 /// The build of the canvas this crate belongs to, as `status` reports a running canvas's in `app`.
@@ -79,6 +81,9 @@ pub struct KindInfo {
     /// What a put of it keeps to. Past each, the put is refused, and the failure's code says which limit it passed.
     #[serde(default)]
     pub limits: Vec<String>,
+    /// Its live properties, as an item's `live` gives them, each an expression of its type ([`live_fields`]).
+    #[serde(default)]
+    pub live: Vec<FieldInfo>,
 }
 
 /// One field of an item, of an item's content, of a layout's node or of a `board_apply`; one change of a
@@ -92,7 +97,8 @@ pub struct FieldInfo {
     /// hexadecimal digits; `base64`, a string of a file's bytes; `number`; `boolean`, `true` or `false`;
     /// `string[]`, an array of strings; `cell[][]`, an array of rows, each an array of cells; `node[]`, an array of a
     /// layout's nodes; `item[]`, an array of items; `option[]`, an array of a choice's options, each a number, a
-    /// string or an object; or `object`.
+    /// string or an object; `expression`, a literal or an object of one operator; `expression[]`, an array of them;
+    /// `array`, an array of anything; or `object`.
     #[serde(default)]
     pub r#type: String,
     /// Whether a put must give it. A kind's content is required, though `hash` may stand in its place, as the
@@ -171,6 +177,9 @@ pub struct Description {
     /// `Ctrl+Shift+` before it or none.
     #[serde(default)]
     pub key_names: Vec<String>,
+    /// The operators of an expression ([`operator_fields`]), each named by its key, with what it takes and gives.
+    #[serde(default)]
+    pub operators: Vec<FieldInfo>,
     /// The keys of a step of a `stand_in` ([`step_fields`]): listed by a canvas started for tests, which alone takes
     /// one, and left out by a canvas with a window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -212,7 +221,118 @@ fn kind(name: &str, shows: &str, fields: Vec<FieldInfo>, limits: Vec<String>) ->
         since: FIRST.to_owned(),
         fields,
         limits,
+        live: live_fields(name),
     }
+}
+
+/// The live properties of an item of the kind `kind`, in the order of [`Live::PROPERTIES`], as [`Live::of_kind`]
+/// gives them: each an expression of its type, which the board's values decide as the board is drawn.
+pub fn live_fields(kind: &str) -> Vec<FieldInfo> {
+    Live::of_kind(kind)
+        .into_iter()
+        .map(|property| {
+            let means = match property {
+                "shown" => "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in \
+                            cannot reach it",
+                "enabled" => "true or false: whether the control takes input; one not enabled is drawn greyed, and \
+                              the stand-in's step at it fails",
+                "title" => "text: the heading above the item, in place of its `title`",
+                "caption" => "text: the line below the item, in place of its `caption`",
+                "label" => "text: the control's words, in place of its `label`; a press's event carries them",
+                "text" => "text: what the item shows, in place of its content's text",
+                _ => "text: the Markdown the item renders, in place of its content's",
+            };
+            field(property, "expression", false, means)
+        })
+        .collect()
+}
+
+/// The operators of an expression, by their keys, in the order of
+/// [`Expression::OPERATORS`](crate::Expression::OPERATORS): what each takes, and what it gives. A literal, a number,
+/// `true` or `false`, or a string, is an expression too, written as it is.
+pub fn operator_fields() -> Vec<FieldInfo> {
+    let op = |name: &str, r#type: &str, means: &str| field(name, r#type, false, means);
+    vec![
+        op(
+            "value",
+            "id",
+            "a value of the board's state, by its name, which the state declares: of its type",
+        ),
+        op(
+            "eq",
+            "expression[]",
+            "two of one type: true while they are equal",
+        ),
+        op(
+            "ne",
+            "expression[]",
+            "two of one type: true while they differ",
+        ),
+        op(
+            "lt",
+            "expression[]",
+            "two numbers: true while the first is below the second",
+        ),
+        op(
+            "le",
+            "expression[]",
+            "two numbers: true while the first is at most the second",
+        ),
+        op(
+            "gt",
+            "expression[]",
+            "two numbers: true while the first is above the second",
+        ),
+        op(
+            "ge",
+            "expression[]",
+            "two numbers: true while the first is at least the second",
+        ),
+        op(
+            "and",
+            "expression[]",
+            "two or more true or false: true while every one is",
+        ),
+        op(
+            "or",
+            "expression[]",
+            "two or more true or false: true while one is",
+        ),
+        op(
+            "not",
+            "expression",
+            "true or false, not in a list: the other",
+        ),
+        op("add", "expression[]", "two or more numbers: their sum"),
+        op(
+            "sub",
+            "expression[]",
+            "two numbers: the first less the second",
+        ),
+        op("mul", "expression[]", "two or more numbers: their product"),
+        op(
+            "div",
+            "expression[]",
+            "two numbers: the first divided by the second; 0 for a division by 0",
+        ),
+        op(
+            "mod",
+            "expression[]",
+            "two numbers: the remainder of the first divided by the second, from 0 up to the second's size, as for \
+             turning pages round; 0 for a division by 0",
+        ),
+        op(
+            "choose",
+            "expression[]",
+            "three: a true or false, then what it gives while that is true and what while it is false, of one type",
+        ),
+        op(
+            "format",
+            "array",
+            "a template, a string with `{}` where each value goes and `{{` and `}}` for braces, then one expression \
+             for each `{}`: text, a whole number with no decimal point, `true` or `false`, a string as it is",
+        ),
+    ]
 }
 
 /// The fields every item has, whatever its kind: `id`, `title`, `caption`, `content` and `do`.
@@ -262,6 +382,18 @@ pub fn item_fields() -> Vec<FieldInfo> {
                  one line or Ctrl+Enter in one of several; a text's, a Markdown's, an image's or a table's as the \
                  person clicks it. A toggle, a choice, a slider and a number take none: a `when` on their value does \
                  what one would"
+            ),
+        ),
+        field(
+            "live",
+            "object",
+            false,
+            format!(
+                "the item's live properties: each property its kind has, as each kind's `live` lists them, with an \
+                 expression of the board's values that decides it as the board is drawn, in place of what the item \
+                 says without it; each expression at most {MAX_EXPRESSION_NODES} nodes and {MAX_EXPRESSION_DEPTH} \
+                 deep, of the operators `operators` lists, and a board's expressions, in its items' and its layout's \
+                 live properties and its actions' `set`s, at most {MAX_BOARD_EXPRESSION_NODES} nodes together"
             ),
         ),
     ]
@@ -345,6 +477,13 @@ pub fn layout_fields() -> Vec<FieldInfo> {
             false,
             "a name for the node, for live properties and tracks to reach it: each given once in a layout, and \
              apart from the board's item ids, which may be the same words",
+        ),
+        field(
+            "live",
+            "object",
+            false,
+            "the node's live properties: `shown` alone, an expression of the board's values that gives true or false, \
+             while which the node and every item in it are drawn; a node not shown takes no room",
         ),
         field(
             "at",
@@ -668,7 +807,8 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     "label",
                     "string",
                     true,
-                    "the button's label, as the board's document gives it",
+                    "the button's label as it was drawn: its live `label`'s when it has one, or as the board's \
+                     document gives it",
                 ),
             ],
         },
@@ -727,8 +867,8 @@ pub fn action_fields() -> Vec<FieldInfo> {
             false,
             format!(
                 "values of the board's state, 1 to {MAX_ACTION_NAMES}, each a name with the value it is set to, a \
-                 number, true or false, or a string of the name's type; an object in a value's place is an \
-                 expression, which a later build reads; {one}"
+                 number, true or false, or a string of the name's type, or an expression that gives one, computed \
+                 from the values as they stand after the actions before it; {one}"
             ),
         ),
         field(
@@ -1173,6 +1313,9 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("trigger_actions", count(MAX_TRIGGER_ACTIONS)),
         ("trigger_sends", count(MAX_TRIGGER_SENDS)),
         ("trigger_send_bytes", count(MAX_TRIGGER_SEND_BYTES)),
+        ("expression_nodes", count(MAX_EXPRESSION_NODES)),
+        ("expression_depth", count(MAX_EXPRESSION_DEPTH)),
+        ("board_expression_nodes", count(MAX_BOARD_EXPRESSION_NODES)),
     ]
     .into_iter()
     .map(|(name, cap)| (name.to_owned(), cap))
@@ -1222,6 +1365,7 @@ pub fn description_when(for_tests: bool) -> Description {
         actions: action_fields(),
         triggers: trigger_fields(),
         key_names: KEY_NAMES.iter().map(|name| (*name).to_owned()).collect(),
+        operators: operator_fields(),
         steps: if for_tests { step_fields() } else { Vec::new() },
         limits: limits(),
     }
@@ -1347,6 +1491,11 @@ mod tests {
             "action[]" | "when[]" => value
                 .as_array()
                 .is_some_and(|actions| actions.iter().all(Value::is_object)),
+            "expression" => !value.is_null() && !value.is_array(),
+            "expression[]" => value
+                .as_array()
+                .is_some_and(|list| list.iter().all(|value| is_of(value, "expression"))),
+            "array" => value.is_array(),
             "option[]" => value.as_array().is_some_and(|options| {
                 options
                     .iter()
@@ -1561,7 +1710,8 @@ mod tests {
             "title": "Where we are",
             "caption": "as of today",
             "content": every_field("markdown"),
-            "do": [{"toggle": "open"}]
+            "do": [{"toggle": "open"}],
+            "live": {"shown": {"value": "open"}}
         });
         check_fields::<Item>("an item", &full, &[], &item_fields());
     }
@@ -1581,6 +1731,8 @@ mod tests {
             .chain(event_kinds().into_iter().flat_map(|info| info.payload))
             .chain(action_fields())
             .chain(trigger_fields())
+            .chain(operator_fields())
+            .chain(infos.iter().flat_map(|info| info.live.clone()))
             .collect();
         let events = event_kinds();
         let since = infos
@@ -1651,7 +1803,8 @@ mod tests {
         let described: BTreeSet<String> = fields.iter().map(|field| field.name.clone()).collect();
         assert_eq!(listed, described);
 
-        let node = json!({"row": [{"item": "a"}], "weight": 2, "id": "top"});
+        let node =
+            json!({"row": [{"item": "a"}], "weight": 2, "id": "top", "live": {"shown": true}});
         let column = json!({"column": [{"item": "b"}]});
         let deck = json!({"pages": [{"item": "c"}], "page": "slide"});
         let feed = json!({"scroll": {"item": "d"}});
@@ -1879,7 +2032,8 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 32);
+        assert_eq!(described.limits.len(), 35);
+        assert_eq!(described.operators, operator_fields());
         assert_eq!(described.limits["trigger_actions"], 256);
         assert_eq!(described.limits["trigger_sends"], 8);
         assert_eq!(described.limits["trigger_send_bytes"], 1024 * 1024);
@@ -2040,6 +2194,105 @@ mod tests {
     }
 
     #[test]
+    fn the_operators_and_each_kinds_live_properties_are_the_crates_with_their_types_and_caps() {
+        let operators = operator_fields();
+        let names: Vec<&str> = operators.iter().map(|field| field.name.as_str()).collect();
+        assert_eq!(names, crate::Expression::OPERATORS);
+        // serde names every operator an expression reads when it meets one it does not.
+        let error = serde_json::from_value::<crate::Expression>(json!({"undescribed": 1}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(listed_after(&error, "expected one of "), names);
+        let samples = [
+            json!({"value": "count"}),
+            json!({"eq": [1, 2]}),
+            json!({"ne": ["a", "b"]}),
+            json!({"lt": [1, 2]}),
+            json!({"le": [1, 2]}),
+            json!({"gt": [1, 2]}),
+            json!({"ge": [1, 2]}),
+            json!({"and": [true, false]}),
+            json!({"or": [true, false]}),
+            json!({"not": true}),
+            json!({"add": [1, 2]}),
+            json!({"sub": [1, 2]}),
+            json!({"mul": [1, 2]}),
+            json!({"div": [1, 2]}),
+            json!({"mod": [1, 2]}),
+            json!({"choose": [true, 1, 2]}),
+            json!({"format": ["{} of {}", 1, 2]}),
+        ];
+        for (field, sample) in operators.iter().zip(&samples) {
+            assert!(
+                is_of(&sample[&field.name], &field.r#type),
+                "`{}` is not a {}",
+                field.name,
+                field.r#type
+            );
+            assert!(
+                !field.required && field.since == FIRST && !field.means.is_empty(),
+                "{field:?}"
+            );
+            let read: crate::Expression = serde_json::from_value(sample.clone()).unwrap();
+            assert_eq!(read.check(), Ok(()), "{sample}");
+        }
+        // Each kind lists the live properties its items may give, each an expression, and an item of the kind reads
+        // and keeps its rules with every one of them, and is refused one it lacks.
+        for info in kinds() {
+            let properties: Vec<&str> = info.live.iter().map(|field| field.name.as_str()).collect();
+            assert_eq!(properties, Live::of_kind(&info.kind), "a {}", info.kind);
+            let mut live = serde_json::Map::new();
+            for field in &info.live {
+                assert_eq!(field.r#type, "expression", "{field:?}");
+                assert!(!field.required && field.since == FIRST, "{field:?}");
+                let sample = if Live::type_of(&field.name) == crate::StateType::Bool {
+                    json!(true)
+                } else {
+                    json!("words")
+                };
+                live.insert(field.name.clone(), sample);
+            }
+            let item: Item = serde_json::from_value(json!({
+                "id": "a",
+                "content": every_field(&info.kind),
+                "live": live
+            }))
+            .unwrap();
+            assert_eq!(item.check_live(), Ok(()), "a {}", info.kind);
+            assert_eq!(serde_json::to_value(&item.live).unwrap(), json!(live));
+            for lacked in Live::PROPERTIES
+                .iter()
+                .filter(|property| !properties.contains(property))
+            {
+                let item: Item = serde_json::from_value(json!({
+                    "id": "a",
+                    "content": every_field(&info.kind),
+                    "live": {*lacked: "words"}
+                }))
+                .unwrap();
+                assert_eq!(item.check_live().unwrap_err().code, crate::Code::BadContent);
+            }
+        }
+        // Every live property is some kind's, and the layout's node has `shown`.
+        let error = serde_json::from_value::<Live>(json!({"undescribed": 1}))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(listed_after(&error, "expected one of "), Live::PROPERTIES);
+        let described = description();
+        assert_eq!(described.limits["expression_nodes"], 256);
+        assert_eq!(described.limits["expression_depth"], 16);
+        assert_eq!(described.limits["board_expression_nodes"], 4_096);
+        assert_eq!(described.operators, operators);
+        let written = serde_json::to_value(&described).unwrap();
+        assert_eq!(written["kinds"][4]["live"][1]["name"], "enabled");
+        let older: KindInfo = serde_json::from_value(json!({"kind": "text"})).unwrap();
+        assert!(
+            older.live.is_empty(),
+            "a kind from before live properties reads"
+        );
+    }
+
+    #[test]
     fn an_actions_keys_and_what_runs_actions_are_the_crates_with_their_types() {
         // serde names every key an action reads when it meets one it does not.
         let error =
@@ -2170,7 +2423,7 @@ mod tests {
         let read: Vec<KindInfo> = serde_json::from_value(written.clone()).unwrap();
         assert_eq!(read, infos);
 
-        written[0]["live"] = json!(["scroll"]);
+        written[0]["tracks"] = json!(["scroll"]);
         written[0]["fields"][0]["default"] = json!("");
         let read: Vec<KindInfo> = serde_json::from_value(written).unwrap();
         assert_eq!(read, infos);

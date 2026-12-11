@@ -259,8 +259,17 @@ static COMMANDS: [Command; 24] = [
                press and may leave out `value`; `keys` binds keys, named as egui names them, with Ctrl+ or Shift+, \
                to actions, such as {\"ArrowRight\": [{\"step\": \"slide\", \"max\": 2}]}; and `when`, such as \
                [{\"changes\": \"slide\", \"do\": [{\"send\": \"turned\", \"values\": [\"slide\"]}]}], runs actions \
-               as a value changes, whoever changed it, though never for a change a `when` made. `canvas kinds` \
-               lists the actions, what runs them and the key names. A file is sent only \
+               as a value changes, whoever changed it, though never for a change a `when` made. An item's \
+               \"live\", beside its content, gives properties worked out from the values each time it is drawn: \
+               \"shown\" (any item, true or false; one not shown takes no room), \"title\" and \"caption\" (any \
+               item), \"enabled\" (a control, true or false; one not enabled is greyed and takes no input), \
+               \"label\" (a control), \"text\" (a text) and \"markdown\" (a Markdown), and a layout's node may give \
+               \"live\": {\"shown\": ...}. Each is an expression: a literal, {\"value\": \"<name>\"}, or one \
+               operator over a list, such as {\"label\": {\"format\": [\"Count: {}\", {\"value\": \"count\"}]}, \
+               \"enabled\": {\"ne\": [{\"value\": \"name\"}, \"\"]}}; a `set` may give one in a value's place, \
+               such as {\"set\": {\"count\": {\"add\": [{\"value\": \"count\"}, 2]}}}. Each expression is \
+               checked against the state's names and types, at most 256 nodes and 16 deep. `canvas kinds` lists the \
+               actions, what runs them, the key names, the operators and each kind's live properties. A file is sent only \
                when the canvas's store lacks it, so the same document again sends no file, makes no revision and \
                leaves the values as they are. A document with problems changes nothing: the failure, \
                `bad_document`, lists each with its place. With --show, the board's tab comes to the front inside \
@@ -1052,6 +1061,7 @@ fn item(on: OnItem, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Fa
                 board,
                 item: Item {
                     actions: Vec::new(),
+                    live: Default::default(),
                     id: item,
                     title: words.value("title").map(str::to_owned),
                     caption: words.value("caption").map(str::to_owned),
@@ -2464,7 +2474,8 @@ mod tests {
             .iter()
             .map(|field| field["name"].as_str().unwrap())
             .collect();
-        assert_eq!(item, ["id", "title", "caption", "content", "do"]);
+        assert_eq!(item, ["id", "title", "caption", "content", "do", "live"]);
+        assert_eq!(result["operators"], json!(describe::operator_fields()));
         assert_eq!(result["actions"], json!(describe::action_fields()));
         assert_eq!(result["triggers"], json!(describe::trigger_fields()));
         assert_eq!(result["key_names"], json!(KEY_NAMES.as_slice()));
@@ -2479,6 +2490,7 @@ mod tests {
             assert_eq!(kind["since"], info.since.as_str());
             assert_eq!(kind["fields"], json!(info.fields));
             assert_eq!(kind["limits"], json!(info.limits));
+            assert_eq!(kind["live"], json!(info.live));
             let from = kind["from"].as_str().unwrap_or_default();
             if symbios_canvas_protocol::Control::KINDS.contains(&info.kind.as_str()) {
                 // Only a document or a patch puts a control: no file holds one, and `canvas item put` puts none.

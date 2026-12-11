@@ -820,6 +820,7 @@ mod tests {
                 &store,
                 &Item {
                     actions: Vec::new(),
+                    live: Default::default(),
                     id: id(name),
                     title: None,
                     caption: None,

@@ -523,6 +523,7 @@ pub(crate) mod tests {
                 board: Id::new("plan").unwrap(),
                 item: Item {
                     actions: Vec::new(),
+                    live: Default::default(),
                     id: Id::new("intro").unwrap(),
                     title: title.map(str::to_owned),
                     caption: None,
@@ -766,6 +767,7 @@ pub(crate) mod tests {
     fn a_document_names_once_what_its_items_and_its_layout_use_that_the_canvas_lacks() {
         let table = |id: &str| Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: Id::new(id).unwrap(),
             title: None,
             caption: None,
@@ -776,6 +778,7 @@ pub(crate) mod tests {
         };
         let image = Item {
             actions: Vec::new(),
+            live: Default::default(),
             id: Id::new("fig").unwrap(),
             title: None,
             caption: None,

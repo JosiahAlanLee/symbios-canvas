@@ -335,6 +335,7 @@ mod tests {
                 layout: Some(Node::new(Part::Item(id("intro")))),
                 items: vec![HeldItem {
                     actions: Vec::new(),
+                    live: Default::default(),
                     id: id("intro"),
                     title: None,
                     caption: None,
