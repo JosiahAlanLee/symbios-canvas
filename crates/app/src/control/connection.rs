@@ -641,6 +641,8 @@ mod tests {
             (kept, inbox)
         });
         let text = |name: &str| Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: Id::new(name).unwrap(),
@@ -739,6 +741,8 @@ mod tests {
             (kept, inbox)
         });
         let item = symbios_canvas_protocol::Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: symbios_canvas_protocol::Id::new("note").unwrap(),
@@ -762,6 +766,8 @@ mod tests {
         );
         let (held, inbox) = app.join().unwrap();
         let lacking_item = symbios_canvas_protocol::Item {
+            mark: false,
+            marks: Vec::new(),
             content: symbios_canvas_protocol::Content::Stored {
                 kind: symbios_canvas_protocol::Kind::Text,
                 hash: never.clone(),

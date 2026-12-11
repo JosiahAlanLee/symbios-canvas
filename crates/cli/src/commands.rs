@@ -239,43 +239,46 @@ static COMMANDS: [Command; 24] = [
             flags: &["stdin", "show", "reset-state"],
         },
         does: "make one of the session's boards what a document says, in one call: the JSON {\"title\": ..., \
-               \"items\": [<item>, ...], \"layout\": <node>, \"state\": {\"<name>\": <value>, ...}, \"keys\": \
-               {...}, \"when\": [...]}, read from a file or stdin, each part optional. An item \
-               is as `item_put` carries it, such as {\"id\": \"intro\", \"caption\": \"...\", \"content\": \
-               {\"kind\": \"markdown\", \"markdown\": \"...\"}}, and its content may name a file in place of its \
-               own field, such as {\"kind\": \"image\", \"file\": \"figure.png\", \"alt\": \"...\"}, read as `item \
-               put --file` reads it, a relative path from the directory the command runs in; `canvas kinds` lists \
-               each kind's fields, and `layout set` a layout's. A board the session lacks is made, the items the \
-               document does not name are removed, and a board without a title takes its id. `state` declares the \
-               names of the board's state, each with its starting value, a number, true or false, or a string, whose \
-               type the name keeps: a name the board has a value of that type for keeps its value, a new one starts \
-               from its starting value, and a name not declared goes; with --reset-state every value starts again \
-               from its starting value. `state get` and `state set` read and set the values. A board acts by itself \
-               through actions, run in their order, each one of {\"set\": {\"<name>\": <value>, ...}}, \
-               {\"toggle\": \"<name>\"}, {\"step\": \"<name>\", \"by\": 1, \"min\": 0, \"max\": 2, \"wrap\": true} and \
-               {\"send\": \"<what>\", \"values\": [\"<name>\", ...]}, which records a `send` event for the agent: an \
-               item's \"do\" runs as the person presses a button, presses Enter in a field (Ctrl+Enter in one of \
-               several lines) or clicks a text, a Markdown, an image or a table, and a button with \"do\" records no \
-               press and may leave out `value`; `keys` binds keys, named as egui names them, with Ctrl+ or Shift+, \
-               to actions, such as {\"ArrowRight\": [{\"step\": \"slide\", \"max\": 2}]}; and `when`, such as \
-               [{\"changes\": \"slide\", \"do\": [{\"send\": \"turned\", \"values\": [\"slide\"]}]}], runs actions \
-               as a value changes, whoever changed it, though never for a change a `when` made. An item's \
-               \"live\", beside its content, gives properties worked out from the values each time it is drawn: \
-               \"shown\" (any item, true or false; one not shown takes no room), \"title\" and \"caption\" (any \
-               item), \"enabled\" (a control, true or false; one not enabled is greyed and takes no input), \
-               \"label\" (a control), \"text\" (a text) and \"markdown\" (a Markdown), and a layout's node may give \
-               \"live\": {\"shown\": ...}. Each is an expression: a literal, {\"value\": \"<name>\"}, or one \
-               operator over a list, such as {\"label\": {\"format\": [\"Count: {}\", {\"value\": \"count\"}]}, \
-               \"enabled\": {\"ne\": [{\"value\": \"name\"}, \"\"]}}; a `set` may give one in a value's place, \
-               such as {\"set\": {\"count\": {\"add\": [{\"value\": \"count\"}, 2]}}}. Each expression is \
-               checked against the state's names and types, at most 256 nodes and 16 deep. `canvas kinds` lists the \
-               actions, what runs them, the key names, the operators and each kind's live properties. A file is sent only \
-               when the canvas's store lacks it, so the same document again sends no file, makes no revision and \
-               leaves the values as they are. A document with problems changes nothing: the failure, \
-               `bad_document`, lists each with its place. With --show, the board's tab comes to the front inside \
-               the canvas in the same call, as `board show` brings it. With --snapshot <path>, the board is drawn \
-               once it is applied, as `canvas snapshot` draws it, and the answer adds `snapshot`: what `canvas \
-               snapshot` prints, which says why when there is no picture; the board stays applied either way",
+               \"items\": [<item>, ...], \"layout\": <node>, \"state\": {\"<name>\": <value>, ...}, \"keys\": {...}, \
+               \"when\": [...]}, read from a file or stdin, each part optional. An item is as `item_put` carries it, \
+               such as {\"id\": \"intro\", \"caption\": \"...\", \"content\": {\"kind\": \"markdown\", \"markdown\": \
+               \"...\"}}, and its content may name a file in place of its own field, such as {\"kind\": \"image\", \
+               \"file\": \"figure.png\", \"alt\": \"...\"}, read as `item put --file` reads it, a relative path from \
+               the directory the command runs in; `canvas kinds` lists each kind's fields, and `layout set` a \
+               layout's. An item may give \"mark\": true, which frames it for the person to see which one is meant, \
+               and an image \"marks\", at most 100 regions of it in its pixels, each {\"at\": [x, y], \"size\": [w, \
+               h], \"label\": \"...\"}, a rectangle, or a ring round `at` without `size`, drawn over it with its \
+               words. A board the session lacks is made, the items the document does not name are removed, and a board \
+               without a title takes its id. `state` declares the names of the board's state, each with its starting \
+               value, a number, true or false, or a string, whose type the name keeps: a name the board has a value of \
+               that type for keeps its value, a new one starts from its starting value, and a name not declared goes; \
+               with --reset-state every value starts again from its starting value. `state get` and `state set` read \
+               and set the values. A board acts by itself through actions, run in their order, each one of {\"set\": \
+               {\"<name>\": <value>, ...}}, {\"toggle\": \"<name>\"}, {\"step\": \"<name>\", \"by\": 1, \"min\": 0, \
+               \"max\": 2, \"wrap\": true} and {\"send\": \"<what>\", \"values\": [\"<name>\", ...]}, which records a \
+               `send` event for the agent: an item's \"do\" runs as the person presses a button, presses Enter in a \
+               field (Ctrl+Enter in one of several lines) or clicks a text, a Markdown, an image or a table, and a \
+               button with \"do\" records no press and may leave out `value`; `keys` binds keys, named as egui names \
+               them, with Ctrl+ or Shift+, to actions, such as {\"ArrowRight\": [{\"step\": \"slide\", \"max\": 2}]}; \
+               and `when`, such as [{\"changes\": \"slide\", \"do\": [{\"send\": \"turned\", \"values\": \
+               [\"slide\"]}]}], runs actions as a value changes, whoever changed it, though never for a change a \
+               `when` made. An item's \"live\", beside its content, gives properties worked out from the values each \
+               time it is drawn: \"shown\" (any item, true or false; one not shown takes no room), \"title\" and \
+               \"caption\" (any item), \"mark\" (any item, true or false; it frames the item while true), \"enabled\" \
+               (a control, true or false; one not enabled is greyed and takes no input), \"label\" (a control), \
+               \"text\" (a text) and \"markdown\" (a Markdown), and a layout's node may give \"live\": {\"shown\": \
+               ...}. Each is an expression: a literal, {\"value\": \"<name>\"}, or one operator over a list, such as \
+               {\"label\": {\"format\": [\"Count: {}\", {\"value\": \"count\"}]}, \"enabled\": {\"ne\": [{\"value\": \
+               \"name\"}, \"\"]}}; a `set` may give one in a value's place, such as {\"set\": {\"count\": {\"add\": \
+               [{\"value\": \"count\"}, 2]}}}. Each expression is checked against the state's names and types, at most \
+               256 nodes and 16 deep. `canvas kinds` lists the actions, what runs them, the key names, the operators \
+               and each kind's live properties. A file is sent only when the canvas's store lacks it, so the same \
+               document again sends no file, makes no revision and leaves the values as they are. A document with \
+               problems changes nothing: the failure, `bad_document`, lists each with its place. With --show, the \
+               board's tab comes to the front inside the canvas in the same call, as `board show` brings it. With \
+               --snapshot <path>, the board is drawn once it is applied, as `canvas snapshot` draws it, and the answer \
+               adds `snapshot`: what `canvas snapshot` prints, which says why when there is no picture; the board \
+               stays applied either way",
         example: "canvas board apply review --file review.json --show --snapshot review.png",
         runs: Runs::Apply,
     },
@@ -288,19 +291,19 @@ static COMMANDS: [Command; 24] = [
             values: &["file", SNAPSHOT, SESSION],
             flags: &["stdin", "show"],
         },
-        does: "change one of the session's boards by a list of small changes, in one call: the JSON [<change>, \
-               ...], read from a file or stdin, each change an object of one key, applied in their order, \
-               together or not at all, as one revision. {\"put\": <item>} puts an item as `board apply` reads \
-               one, its content naming a file if it likes; {\"remove\": \"<item>\"} removes one; {\"set\": \
-               {\"item\": \"<item>\", \"caption\": \"...\"}} gives an item on the board a new `title`, \
-               `caption` or, for an image, `alt`, null taking one away; {\"layout\": <node>} sets the layout, \
-               null the default; {\"title\": \"...\"} sets the board's title; {\"state\": {\"<name>\": <value>, \
-               ...}} declares names of the board's state with their starting values as `board apply` does, null \
-               declaring a name no more. Each change meets the board as those before it left it. A file is sent only when the canvas's store lacks it. A patch that \
-               changes nothing makes no revision; one with problems changes nothing: the failure, \
-               `bad_document`, lists each at its change. With --show, the board's tab comes to the front inside \
-               the canvas in the same call, as `board show` brings it, and with --snapshot <path> the board is \
-               drawn to that file once it is patched and the answer adds `snapshot`, as for `board apply`",
+        does: "change one of the session's boards by a list of small changes, in one call: the JSON [<change>, ...], \
+               read from a file or stdin, each change an object of one key, applied in their order, together or not at \
+               all, as one revision. {\"put\": <item>} puts an item as `board apply` reads one, its content naming a \
+               file if it likes; {\"remove\": \"<item>\"} removes one; {\"set\": {\"item\": \"<item>\", \"caption\": \
+               \"...\"}} gives an item on the board a new `title`, `caption` or `mark`, true or false, or, for an \
+               image, `alt` or `marks`, null taking one away; {\"layout\": <node>} sets the layout, null the default; \
+               {\"title\": \"...\"} sets the board's title; {\"state\": {\"<name>\": <value>, ...}} declares names of \
+               the board's state with their starting values as `board apply` does, null declaring a name no more. Each \
+               change meets the board as those before it left it. A file is sent only when the canvas's store lacks \
+               it. A patch that changes nothing makes no revision; one with problems changes nothing: the failure, \
+               `bad_document`, lists each at its change. With --show, the board's tab comes to the front inside the \
+               canvas in the same call, as `board show` brings it, and with --snapshot <path> the board is drawn to \
+               that file once it is patched and the answer adds `snapshot`, as for `board apply`",
         example: "canvas board patch review --file patch.json",
         runs: Runs::Patch,
     },
@@ -503,7 +506,8 @@ static COMMANDS: [Command; 24] = [
                answers it: `events`, each with its `seq`, its `time` in seconds since the Unix epoch, its `board`, \
                `by`, what set it off, `person` for the person in the window, which `canvas kinds` lists with the \
                rest, its `kind` and its `payload`, such as a `press` of a button with its `item` and `label`, or a \
-               `send` an action of the board ran, with its `what` and `values`; \
+               `send` an action of the board ran, with its `what` and `values`, and the pixel a click on an image \
+               fell on as `point`; \
                `next`, what to pass as --since next time; and `dropped`, how many after --since the canvas no longer \
                keeps. With --wait, when there is no event yet, the command waits up to that many seconds, 110 at \
                most, and prints the first page that comes, or an empty page when none came: a watcher runs it again \
@@ -1060,6 +1064,8 @@ fn item(on: OnItem, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Fa
             Request::ItemPut {
                 board,
                 item: Item {
+                    mark: false,
+                    marks: Vec::new(),
                     actions: Vec::new(),
                     live: Default::default(),
                     id: item,
@@ -2474,7 +2480,12 @@ mod tests {
             .iter()
             .map(|field| field["name"].as_str().unwrap())
             .collect();
-        assert_eq!(item, ["id", "title", "caption", "content", "do", "live"]);
+        assert_eq!(
+            item,
+            [
+                "id", "title", "caption", "mark", "marks", "content", "do", "live"
+            ]
+        );
         assert_eq!(result["operators"], json!(describe::operator_fields()));
         assert_eq!(result["actions"], json!(describe::action_fields()));
         assert_eq!(result["triggers"], json!(describe::trigger_fields()));

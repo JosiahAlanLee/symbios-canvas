@@ -488,7 +488,21 @@ mod tests {
 
     impl Drawing {
         fn new(items: Vec<HeldItem>, layout: serde_json::Value, values: serde_json::Value) -> Self {
-            let dir = crate::control::tests::TestDir::new("ui-drawing");
+            Self::in_dir(
+                crate::control::tests::TestDir::new("ui-drawing"),
+                items,
+                layout,
+                values,
+            )
+        }
+
+        /// A drawing whose store is the one in `dir`, which may hold contents already.
+        fn in_dir(
+            dir: crate::control::tests::TestDir,
+            items: Vec<HeldItem>,
+            layout: serde_json::Value,
+            values: serde_json::Value,
+        ) -> Self {
             let store = crate::store::Store::open(
                 &dir.join("store"),
                 symbios_canvas_protocol::MAX_STORE_BYTES,
@@ -654,10 +668,41 @@ mod tests {
             values: serde_json::Value,
             keys: serde_json::Value,
         ) -> Self {
+            Self::in_dir(
+                crate::control::tests::TestDir::new("ui-drawing"),
+                items,
+                values,
+                keys,
+            )
+        }
+
+        /// A page whose store is the one in `dir`, drawn until each content its items show is ready, as the
+        /// window's loop draws again once a loader wakes it.
+        fn ready_in(dir: crate::control::tests::TestDir, items: serde_json::Value) -> Self {
+            let mut live = Self::in_dir(dir, items, json!({}), json!({}));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while live.drawing.shown.waiting() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the contents are made ready"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                live.pass(Vec::new());
+            }
+            live.pass(Vec::new());
+            live
+        }
+
+        fn in_dir(
+            dir: crate::control::tests::TestDir,
+            items: serde_json::Value,
+            values: serde_json::Value,
+            keys: serde_json::Value,
+        ) -> Self {
             let items: Vec<HeldItem> = serde_json::from_value(items).unwrap();
             let layout = json!({"column": items.iter().map(|held| json!({"item": held.id})).collect::<Vec<_>>()});
             let mut live = Self {
-                drawing: Drawing::new(items, layout, values),
+                drawing: Drawing::in_dir(dir, items, layout, values),
                 keys: serde_json::from_value(keys).unwrap(),
                 time: 0.0,
             };
@@ -693,6 +738,8 @@ mod tests {
                 Controls::live(&drawing.values, egui::Id::new(("board", &s1, &board)))
                     .with_keys(&self.keys);
             let (shown, loader) = (&mut drawing.shown, &drawing.loader);
+            // What the loaders made ready since the last pass, as the window takes it in before it draws.
+            shown.take_ready(loader, &drawing.ctx);
             drawing
                 .ctx
                 .run_ui(input, |ui| {
@@ -712,15 +759,29 @@ mod tests {
         /// A click at the middle of the item `item`, over three passes, as the person's: what the last did.
         fn click(&mut self, item: &str) -> Drawn {
             let spot = self.pass(Vec::new()).places[&id(item)].rect.center();
-            let button = |pressed| egui::Event::PointerButton {
-                pos: spot,
+            self.click_at(spot)
+        }
+
+        /// A click at `spot`, over three passes, as the person's: what the last did.
+        fn click_at(&mut self, spot: egui::Pos2) -> Drawn {
+            self.press_and_release(spot, spot)
+        }
+
+        /// A press at `press` and a release at `release`, the pointer moved there with the button held, over four
+        /// passes, as the person's: what the last did.
+        fn press_and_release(&mut self, press: egui::Pos2, release: egui::Pos2) -> Drawn {
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
                 button: egui::PointerButton::Primary,
                 pressed,
                 modifiers: egui::Modifiers::NONE,
             };
-            self.pass(vec![egui::Event::PointerMoved(spot)]);
-            self.pass(vec![button(true)]);
-            self.pass(vec![button(false)])
+            self.pass(vec![egui::Event::PointerMoved(press)]);
+            self.pass(vec![button(press, true)]);
+            if release != press {
+                self.pass(vec![egui::Event::PointerMoved(release)]);
+            }
+            self.pass(vec![button(release, false)])
         }
     }
 
@@ -753,6 +814,154 @@ mod tests {
                 _ => "not a key",
             })
             .collect()
+    }
+
+    /// What set a run off: the item, the words seen on it and the pixel of an image clicked.
+    type Clicked<'a> = (&'a str, Option<&'a str>, Option<[u32; 2]>);
+
+    /// What each run of a pass was set off by.
+    fn clicked(drawn: &Drawn) -> Vec<Clicked<'_>> {
+        drawn
+            .runs
+            .iter()
+            .map(|run| match &run.trigger {
+                actions::Trigger::Item { item, label, point } => {
+                    (item.as_str(), label.as_deref(), *point)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// An image item of `width` by `height` pixels, titled and captioned, whose `do` sends: the content `hash` names,
+    /// which a store holds or not.
+    fn picture(name: &str, [width, height]: [u32; 2], hash: &str) -> serde_json::Value {
+        json!({
+            "id": name, "title": name, "caption": "a caption",
+            "content": {"kind": "image", "hash": hash, "format": "png", "size": 3,
+                        "width": width, "height": height},
+            "do": [{"send": "picked"}]
+        })
+    }
+
+    /// A store in a directory `name` of its own that holds an image of `size` pixels, and its hash.
+    fn stored(name: &str, size: [u32; 2]) -> (crate::control::tests::TestDir, String) {
+        let dir = crate::control::tests::TestDir::new(name);
+        let store =
+            crate::store::Store::open(&dir.join("store"), symbios_canvas_protocol::MAX_STORE_BYTES)
+                .unwrap();
+        let hash = store
+            .put(&crate::items::tests::png(size[0], size[1]))
+            .unwrap();
+        (dir, hash.to_string())
+    }
+
+    /// A page of the image item `item` as [`picture`] makes it, drawn until its picture is ready, from a store of its
+    /// own in the directory `dir`.
+    fn ready_picture(dir: &str, item: &str, size: [u32; 2]) -> Live {
+        let (dir, hash) = stored(dir, size);
+        Live::ready_in(dir, json!([picture(item, size, &hash)]))
+    }
+
+    /// The spot of the pixel `[x, y]`, at its middle, of an image of `size` pixels drawn at `place`.
+    fn spot_of(place: egui::Rect, size: [u32; 2], [x, y]: [u32; 2]) -> egui::Pos2 {
+        place.min
+            + egui::vec2(
+                (x as f32 + 0.5) / size[0] as f32 * place.width(),
+                (y as f32 + 0.5) / size[1] as f32 * place.height(),
+            )
+    }
+
+    #[test]
+    fn a_click_on_an_image_with_a_do_gives_the_pixel_of_the_stored_image_it_fell_on_however_it_is_drawn()
+     {
+        // Wider than the board and than 2,048 pixels a side: drawn smaller than it is stored.
+        let mut wide = ready_picture("ui-point-wide", "wide", [3000, 2000]);
+        let place = wide.pass(Vec::new()).places[&id("wide")].rect;
+        let at_wide = [
+            wide.click_at(spot_of(place, [3000, 2000], [2250, 300])),
+            wide.click_at(spot_of(place, [3000, 2000], [0, 0])),
+            wide.click_at(spot_of(place, [3000, 2000], [2800, 400])),
+        ];
+        // Drawn at its size, as a board wider than it draws it.
+        let mut small = ready_picture("ui-point-small", "small", [200, 100]);
+        let drawn = small.pass(Vec::new());
+        let (image, item) = (
+            drawn.places[&id("small")].rect,
+            drawn.items[&id("small")].rect,
+        );
+        let at_small = [
+            small.click_at(spot_of(image, [200, 100], [37, 81])),
+            small.click_at(spot_of(image, [200, 100], [199, 99])),
+        ];
+
+        assert!(
+            place.width() < 800.0 && (place.width() / place.height() - 1.5).abs() < 0.01,
+            "scaled down, keeping its shape: {place:?}"
+        );
+        assert_eq!(image.size(), egui::vec2(200.0, 100.0), "drawn at its size");
+        assert!(
+            item.width() > 700.0,
+            "on a board much wider than the image: {item:?}"
+        );
+        let points: Vec<_> = at_wide.iter().chain(&at_small).map(clicked).collect();
+        assert_eq!(
+            points,
+            [
+                vec![("wide", Some("wide"), Some([2250, 300]))],
+                vec![("wide", Some("wide"), Some([0, 0]))],
+                vec![("wide", Some("wide"), Some([2800, 400]))],
+                vec![("small", Some("small"), Some([37, 81]))],
+                vec![("small", Some("small"), Some([199, 99]))],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_click_on_an_image_items_title_caption_or_beside_its_image_runs_its_do_with_no_point() {
+        let mut live = ready_picture("ui-point-beside", "small", [200, 100]);
+        let drawn = live.pass(Vec::new());
+        let (image, item) = (
+            drawn.places[&id("small")].rect,
+            drawn.items[&id("small")].rect,
+        );
+
+        let title = live.click_at(item.min + egui::vec2(4.0, 14.0));
+        let caption = live.click_at(egui::pos2(image.left() + 4.0, item.bottom() - 4.0));
+        let beside = live.click_at(egui::pos2(image.right() + 40.0, image.center().y));
+
+        assert!(title.runs.len() == 1 && caption.runs.len() == 1 && beside.runs.len() == 1);
+        for drawn in [&title, &caption, &beside] {
+            assert_eq!(clicked(drawn), [("small", Some("small"), None)]);
+        }
+    }
+
+    #[test]
+    fn the_pixel_of_a_click_is_where_its_press_fell_on_the_image_wherever_near_it_the_button_is_let_go()
+     {
+        let mut live = ready_picture("ui-point-press", "small", [200, 100]);
+        let image = live.pass(Vec::new()).places[&id("small")].rect;
+        let pressed = spot_of(image, [200, 100], [198, 50]);
+
+        // Let go just past the image's right edge, on the item beside it: within the few points a click allows.
+        let past_its_edge =
+            live.press_and_release(pressed, egui::pos2(image.right() + 2.0, pressed.y));
+        // Pressed just above the image, on the item's title, and let go on the image.
+        let onto_it = live.press_and_release(
+            egui::pos2(image.left() + 20.0, image.top() - 2.0),
+            egui::pos2(image.left() + 20.0, image.top() + 3.0),
+        );
+
+        assert_eq!(
+            clicked(&past_its_edge),
+            [("small", Some("small"), Some([198, 50]))],
+            "the press's pixel"
+        );
+        assert_eq!(
+            clicked(&onto_it),
+            [("small", Some("small"), None)],
+            "pressed beside the image: no pixel"
+        );
     }
 
     #[test]

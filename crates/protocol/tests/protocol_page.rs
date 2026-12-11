@@ -18,15 +18,15 @@ use symbios_canvas_protocol::{
     Answer, Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
     By, Code, Content, ContentKept, ContentLacking, Event, EventKind, EventPage, Id, ItemRemoved,
     ItemWritten, LayoutWritten, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS,
-    MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_EVENTS_KEPT,
-    MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH,
-    MAX_EXPRESSION_NODES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES,
-    MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES,
-    MAX_SOCKET_PATH_BYTES, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
-    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES,
-    MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node,
-    PROTOCOL_VERSION, Request, Size, SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status,
-    Watching, describe, read_call,
+    MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CONTENT_BYTES,
+    MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES,
+    MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS,
+    MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_MARKS,
+    MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES, MAX_STATE_BYTES,
+    MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
+    MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE,
+    MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Size, SnapshotSaved, SnapshotTaken,
+    StateRead, StateWritten, Status, Watching, describe, read_call,
 };
 
 const PAGE: &str = include_str!("../../../docs/protocol.md");
@@ -220,14 +220,6 @@ fn check_description(result: &Value) {
 fn rebuild_event(event: &Value) -> Event {
     let payload = &event["payload"];
     let what = match event["kind"].as_str() {
-        Some("select") => EventKind::Select {
-            item: id(&payload["item"]),
-        },
-        Some("point") => EventKind::Point {
-            item: id(&payload["item"]),
-            x: number(&payload["x"]),
-            y: number(&payload["y"]),
-        },
         Some("note") => EventKind::Note {
             item: payload.get("item").map(id),
             text: text(&payload["text"]),
@@ -246,6 +238,10 @@ fn rebuild_event(event: &Value) -> Event {
                 .unwrap_or_else(|error| panic!("{event}: {error}")),
             item: payload.get("item").map(id),
             label: payload.get("label").map(text),
+            point: payload.get("point").map(|point| {
+                serde_json::from_value(point.clone())
+                    .unwrap_or_else(|error| panic!("{event}: {error}"))
+            }),
             key: payload.get("key").map(text),
             when: payload.get("when").map(id),
         },
@@ -296,12 +292,6 @@ fn text(value: &Value) -> String {
 fn event_kinds() -> Vec<String> {
     let item = Id::new("a").unwrap();
     let every = [
-        EventKind::Select { item: item.clone() },
-        EventKind::Point {
-            item: item.clone(),
-            x: 0.0,
-            y: 0.0,
-        },
         EventKind::Note {
             item: None,
             text: String::new(),
@@ -319,6 +309,7 @@ fn event_kinds() -> Vec<String> {
             values: Default::default(),
             item: None,
             label: None,
+            point: None,
             key: None,
             when: None,
         },
@@ -326,9 +317,7 @@ fn event_kinds() -> Vec<String> {
     for kind in &every {
         // No wildcard: a kind added to the crate stops this compiling until the list above has it.
         match kind {
-            EventKind::Select { .. }
-            | EventKind::Point { .. }
-            | EventKind::Note { .. }
+            EventKind::Note { .. }
             | EventKind::Answer { .. }
             | EventKind::Press { .. }
             | EventKind::Send { .. } => {}
@@ -562,6 +551,8 @@ fn the_limits_on_the_page_are_the_crates() {
             "A title, a caption",
             format!("{} bytes", thousands(MAX_LABEL_BYTES)),
         ),
+        ("An image's marks", thousands(MAX_MARKS)),
+        ("A board's marks", thousands(MAX_BOARD_MARKS)),
         ("A board's items", thousands(MAX_BOARD_ITEMS)),
         ("A layout's nodes", thousands(MAX_LAYOUT_NODES)),
         ("A layout's depth", thousands(MAX_LAYOUT_DEPTH)),

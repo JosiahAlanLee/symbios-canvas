@@ -522,6 +522,8 @@ mod tests {
             revision,
             layout: None,
             items: vec![HeldItem {
+                mark: false,
+                marks: Vec::new(),
                 actions: Vec::new(),
                 live: Default::default(),
                 id: id("note"),

@@ -412,6 +412,8 @@ pub(crate) mod tests {
             Request::ItemPut {
                 board: Id::new("b").unwrap(),
                 item: Item {
+                    mark: false,
+                    marks: Vec::new(),
                     actions: Vec::new(),
                     live: Default::default(),
                     id: Id::new("i").unwrap(),
@@ -444,6 +446,8 @@ pub(crate) mod tests {
             Request::ItemPut {
                 board: Id::new("b").unwrap(),
                 item: Item {
+                    mark: false,
+                    marks: Vec::new(),
                     actions: Vec::new(),
                     live: Default::default(),
                     id: Id::new("i").unwrap(),

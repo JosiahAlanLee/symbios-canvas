@@ -2722,46 +2722,8 @@ fn live_properties_follow_the_values_as_the_stand_in_drives_them_and_a_faulty_on
             "id": format!("h{number}"), "content": {"kind": "text", "text": "h"}, "live": {"shown": wide}
         }));
     }
-    let faulty_file = place.dir.join("faulty.json");
-    fs::write(&faulty_file, faulty.to_string()).unwrap();
-    let told = |failure: &symbios_canvas_protocol::Failure| -> Vec<(String, Option<String>, Code, String)> {
-        failure
-            .problems
-            .iter()
-            .map(|problem| {
-                (
-                    problem.at.clone(),
-                    problem.item.as_ref().map(|item| item.as_str().to_owned()),
-                    problem.code,
-                    problem.message.clone(),
-                )
-            })
-            .collect()
-    };
-    let by_command_line = place.run(&[
-        "board",
-        "apply",
-        "faulty",
-        "--file",
-        faulty_file.to_str().unwrap(),
-        "--session",
-        "s1",
-    ]);
-    let by_command_line = match by_command_line.answer() {
-        Answer::Failed(failure) => told(failure),
-        Answer::Done(result) => panic!("done: {result}"),
-    };
-    let mut request = faulty.clone();
-    request["command"] = json!("board_apply");
-    request["board"] = json!("faulty");
-    let call: Call = serde_json::from_value(
-        json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": request}),
-    )
-    .unwrap();
-    let by_canvas = match client::call(&place.socket(), &call).unwrap().answer {
-        Answer::Failed(failure) => told(&failure),
-        Answer::Done(result) => panic!("done: {result}"),
-    };
+    let by_command_line = told_by_command_line(&place, "faulty", &faulty);
+    let by_canvas = told_by_canvas(&place, "faulty", &faulty);
 
     let places: Vec<(&str, Code)> = by_canvas
         .iter()
@@ -2787,6 +2749,367 @@ fn live_properties_follow_the_values_as_the_stand_in_drives_them_and_a_faulty_on
         "the board's expressions hold 4107 nodes together, past the 4096 a board's expressions hold, and this one, \
          of 256, takes them past it",
         "those of the items with no problem of their own, the layout's node's among them"
+    );
+    assert_eq!(by_command_line, by_canvas);
+    let boards = result(&place.run(&["board", "list", "--session", "s1"]))["boards"].clone();
+    assert_eq!(
+        boards.as_array().unwrap().len(),
+        1,
+        "the faulty board was not made: {boards}"
+    );
+}
+
+/// What a problem says: where, of which item, its code and its message.
+type Told = (String, Option<String>, Code, String);
+
+/// The problems of `failure`, in its order.
+fn told(failure: &symbios_canvas_protocol::Failure) -> Vec<Told> {
+    failure
+        .problems
+        .iter()
+        .map(|problem| {
+            (
+                problem.at.clone(),
+                problem.item.as_ref().map(|item| item.as_str().to_owned()),
+                problem.code,
+                problem.message.clone(),
+            )
+        })
+        .collect()
+}
+
+/// The problems the command line tells, before it sends anything, of `document`, put up as session `s1`'s board
+/// `board` from a file in the test's place.
+fn told_by_command_line(place: &Place, board: &str, document: &Value) -> Vec<Told> {
+    let file = place.dir.join(format!("{board}.json"));
+    fs::write(&file, document.to_string()).unwrap();
+    let line = [
+        "board",
+        "apply",
+        board,
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ];
+    match place.run(&line).answer() {
+        Answer::Failed(failure) => told(failure),
+        Answer::Done(result) => panic!("done: {result}"),
+    }
+}
+
+/// The problems the canvas tells of `document`, sent to it as it is, as session `s1`'s board `board`, in one
+/// `board_apply` call.
+fn told_by_canvas(place: &Place, board: &str, document: &Value) -> Vec<Told> {
+    let mut request = document.clone();
+    request["command"] = json!("board_apply");
+    request["board"] = json!(board);
+    let call: Call = serde_json::from_value(
+        json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": request}),
+    )
+    .unwrap();
+    match client::call(&place.socket(), &call).unwrap().answer {
+        Answer::Failed(failure) => told(&failure),
+        Answer::Done(result) => panic!("done: {result}"),
+    }
+}
+
+/// The dark theme's accent colour, its selection's, in which a marked item's frame and an image's marks are drawn.
+const ACCENT: [u8; 3] = [192, 222, 255];
+
+/// Whether `pixel` shows the accent colour, give or take the steps of a line's soft edge.
+fn accent(pixel: &image::Rgb<u8>) -> bool {
+    pixel
+        .0
+        .iter()
+        .zip(ACCENT)
+        .all(|(ours, theirs)| ours.abs_diff(theirs) <= 24)
+}
+
+/// How many rows of an image drawn at `at`, `height` pixels high, show the accent colour in the 6 pixels left of
+/// it, where the frame of a marked item runs, a few points off its place.
+fn framed_rows(picture: &image::RgbImage, at: (u32, u32), height: u32) -> usize {
+    (at.1..at.1 + height)
+        .filter(|&y| (at.0.saturating_sub(6)..at.0).any(|x| accent(picture.get_pixel(x, y))))
+        .count()
+}
+
+/// The part of `picture` from its row `row` down.
+fn below(picture: &image::RgbImage, row: u32) -> image::RgbImage {
+    image::imageops::crop_imm(picture, 0, row, picture.width(), picture.height() - row).to_image()
+}
+
+/// The smallest box round the pixels of `one` and `other`, of one size, that differ by more than [`STEPS`] in a
+/// channel, as `[left, top, right, bottom]`, its right and bottom pixels in it; `None` when none does.
+fn differing_box(one: &image::RgbImage, other: &image::RgbImage) -> Option<[u32; 4]> {
+    one.enumerate_pixels()
+        .filter(|(x, y, ours)| {
+            ours.0
+                .iter()
+                .zip(other.get_pixel(*x, *y).0)
+                .any(|(ours, theirs)| ours.abs_diff(theirs) > STEPS)
+        })
+        .fold(None, |found, (x, y, _)| {
+            Some(match found {
+                None => [x, y, x, y],
+                Some([left, top, right, bottom]) => {
+                    [left.min(x), top.min(y), right.max(x), bottom.max(y)]
+                }
+            })
+        })
+}
+
+#[test]
+fn a_click_on_an_image_tells_the_agent_which_pixel_was_picked_and_marks_show_the_person_which_one_and_where()
+ {
+    let place = Place::rendering("pick");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    let names = ["one", "two", "three"];
+    let (width, height) = (160, 100);
+    let pictures: Vec<image::RgbImage> =
+        (0..3).map(|seed| noise(width, height, 20 + seed)).collect();
+    for (name, picture) in names.iter().zip(&pictures) {
+        fs::write(file(&format!("{name}.png")), png_of(picture)).unwrap();
+    }
+    let v = |name: &str| json!({"value": name});
+    // Each image picks itself as it is clicked and tells the agent, and is framed while it is the one picked.
+    let items: Vec<Value> = names
+        .iter()
+        .zip(["One", "Two", "Three"])
+        .map(|(name, title)| {
+            json!({
+                "id": name,
+                "title": title,
+                "content": {"kind": "image", "file": path(&format!("{name}.png")), "alt": "noise"},
+                "do": [{"set": {"picked": name}}, {"send": "picked", "values": ["picked"]}],
+                "live": {"mark": {"eq": [v("picked"), name]}}
+            })
+        })
+        .collect();
+    let document = json!({
+        "title": "Which one?",
+        "items": items,
+        "layout": {"column": [{"item": "one"}, {"item": "two"}, {"item": "three"}]},
+        "state": {"picked": ""}
+    });
+    fs::write(file("pick.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "pick",
+        "--file",
+        &path("pick.json"),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+    let patch = |name: &str, changes: &Value| {
+        fs::write(file(name), changes.to_string()).unwrap();
+        let patched = place.run(&[
+            "board",
+            "patch",
+            "pick",
+            "--file",
+            &path(name),
+            "--session",
+            "s1",
+        ]);
+        result(&patched)["changed"].clone()
+    };
+    let board = || result(&place.run(&["board", "get", "pick", "--session", "s1"])).clone();
+
+    let before = board_shot(&place, "pick", "before.png");
+    // Of an image with a `do`, the stand-in's `at`, [x / (width - 1), y / (height - 1)], names the middle of the
+    // pixel [x, y], at any scale.
+    let picked = stand_in(
+        &place,
+        "pick",
+        json!([{"click": "two", "at": [120.0 / 159.0, 33.0 / 99.0]}]),
+    );
+    let framed = board_shot(&place, "pick", "framed.png");
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+    let marks = json!([
+        {"at": [20.0, 30.0], "size": [60.0, 40.0], "label": "this corner"},
+        {"at": [150.0, 50.0]}
+    ]);
+    let given = patch(
+        "give.json",
+        &json!([{"set": {"item": "three", "marks": marks}}]),
+    );
+    let marked = board_shot(&place, "pick", "marked.png");
+    let with_marks = board();
+    let taken = patch(
+        "take.json",
+        &json!([{"set": {"item": "three", "marks": null}}]),
+    );
+    let unmarked = board_shot(&place, "pick", "unmarked.png");
+    let without = board();
+
+    assert_eq!(picked, json!({"picked": "two"}));
+    let seen: Vec<(Value, Value, Value)> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            (
+                event["by"].clone(),
+                event["kind"].clone(),
+                event["payload"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [(
+            json!("stand_in"),
+            json!("send"),
+            json!({"what": "picked", "values": {"picked": "two"}, "item": "two", "label": "Two", "point": [120, 33]})
+        )],
+        "the pixel of the stored image the spot names"
+    );
+
+    // Where each image is: one under another, at its own size, before the click and after it.
+    let at: Vec<(u32, u32)> = pictures
+        .iter()
+        .map(|picture| {
+            let found = find(&before, picture);
+            assert_eq!(found.len(), 1, "{found:?}");
+            (found[0].0, found[0].1)
+        })
+        .collect();
+    assert!(at[0].1 < at[1].1 && at[1].1 < at[2].1, "{at:?}");
+    for (picture, at) in pictures.iter().zip(&at) {
+        let found: Vec<(u32, u32)> = find(&framed, picture)
+            .iter()
+            .map(|(x, y, _)| (*x, *y))
+            .collect();
+        assert_eq!(found, [*at], "the frame is round the item, not over it");
+    }
+    let rows = |picture: &image::RgbImage| -> Vec<usize> {
+        at.iter()
+            .map(|at| framed_rows(picture, *at, height))
+            .collect()
+    };
+    assert_eq!(rows(&before), [0, 0, 0], "none is picked yet");
+    assert_eq!(
+        rows(&framed),
+        [0, 100, 0],
+        "the second is framed, beside each row of its image, and the others are not"
+    );
+    let [left, top, right, bottom] = differing_box(&before, &framed).expect("the frame shows");
+    eprintln!("the frame: ({left}, {top}) to ({right}, {bottom}); the images at {at:?}");
+    assert!(
+        left < at[1].0 && right > 1270,
+        "across the board: {left} to {right}"
+    );
+    assert!(
+        top > at[0].1 + height && bottom < at[2].1,
+        "between the first image and the third: {top} to {bottom}, the images at {at:?}"
+    );
+
+    // The marks the agent gives the third image, drawn over it and cut at its edges, and taken away again.
+    assert_eq!((given, taken), (json!(true), json!(true)));
+    assert_eq!(with_marks["items"][2]["marks"], marks);
+    assert_eq!(without["items"][2].get("marks"), None, "{without}");
+    let (x, y) = at[2];
+    // A patch moves the board's revision on, which the head of its page says: the pictures are held against each
+    // other from the first image's top down.
+    let head = at[0].1;
+    let [left, top, right, bottom] =
+        differing_box(&below(&framed, head), &below(&marked, head)).expect("the marks show");
+    let (top, bottom) = (top + head, bottom + head);
+    eprintln!("the marks: ({left}, {top}) to ({right}, {bottom}); the third image at ({x}, {y})");
+    assert!(
+        left >= x && top >= y && right < x + width && bottom < y + height,
+        "within the image: ({left}, {top}) to ({right}, {bottom}), the image at ({x}, {y})"
+    );
+    assert!(find(&marked, &pictures[2]).is_empty(), "drawn over it");
+    assert!(
+        (y + 26..y + 34).any(|row| accent(marked.get_pixel(x + 50, row))),
+        "the rectangle's top edge crosses the image's column 50 at its row 30"
+    );
+    assert!(
+        (x + 134..x + 142).any(|column| accent(marked.get_pixel(column, y + 50))),
+        "the ring's left side crosses the image's row 50 at its column 138"
+    );
+    let words = (y + 74..y + height)
+        .flat_map(|row| (x + 20..x + width).map(move |column| (column, row)))
+        .filter(|&(column, row)| {
+            let ([red, _, blue], [_, _, was]) = (
+                marked.get_pixel(column, row).0,
+                framed.get_pixel(column, row).0,
+            );
+            blue.abs_diff(was) > STEPS && blue > 128 && blue > red
+        })
+        .count();
+    assert!(
+        words > 20,
+        "{words} light pixels of the words under the rectangle"
+    );
+    assert!(
+        differ(&below(&framed, head), &below(&unmarked, head)) < 10,
+        "the second patch took them away"
+    );
+
+    // A document whose marks have problems: the command line tells them before it sends, and the canvas, sent the
+    // same document with its images named by their hashes, tells the same ones in the same order.
+    let faulty = |image: &dyn Fn(usize) -> Value| {
+        json!({
+            "title": "Faulty marks",
+            "items": [
+                {"id": "a", "content": {"kind": "text", "text": "a"}, "marks": [{"at": [1, 1]}]},
+                {"id": "b", "content": image(0), "marks": [{"at": [-1, 0]}]},
+                {"id": "c", "content": image(1), "marks": [{"at": [0, 0], "size": [0, 5]}]},
+                {"id": "d", "content": image(2), "marks": vec![json!({"at": [0, 0]}); 101]},
+                {"id": "e", "content": image(0), "marks": [{"at": [0, 0], "label": "x".repeat(4097)}]},
+                {"id": "f", "content": image(1), "live": {"mark": v("picked")}},
+                {"id": "g", "content": {"kind": "text", "text": "g"}, "live": {"label": "x"},
+                 "marks": [{"at": [0, 0]}]},
+                {"id": "h", "content": image(2), "mark": true,
+                 "marks": [{"at": [0, 0], "size": [8, 8], "label": "fine"}]}
+            ],
+            "layout": {"column": [{"item": "h"}]},
+            "state": {"picked": ""}
+        })
+    };
+    let by_command_line = told_by_command_line(
+        &place,
+        "faulty",
+        &faulty(&|index| json!({"kind": "image", "file": path(&format!("{}.png", names[index]))})),
+    );
+    let by_canvas = told_by_canvas(
+        &place,
+        "faulty",
+        &faulty(
+            &|index| json!({"kind": "image", "hash": with_marks["items"][index]["content"]["hash"]}),
+        ),
+    );
+    let places: Vec<(&str, Code)> = by_canvas
+        .iter()
+        .map(|(at, _, code, _)| (at.as_str(), *code))
+        .collect();
+    assert_eq!(
+        places,
+        [
+            ("items[0]", Code::BadContent),
+            ("items[1]", Code::BadContent),
+            ("items[2]", Code::BadContent),
+            ("items[3]", Code::TooLarge),
+            ("items[4]", Code::TooLarge),
+            ("items[6]", Code::BadContent),
+            ("items[5].live.mark", Code::BadDocument),
+        ],
+        "{by_canvas:#?}"
+    );
+    assert!(
+        by_canvas[5]
+            .3
+            .starts_with("a text item has no live property `label`"),
+        "an item's live is checked before its marks: {}",
+        by_canvas[5].3
     );
     assert_eq!(by_command_line, by_canvas);
     let boards = result(&place.run(&["board", "list", "--session", "s1"]))["boards"].clone();

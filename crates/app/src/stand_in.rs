@@ -330,7 +330,7 @@ impl Pass<'_> {
     }
 
     /// The spot of the item's control at `at`, two fractions of its width and height from its top left corner, as
-    /// the last pass drew it; refused when the control is not in sight there.
+    /// the last pass drew it ([`aim`]); refused when the control is not in sight there.
     fn spot(
         &self,
         page: &Page,
@@ -342,9 +342,7 @@ impl Pass<'_> {
             .places
             .get(item)
             .ok_or_else(|| self.not_drawn(page, index, "control", item))?;
-        // Inside the control's rect by half a point, so that a spot on its edge is on it.
-        let rect = place.rect.shrink(0.5);
-        let spot = rect.min + egui::vec2(at[0] as f32 * rect.width(), at[1] as f32 * rect.height());
+        let spot = aim(place, at);
         if place.seen.contains(spot) {
             return Ok(spot);
         }
@@ -549,6 +547,29 @@ fn moved_by_a_step(failure: Failure) -> Failure {
         ),
         ..failure
     }
+}
+
+/// The spot `at` names of a control drawn at `place`, two fractions of its width and height from its top left corner.
+/// Of an image with a `do`, it is the centre of a pixel, whatever the scale the image is drawn at: the pixel `at`
+/// names along each side, `[0, 0]` the top left one and `[1, 1]` the bottom right one, the nearer where `at` falls
+/// between two, so that the click's `point` is that pixel, and the spot is inside the image. Of any other control, it
+/// is inside the control's rect by half a point, so that a spot on its edge is on it.
+fn aim(place: &Place, at: [f64; 2]) -> egui::Pos2 {
+    let rect = place.rect;
+    let Some(pixels) = place.pixels else {
+        let rect = rect.shrink(0.5);
+        return rect.min + egui::vec2(at[0] as f32 * rect.width(), at[1] as f32 * rect.height());
+    };
+    // The centre of the pixel `at` names, as a fraction of the side of `pixels`.
+    let centre = |at: f64, pixels: u32| {
+        let pixels = f64::from(pixels.max(1));
+        ((at.clamp(0.0, 1.0) * (pixels - 1.0)).round() + 0.5) / pixels
+    };
+    rect.min
+        + egui::vec2(
+            (centre(at[0], pixels[0]) * f64::from(rect.width())) as f32,
+            (centre(at[1], pixels[1]) * f64::from(rect.height())) as f32,
+        )
 }
 
 /// A press, or a release, of the primary button at `spot`.
@@ -808,6 +829,8 @@ mod tests {
 
     fn control(item: &str, wire: serde_json::Value) -> HeldItem {
         HeldItem {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id(item),
@@ -1084,6 +1107,8 @@ mod tests {
         let mut state = start();
         state["story"] = json!("");
         items.push(HeldItem {
+            mark: false,
+            marks: Vec::new(),
             actions: serde_json::from_value(json!([{"toggle": "looped"}])).unwrap(),
             live: Default::default(),
             id: id("words"),
@@ -1165,6 +1190,7 @@ mod tests {
                         values: State::from([(id("notes"), StateValue::Text("hi".into()))]),
                         item: Some(id("notes")),
                         label: Some("Notes".into()),
+                        point: None,
                         key: None,
                         when: None,
                     }
@@ -1176,6 +1202,7 @@ mod tests {
                         values: State::from([(id("story"), StateValue::Text("a\nb".into()))]),
                         item: Some(id("story")),
                         label: Some("Story".into()),
+                        point: None,
                         key: None,
                         when: None,
                     }
@@ -1184,11 +1211,113 @@ mod tests {
         );
     }
 
+    /// An image item of `size` pixels, the content `hash` names, whose `do` sends `picked`.
+    fn picked(item: &str, hash: &str, size: [u32; 2]) -> HeldItem {
+        HeldItem {
+            actions: serde_json::from_value(json!([{"send": "picked"}])).unwrap(),
+            ..control(
+                item,
+                json!({"kind": "image", "hash": hash, "format": "png", "size": 3, "width": size[0],
+                       "height": size[1]}),
+            )
+        }
+    }
+
+    /// The `point` of each `send` the session `s1` recorded, in order.
+    fn points(world: &mut World) -> Vec<Option<[u32; 2]>> {
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        page.events
+            .iter()
+            .map(|event| match &event.what {
+                symbios_canvas_protocol::EventKind::Send { point, .. } => *point,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_clicks_at_names_a_pixel_of_an_image_with_a_do_at_any_scale() {
+        let dir = TestDir::new("stand-in-pixels");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let big = store.put(&crate::items::tests::png(3000, 2000)).unwrap();
+        let small = store.put(&crate::items::tests::png(640, 400)).unwrap();
+        let mut world = canvas(
+            &dir,
+            vec![
+                picked("big", big.as_str(), [3000, 2000]),
+                picked("small", small.as_str(), [640, 400]),
+            ],
+            &json!({}),
+        );
+        let clicks = |item: &str| {
+            [[0.0, 0.0], [1.0, 1.0], [0.5, 0.5]].map(|at| json!({"click": item, "at": at}))
+        };
+
+        // On a page as wide as the default one, the large image is drawn smaller than it is stored, the small one at
+        // its size.
+        run(
+            &mut world,
+            json!([clicks("big"), clicks("small")].concat()),
+            Some(Size {
+                width: 1280,
+                height: 1400,
+            }),
+        )
+        .unwrap();
+        let drawn = |item: &str| {
+            world.resource::<StandIn>().pages[&(id("s1"), id("song"))].places[&id(item)]
+        };
+        let (scaled, own) = (drawn("big").rect, drawn("small").rect);
+
+        assert!(
+            scaled.width() < 1280.0 && scaled.width() > 1000.0,
+            "{scaled:?}"
+        );
+        assert_eq!(own.size(), egui::vec2(640.0, 400.0));
+        assert_eq!(
+            points(&mut world),
+            [
+                Some([0, 0]),
+                Some([2999, 1999]),
+                Some([1500, 1000]),
+                Some([0, 0]),
+                Some([639, 399]),
+                Some([320, 200])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_click_on_an_image_whose_picture_is_not_there_records_a_send_without_a_point() {
+        let dir = TestDir::new("stand-in-not-there");
+        // A content the store lacks: it fails to load, and the patch in its place says so.
+        let mut world = canvas(
+            &dir,
+            vec![picked(
+                "gone",
+                "0e7d91c4b2f35a6819e2d3c4b5a69788",
+                [3000, 2000],
+            )],
+            &json!({}),
+        );
+
+        run(
+            &mut world,
+            json!([{"click": "gone"}, {"click": "gone", "at": [0.25, 0.75]}]),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(points(&mut world), [None, None]);
+    }
+
     #[test]
     fn a_call_that_cannot_run_whole_is_refused_before_any_step_runs() {
         let dir = TestDir::new("stand-in-refused");
         let mut items = controls();
         items.push(HeldItem {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id("words"),
@@ -1369,6 +1498,8 @@ mod tests {
                 let words = format!("Line {number} of a long page");
                 store.put(words.as_bytes()).unwrap();
                 items.push(HeldItem {
+                    mark: false,
+                    marks: Vec::new(),
                     actions: Vec::new(),
                     live: Default::default(),
                     id: id(&format!("line{number}")),

@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::action::check_actions;
 use crate::control::{Button, ChoiceOption, ChoiceStyle, Control, Field, Number, Slider, Toggle};
 use crate::{
-    Action, Bytes, Code, ContentHash, Failure, Id, Live, MAX_CONTENT_BYTES, MAX_LABEL_BYTES,
-    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
+    Action, Bytes, Code, ContentHash, Failure, Id, Live, MAX_BOARD_MARKS, MAX_CONTENT_BYTES,
+    MAX_LABEL_BYTES, MAX_MARKS, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, Problem,
 };
 
 /// An item as an agent puts it on a board: `item_put`. A put on an id the board already has replaces that item in
@@ -26,6 +26,14 @@ pub struct Item {
     /// A line shown below the item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
+    /// Whether the item is marked: drawn with a frame round its place, so that the person sees which one the agent
+    /// means. False when not given, and written as none; a live `mark` decides it in its place ([`Live::mark`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mark: bool,
+    /// Regions of an image that the agent marks, in its pixels, each drawn over the image with its words ([`Mark`]):
+    /// on an image only, at most [`MAX_MARKS`] ([`Item::check_marks`]). None when not given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Mark>,
     /// What the item shows.
     pub content: Content,
     /// What the item does by itself, `do` on the wire: the actions a press of a button runs in place of its `press`
@@ -56,8 +64,15 @@ impl Item {
         check_do(self.content.kind(), &self.content, &self.actions)
     }
 
+    /// Whether its `marks` keep their rules, after its `live`: only an image has them ([`check_marks_kind`]), at
+    /// most [`MAX_MARKS`] of them, each as [`Mark::check`] checks it ([`check_marks`]).
+    pub fn check_marks(&self) -> Result<(), Failure> {
+        check_marks_kind(self.content.kind(), &self.marks)?;
+        check_marks(&self.marks)
+    }
+
     /// Whether its words keep to [`MAX_LABEL_BYTES`]: its title, its caption, an image's `alt`, and a control's
-    /// words ([`Control::check_labels`]).
+    /// words ([`Control::check_labels`]). Its marks' words [`Item::check_marks`] checks.
     pub fn check_labels(&self) -> Result<(), Failure> {
         let alt = match &self.content {
             Content::Image { alt, .. } | Content::Stored { alt, .. } => alt.as_deref(),
@@ -131,6 +146,149 @@ pub fn check_label(what: &str, label: &str) -> Result<(), Failure> {
         format!(
             "keep the {what} to words read at a glance, and put longer text in an item of its own"
         ),
+    ))
+}
+
+/// A region of an image that an agent marks, one of an image item's `marks`, in the stored image's own pixels from
+/// its top left: a rectangle, or, without `size`, a ring round the point `at`. The canvas draws it over the image as
+/// the image is scaled, cut at the image's edges, with its words beside it.
+///
+/// ```json
+/// {"at": [120, 80], "size": [64, 48], "label": "the crack"}
+/// {"at": [410, 96]}
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mark {
+    /// The rectangle's top left corner, or the ring's centre: `[x, y]` in pixels from the image's top left, each at
+    /// least 0. One past the image's edge marks what of the region is on it, which may be nothing.
+    pub at: [f64; 2],
+    /// The rectangle's width and height in pixels, each above 0; none for a ring round `at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<[f64; 2]>,
+    /// The words drawn beside it, at most [`MAX_LABEL_BYTES`]; none when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl Mark {
+    /// Whether it keeps its rules: `at` two numbers of at least 0 and `size` two numbers above 0, each
+    /// [`Code::BadContent`] otherwise, and its words within [`MAX_LABEL_BYTES`] ([`check_label`]). `place` names it
+    /// in the failure, as `marks[2]`.
+    pub fn check(&self, place: &str) -> Result<(), Failure> {
+        if !self
+            .at
+            .iter()
+            .all(|number| *number >= 0.0 && number.is_finite())
+        {
+            return Err(Failure::new(
+                Code::BadContent,
+                format!(
+                    "`{place}` gives `at` as {:?}, and `at` is two numbers of at least 0",
+                    self.at
+                ),
+                "give `at` as [x, y] in the image's pixels, from its top left corner",
+            ));
+        }
+        if let Some(size) = self.size
+            && !size
+                .iter()
+                .all(|number| *number > 0.0 && number.is_finite())
+        {
+            return Err(Failure::new(
+                Code::BadContent,
+                format!("`{place}` gives `size` as {size:?}, and `size` is two numbers above 0"),
+                "give `size` as [width, height] in the image's pixels, or leave it out to ring the point `at`",
+            ));
+        }
+        if let Some(label) = &self.label {
+            check_label(&format!("label of `{place}`"), label)?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether an image's `marks` keep their rules: at most [`MAX_MARKS`], [`Code::TooLarge`] otherwise, then each as
+/// [`Mark::check`] checks it, in their order. That the item is an image, [`check_marks_kind`] checks.
+pub fn check_marks(marks: &[Mark]) -> Result<(), Failure> {
+    if marks.len() > MAX_MARKS {
+        return Err(Failure::new(
+            Code::TooLarge,
+            format!(
+                "the item has {} marks, past the cap of {MAX_MARKS}",
+                marks.len()
+            ),
+            "mark the regions the person should look at now, or frame the whole item with `mark`",
+        ));
+    }
+    for (index, mark) in marks.iter().enumerate() {
+        mark.check(&format!("marks[{index}]"))?;
+    }
+    Ok(())
+}
+
+/// Whether an item of the kind `kind` can have `marks`: only an image has regions to mark, [`Code::BadContent`]
+/// otherwise. No marks fit every kind.
+pub fn check_marks_kind(kind: &str, marks: &[Mark]) -> Result<(), Failure> {
+    if marks.is_empty() || kind == "image" {
+        return Ok(());
+    }
+    Err(Failure::new(
+        Code::BadContent,
+        format!("a {kind} takes no `marks`: they are regions of an image, in its pixels"),
+        "leave `marks` out, and frame the whole item with `mark`: true",
+    ))
+}
+
+/// The item that takes a board's marks past [`MAX_BOARD_MARKS`] together, when they pass it: of the items whose
+/// numbers of marks `marks` gives, counted in their order after `before` marks held elsewhere, the first that has
+/// marks and takes the count past the cap, by its position in `marks`, with what is told of it, [`Code::TooLarge`].
+/// None while they keep within it, and none when no item counted has marks: what passes it then is held elsewhere,
+/// so that a change that brings no marks, as one that takes them away, is never refused by it. The canvas and the
+/// command line count a document's marks in its order ([`board_marks_problem`]), and the canvas counts those a patch
+/// brings after those it leaves as they were, so that what it tells is something the patch brings.
+pub fn past_board_marks(before: usize, marks: &[usize]) -> Option<(usize, Failure)> {
+    let total = before + marks.iter().sum::<usize>();
+    if total <= MAX_BOARD_MARKS {
+        return None;
+    }
+    let mut counted = before;
+    let past = marks.iter().position(|count| {
+        counted += count;
+        *count > 0 && counted > MAX_BOARD_MARKS
+    })?;
+    let failure = Failure::new(
+        Code::TooLarge,
+        format!(
+            "the board's images hold {total} marks together, past the {MAX_BOARD_MARKS} a board's images hold, and \
+             this item, with {}, takes them past it",
+            marks[past]
+        ),
+        "mark only the regions the person should look at now: take the marks off images done with, by a patch's \
+         `set` with `marks` null, or frame a whole item with `mark`",
+    );
+    Some((past, failure))
+}
+
+/// The problem of a document whose images' marks pass [`MAX_BOARD_MARKS`] together ([`past_board_marks`]), counted in
+/// the document's order, told at the marks of the item that takes them past it, such as `items[3].marks`. `items` are
+/// the document's items that have no problem of their own, each with its place among the document's items, its id and
+/// its marks; an item's marks past [`MAX_MARKS`] are a problem of its own ([`Item::check_marks`]), and are not
+/// counted. The canvas and the command line check a document with it after each item's own problems and those of its
+/// state, its actions and its expressions, just before
+/// [`board_expression_problem`](crate::board_expression_problem), so that both tell the same problems in the same
+/// order.
+pub fn board_marks_problem<'a>(
+    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Mark])>,
+) -> Option<Problem> {
+    let items: Vec<(usize, &Id, &[Mark])> = items.into_iter().collect();
+    let marks: Vec<usize> = items.iter().map(|(_, _, marks)| marks.len()).collect();
+    let (past, failure) = past_board_marks(0, &marks)?;
+    let (index, id, _) = items[past];
+    Some(Problem::new(
+        format!("items[{index}].marks"),
+        Some(id),
+        failure,
     ))
 }
 
@@ -944,6 +1102,12 @@ pub struct HeldItem {
     /// The line shown below the item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
+    /// Whether the item is marked, as it was put ([`Item::mark`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mark: bool,
+    /// An image's marked regions, as they were put ([`Item::marks`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<Mark>,
     /// What the item shows, described.
     pub content: HeldContent,
     /// What it does by itself, `do` on the wire, as it was put ([`Item::actions`]).
@@ -1043,6 +1207,8 @@ mod tests {
     fn every_kind_is_one_tagged_object_and_reads_back_the_same() {
         round_trip(
             &Item {
+                mark: false,
+                marks: Vec::new(),
                 actions: Vec::new(),
                 live: Default::default(),
                 id: id("intro"),
@@ -1056,6 +1222,8 @@ mod tests {
         );
         round_trip(
             &Item {
+                mark: false,
+                marks: Vec::new(),
                 actions: Vec::new(),
                 live: Default::default(),
                 id: id("notes"),
@@ -1069,6 +1237,8 @@ mod tests {
         );
         round_trip(
             &Item {
+                mark: false,
+                marks: Vec::new(),
                 actions: Vec::new(),
                 live: Default::default(),
                 id: id("before"),
@@ -1087,6 +1257,8 @@ mod tests {
         );
         round_trip(
             &Item {
+                mark: false,
+                marks: Vec::new(),
                 actions: Vec::new(),
                 live: Default::default(),
                 id: id("times"),
@@ -1248,6 +1420,8 @@ mod tests {
             assert_eq!(content.stored().unwrap_err().code, Code::Internal);
         }
         let stored_alt = Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id("figure"),
@@ -1551,6 +1725,8 @@ mod tests {
     #[test]
     fn a_title_caption_or_alt_past_its_cap_is_refused_and_one_at_the_cap_is_not() {
         let item = |title: usize, caption: usize, alt: usize| Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: Id::new("figure").unwrap(),
@@ -1662,6 +1838,8 @@ mod tests {
             ),
         ] {
             let held = HeldItem {
+                mark: false,
+                marks: Vec::new(),
                 actions: Vec::new(),
                 live: Default::default(),
                 id: id("a"),
@@ -1673,5 +1851,241 @@ mod tests {
             assert_eq!(serde_json::to_value(&held).unwrap(), wire);
             assert_eq!(serde_json::from_value::<HeldItem>(wire).unwrap(), held);
         }
+    }
+
+    /// An image item with `marks`, read from its wire form.
+    fn marked(marks: serde_json::Value) -> Item {
+        serde_json::from_value(json!({
+            "id": "photo",
+            "marks": marks,
+            "content": {"kind": "image", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_mark_and_marks_read_back_as_written_and_none_are_written_as_none() {
+        let wire = json!({
+            "id": "photo",
+            "title": "After",
+            "mark": true,
+            "marks": [{"at": [120.0, 80.0], "size": [64.0, 48.0], "label": "the crack"}, {"at": [410.5, 96.0]}],
+            "content": {"kind": "image", "image": "iVBORw0KGgo="}
+        });
+        let item: Item = serde_json::from_value(wire.clone()).unwrap();
+        assert!(item.mark);
+        assert_eq!(
+            item.marks,
+            [
+                Mark {
+                    at: [120.0, 80.0],
+                    size: Some([64.0, 48.0]),
+                    label: Some("the crack".into()),
+                },
+                Mark {
+                    at: [410.5, 96.0],
+                    size: None,
+                    label: None,
+                },
+            ]
+        );
+        round_trip(&item, wire);
+        assert_eq!(item.check_marks(), Ok(()));
+        // False, and no marks, are as good as none, and are written as none.
+        let plain: Item = serde_json::from_value(json!({
+            "id": "photo", "mark": false, "marks": [], "content": {"kind": "text", "text": "a"}
+        }))
+        .unwrap();
+        assert!(!plain.mark && plain.marks.is_empty());
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"id": "photo", "content": {"kind": "text", "text": "a"}})
+        );
+        assert_eq!(plain.check_marks(), Ok(()));
+        // A held item keeps them as they were put.
+        let held: HeldItem = serde_json::from_value(json!({
+            "id": "photo", "mark": true, "marks": [{"at": [1, 2]}],
+            "content": {"kind": "image", "hash": "9f2c", "format": "png", "size": 3, "width": 4, "height": 5}
+        }))
+        .unwrap();
+        assert!(held.mark);
+        assert_eq!(held.marks[0].at, [1.0, 2.0]);
+        // A mark of another shape does not read: `at` of one number, a key it does not have, or no `at`.
+        for wrong in [
+            json!([{"at": [1]}]),
+            json!([{"at": [1, 2], "colour": "red"}]),
+            json!([{"size": [1, 2]}]),
+            json!({"at": [1, 2]}),
+        ] {
+            let read = serde_json::from_value::<Item>(json!({
+                "id": "photo", "marks": wrong, "content": {"kind": "image", "image": ""}
+            }));
+            assert!(read.is_err(), "{wrong} reads");
+        }
+        assert!(
+            serde_json::from_value::<Item>(json!({
+                "id": "photo", "mark": "yes", "content": {"kind": "image", "image": ""}
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn marks_on_an_item_that_is_no_image_are_bad_content() {
+        let mut text = marked(json!([{"at": [1, 2]}]));
+        text.content = Content::Text { text: "a".into() };
+        let failure = text.check_marks().unwrap_err();
+        assert_eq!(failure.code, Code::BadContent);
+        assert_eq!(
+            failure.message,
+            "a text takes no `marks`: they are regions of an image, in its pixels"
+        );
+        let mut stored_table = text.clone();
+        stored_table.content = Content::Stored {
+            kind: Kind::Table,
+            hash: "0e7d91c4b2f35a6819e2d3c4b5a69788".parse().unwrap(),
+            alt: None,
+        };
+        assert_eq!(
+            stored_table.check_marks().unwrap_err().code,
+            Code::BadContent
+        );
+        // An image's, carried or named by its hash, are no problem.
+        assert_eq!(marked(json!([{"at": [1, 2]}])).check_marks(), Ok(()));
+        let mut carried = marked(json!([{"at": [1, 2]}]));
+        carried.content = Content::Image {
+            image: Bytes(PNG.to_vec()),
+            alt: None,
+        };
+        assert_eq!(carried.check_marks(), Ok(()));
+        assert_eq!(check_marks_kind("button", &[]), Ok(()));
+    }
+
+    #[test]
+    fn a_marks_at_that_is_not_two_numbers_of_at_least_0_is_bad_content_at_its_place() {
+        let item = marked(json!([{"at": [0, 0]}, {"at": [3, -1], "size": [2, 2]}]));
+        let failure = item.check_marks().unwrap_err();
+        assert_eq!(failure.code, Code::BadContent);
+        assert_eq!(
+            failure.message,
+            "`marks[1]` gives `at` as [3.0, -1.0], and `at` is two numbers of at least 0"
+        );
+        let past = Mark {
+            at: [f64::INFINITY, 0.0],
+            size: None,
+            label: None,
+        };
+        assert_eq!(past.check("marks[0]").unwrap_err().code, Code::BadContent);
+        // Past the image's edge is no problem: what of it is on the image shows.
+        assert_eq!(
+            marked(json!([{"at": [1e9, 0], "size": [1, 1]}])).check_marks(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_marks_size_that_is_not_a_positive_number_a_side_is_bad_content_at_its_place() {
+        for size in [json!([0, 2]), json!([2, -3]), json!([-0.5, -0.5])] {
+            let item = marked(
+                json!([{"at": [1, 1], "size": [1, 1]}, {"at": [1, 1]}, {"at": [1, 1], "size": size}]),
+            );
+            let failure = item.check_marks().unwrap_err();
+            assert_eq!(failure.code, Code::BadContent, "{size}");
+            assert!(
+                failure.message.starts_with("`marks[2]` gives `size` as ["),
+                "{}",
+                failure.message
+            );
+            assert!(
+                failure
+                    .message
+                    .ends_with("and `size` is two numbers above 0")
+            );
+        }
+        assert_eq!(
+            marked(json!([{"at": [0, 0], "size": [0.25, 1e6]}])).check_marks(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn more_marks_than_the_cap_are_too_large_and_as_many_as_it_are_not() {
+        let marks = |count: usize| json!(vec![json!({"at": [1, 1]}); count]);
+        assert_eq!(marked(marks(MAX_MARKS)).check_marks(), Ok(()));
+        let failure = marked(marks(MAX_MARKS + 1)).check_marks().unwrap_err();
+        assert_eq!(failure.code, Code::TooLarge);
+        assert_eq!(
+            failure.message,
+            "the item has 101 marks, past the cap of 100"
+        );
+        // The cap first, before any mark of so many is looked at.
+        let mut many = marked(marks(MAX_MARKS + 1));
+        many.marks[0].at = [-1.0, 0.0];
+        assert_eq!(many.check_marks().unwrap_err().code, Code::TooLarge);
+    }
+
+    #[test]
+    fn a_marks_words_past_the_cap_are_too_large_as_a_titles_are() {
+        let words = |bytes: usize| {
+            marked(json!([{"at": [0, 0]}, {"at": [1, 1], "label": "w".repeat(bytes)}]))
+        };
+        assert_eq!(words(MAX_LABEL_BYTES).check_marks(), Ok(()));
+        let failure = words(MAX_LABEL_BYTES + 1).check_marks().unwrap_err();
+        assert_eq!(failure.code, Code::TooLarge);
+        assert_eq!(
+            failure.message,
+            "the label of `marks[1]` holds 4097 bytes, past the cap of 4096"
+        );
+    }
+
+    #[test]
+    fn a_boards_marks_past_their_cap_together_are_told_at_the_item_that_takes_them_past_it() {
+        let ring = || Mark {
+            at: [1.0, 1.0],
+            size: None,
+            label: None,
+        };
+        let marks = |count: usize| vec![ring(); count];
+        let ids: Vec<Id> = (0..12).map(|number| id(&format!("i{number}"))).collect();
+        // Ten images of 100 marks: the board at its cap.
+        let full: Vec<Vec<Mark>> = (0..10).map(|_| marks(MAX_MARKS)).collect();
+        let at = |lists: &[Vec<Mark>]| {
+            board_marks_problem(
+                lists
+                    .iter()
+                    .enumerate()
+                    .map(|(index, list)| (index * 2, &ids[index], list.as_slice())),
+            )
+        };
+        assert_eq!(at(&full), None, "as many as the cap are not too many");
+
+        // One mark more, after an item with none: told at the item that brings it, at its place in the document.
+        let mut more = full.clone();
+        more.push(Vec::new());
+        more.push(marks(1));
+        let problem = at(&more).unwrap();
+        assert_eq!(
+            (problem.at.as_str(), problem.item.as_ref(), problem.code),
+            ("items[22].marks", Some(&ids[11]), Code::TooLarge)
+        );
+        assert_eq!(
+            problem.message,
+            "the board's images hold 1001 marks together, past the 1000 a board's images hold, and this item, \
+             with 1, takes them past it"
+        );
+        assert!(problem.hint.contains("`marks` null"), "{}", problem.hint);
+
+        // Counted after those held elsewhere: only an item that has marks is told, so that none that brings no
+        // marks is refused, and a board past the cap already can have its marks taken away.
+        assert_eq!(past_board_marks(MAX_BOARD_MARKS + 5, &[0, 0]), None);
+        assert_eq!(past_board_marks(MAX_BOARD_MARKS + 5, &[]), None);
+        let (past, failure) = past_board_marks(MAX_BOARD_MARKS - 1, &[0, 1, 0, 2]).unwrap();
+        assert_eq!((past, failure.code), (3, Code::TooLarge));
+        assert!(
+            failure
+                .message
+                .starts_with("the board's images hold 1002 marks")
+        );
+        assert_eq!(past_board_marks(MAX_BOARD_MARKS - 1, &[0, 1, 0]), None);
     }
 }

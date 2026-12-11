@@ -23,13 +23,13 @@ use serde_json::Value;
 use crate::action::KEY_NAMES;
 use crate::{
     By, Id, Live, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_EXPRESSION_NODES,
-    MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
-    MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_IMAGE_PIXELS,
-    MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES,
-    MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_STATE_BYTES, MAX_STATE_NAMES,
-    MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
-    MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES,
-    MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
+    MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CONTENT_BYTES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES,
+    MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
+    MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
+    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_MARKS, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES,
+    MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS,
+    MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS,
+    MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
 };
 
 /// The build of the canvas this crate belongs to, as `status` reports a running canvas's in `app`.
@@ -43,10 +43,8 @@ pub const NOT_YET: &[(&str, &str)] = &[];
 /// The kinds of event the protocol has that the canvas of this build does not send yet, each with the issues that
 /// bring it. Its description lists the kinds it sends ([`event_kinds`]), and leaves these out.
 pub const EVENTS_LATER: &[(&str, &str)] = &[
-    ("select", "the person's picks, canvas #18 to #20"),
-    ("point", "the person's picks, canvas #18 to #20"),
-    ("note", "the person's notes, canvas #18 to #20"),
-    ("answer", "the person's answers, canvas #18 to #20"),
+    ("note", "the person's notes, canvas #19"),
+    ("answer", "the person's answers, canvas #20"),
 ];
 
 /// The requests that only a canvas started for tests answers: `stand_in`, input in the person's place. A canvas
@@ -97,8 +95,8 @@ pub struct FieldInfo {
     /// hexadecimal digits; `base64`, a string of a file's bytes; `number`; `boolean`, `true` or `false`;
     /// `string[]`, an array of strings; `cell[][]`, an array of rows, each an array of cells; `node[]`, an array of a
     /// layout's nodes; `item[]`, an array of items; `option[]`, an array of a choice's options, each a number, a
-    /// string or an object; `expression`, a literal or an object of one operator; `expression[]`, an array of them;
-    /// `array`, an array of anything; or `object`.
+    /// string or an object; `mark[]`, an array of an image's marked regions, each an object; `expression`, a literal
+    /// or an object of one operator; `expression[]`, an array of them; `array`, an array of anything; or `object`.
     #[serde(default)]
     pub r#type: String,
     /// Whether a put must give it. A kind's content is required, though `hash` may stand in its place, as the
@@ -238,6 +236,8 @@ pub fn live_fields(kind: &str) -> Vec<FieldInfo> {
                               the stand-in's step at it fails",
                 "title" => "text: the heading above the item, in place of its `title`",
                 "caption" => "text: the line below the item, in place of its `caption`",
+                "mark" => "true or false: whether the item is framed for the person to see, in place of its `mark`; \
+                           one that gives no value frames nothing",
                 "label" => "text: the control's words, in place of its `label`; a press's event carries them",
                 "text" => "text: what the item shows, in place of its content's text",
                 _ => "text: the Markdown the item renders, in place of its content's",
@@ -335,7 +335,8 @@ pub fn operator_fields() -> Vec<FieldInfo> {
     ]
 }
 
-/// The fields every item has, whatever its kind: `id`, `title`, `caption`, `content` and `do`.
+/// The fields an item has, whatever its kind: `id`, `title`, `caption`, `mark`, `marks`, which only an image's item
+/// gives, `content`, `do` and `live`.
 pub fn item_fields() -> Vec<FieldInfo> {
     vec![
         field(
@@ -363,6 +364,27 @@ pub fn item_fields() -> Vec<FieldInfo> {
             false,
             format!(
                 "a line shown below the item, at most {} bytes",
+                thousands(MAX_LABEL_BYTES)
+            ),
+        ),
+        field(
+            "mark",
+            "boolean",
+            false,
+            "whether the item is marked: drawn with a frame round its place in the accent colour, so that the person \
+             sees which one is meant; false when left out",
+        ),
+        field(
+            "marks",
+            "mark[]",
+            false,
+            format!(
+                "on an image only: regions of it that are marked, at most {MAX_MARKS}, and at most {} on a board's \
+                 images together, each drawn over the image as it is scaled, cut at its edges: `at`, [x, y] in the \
+                 image's pixels from its top left, each at least 0; `size`, [width, height] in pixels, each above 0, \
+                 for a rectangle, or left out for a ring round `at`; and `label`, words drawn beside it on one line, \
+                 cut to fit, and whole while the pointer is over the mark, at most {} bytes",
+                thousands(MAX_BOARD_MARKS),
                 thousands(MAX_LABEL_BYTES)
             ),
         ),
@@ -525,7 +547,8 @@ pub fn step_fields() -> Vec<FieldInfo> {
             "number[]",
             false,
             "with `click`: the spot, two fractions of the control's width and height from its top left corner, each \
-             from 0 to 1; the centre when not given",
+             from 0 to 1, of an image with a `do` the image's as it is drawn, so that a spot names a pixel; the \
+             centre when not given",
         ),
         field(
             "drag",
@@ -692,8 +715,9 @@ pub fn change_fields() -> Vec<FieldInfo> {
             "set",
             "object",
             false,
-            "`item`, an item on the board, with new words in `title`, `caption` or `alt`, each a string, or null to \
-             take it away; the item keeps its content and its place",
+            "`item`, an item on the board, with new words in `title`, `caption` or `alt`, each a string, a new \
+             `mark`, true or false, or an image's new `marks`, as an item's, or null to take one away; the item keeps \
+             its content and its place",
         ),
         field(
             "layout",
@@ -838,6 +862,14 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     false,
                     "with `item`: the words the person saw on it, a button's or a field's label, or another item's \
                      title; left out when it shows none",
+                ),
+                field(
+                    "point",
+                    "number[]",
+                    false,
+                    "with `item`, when a click on an image ran it: [x, y], where the click fell, in the stored \
+                     image's own pixels from its top left, each a whole number from 0 to its width or height less 1, \
+                     however the image is drawn; left out for a click beside the image, on its title or its caption",
                 ),
                 field(
                     "key",
@@ -1231,6 +1263,12 @@ pub fn kinds() -> Vec<KindInfo> {
                     thousands(MAX_IMAGE_SIDE),
                     thousands(MAX_IMAGE_PIXELS)
                 ),
+                format!(
+                    "its item's `marks` at most {MAX_MARKS}, the words of each at most {} bytes, and a board's images' \
+                     at most {} together",
+                    thousands(MAX_LABEL_BYTES),
+                    thousands(MAX_BOARD_MARKS)
+                ),
             ],
         ),
         kind(
@@ -1290,6 +1328,8 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("table_columns", count(MAX_TABLE_COLUMNS)),
         ("table_cells", count(MAX_TABLE_CELLS)),
         ("label_bytes", count(MAX_LABEL_BYTES)),
+        ("marks", count(MAX_MARKS)),
+        ("board_marks", count(MAX_BOARD_MARKS)),
         ("board_items", count(MAX_BOARD_ITEMS)),
         ("layout_nodes", count(MAX_LAYOUT_NODES)),
         ("layout_depth", count(MAX_LAYOUT_DEPTH)),
@@ -1488,9 +1528,9 @@ mod tests {
             "cell[][]" => value
                 .as_array()
                 .is_some_and(|rows| rows.iter().all(Value::is_array)),
-            "action[]" | "when[]" => value
+            "action[]" | "when[]" | "mark[]" => value
                 .as_array()
-                .is_some_and(|actions| actions.iter().all(Value::is_object)),
+                .is_some_and(|list| list.iter().all(Value::is_object)),
             "expression" => !value.is_null() && !value.is_array(),
             "expression[]" => value
                 .as_array()
@@ -1709,11 +1749,71 @@ mod tests {
             "id": "intro",
             "title": "Where we are",
             "caption": "as of today",
-            "content": every_field("markdown"),
+            "mark": true,
+            "marks": [{"at": [120, 80], "size": [64, 48], "label": "the crack"}, {"at": [410, 96]}],
+            "content": every_field("image"),
             "do": [{"toggle": "open"}],
             "live": {"shown": {"value": "open"}}
         });
         check_fields::<Item>("an item", &full, &[], &item_fields());
+    }
+
+    #[test]
+    fn the_mark_the_marks_their_cap_the_live_mark_and_a_sends_point_are_described_since_the_first_build()
+     {
+        let described = description();
+        let named = |fields: &[FieldInfo], name: &str| {
+            fields
+                .iter()
+                .find(|field| field.name == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no `{name}` in {fields:?}"))
+        };
+        let mark = named(&described.item, "mark");
+        assert_eq!((mark.r#type.as_str(), mark.required), ("boolean", false));
+        let marks = named(&described.item, "marks");
+        assert_eq!((marks.r#type.as_str(), marks.required), ("mark[]", false));
+        assert!(marks.means.contains("at most 100"), "{}", marks.means);
+        assert!(
+            marks
+                .means
+                .contains("at most 1,000 on a board's images together"),
+            "{}",
+            marks.means
+        );
+        assert_eq!(described.limits["marks"], 100);
+        assert_eq!(described.limits["board_marks"], 1_000);
+        for info in &described.kinds {
+            let live = named(&info.live, "mark");
+            assert!(live.means.starts_with("true or false"), "{live:?}");
+            assert_eq!(live.since, FIRST);
+        }
+        let image = described
+            .kinds
+            .iter()
+            .find(|info| info.kind == "image")
+            .unwrap();
+        assert!(
+            image.limits[2].contains("`marks` at most 100"),
+            "{:?}",
+            image.limits
+        );
+        let set = named(&described.changes, "set");
+        assert!(
+            set.means.contains("`mark`") && set.means.contains("`marks`"),
+            "{}",
+            set.means
+        );
+        let send = described
+            .events
+            .iter()
+            .find(|info| info.kind == "send")
+            .unwrap();
+        let point = named(&send.payload, "point");
+        assert_eq!((point.r#type.as_str(), point.required), ("number[]", false));
+        for field in [mark, marks, set, point] {
+            assert_eq!(field.since, FIRST, "{field:?}");
+        }
     }
 
     #[test]
@@ -2032,7 +2132,7 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 35);
+        assert_eq!(described.limits.len(), 37);
         assert_eq!(described.operators, operator_fields());
         assert_eq!(described.limits["trigger_actions"], 256);
         assert_eq!(described.limits["trigger_sends"], 8);
@@ -2091,12 +2191,6 @@ mod tests {
         use crate::EventKind;
         let item = Id::new("play").unwrap();
         let every = vec![
-            EventKind::Select { item: item.clone() },
-            EventKind::Point {
-                item: item.clone(),
-                x: 1.5,
-                y: 2.0,
-            },
             EventKind::Note {
                 item: Some(item.clone()),
                 text: "louder".into(),
@@ -2118,6 +2212,7 @@ mod tests {
                 )]),
                 item: Some(item),
                 label: Some("Note".into()),
+                point: Some([3, 4]),
                 key: Some("Ctrl+Enter".into()),
                 when: Some(Id::new("text").unwrap()),
             },
@@ -2125,9 +2220,7 @@ mod tests {
         for kind in &every {
             // No wildcard: a kind added to the crate stops this compiling until the list above has it.
             match kind {
-                EventKind::Select { .. }
-                | EventKind::Point { .. }
-                | EventKind::Note { .. }
+                EventKind::Note { .. }
                 | EventKind::Answer { .. }
                 | EventKind::Press { .. }
                 | EventKind::Send { .. } => {}

@@ -10,8 +10,8 @@ use image::{DynamicImage, ImageReader, Limits};
 use symbios_canvas_protocol::{
     Change, Code, Content, ContentHash, Failure, HeldContent, HeldItem, ImageFormat, Item, Keys,
     Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node, State, When,
-    action_problems, board_expression_problem, control_problems, document_problems, doing_problems,
-    live_problems, page_problems, read_table, state_problems,
+    action_problems, board_expression_problem, board_marks_problem, control_problems,
+    document_problems, doing_problems, live_problems, page_problems, read_table, state_problems,
 };
 
 use crate::store::Store;
@@ -118,10 +118,13 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
     };
     item.check_do()?;
     item.check_live()?;
+    item.check_marks()?;
     Ok(HeldItem {
         id: item.id.clone(),
         title: item.title.clone(),
         caption: item.caption.clone(),
+        mark: item.mark,
+        marks: item.marks.clone(),
         content,
         actions: item.actions.clone(),
         live: item.live.clone(),
@@ -134,7 +137,8 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
 /// as [`state_problems`] finds them in its state, then as [`control_problems`] finds them in the values its controls
 /// show, as [`page_problems`] finds them in the values its layout's pages turn on, as [`doing_problems`] finds them
 /// in its keys and whens, as [`action_problems`] finds them in the values its actions and whens name, as
-/// [`live_problems`] finds them in the expressions of its items' and its layout's live properties, and last as
+/// [`live_problems`] finds them in the expressions of its items' and its layout's live properties, as
+/// [`board_marks_problem`] finds its images' marks past their cap together, and last as
 /// [`board_expression_problem`] finds its expressions past their cap together. A failure that is the canvas's rather
 /// than the document's, a store that is full or a disk that fails, ends the check: no item after it is kept, and the
 /// call fails with it.
@@ -205,6 +209,9 @@ pub fn keep_document(
         layout,
         declared,
     ));
+    problems.extend(board_marks_problem(held_at.iter().map(|index| {
+        (*index, &items[*index].id, items[*index].marks.as_slice())
+    })));
     problems.extend(board_expression_problem(
         held_at.iter().map(|index| {
             let item = &items[*index];
@@ -562,6 +569,8 @@ pub(crate) mod tests {
 
     fn item(id: &str, content: Content) -> Item {
         Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: Id::new(id).unwrap(),
@@ -1134,6 +1143,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_items_marks_are_checked_after_its_live_and_kept_with_its_mark_as_they_were_put() {
+        let dir = TestDir::new("items-marks");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let marks = |wire: serde_json::Value| -> Vec<symbios_canvas_protocol::Mark> {
+            serde_json::from_value(wire).unwrap()
+        };
+        let mut photo = item(
+            "photo",
+            Content::Image {
+                image: Bytes(png(40, 30)),
+                alt: None,
+            },
+        );
+        photo.mark = true;
+        photo.marks = marks(
+            serde_json::json!([{"at": [4, 3], "size": [10, 8], "label": "here"}, {"at": [39, 29]}]),
+        );
+        let mut note = item("note", Content::Text { text: "a".into() });
+        note.marks = marks(serde_json::json!([{"at": [1, 1]}]));
+        let mut both = note.clone();
+        both.live = serde_json::from_value(serde_json::json!({"enabled": true})).unwrap();
+        let mut sized = photo.clone();
+        sized.id = Id::new("sized").unwrap();
+        sized.marks = marks(serde_json::json!([{"at": [1, 1], "size": [0, 1]}]));
+
+        let kept = keep(&store, &photo).unwrap();
+        let on_text = keep(&store, &note).unwrap_err();
+        let live_first = keep(&store, &both).unwrap_err();
+        let flat = keep(&store, &sized).unwrap_err();
+        let refused = keep_document(
+            &store,
+            None,
+            &[photo.clone(), note.clone(), sized.clone()],
+            None,
+            &State::new(),
+            (&Keys::default(), &[]),
+        )
+        .unwrap_err();
+
+        assert!(kept.mark);
+        assert_eq!(kept.marks, photo.marks);
+        assert_eq!(on_text, note.check_marks().unwrap_err());
+        assert_eq!(on_text.code, Code::BadContent);
+        // The command line checks the live properties, then the marks (crates/cli/src/document.rs).
+        assert_eq!(live_first, both.check_live().unwrap_err());
+        assert_eq!(flat.code, Code::BadContent);
+        let found: Vec<(&str, Option<&str>, Code)> = refused
+            .problems
+            .iter()
+            .map(|problem| {
+                (
+                    problem.at.as_str(),
+                    problem.item.as_ref().map(Id::as_str),
+                    problem.code,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("items[1]", Some("note"), Code::BadContent),
+                ("items[2]", Some("sized"), Code::BadContent),
+            ]
+        );
+        assert!(
+            refused.problems[1]
+                .message
+                .starts_with("`marks[0]` gives `size`"),
+            "{}",
+            refused.problems[1].message
+        );
+    }
+
+    #[test]
     fn a_documents_keys_are_told_after_its_controls_values_as_the_command_line_tells_them() {
         let dir = TestDir::new("items-document-doing-order");
         let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
@@ -1327,6 +1410,89 @@ pub(crate) mod tests {
             refused.problems[1].message,
             "the board's expressions hold 4099 nodes together, past the 4096 a board's expressions hold, and this \
              one, of 2, takes them past it"
+        );
+    }
+
+    #[test]
+    fn a_documents_marks_keep_to_their_cap_together_told_after_its_items_problems_and_before_its_expressions()
+     {
+        use symbios_canvas_protocol::{MAX_BOARD_MARKS, MAX_MARKS, Mark};
+        let dir = TestDir::new("items-document-marks");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let state = State::from([(Id::new("on").unwrap(), StateValue::Bool(true))]);
+        let rings = |count: usize| {
+            vec![
+                Mark {
+                    at: [1.0, 1.0],
+                    size: None,
+                    label: None,
+                };
+                count
+            ]
+        };
+        let image = |id: &str, marks: usize| Item {
+            marks: rings(marks),
+            ..item(
+                id,
+                Content::Image {
+                    image: Bytes(png(8, 6)),
+                    alt: None,
+                },
+            )
+        };
+        // Ten images of 100 marks: the board's marks at their cap.
+        let full: Vec<Item> = (0..MAX_BOARD_MARKS / MAX_MARKS)
+            .map(|number| image(&format!("p{number}"), MAX_MARKS))
+            .collect();
+        let check = |items: &[Item]| {
+            keep_document(
+                &store,
+                None,
+                items,
+                None,
+                &state,
+                (&Default::default(), &[]),
+            )
+        };
+        assert_eq!(check(&full).unwrap().len(), 10, "at the cap");
+
+        // After them: the board's expressions at their cap, a text with marks, a problem of its own, and an image
+        // with one mark more than the board's cap and one node more than its expressions'.
+        let mut past = full;
+        past.extend(at_the_expressions_cap());
+        past.push(Item {
+            marks: rings(1),
+            ..item("note", Content::Text { text: "n".into() })
+        });
+        past.push(Item {
+            live: serde_json::from_value(serde_json::json!({"shown": {"value": "on"}})).unwrap(),
+            ..image("more", 1)
+        });
+        let refused = check(&past).unwrap_err();
+        let found: Vec<(&str, Option<&str>, Code)> = refused
+            .problems
+            .iter()
+            .map(|problem| {
+                (
+                    problem.at.as_str(),
+                    problem.item.as_ref().map(Id::as_str),
+                    problem.code,
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("items[26]", Some("note"), Code::BadContent),
+                ("items[27].marks", Some("more"), Code::TooLarge),
+                ("items[27].live.shown", Some("more"), Code::TooLarge),
+            ],
+            "the item's own problem, then the board's marks, then its expressions, last"
+        );
+        assert_eq!(
+            refused.problems[1].message,
+            "the board's images hold 1001 marks together, past the 1000 a board's images hold, and this item, with \
+             1, takes them past it"
         );
     }
 

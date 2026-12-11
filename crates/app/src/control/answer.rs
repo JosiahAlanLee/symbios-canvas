@@ -433,6 +433,8 @@ mod tests {
         text: &str,
     ) -> Answer {
         let item = Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id("note"),
@@ -773,6 +775,8 @@ mod tests {
     /// A request of every command the protocol has, in its order.
     fn every_request() -> Vec<Request> {
         let item = Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id("note"),
@@ -1004,6 +1008,8 @@ mod tests {
         let store = Store::open(&dir.join("store"), u64::MAX).unwrap();
         let apply = |world: &mut World, caption: &str| {
             let items = vec![Item {
+                mark: false,
+                marks: Vec::new(),
                 actions: Vec::new(),
                 live: Default::default(),
                 id: id("note"),
@@ -1097,6 +1103,8 @@ mod tests {
             )
         };
         let note = Change::Put(Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id("note"),
@@ -1112,6 +1120,8 @@ mod tests {
                 title: None,
                 caption: Some(Some("read me".into())),
                 alt: None,
+                mark: None,
+                marks: None,
             })
         };
 
@@ -1344,6 +1354,8 @@ mod tests {
                 title: Some(Some("x".into())),
                 caption: None,
                 alt: None,
+                mark: None,
+                marks: None,
             }),
         ));
         let after_refusal = front(&world);
@@ -1497,6 +1509,8 @@ mod tests {
         world.insert_resource(crate::control::Waker::Headless(mpsc::channel().0));
         world.init_resource::<StandIn>();
         let play = symbios_canvas_protocol::HeldItem {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id("play"),
@@ -1513,6 +1527,8 @@ mod tests {
             board: id("song"),
             title: None,
             items: vec![Item {
+                mark: false,
+                marks: Vec::new(),
                 actions: Vec::new(),
                 live: Default::default(),
                 id: id("play"),

@@ -8,13 +8,15 @@
 //! An item's `do` (canvas #42) is collected too, as a list of actions to run after the pass ([`crate::actions::Run`]):
 //! a button's as it is pressed, in place of its press; a field's as the person presses the key that sends, Enter in a
 //! field of one line and Ctrl+Enter in one of several; and another item's as the person clicks it
-//! ([`Controls::clickable`]). So are the actions of the keys the board binds, pressed while no widget has the keyboard
+//! ([`Controls::clickable`]), with, on an image, the pixel of the stored image the click fell on ([`pixel_at`],
+//! canvas #18). So are the actions of the keys the board binds, pressed while no widget has the keyboard
 //! ([`Controls::press_keys`]).
 //!
 //! An item's live properties (canvas #42) are read here as well, with the values as the pass has them: whether an
-//! item or a layout's node is drawn ([`Controls::shows`]), its title and caption, and a control's label and whether
-//! it is enabled. A `shown` or an `enabled` that gives no value holds as false does ([`Guard`]), and live words keep to
-//! the cap of an item's own ([`MAX_LABEL_BYTES`]). A control not enabled is drawn greyed and takes no input, and the
+//! item or a layout's node is drawn ([`Controls::shows`]), its title and caption, whether it is marked
+//! ([`Controls::marked`]), and a control's label and whether it is enabled. A `shown`, an `enabled` or a `mark` that
+//! gives no value holds as false does ([`Guard`]), and live words keep to the cap of an item's own
+//! ([`MAX_LABEL_BYTES`]). A control not enabled is drawn greyed and takes no input, and the
 //! items not drawn and the controls not enabled are noted, for the stand-in to say why a step cannot reach them
 //! ([`Drawn::hidden`], [`Drawn::disabled`], [`Drawn::no_value`]).
 //!
@@ -31,7 +33,7 @@ use symbios_canvas_protocol::control::{
     Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, shown,
 };
 use symbios_canvas_protocol::{
-    Control, Expression, HeldItem, Id, Keys, Live, MAX_LABEL_BYTES, State, StateValue,
+    Control, Expression, HeldContent, HeldItem, Id, Keys, Live, MAX_LABEL_BYTES, State, StateValue,
 };
 
 use crate::actions::{Run, Trigger};
@@ -64,7 +66,8 @@ pub struct Controls<'v> {
     keys: Option<&'v Keys>,
     /// The lists of actions set off in the pass, in order: items' `do` and keys'.
     runs: Vec<Run>,
-    /// Where each control was drawn in the pass, by its item's id, and each other item with a `do`.
+    /// Where each control was drawn in the pass, by its item's id, and each other item with a `do`: an image's own
+    /// place for an image.
     places: HashMap<Id, Place>,
     /// Where each item was drawn in the pass, controls and the rest alike, by its id.
     items: HashMap<Id, Place>,
@@ -80,7 +83,7 @@ pub struct Controls<'v> {
     no_value: HashSet<Id>,
 }
 
-/// What a guard, a live `shown` or `enabled`, gives in a pass ([`Controls::shows`]).
+/// What a guard, a live `shown`, `enabled` or `mark`, gives in a pass ([`Controls::shows`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Guard {
     /// It gives true, or there is none: the item or the node is drawn, the control enabled.
@@ -104,10 +107,14 @@ impl Guard {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Place {
     /// The control's rect, in points: a slider's track, a number's box, a field's box, a choice's options together;
-    /// or an item's, its title and caption with it, as wide as the room it was drawn in.
+    /// or an item's, its title and caption with it, as wide as the room it was drawn in; or, for an image with a
+    /// `do`, among the controls' places, the image as it is drawn, so that a spot of it is a spot of the image.
     pub rect: egui::Rect,
     /// The part of it in sight; empty when none is.
     pub seen: egui::Rect,
+    /// For an image with a `do`, among the controls' places, its width and height in pixels, as its item gives them,
+    /// so that a spot the stand-in names is the centre of one of its pixels; none for any other place.
+    pub pixels: Option<[u32; 2]>,
 }
 
 impl Place {
@@ -119,7 +126,11 @@ impl Place {
         } else {
             egui::Rect::NOTHING
         };
-        Self { rect, seen }
+        Self {
+            rect,
+            seen,
+            pixels: None,
+        }
     }
 }
 
@@ -140,7 +151,9 @@ pub struct Drawn {
     pub pressed: Vec<Press>,
     /// The lists of actions set off, in order: items' `do` and keys'.
     pub runs: Vec<Run>,
-    /// Where each was drawn, by its item's id, and each other item with a `do`, which a click reaches as a control.
+    /// Where each was drawn, by its item's id, and each other item with a `do`, which a click reaches as a control:
+    /// for an image, the image as it is drawn, without its title and caption, so that the stand-in's spot of it is a
+    /// spot of the image.
     pub places: HashMap<Id, Place>,
     /// Where each item of the page was drawn, controls and the rest alike, by its id.
     pub items: HashMap<Id, Place>,
@@ -250,8 +263,9 @@ impl<'v> Controls<'v> {
         Some(text[..text.floor_char_boundary(MAX_LABEL_BYTES)].to_owned())
     }
 
-    /// What the guard `expression`, a live `shown` or `enabled`, gives: it holds without one, and while it gives
-    /// true; it gives no value, which holds as false does, when it cannot be worked out, or gives no true or false.
+    /// What the guard `expression`, a live `shown`, `enabled` or `mark`, gives: it holds without one, and while it
+    /// gives true; it gives no value, which holds as false does, when it cannot be worked out, or gives no true or
+    /// false.
     fn guard(&self, expression: Option<&Expression>) -> Guard {
         let Some(expression) = expression else {
             return Guard::Holds;
@@ -275,6 +289,15 @@ impl<'v> Controls<'v> {
         self.hidden.insert(item.clone());
         if why == Guard::NoValue {
             self.no_value.insert(item.clone());
+        }
+    }
+
+    /// Whether `item` is drawn marked, framed for the person to see: while its live `mark` gives true when it has one,
+    /// one that gives no value marking nothing, as a [`Guard`] holds; and as its own `mark` says when it has none.
+    pub fn marked(&self, item: &HeldItem) -> bool {
+        match &item.live.mark {
+            Some(mark) => self.guard(Some(mark)).holds(),
+            None => item.mark,
         }
     }
 
@@ -345,12 +368,28 @@ impl<'v> Controls<'v> {
         }
     }
 
-    /// Lets the person click `item`, an item that is no control, drawn at `rect`, when it has a `do`, on a page whose
-    /// controls are live: a click runs its actions, with the item's title as the words the person saw. It is noted
-    /// where it was drawn, as a control is, so that the stand-in clicks it as the person would. An item without a
-    /// `do` takes no click.
-    pub fn clickable(&mut self, ui: &mut egui::Ui, item: &HeldItem, rect: egui::Rect) {
-        if !self.live || item.actions.is_empty() {
+    /// Whether `item`, an item that is no control, takes a click on this page ([`Controls::clickable`]): on a page
+    /// whose controls are live, when it has a `do`.
+    pub fn takes_click(&self, item: &HeldItem) -> bool {
+        self.live && !item.actions.is_empty()
+    }
+
+    /// Lets the person click `item`, an item that is no control, drawn at `rect`, when it takes a click
+    /// ([`Controls::takes_click`]): a click anywhere on it runs its actions, with the item's title as the words the
+    /// person saw, and, for an image drawn at `image`, the pixel of the stored image that the click's press fell on,
+    /// while the picture is there to click (`image`'s second half); none when the press fell beside the image, or the
+    /// image is still loading or failed to load ([`pixel_at`]). egui gives a click to the widget pressed, wherever
+    /// near it the button is let go, so the pixel is the press's. It is noted where it was drawn, as a control is, so
+    /// that the stand-in clicks it as the person would: an image at the image's own place, with its size in pixels,
+    /// so that a spot the stand-in names is a pixel of the image ([`Place::pixels`]).
+    pub fn clickable(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        rect: egui::Rect,
+        image: Option<(egui::Rect, bool)>,
+    ) {
+        if !self.takes_click(item) {
             return;
         }
         let response = ui
@@ -360,13 +399,43 @@ impl<'v> Controls<'v> {
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        self.places
-            .insert(item.id.clone(), Place::of(rect, ui.clip_rect()));
+        let size = match &item.content {
+            HeldContent::Image { width, height, .. } => Some([*width, *height]),
+            _ => None,
+        };
+        self.places.insert(
+            item.id.clone(),
+            match image {
+                Some((place, _)) => Place {
+                    pixels: size,
+                    ..Place::of(place, ui.clip_rect())
+                },
+                None => Place::of(rect, ui.clip_rect()),
+            },
+        );
         if reaches(&response) {
             self.pointed.insert(item.id.clone());
         }
+        // Where the press that is down on the item fell, kept from the pass of the press to the pass of the release.
+        let pressed = self.salt.with(("do", item.id.as_str(), "pressed"));
+        if response.is_pointer_button_down_on()
+            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+        {
+            ui.data_mut(|data| data.insert_temp(pressed, origin));
+        }
         if response.clicked() {
-            self.ran(item, self.title_of(item));
+            let press = match ui.input(click_press) {
+                ClickPress::InPass(at) => Some(at),
+                ClickPress::Before => ui.data_mut(|data| data.remove_temp::<egui::Pos2>(pressed)),
+                ClickPress::None => None,
+            };
+            let point = match (size, image, press) {
+                (Some(size), Some((place, true)), Some(at)) if ui.clip_rect().contains(at) => {
+                    pixel_at(place, size, at)
+                }
+                _ => None,
+            };
+            self.ran(item, self.title_of(item), point);
         }
     }
 
@@ -410,13 +479,15 @@ impl<'v> Controls<'v> {
         }
     }
 
-    /// Takes the actions of `item`'s `do`, run by the person through it, who saw `label` on it.
-    fn ran(&mut self, item: &HeldItem, label: Option<String>) {
+    /// Takes the actions of `item`'s `do`, run by the person through it, who saw `label` on it, and clicked the pixel
+    /// `point` of it when it is an image.
+    fn ran(&mut self, item: &HeldItem, label: Option<String>, point: Option<[u32; 2]>) {
         if self.live && !item.actions.is_empty() {
             self.runs.push(Run {
                 trigger: Trigger::Item {
                     item: item.id.clone(),
                     label,
+                    point,
                 },
                 actions: item.actions.clone(),
             });
@@ -466,7 +537,7 @@ impl<'v> Controls<'v> {
                 self.set(value, StateValue::Number(count + 1.0));
             }
             if !item.actions.is_empty() {
-                self.ran(item, Some(label.to_owned()));
+                self.ran(item, Some(label.to_owned()), None);
             } else if self.live {
                 self.pressed.push(Press {
                     item: item.id.clone(),
@@ -704,10 +775,63 @@ impl<'v> Controls<'v> {
                 response.lost_focus()
             };
         if sent {
-            self.ran(item, label.map(str::to_owned));
+            self.ran(item, label.map(str::to_owned), None);
         }
         (response.rect, reaches(&response))
     }
+}
+
+/// Where the press fell of the click a pass's input gives, which egui hands the widget pressed ([`click_press`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ClickPress {
+    /// In the pass, before the release that ends it, at this spot.
+    InPass(egui::Pos2),
+    /// In an earlier pass, where the widget kept it.
+    Before,
+    /// Nowhere: the pass lets go of no primary button, as for a click by the keyboard.
+    None,
+}
+
+/// Where the press fell of the click that `input`, a pass's, ends: the last press of the primary button before its
+/// last release in the pass, or an earlier pass's when the pass has no press before that release; none when it lets
+/// go of no primary button.
+fn click_press(input: &egui::InputState) -> ClickPress {
+    let mut press = None;
+    let mut click = ClickPress::None;
+    for event in &input.events {
+        if let egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            ..
+        } = event
+        {
+            if *pressed {
+                press = Some(*pos);
+            } else {
+                click = press.take().map_or(ClickPress::Before, ClickPress::InPass);
+            }
+        }
+    }
+    click
+}
+
+/// The pixel of an image of `size` pixels, drawn scaled to fill `place`, that the spot `at` falls on: `[x, y]` from
+/// its top left, each a whole number from 0 to its width or height less 1, the right and bottom edges of the place
+/// counting as the last pixel. None for a spot beside the image, and for an image or a place of no size.
+pub fn pixel_at(place: egui::Rect, size: [u32; 2], at: egui::Pos2) -> Option<[u32; 2]> {
+    if !place.contains(at) || !place.is_positive() || size.contains(&0) {
+        return None;
+    }
+    let along = |offset: f32, span: f32, pixels: u32| {
+        let pixel = (f64::from(offset) / f64::from(span) * f64::from(pixels)).floor();
+        // The offset is within the span, so the pixel is from 0 to `pixels`, which only the far edge reaches.
+        (pixel.max(0.0) as u32).min(pixels - 1)
+    };
+    Some([
+        along(at.x - place.min.x, place.width(), size[0]),
+        along(at.y - place.min.y, place.height(), size[1]),
+    ])
 }
 
 /// Whether a press at the pointer, as it is in this pass, would reach the widget that answered `response`: egui hovers
@@ -791,6 +915,44 @@ fn decimals(value: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spot_on_an_image_is_the_pixel_of_the_stored_image_under_it_and_one_beside_it_is_none() {
+        // 3,000 by 2,000 pixels drawn at 750 by 500 points, from (10, 20): four pixels a point.
+        let place = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(750.0, 500.0));
+        let size = [3000, 2000];
+        let at = |x: f32, y: f32| pixel_at(place, size, egui::pos2(x, y));
+
+        assert_eq!(at(10.0, 20.0), Some([0, 0]), "the top left corner");
+        assert_eq!(at(10.2, 20.2), Some([0, 0]));
+        assert_eq!(at(10.25, 20.5), Some([1, 2]));
+        assert_eq!(at(385.0, 270.0), Some([1500, 1000]));
+        assert_eq!(
+            at(760.0, 520.0),
+            Some([2999, 1999]),
+            "the far edges are the last pixel"
+        );
+        for beside in [(9.9, 30.0), (30.0, 19.9), (760.1, 30.0), (30.0, 520.1)] {
+            assert_eq!(at(beside.0, beside.1), None, "{beside:?}");
+        }
+        // Drawn at its size, a point a pixel.
+        let own = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 100.0));
+        assert_eq!(
+            pixel_at(own, [200, 100], egui::pos2(37.5, 81.5)),
+            Some([37, 81])
+        );
+        assert_eq!(
+            pixel_at(own, [0, 100], egui::pos2(1.0, 1.0)),
+            None,
+            "an image of no size"
+        );
+        let flat = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 0.0));
+        assert_eq!(
+            pixel_at(flat, [200, 100], egui::pos2(1.0, 0.0)),
+            None,
+            "a place of no size"
+        );
+    }
 
     #[test]
     fn each_operator_is_worked_out_with_the_values_of_the_pass_as_a_control_changed_them() {

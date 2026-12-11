@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::Value;
 use symbios_canvas_protocol::describe::{self, Description, FieldInfo};
 use symbios_canvas_protocol::{
-    Answer, Call, Change, Code, Failure, Item, Node, Request, StateValue,
+    Answer, Call, Change, Code, Failure, Item, ItemSet, Node, Request, StateValue,
 };
 
 use crate::client;
@@ -64,10 +64,11 @@ fn describe_within(socket: &Path, within: Duration) -> Described {
 }
 
 /// What `call` uses that `canvas` does not have, each named once for a message: its request; for an `item_put`, the
-/// item's fields, its content's kind and that kind's fields; for a `board_apply`, its own fields, the same of each
-/// item, the keys its layout's nodes use, and the types of its state's starting values; for a `board_patch`, each
-/// change's key, the same of each item it puts and each layout it sets, and the types of the starting values it
-/// declares; for a `layout_set`, the keys its nodes use; for a `state_set`, the types of its values. Each is read from
+/// item's fields, its content's kind, that kind's fields and the live properties it gives the kind; for a
+/// `board_apply`, its own fields, the same of each item, the keys its layout's nodes use, and the types of its state's
+/// starting values; for a `board_patch`, each change's key, the same of each item it puts and each layout it sets, the
+/// fields each `set` gives, and the types of the starting values it declares; for a `layout_set`, the keys its nodes
+/// use; for a `state_set`, the types of its values. Each is read from
 /// the call as it goes out, so nothing the canvas reads goes unchecked. A list the description leaves empty says
 /// nothing, as a description of another build may lack it, and is not checked against.
 ///
@@ -121,6 +122,7 @@ pub fn missing(call: &Call, canvas: &Description) -> Vec<String> {
                 }
                 match change {
                     Change::Put(item) => item_lacks(item, canvas, &mut lacks),
+                    Change::Set(set) => set_lacks(set, canvas, &mut lacks),
                     Change::Layout(Some(layout)) => layout_lacks(layout, canvas, &mut lacks),
                     Change::State(names) => {
                         values_lack(names.values().flatten(), canvas, &mut lacks)
@@ -139,7 +141,8 @@ pub fn missing(call: &Call, canvas: &Description) -> Vec<String> {
     lacks
 }
 
-/// What `item` uses that `canvas` lacks, added to `lacks`: its fields, its content's kind and that kind's fields.
+/// What `item` uses that `canvas` lacks, added to `lacks`: its fields, its content's kind, that kind's fields, and the
+/// live properties it gives, as the canvas lists the kind's.
 fn item_lacks(item: &Item, canvas: &Description, lacks: &mut Vec<String>) {
     let Ok(Value::Object(sent)) = serde_json::to_value(item) else {
         return;
@@ -163,9 +166,36 @@ fn item_lacks(item: &Item, canvas: &Description, lacks: &mut Vec<String>) {
                     push_once(lacks, format!("the field `{key}` of the kind `{kind}`"));
                 }
             }
+            for (property, _) in item.live.given() {
+                if lacks_field(&info.live, property) {
+                    push_once(
+                        lacks,
+                        format!("the live property `{property}` of the kind `{kind}`"),
+                    );
+                }
+            }
         }
         None if !canvas.kinds.is_empty() => push_once(lacks, format!("the kind `{kind}`")),
         None => {}
+    }
+}
+
+/// What `set`, a patch's `set` change, gives that `canvas` lacks, added to `lacks`: each field it gives, an item's as
+/// the canvas lists an item's fields, and `alt` as it lists an image's.
+fn set_lacks(set: &ItemSet, canvas: &Description, lacks: &mut Vec<String>) {
+    let Ok(Value::Object(sent)) = serde_json::to_value(set) else {
+        return;
+    };
+    for key in sent.keys().filter(|key| *key != "item") {
+        if key == "alt" {
+            if let Some(image) = canvas.kinds.iter().find(|info| info.kind == "image")
+                && lacks_field(&image.fields, key)
+            {
+                push_once(lacks, format!("the field `{key}` of the kind `image`"));
+            }
+        } else if lacks_field(&canvas.item, key) {
+            push_once(lacks, format!("the item's field `{key}`"));
+        }
     }
 }
 
@@ -522,6 +552,8 @@ pub(crate) mod tests {
             Request::ItemPut {
                 board: Id::new("plan").unwrap(),
                 item: Item {
+                    mark: false,
+                    marks: Vec::new(),
                     actions: Vec::new(),
                     live: Default::default(),
                     id: Id::new("intro").unwrap(),
@@ -766,6 +798,8 @@ pub(crate) mod tests {
     #[test]
     fn a_document_names_once_what_its_items_and_its_layout_use_that_the_canvas_lacks() {
         let table = |id: &str| Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: Id::new(id).unwrap(),
@@ -777,6 +811,8 @@ pub(crate) mod tests {
             },
         };
         let image = Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: Id::new("fig").unwrap(),
@@ -1013,6 +1049,100 @@ pub(crate) mod tests {
         assert_eq!(
             plain, None,
             "a call without state uses nothing the canvas lacks"
+        );
+    }
+
+    #[test]
+    fn a_live_mark_or_a_set_of_marks_sent_to_a_canvas_of_the_same_build_from_before_them_becomes_older_canvas()
+     {
+        use symbios_canvas_protocol::{ItemSet, Mark, State};
+
+        let id = |name: &str| Id::new(name).unwrap();
+        // A canvas built before the marks, of the build number this command line has: without an item's `mark` and
+        // `marks`, and without the live `mark` of any kind.
+        let mut before = describe::description();
+        before
+            .item
+            .retain(|field| !matches!(field.name.as_str(), "mark" | "marks"));
+        for info in &mut before.kinds {
+            info.live.retain(|field| field.name != "mark");
+        }
+        let noted = Item {
+            mark: false,
+            marks: Vec::new(),
+            actions: Vec::new(),
+            live: serde_json::from_value(json!({"mark": {"value": "picked"}})).unwrap(),
+            id: id("note"),
+            title: None,
+            caption: None,
+            content: Content::Text { text: "a".into() },
+        };
+        let document = Call::new(
+            Some(id("s1")),
+            Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
+                board: id("review"),
+                title: None,
+                items: vec![noted],
+                layout: None,
+                state: State::new(),
+                show: false,
+                reset_state: false,
+            },
+        );
+        let patch = Call::new(
+            Some(id("s1")),
+            Request::BoardPatch {
+                board: id("review"),
+                changes: vec![Change::Set(ItemSet {
+                    item: id("photo"),
+                    title: None,
+                    caption: None,
+                    alt: None,
+                    mark: None,
+                    marks: Some(Some(vec![Mark {
+                        at: [4.0, 2.0],
+                        size: None,
+                        label: None,
+                    }])),
+                })],
+                show: false,
+            },
+        );
+        let unread =
+            |field: &str| Failure::new(Code::BadRequest, format!("unknown field `{field}`"), "h");
+
+        let lived = lacking_from("lacks-live-mark", &before, &document, &unread("mark")).unwrap();
+        let set = lacking_from("lacks-set-marks", &before, &patch, &unread("marks")).unwrap();
+        let now = describe::description();
+        let lived_now = lacking_from("has-live-mark", &now, &document, &unread("mark"));
+        let set_now = lacking_from("has-set-marks", &now, &patch, &unread("marks"));
+
+        assert_eq!(
+            (lived.code, set.code),
+            (Code::OlderCanvas, Code::OlderCanvas)
+        );
+        assert!(
+            lived.message.contains(&format!(
+                "build {}, lacks what this call uses: the live property `mark` of the kind `text`; it answered: \
+                 unknown field `mark`",
+                describe::BUILD
+            )),
+            "{}",
+            lived.message
+        );
+        assert!(
+            set.message
+                .contains("lacks what this call uses: the item's field `marks`; it answered"),
+            "{}",
+            set.message
+        );
+        assert!(set.hint.contains("canvas restart"), "{}", set.hint);
+        assert_eq!(
+            (lived_now, set_now),
+            (None, None),
+            "the canvas of this build has both, and its refusal stands"
         );
     }
 

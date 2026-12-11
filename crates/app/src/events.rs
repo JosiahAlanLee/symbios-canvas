@@ -119,6 +119,7 @@ impl Record {
                     values,
                     item,
                     label,
+                    point,
                     key,
                     when,
                 } => EventKind::Send {
@@ -126,6 +127,7 @@ impl Record {
                     values: values.clone(),
                     item: item.clone(),
                     label: label.clone(),
+                    point: *point,
                     key: key.clone(),
                     when: when.clone(),
                 },
@@ -165,6 +167,9 @@ pub enum Happened {
         /// The words the person saw on the item.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        /// Where on the image the click that ran it fell, in the stored image's pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[u32; 2]>,
         /// The key whose actions ran it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,

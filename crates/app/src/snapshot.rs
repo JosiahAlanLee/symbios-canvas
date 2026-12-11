@@ -819,6 +819,8 @@ mod tests {
             items::keep(
                 &store,
                 &Item {
+                    mark: false,
+                    marks: Vec::new(),
                     actions: Vec::new(),
                     live: Default::default(),
                     id: id(name),

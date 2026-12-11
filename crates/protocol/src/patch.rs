@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    Code, Failure, Id, Item, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, Node, StateValue, check_label,
+    Code, Failure, Id, Item, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, Mark, Node, StateValue,
+    check_label, check_marks,
 };
 
 /// One change of a `board_patch`: an object of one key, which names it.
@@ -15,15 +16,16 @@ use crate::{
 /// {"put": {"id": "after", "caption": "0.26.2", "content": {"kind": "image", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788"}}}
 /// {"remove": "times"}
 /// {"set": {"item": "after", "caption": "0.26.3"}}
+/// {"set": {"item": "after", "marks": [{"at": [120, 80], "size": [64, 48], "label": "the crack"}]}}
 /// {"layout": {"row": [{"item": "before"}, {"item": "after"}]}}
 /// {"title": "Before and after"}
 /// {"state": {"bpm": 120, "swing": null}}
 /// ```
 ///
 /// `put`, `remove` and `layout` do what `item_put`, `item_remove` and `layout_set` do, and `title` what `board_new`
-/// does to a board there is; `set` gives an item on the board new words, and leaves its content and its place as they
-/// are; `state` declares names of the board's state, as a document's `state` does. Each change meets the board as the
-/// changes before it left it.
+/// does to a board there is; `set` gives an item on the board new words or marks, and leaves its content and its
+/// place as they are; `state` declares names of the board's state, as a document's `state` does. Each change meets
+/// the board as the changes before it left it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Change {
@@ -32,7 +34,7 @@ pub enum Change {
     /// Remove the item of this id, and take it out of the layout with any row or column it leaves empty. One the
     /// board does not have is no failure.
     Remove(Id),
-    /// Give an item on the board new words.
+    /// Give an item on the board new words or marks.
     Set(ItemSet),
     /// Set the board's layout, every item of which must be on the board; `null` goes back to the default, one column.
     Layout(Option<Node>),
@@ -60,11 +62,12 @@ impl Change {
     }
 }
 
-/// What a `set` gives an item on the board: new words, each in place of the item's own, `null` taking one away; a
-/// field left out stays as it is. The item keeps its content and its place.
+/// What a `set` gives an item on the board: new words, a mark or an image's marks, each in place of the item's own,
+/// `null` taking one away; a field left out stays as it is. The item keeps its content and its place.
 ///
 /// ```json
 /// {"item": "after", "caption": "0.26.3", "title": null}
+/// {"item": "after", "mark": true, "marks": null}
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -92,23 +95,43 @@ pub struct ItemSet {
         deserialize_with = "given"
     )]
     pub alt: Option<Option<String>>,
+    /// Whether the item is marked, framed for the person to see ([`Item::mark`]), as `title` says: `Some(None)` takes
+    /// the mark away, as false does.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "given"
+    )]
+    pub mark: Option<Option<bool>>,
+    /// The regions of the item that the agent marks ([`Item::marks`]), in place of its own, as `title` says; the
+    /// item must be an image, unless they are none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "given"
+    )]
+    pub marks: Option<Option<Vec<Mark>>>,
 }
 
 impl ItemSet {
-    /// Whether it gives the item something, and each of its words keeps to
-    /// [`MAX_LABEL_BYTES`](crate::MAX_LABEL_BYTES). That the board has the item, and that an item given `alt` is an
-    /// image, the canvas checks against the board.
+    /// Whether it gives the item something, each of its words keeps to [`MAX_LABEL_BYTES`](crate::MAX_LABEL_BYTES),
+    /// and its marks keep their rules ([`check_marks`]). That the board has the item, and that an item given `alt`
+    /// or marks is an image, the canvas checks against the board.
     pub fn check(&self) -> Result<(), Failure> {
         let words = [
             ("title", &self.title),
             ("caption", &self.caption),
             ("alt", &self.alt),
         ];
-        if words.iter().all(|(_, given)| given.is_none()) {
+        if words.iter().all(|(_, given)| given.is_none())
+            && self.mark.is_none()
+            && self.marks.is_none()
+        {
             return Err(Failure::new(
                 Code::BadDocument,
                 format!("the `set` of the item `{}` gives it nothing", self.item),
-                "give it one or more of `title`, `caption` and `alt`, each a string, or null to take it away",
+                "give it one or more of `title`, `caption` and `alt`, each a string, `mark`, true or false, and \
+                 `marks`, a list of an image's regions, or null to take one away",
             ));
         }
         for (what, given) in words {
@@ -116,14 +139,19 @@ impl ItemSet {
                 check_label(what, label)?;
             }
         }
+        if let Some(Some(marks)) = &self.marks {
+            check_marks(marks)?;
+        }
         Ok(())
     }
 }
 
-/// A field that `null` gives as well as a string: read as `Some(None)` for `null`, so that it differs from the field
+/// A field that `null` gives as well as a value: read as `Some(None)` for `null`, so that it differs from the field
 /// left out, which its default reads as `None`.
-fn given<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(deserializer).map(Some)
+fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// Whether the layouts one patch carries, `len` bytes of JSON together, are read at all: together they may hold as
@@ -188,12 +216,16 @@ mod tests {
             title: None,
             caption: None,
             alt: None,
+            mark: None,
+            marks: None,
         }
     }
 
     #[test]
     fn every_change_is_an_object_of_one_key_that_names_it_and_reads_back_the_same() {
         let put = Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id("intro"),
@@ -344,5 +376,92 @@ mod tests {
             .map(|change| change.item().map(Id::as_str))
             .collect();
         assert_eq!(items, [Some("a"), Some("b"), None, None, None]);
+    }
+
+    #[test]
+    fn a_set_gives_a_mark_and_marks_and_null_takes_each_away() {
+        let given: ItemSet = serde_json::from_value(json!({
+            "item": "photo",
+            "mark": true,
+            "marks": [{"at": [120, 80], "size": [64, 48], "label": "the crack"}, {"at": [410, 96]}]
+        }))
+        .unwrap();
+        assert_eq!(given.mark, Some(Some(true)));
+        let Some(Some(marks)) = &given.marks else {
+            panic!("{given:?}");
+        };
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].size, Some([64.0, 48.0]));
+        assert_eq!(marks[1].label, None);
+        assert_eq!(given.check(), Ok(()));
+        round_trip(
+            &Change::Set(given),
+            json!({"set": {"item": "photo", "mark": true, "marks": [
+                {"at": [120.0, 80.0], "size": [64.0, 48.0], "label": "the crack"}, {"at": [410.0, 96.0]}
+            ]}}),
+        );
+
+        let taken: ItemSet =
+            serde_json::from_value(json!({"item": "photo", "mark": null, "marks": null})).unwrap();
+        assert_eq!(
+            taken,
+            ItemSet {
+                mark: Some(None),
+                marks: Some(None),
+                ..set("photo")
+            }
+        );
+        assert_eq!(
+            taken.check(),
+            Ok(()),
+            "taking them away gives the item something"
+        );
+        round_trip(
+            &Change::Set(taken),
+            json!({"set": {"item": "photo", "mark": null, "marks": null}}),
+        );
+        // Left out, each stays as it is.
+        let words: ItemSet =
+            serde_json::from_value(json!({"item": "photo", "title": "t"})).unwrap();
+        assert_eq!((words.mark, words.marks), (None, None));
+        assert!(serde_json::from_value::<ItemSet>(json!({"item": "photo", "mark": 1})).is_err());
+        assert!(
+            serde_json::from_value::<ItemSet>(json!({"item": "photo", "marks": [{"at": [1]}]}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_sets_marks_keep_their_rules_as_an_items_do() {
+        let marks = |wire: Value| ItemSet {
+            marks: Some(Some(serde_json::from_value(wire).unwrap())),
+            ..set("photo")
+        };
+        for (wire, code, says) in [
+            (
+                json!([{"at": [1, 1], "size": [0, 1]}]),
+                Code::BadContent,
+                "`marks[0]` gives `size` as [0.0, 1.0], and `size` is two numbers above 0",
+            ),
+            (
+                json!([{"at": [1, 1]}, {"at": [-2, 1]}]),
+                Code::BadContent,
+                "`marks[1]` gives `at` as [-2.0, 1.0], and `at` is two numbers of at least 0",
+            ),
+            (
+                json!(vec![json!({"at": [0, 0]}); crate::MAX_MARKS + 1]),
+                Code::TooLarge,
+                "the item has 101 marks, past the cap of 100",
+            ),
+            (
+                json!([{"at": [0, 0], "label": "w".repeat(MAX_LABEL_BYTES + 1)}]),
+                Code::TooLarge,
+                "the label of `marks[0]` holds 4097 bytes, past the cap of 4096",
+            ),
+        ] {
+            let failure = marks(wire).check().unwrap_err();
+            assert_eq!((failure.code, failure.message.as_str()), (code, says));
+        }
+        assert_eq!(marks(json!([])).check(), Ok(()));
     }
 }

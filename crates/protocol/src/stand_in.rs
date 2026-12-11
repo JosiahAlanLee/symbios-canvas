@@ -8,7 +8,8 @@ use crate::Id;
 
 /// One step of the stand-in's input, as `stand_in` carries it: an object of one key that names it, `click`, `drag`,
 /// `type`, `key` or `scroll`, with what that step takes beside it. A spot of a control is two fractions of its width
-/// and height, from its top left corner, each from 0 to 1.
+/// and height, from its top left corner, each from 0 to 1; of an image with a `do`, of the image as it is drawn,
+/// without its title and caption, so that a click aims at a pixel, which the `send` it records carries.
 ///
 /// ```json
 /// {"click": "start"}

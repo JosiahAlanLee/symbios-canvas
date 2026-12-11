@@ -1056,6 +1056,8 @@ mod tests {
                 board: id("plan"),
                 title: Some("The plan".into()),
                 items: vec![Item {
+                    mark: false,
+                    marks: Vec::new(),
                     actions: Vec::new(),
                     live: Default::default(),
                     id: id("figure"),
@@ -1111,6 +1113,8 @@ mod tests {
             Request::ItemPut {
                 board: id("plan"),
                 item: Item {
+                    mark: false,
+                    marks: Vec::new(),
                     actions: Vec::new(),
                     live: Default::default(),
                     id: id("intro"),
@@ -1196,6 +1200,8 @@ mod tests {
                         title: None,
                         caption: Some(Some("0.26.3".into())),
                         alt: Some(None),
+                        mark: None,
+                        marks: None,
                     }),
                     Change::Layout(None),
                     Change::Title("The plan".into()),
@@ -1732,6 +1738,8 @@ mod tests {
                 Request::ItemPut {
                     board: id("plan"),
                     item: Item {
+                        mark: false,
+                        marks: Vec::new(),
                         actions: Vec::new(),
                         live: Default::default(),
                         id: id("a"),
@@ -1828,6 +1836,8 @@ mod tests {
     #[test]
     fn an_image_at_the_content_cap_fits_in_a_line() {
         let item = Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id("big"),
@@ -1865,6 +1875,8 @@ mod tests {
                 board: id("plan"),
                 title: Some("The plan".into()),
                 items: vec![Item {
+                    mark: false,
+                    marks: Vec::new(),
                     actions: Vec::new(),
                     live: Default::default(),
                     id: id("long"),
@@ -1999,6 +2011,8 @@ mod tests {
                 board: id("plan"),
                 changes: vec![
                     Change::Put(Item {
+                        mark: false,
+                        marks: Vec::new(),
                         actions: Vec::new(),
                         live: Default::default(),
                         id: id("long"),

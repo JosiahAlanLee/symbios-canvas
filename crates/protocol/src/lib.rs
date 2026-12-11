@@ -41,6 +41,11 @@
 //!   one. The values an expression names must be ones the state declares, of the types its operators take, and it
 //!   must give its property's type ([`live_problems`]); a board's expressions hold at most
 //!   [`MAX_BOARD_EXPRESSION_NODES`] nodes together ([`board_expression_problem`]).
+//! - An item can be marked, so that the person sees which one the agent means: `mark` frames it, as a live `mark`
+//!   does while the board's state says so, and an image's `marks` are regions of it, in its pixels ([`Mark`]); a
+//!   board's images have at most [`MAX_BOARD_MARKS`] marks together ([`board_marks_problem`]). A click on an image
+//!   whose `do` runs gives the pixel it fell on to each `send` event its actions record, so that the agent hears
+//!   which spot the person picked.
 //! - A canvas started for tests takes input in the person's place, `stand_in`, each a [`Step`]: a click, a drag, text
 //!   typed, a key or a turn of the mouse wheel. No other canvas takes it.
 //! - An [`Event`] is something that happened on a board that its session's agent should hear about, such as a
@@ -83,8 +88,9 @@ pub use expression::{Expression, Live, Operator, board_expression_problem, live_
 pub use hash::{ContentHash, HashError};
 pub use id::{Id, IdError};
 pub use item::{
-    Cell, Content, HeldContent, HeldItem, ImageFormat, Item, KINDS_WITH_DO, Kind, SharedCells,
-    StoredTable, check_label, read_table, table_cap_failure,
+    Cell, Content, HeldContent, HeldItem, ImageFormat, Item, KINDS_WITH_DO, Kind, Mark,
+    SharedCells, StoredTable, board_marks_problem, check_label, check_marks, check_marks_kind,
+    past_board_marks, read_table, table_cap_failure,
 };
 pub use layout::{Node, Part, page_failure, page_problems};
 pub use line::read_line;
@@ -145,6 +151,17 @@ pub const MAX_TABLE_CELLS: usize = 250_000;
 /// glance, which every revision of the board keeps. Past it, a put or a `board_new` is refused with
 /// [`Code::TooLarge`].
 pub const MAX_LABEL_BYTES: usize = 4_096;
+
+/// The most regions one image's `marks` holds ([`Mark`]), each drawn over the image whenever it is in sight, with
+/// its words, which keep to [`MAX_LABEL_BYTES`]. Past it, the document, the put or the patch is refused with
+/// [`Code::TooLarge`].
+pub const MAX_MARKS: usize = 100;
+
+/// The most regions a board's images mark together: the `marks` of all its items, each image's at most
+/// [`MAX_MARKS`], so that drawing a board's marks costs little whatever its images. Past it, the document, the put or
+/// the patch is refused with [`Code::TooLarge`], at the item that takes them past it ([`board_marks_problem`]); a
+/// change that brings no marks is not, so that a board can always have marks taken away.
+pub const MAX_BOARD_MARKS: usize = 1_000;
 
 /// The most items one board holds, as every revision keeps them all. Past it, a put of a new item is refused with
 /// [`Code::TooLarge`]; one that replaces an item is not.

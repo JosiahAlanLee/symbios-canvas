@@ -10,8 +10,8 @@
 //! {"and": [{"ne": [{"value": "question"}, ""]}, {"not": {"value": "busy"}}]}
 //! ```
 //!
-//! An item's `live` gives some of its properties as expressions ([`Live`]): `shown`, `title` and `caption` on any
-//! item, `enabled` and `label` on a control, `text` on a text and `markdown` on a Markdown. A layout's node gives
+//! An item's `live` gives some of its properties as expressions ([`Live`]): `shown`, `title`, `caption` and `mark` on
+//! any item, `enabled` and `label` on a control, `text` on a text and `markdown` on a Markdown. A layout's node gives
 //! `shown` alone. An expression is checked where the document or the patch is: its own rules first, whatever the board
 //! declares ([`Expression::check`], [`Live::check`]), then the values it names, which the board's state must declare,
 //! of the types its operators take, and the type it gives, which must be its property's or its name's
@@ -866,8 +866,8 @@ impl<'de> Visitor<'de> for ExpressionVisitor {
 
 /// An item's or a layout node's live properties, `live` on the wire: each property it gives as an expression, which
 /// the board's values decide as the board is drawn, in place of what the item says without it. Every item may give
-/// `shown`, `title` and `caption`; a control `enabled` and `label` as well; a text `text`, and a Markdown `markdown`
-/// ([`Live::of_kind`]). A layout's node gives `shown` alone.
+/// `shown`, `title`, `caption` and `mark`; a control `enabled` and `label` as well; a text `text`, and a Markdown
+/// `markdown` ([`Live::of_kind`]). A layout's node gives `shown` alone.
 ///
 /// ```json
 /// {"shown": {"value": "advanced"}, "caption": {"format": ["{} of {}", {"value": "done"}, 10]}}
@@ -887,6 +887,10 @@ pub struct Live {
     /// The line below the item: text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<Expression>,
+    /// Whether the item is marked, framed for the person to see: true or false, in place of its `mark`
+    /// ([`Item::mark`](crate::Item::mark)). One that gives no value marks nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<Expression>,
     /// A control's words: text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<Expression>,
@@ -900,8 +904,8 @@ pub struct Live {
 
 impl Live {
     /// Every live property, in the order `describe` lists them.
-    pub const PROPERTIES: [&'static str; 7] = [
-        "shown", "enabled", "title", "caption", "label", "text", "markdown",
+    pub const PROPERTIES: [&'static str; 8] = [
+        "shown", "enabled", "title", "caption", "mark", "label", "text", "markdown",
     ];
 
     /// Whether it gives no property.
@@ -916,6 +920,7 @@ impl Live {
             ("enabled", &self.enabled),
             ("title", &self.title),
             ("caption", &self.caption),
+            ("mark", &self.mark),
             ("label", &self.label),
             ("text", &self.text),
             ("markdown", &self.markdown),
@@ -925,18 +930,18 @@ impl Live {
         .collect()
     }
 
-    /// The type of the property `property`: true or false for `shown` and `enabled`, text for the rest.
+    /// The type of the property `property`: true or false for `shown`, `enabled` and `mark`, text for the rest.
     pub fn type_of(property: &str) -> StateType {
         match property {
-            "shown" | "enabled" => StateType::Bool,
+            "shown" | "enabled" | "mark" => StateType::Bool,
             _ => StateType::Text,
         }
     }
 
-    /// The live properties an item of the kind `kind` has: `shown`, `title` and `caption`, with `enabled` and
-    /// `label` for a control, `text` for a text and `markdown` for a Markdown.
+    /// The live properties an item of the kind `kind` has: `shown`, `title`, `caption` and `mark`, with `enabled`
+    /// and `label` for a control, `text` for a text and `markdown` for a Markdown.
     pub fn of_kind(kind: &str) -> Vec<&'static str> {
-        let mut own = vec!["shown", "title", "caption"];
+        let mut own = vec!["shown", "title", "caption", "mark"];
         match kind {
             "text" => own.push("text"),
             "markdown" => own.push("markdown"),
@@ -1867,16 +1872,19 @@ mod tests {
         assert_eq!(failure.code, Code::BadContent);
         assert_eq!(
             failure.message,
-            "a text item has no live property `label`; its live properties are shown, title, caption, text"
+            "a text item has no live property `label`; its live properties are shown, title, caption, mark, text"
         );
         assert_eq!(
             Live::of_kind("markdown"),
-            ["shown", "title", "caption", "markdown"]
+            ["shown", "title", "caption", "mark", "markdown"]
         );
-        assert_eq!(Live::of_kind("image"), ["shown", "title", "caption"]);
+        assert_eq!(
+            Live::of_kind("image"),
+            ["shown", "title", "caption", "mark"]
+        );
         assert_eq!(
             Live::of_kind("field"),
-            ["shown", "enabled", "title", "caption", "label"]
+            ["shown", "enabled", "title", "caption", "mark", "label"]
         );
         let broken: Live = serde_json::from_value(json!({"text": {"format": ["{}"]}})).unwrap();
         let failure = broken.check("text").unwrap_err();
@@ -1972,6 +1980,46 @@ mod tests {
         assert_eq!(
             failure.message,
             "the `set` names `name`, which is text, and the expression it sets it to gives a number"
+        );
+    }
+
+    #[test]
+    fn a_live_mark_is_true_or_false_on_every_kind_and_on_no_layout_node() {
+        let live: Live =
+            serde_json::from_value(json!({"mark": {"eq": [{"value": "name"}, "Ada"]}})).unwrap();
+        assert_eq!(
+            serde_json::to_value(&live).unwrap(),
+            json!({"mark": {"eq": [{"value": "name"}, "Ada"]}})
+        );
+        assert_eq!(live.given()[0].0, "mark");
+        assert_eq!(Live::type_of("mark"), StateType::Bool);
+        for kind in crate::Content::KINDS {
+            assert_eq!(live.check(kind), Ok(()), "a {kind}");
+        }
+        let state = state();
+        let declared = |name: &Id| state.get(name).map(|value| Some(value.type_of()));
+        let text: Live = serde_json::from_value(json!({"mark": {"value": "name"}})).unwrap();
+        let ids = [id("a"), id("b")];
+        let problems = live_problems([(0, &ids[0], &live), (1, &ids[1], &text)], None, declared);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].at, "items[1].live.mark");
+        assert_eq!(problems[0].code, Code::BadDocument);
+        assert_eq!(
+            problems[0].message,
+            "`mark` is true or false, and its expression gives text"
+        );
+        let node: Node = serde_json::from_value(
+            json!({"row": [{"item": "a"}], "live": {"mark": {"value": "on"}}}),
+        )
+        .unwrap();
+        let failure = node.check().unwrap_err();
+        assert_eq!(failure.code, Code::BadLayout);
+        assert!(
+            failure
+                .message
+                .contains("gives the live property `mark`, and a node has `shown` alone"),
+            "{}",
+            failure.message
         );
     }
 }

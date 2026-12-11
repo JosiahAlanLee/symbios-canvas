@@ -32,12 +32,15 @@ use crate::events::{EventLog, Happened};
 /// What set a list of actions off, as the events its `send`s record say it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Trigger {
-    /// An item's `do`: the item, and the words the person saw on it.
+    /// An item's `do`: the item, the words the person saw on it, and where on an image the click fell.
     Item {
         /// The item.
         item: Id,
         /// A button's or a field's label, or another item's title; none when it shows none.
         label: Option<String>,
+        /// Where a click on an image fell, `[x, y]` in the stored image's own pixels from its top left; none for a
+        /// click beside the image, and for every other item.
+        point: Option<[u32; 2]>,
     },
     /// A key the board binds, as the document binds it.
     Key(String),
@@ -207,12 +210,12 @@ pub fn perform(
                         spend(budget, source, session, board, &run.trigger, &cap);
                         break 'runs;
                     }
-                    let (item, label, key, when) = match &run.trigger {
-                        Trigger::Item { item, label } => {
-                            (Some(item.clone()), label.clone(), None, None)
+                    let (item, label, point, key, when) = match &run.trigger {
+                        Trigger::Item { item, label, point } => {
+                            (Some(item.clone()), label.clone(), *point, None, None)
                         }
-                        Trigger::Key(key) => (None, None, Some(key.clone()), None),
-                        Trigger::When(name) => (None, None, None, Some(name.clone())),
+                        Trigger::Key(key) => (None, None, None, Some(key.clone()), None),
+                        Trigger::When(name) => (None, None, None, None, Some(name.clone())),
                     };
                     events.append(
                         session,
@@ -223,6 +226,7 @@ pub fn perform(
                             values: carried,
                             item,
                             label,
+                            point,
                             key,
                             when,
                         },
@@ -527,6 +531,7 @@ mod tests {
             Trigger::Item {
                 item: id("box"),
                 label: Some("Note".into()),
+                point: Some([12, 34]),
             },
             json!([
                 {"step": "count"},
@@ -553,6 +558,7 @@ mod tests {
                 values: serde_json::from_value(json!({"text": "hello", "count": 1})).unwrap(),
                 item: Some(id("box")),
                 label: Some("Note".into()),
+                point: Some([12, 34]),
                 key: None,
                 when: None,
             }

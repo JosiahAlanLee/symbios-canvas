@@ -19,10 +19,11 @@ use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use symbios_canvas_protocol::{
     Action, Change, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind, Live,
-    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Node, Problem,
+    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Mark, Node, Problem,
     SharedCells, State, StateType, StateValue, When, action_problems, board_expression_problem,
-    check_label, check_layouts_len, check_state_change, control_problems, document_problems,
-    doing_problems, live_problems, page_problems, state_problems, table_cap_failure,
+    board_marks_problem, check_label, check_layouts_len, check_state_change, control_problems,
+    document_problems, doing_problems, live_problems, page_problems, state_problems,
+    table_cap_failure,
 };
 
 use crate::Env;
@@ -176,6 +177,10 @@ struct FileItem {
     title: Option<String>,
     #[serde(default)]
     caption: Option<String>,
+    #[serde(default)]
+    mark: bool,
+    #[serde(default)]
+    marks: Vec<Mark>,
     content: FileContent,
     #[serde(default, rename = "do")]
     actions: Vec<Action>,
@@ -404,7 +409,14 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
     } else {
         problems.extend(doing_problems(&doing.0, &doing.1));
     }
-    // The board's expressions together, last, as the canvas checks them, whatever the state declares.
+    // The board's marks together, then its expressions together, last, as the canvas checks them, whatever the
+    // state declares.
+    problems.extend(board_marks_problem(
+        read_at
+            .iter()
+            .zip(&items)
+            .map(|(index, item)| (*index, &item.id, item.marks.as_slice())),
+    ));
     problems.extend(board_expression_problem(
         read_at
             .iter()
@@ -913,6 +925,7 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         item.content.check()?;
         item.check_do()?;
         item.check_live()?;
+        item.check_marks()?;
         return Ok(ItemRead { item, file: None });
     };
     if !file.is_string() {
@@ -926,6 +939,8 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         id,
         title,
         caption,
+        mark,
+        marks,
         content: FileContent { kind, file, alt },
         actions,
         live,
@@ -967,6 +982,8 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         id,
         title,
         caption,
+        mark,
+        marks,
         content: Content::Stored {
             kind: named,
             hash: hash.clone(),
@@ -977,6 +994,7 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
     };
     item.check_do()?;
     item.check_live()?;
+    item.check_marks()?;
     Ok(ItemRead {
         item,
         file: Some((hash, kind, file)),
@@ -1725,6 +1743,57 @@ mod tests {
     }
 
     #[test]
+    fn a_documents_marks_keep_to_their_cap_together_told_after_its_items_problems_and_before_its_expressions()
+     {
+        // As the canvas's test of `keep_document` has them (crates/app/src/items.rs): ten images of 100 marks, 1,000
+        // together, the cap; then the board's expressions at their cap, a text with marks, a problem of its own, and
+        // an image with one mark more than the board's cap and one node more than its expressions'.
+        let rings =
+            |count: usize| serde_json::json!(vec![serde_json::json!({"at": [1, 1]}); count]);
+        let image = |id: &str, marks: usize| {
+            serde_json::json!({
+                "id": id, "marks": rings(marks),
+                "content": {"kind": "image", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788"}
+            })
+        };
+        let mut items: Vec<serde_json::Value> = (0..10)
+            .map(|number| image(&format!("p{number}"), 100))
+            .collect();
+        let full = serde_json::json!({"state": {"on": true}, "items": items});
+        let read = read_text(&full.to_string(), &env()).unwrap();
+        assert_eq!(read.items.len(), 10, "at the cap");
+
+        let shown = serde_json::json!({"and": vec![serde_json::json!({"value": "on"}); 255]});
+        items.extend((0..16).map(|number| {
+            serde_json::json!({
+                "id": format!("t{number}"), "content": {"kind": "text", "text": "t"}, "live": {"shown": shown}
+            })
+        }));
+        items.push(serde_json::json!({
+            "id": "note", "marks": rings(1), "content": {"kind": "text", "text": "n"}
+        }));
+        let mut more = image("more", 1);
+        more["live"] = serde_json::json!({"shown": {"value": "on"}});
+        items.push(more);
+        let past = serde_json::json!({"state": {"on": true}, "items": items});
+        let failure = read_text(&past.to_string(), &env()).unwrap_err();
+
+        assert_eq!(
+            places(&failure),
+            [
+                ("items[26]", Some("note"), Code::BadContent),
+                ("items[27].marks", Some("more"), Code::TooLarge),
+                ("items[27].live.shown", Some("more"), Code::TooLarge),
+            ]
+        );
+        assert_eq!(
+            failure.problems[1].message,
+            "the board's images hold 1001 marks together, past the 1000 a board's images hold, and this item, with \
+             1, takes them past it"
+        );
+    }
+
+    #[test]
     fn a_documents_keys_are_told_after_its_controls_values_in_the_canvass_order() {
         let dir = TestDir::new("document-doing-order");
 
@@ -1868,6 +1937,8 @@ mod tests {
         assert_eq!(
             patch.changes[0],
             Change::Put(Item {
+                mark: false,
+                marks: Vec::new(),
                 actions: Vec::new(),
                 live: Default::default(),
                 id: id("fig"),
@@ -1888,6 +1959,8 @@ mod tests {
                 title: Some(None),
                 caption: Some(Some("now".into())),
                 alt: None,
+                mark: None,
+                marks: None,
             })
         );
         assert_eq!(patch.changes[6], Change::Layout(None));

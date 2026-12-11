@@ -21,6 +21,12 @@
 //! then not asked for. A node's `shown` is worked out once a pass, and every part of the pass that lays the node out
 //! takes that one answer ([`Laying::shows`]). Each item keeps the live document it gave last, parsed, which it parses
 //! again only as its text changes, while it is drawn ([`LIVE_KEPT_FRAMES`]).
+//!
+//! An item the agent marks (canvas #18), by its `mark` or while its live `mark` gives true, is drawn with a frame round
+//! its place ([`draw_frame`]), and an image's `marks` over it, as it is scaled, once its picture is there
+//! ([`draw_marks`]). Neither moves anything, and both are drawn with the rest of the pass, in no frame of their own. A
+//! mark's words are drawn on one line beside it, cut short, and only those of an image in sight are laid out
+//! ([`draw_words`]); the pointer over a mark shows them whole.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -31,7 +37,7 @@ use std::time::{Duration, Instant};
 use bevy::log::warn;
 use bevy::prelude::Resource;
 use bevy_egui::egui;
-use symbios_canvas_protocol::{Cell, HeldContent, HeldItem, Id, Node, Part, StoredTable};
+use symbios_canvas_protocol::{Cell, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable};
 
 use crate::control::Waker;
 use crate::controls::{Controls, Guard};
@@ -733,8 +739,10 @@ impl Shown {
     }
 
     /// Draws one item as [`Shown::draw_item`] does, and notes where it was drawn ([`Controls::placed`]): from where
-    /// it starts to the bottom of what it drew, across the room it was drawn in. An item that is no control and has a
-    /// `do` takes a click there ([`Controls::clickable`]).
+    /// it starts to the bottom of what it drew, across the room it was drawn in. A marked item is framed there
+    /// ([`Controls::marked`], [`draw_frame`]). An item that is no control and has a `do` takes a click there
+    /// ([`Controls::clickable`]), an image's telling the pixel its press fell on while the picture is there; over that
+    /// click, the pointer over one of the image's marks shows the mark's whole words.
     fn draw_placed(
         &mut self,
         ui: &mut egui::Ui,
@@ -750,25 +758,52 @@ impl Shown {
         }
         let top_left = ui.cursor().min;
         let width = ui.available_width().max(0.0);
-        self.draw_item(ui, item, loader, controls);
+        let image = self.draw_item(ui, item, loader, controls);
         let bottom = ui.min_rect().bottom().max(top_left.y);
         let rect = egui::Rect::from_min_max(top_left, egui::pos2(top_left.x + width, bottom));
         controls.placed(&item.id, rect, ui.clip_rect());
+        if controls.marked(item) {
+            draw_frame(ui, rect);
+        }
         // An item that is no control runs its `do` as the person clicks anywhere on it.
         if !matches!(item.content, HeldContent::Control(_)) {
-            controls.clickable(ui, item, rect);
+            controls.clickable(
+                ui,
+                item,
+                rect,
+                image.as_ref().map(|image| (image.place, image.ready)),
+            );
+        }
+        // Over the click, which egui would let hover nothing under it, the words of the mark the pointer is over.
+        if let Some(Picture {
+            place,
+            over_click: Some(words),
+            ..
+        }) = image
+        {
+            let over = ui.interact(
+                place,
+                controls.salt().with(("marks", item.id.as_str())),
+                egui::Sense::hover(),
+            );
+            if let Some(words) = words {
+                over.on_hover_text(egui::RichText::from(cut(words, SHOWN_LABEL_CHARS)));
+            }
         }
     }
 
     /// Draws one item: its title, its content or its control, and its caption, one under another, each as its live
-    /// property gives it when it has one ([`Controls::title_of`], [`Shown::draw_live`]).
-    fn draw_item(
+    /// property gives it when it has one ([`Controls::title_of`], [`Shown::draw_live`]). An image's marks are drawn
+    /// over its picture once that is there ([`draw_marks`]), and the pointer over one shows its whole words in place
+    /// of the image's own (`alt`). Gives back an image as it is drawn ([`Picture`]).
+    fn draw_item<'i>(
         &mut self,
         ui: &mut egui::Ui,
-        item: &HeldItem,
+        item: &'i HeldItem,
         loader: &Loader,
         controls: &mut Controls<'_>,
-    ) {
+    ) -> Option<Picture<'i>> {
+        let mut image = None;
         ui.add_space(8.0);
         if let Some(title) = &controls.title_of(item) {
             ui.add(
@@ -790,12 +825,38 @@ impl Shown {
                 // as visible: a place of no size, or one that overflows a cell of no width, would be decoded and
                 // never seen.
                 let seen = place.intersect(ui.clip_rect());
+                let (mut ready, mut over_click) = (false, None);
                 if ui.is_visible() && seen.width() >= 1.0 && seen.height() >= 1.0 {
-                    draw_image(ui, self.kept(&item.content, loader), place);
-                    if let Some(alt) = alt.as_deref().filter(|alt| !alt.is_empty()) {
-                        response.on_hover_text(egui::RichText::from(cut(alt, SHOWN_LABEL_CHARS)));
+                    let entry = self.kept(&item.content, loader);
+                    // The marks, and a click's pixel, only over the picture: not over the patch of one still loading,
+                    // or one that failed.
+                    ready = matches!(entry, Entry::Image(_));
+                    draw_image(ui, entry, place);
+                    let pointed = if ready && !item.marks.is_empty() {
+                        draw_marks(ui, &item.marks, [*width, *height], place)
+                    } else {
+                        None
+                    };
+                    let alt = alt.as_deref().filter(|alt| !alt.is_empty());
+                    if controls.takes_click(item) {
+                        // The click drawn over the image would leave its own words unhovered: those of a mark go over
+                        // the click ([`Shown::draw_placed`]).
+                        if ready && item.marks.iter().any(|mark| words(mark).is_some()) {
+                            over_click = Some(pointed);
+                        }
+                        if let Some(alt) = alt {
+                            response
+                                .on_hover_text(egui::RichText::from(cut(alt, SHOWN_LABEL_CHARS)));
+                        }
+                    } else if let Some(words) = pointed.or(alt) {
+                        response.on_hover_text(egui::RichText::from(cut(words, SHOWN_LABEL_CHARS)));
                     }
                 }
+                image = Some(Picture {
+                    place,
+                    ready,
+                    over_click,
+                });
             }
             HeldContent::Control(control) => controls.draw(ui, item, control),
             _ => {
@@ -812,6 +873,7 @@ impl Shown {
                     .wrap(),
             );
         }
+        image
     }
 
     /// Draws what the live `text` or `markdown` of `item` gives in place of its content, as the content would be
@@ -1009,6 +1071,249 @@ fn image_size(width: u32, height: u32, room: f32) -> egui::Vec2 {
     size * (room.max(0.0) / size.x).min(1.0)
 }
 
+/// How far a marked item's frame stands off its place, in points: to its sides, into the gaps beside it, and down,
+/// into the space between it and the next item; up, it stands in the space above the item's title, which
+/// [`Shown::draw_item`] leaves, at half its height.
+const FRAME_OFF: egui::Vec2 = egui::vec2(3.0, 2.0);
+
+/// The radius of the ring that marks a point of an image, in points, however the image is scaled.
+const RING_RADIUS: f32 = 12.0;
+
+/// The room between a mark and the patch its words are drawn on, in points.
+const WORDS_GAP: f32 = 4.0;
+
+/// The room round a mark's words on their patch, in points.
+const WORDS_PAD: f32 = 2.0;
+
+/// How opaque the patch under a mark's words is, from 0 to 1: enough to read them on any picture, which shows through.
+const WORDS_OPACITY: f32 = 0.7;
+
+/// The most characters of a mark's words drawn beside it; the pointer over the mark shows them whole.
+const MARK_WORDS_CHARS: usize = 40;
+
+/// The fewest characters of a mark's words worth drawing: an image too narrow for them shows none, and the pointer
+/// over the mark still shows them whole.
+const MARK_WORDS_FEWEST: usize = 4;
+
+/// An image as [`Shown::draw_item`] drew it.
+struct Picture<'i> {
+    /// Its place, as it is drawn.
+    place: egui::Rect,
+    /// Whether its picture was there to draw: not while it is loading, nor when it failed.
+    ready: bool,
+    /// For an image that takes a click and shows marks with words, the words of the mark the pointer is over, if
+    /// any, which go over the click ([`Shown::draw_placed`]); none otherwise.
+    over_click: Option<Option<&'i str>>,
+}
+
+/// Frames a marked item's place, `rect`, so that the person sees which one is meant: a line twice as thick as egui's
+/// selection stroke, in its colour, the theme's accent, round the place and off it ([`FRAME_OFF`]), so that it hides
+/// nothing of the item, and nothing moves as the mark comes and goes. It is cut where the item is cut, but for the
+/// frame's own room to each side, which a row's gaps leave.
+fn draw_frame(ui: &egui::Ui, rect: egui::Rect) {
+    let accent = ui.visuals().selection.stroke;
+    let stroke = egui::Stroke::new(accent.width.max(1.0) * 2.0, accent.color);
+    let frame = egui::Rect::from_min_max(
+        egui::pos2(rect.left() - FRAME_OFF.x, rect.top() + 4.0),
+        rect.max + FRAME_OFF,
+    );
+    let clip = ui.clip_rect();
+    let mut painter = ui.painter().clone();
+    painter.set_clip_rect(egui::Rect::from_x_y_ranges(
+        clip.x_range().expand(FRAME_OFF.x + stroke.width),
+        clip.y_range(),
+    ));
+    painter.rect_stroke(
+        frame,
+        ui.visuals().widgets.noninteractive.corner_radius,
+        stroke,
+        egui::StrokeKind::Middle,
+    );
+}
+
+/// Draws an image's marks over it, as it is drawn at `place` from its `size` in pixels, and gives back the words of the
+/// mark the pointer is over, the last drawn of those it is over that has words: each region a rectangle, or a ring of
+/// [`RING_RADIUS`] round its point, in the theme's accent colour over a rim of the darkest or lightest colour of the
+/// theme, so that it shows on any picture, with its words beside it ([`draw_words`]); all of it cut at the image's
+/// edges ([`Mark`]). The pointer is over a mark within its line: inside a rectangle, or inside a ring.
+fn draw_marks<'m>(
+    ui: &egui::Ui,
+    marks: &'m [Mark],
+    size: [u32; 2],
+    place: egui::Rect,
+) -> Option<&'m str> {
+    let painter = ui.painter().with_clip_rect(place);
+    let accent = ui.visuals().selection.stroke.color;
+    let rim = ui.visuals().extreme_bg_color;
+    let (line, under) = (egui::Stroke::new(2.0, accent), egui::Stroke::new(4.0, rim));
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let pixels = [f64::from(size[0].max(1)), f64::from(size[1].max(1))];
+    // Where the pointer is, when it is over the part of the image in sight and nothing of another layer covers it.
+    let pointer = if ui.rect_contains_pointer(place) {
+        ui.input(|input| input.pointer.hover_pos())
+    } else {
+        None
+    };
+    let mut pointed = None;
+    // A spot of the image in its pixels, as a spot of the place, cut to the image first, so that a region far past
+    // its edge comes to no spot past the place's.
+    let spot = |x: f64, y: f64| {
+        let along = |at: f64, of: usize| (at.clamp(0.0, pixels[of]) / pixels[of]) as f32;
+        egui::pos2(
+            place.left() + along(x, 0) * place.width(),
+            place.top() + along(y, 1) * place.height(),
+        )
+    };
+    for mark in marks {
+        let [x, y] = mark.at;
+        let (drawn, over) = match mark.size {
+            Some([width, height]) => {
+                if x >= pixels[0] || y >= pixels[1] {
+                    continue;
+                }
+                let region = egui::Rect::from_min_max(spot(x, y), spot(x + width, y + height));
+                for stroke in [under, line] {
+                    painter.rect_stroke(region, 0.0, stroke, egui::StrokeKind::Middle);
+                }
+                let over = pointer.is_some_and(|at| region.expand(under.width / 2.0).contains(at));
+                (region, over)
+            }
+            None => {
+                let centre = place.min
+                    + egui::vec2(
+                        (x / pixels[0]) as f32 * place.width(),
+                        (y / pixels[1]) as f32 * place.height(),
+                    );
+                // A ring wholly past the image's edge shows nothing; the clip cuts the rest of one at its edge.
+                if !place.expand(RING_RADIUS).contains(centre) {
+                    continue;
+                }
+                for stroke in [under, line] {
+                    painter.circle_stroke(centre, RING_RADIUS, stroke);
+                }
+                let over = pointer
+                    .is_some_and(|at| at.distance(centre) <= RING_RADIUS + under.width / 2.0);
+                let ring =
+                    egui::Rect::from_center_size(centre, egui::Vec2::splat(RING_RADIUS * 2.0));
+                (ring, over)
+            }
+        };
+        if let Some(label) = words(mark) {
+            if over {
+                pointed = Some(label);
+            }
+            draw_words(
+                &painter,
+                label,
+                (drawn, mark.size.is_none()),
+                place,
+                (font.clone(), accent, rim),
+            );
+        }
+    }
+    pointed
+}
+
+/// The words of `mark`, when it has any.
+fn words(mark: &Mark) -> Option<&str> {
+    mark.label.as_deref().filter(|label| !label.is_empty())
+}
+
+/// Draws the words `label` of a mark drawn at `drawn`, a ring's or a rectangle's, beside it and never on it
+/// ([`beside`]), with `painter`, which cuts them at the image's edges: on one line, cut with "…" to the shorter of
+/// [`MARK_WORDS_CHARS`] characters and what fits the width of `place`, the image as it is drawn, in `font` and the
+/// accent colour, on a patch of the rim's colour through which the picture shows ([`WORDS_OPACITY`]). Words cut to
+/// fewer than [`MARK_WORDS_FEWEST`] characters are not drawn.
+fn draw_words(
+    painter: &egui::Painter,
+    label: &str,
+    (drawn, ring): (egui::Rect, bool),
+    place: egui::Rect,
+    (font, accent, rim): (egui::FontId, egui::Color32, egui::Color32),
+) {
+    let room = place.width() - 2.0 * WORDS_PAD;
+    if room <= 0.0 {
+        return;
+    }
+    // One line: a line end or a tab in the words is a space.
+    let line: String = cut(label, MARK_WORDS_CHARS)
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let mut job =
+        egui::text::LayoutJob::single_section(line, egui::TextFormat::simple(font, accent));
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    let galley = painter.layout_job(job);
+    // What is cut to the width ends in egui's "…", in place of the characters that do not fit.
+    let shown = galley
+        .rows
+        .first()
+        .map_or(0, |row| row.row.glyphs.len())
+        .saturating_sub(usize::from(galley.elided));
+    if galley.elided && shown < MARK_WORDS_FEWEST {
+        return;
+    }
+    let patch = galley.size() + egui::Vec2::splat(2.0 * WORDS_PAD);
+    let at = beside(drawn, patch, place, ring);
+    painter.rect_filled(
+        egui::Rect::from_min_size(at, patch),
+        2.0,
+        rim.gamma_multiply(WORDS_OPACITY),
+    );
+    painter.galley(at + egui::Vec2::splat(WORDS_PAD), galley, accent);
+}
+
+/// Where the patch of a mark's words goes, `size` large, beside the mark drawn at `drawn` and never on it: a
+/// rectangle's below it, or above it when there is no room below in `place`, the image as it is drawn; a ring's to its
+/// right, or to its left when there is no room to the right. With room on neither side, it goes on the side with more,
+/// where the image's edge cuts it. Along the side it keeps inside the image, where it fits.
+fn beside(drawn: egui::Rect, size: egui::Vec2, place: egui::Rect, ring: bool) -> egui::Pos2 {
+    // The near side when it has room, else the far side when that has, else the side with more room.
+    let side = |near: f32, far: f32, room_near: f32, room_far: f32, length: f32| {
+        if room_near >= length {
+            near
+        } else if room_far >= length || room_far > room_near {
+            far
+        } else {
+            near
+        }
+    };
+    // Inside the image along the side, where it fits; from the image's start where it does not.
+    let along = |start: f32, low: f32, high: f32, length: f32| start.min(high - length).max(low);
+    if ring {
+        let x = side(
+            drawn.right() + WORDS_GAP,
+            drawn.left() - WORDS_GAP - size.x,
+            place.right() - drawn.right() - WORDS_GAP,
+            drawn.left() - WORDS_GAP - place.left(),
+            size.x,
+        );
+        let y = along(
+            drawn.center().y - size.y / 2.0,
+            place.top(),
+            place.bottom(),
+            size.y,
+        );
+        egui::pos2(x, y)
+    } else {
+        let y = side(
+            drawn.bottom() + WORDS_GAP,
+            drawn.top() - WORDS_GAP - size.y,
+            place.bottom() - drawn.bottom() - WORDS_GAP,
+            drawn.top() - WORDS_GAP - place.top(),
+            size.y,
+        );
+        let x = along(drawn.left(), place.left(), place.right(), size.x);
+        egui::pos2(x, y)
+    }
+}
+
 /// Draws an image's content in its place: the picture once it is ready, and until then a plain patch of its size
 /// that says it is loading. One that cannot be shown says why under its place.
 fn draw_image(ui: &mut egui::Ui, entry: &Entry, place: egui::Rect) {
@@ -1112,6 +1417,8 @@ mod tests {
         bytes: &[u8],
     ) -> HeldItem {
         HeldItem {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: Id::new(id).unwrap(),
@@ -1881,6 +2188,620 @@ mod tests {
         assert!(
             drawn.places.contains_key(&Id::new("add").unwrap()),
             "still drawn"
+        );
+    }
+
+    /// What one run of egui draws of `items`, as [`drawn_live`] draws them: every shape, with its clip, the theme's
+    /// colours, and where each item was drawn.
+    fn drawn_shapes(
+        items: &[HeldItem],
+        values: serde_json::Value,
+    ) -> (
+        Vec<egui::epaint::ClippedShape>,
+        egui::Visuals,
+        HashMap<Id, crate::controls::Place>,
+    ) {
+        let dir = TestDir::new("shown-marks");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let (wake, _wakes) = mpsc::channel();
+        let loader = Loader::start(store, Waker::Headless(wake)).unwrap();
+        let values: State = serde_json::from_value(values).unwrap();
+        let mut shown = Shown::default();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut places = HashMap::new();
+        let mut output = ctx.run_ui(input, |ui| {
+            let mut controls = Controls::still(&values);
+            shown.draw(ui, items, None, &loader, &mut controls);
+            places = controls.finish().items;
+        });
+        output.textures_delta.clear();
+        (output.shapes, ctx.global_style().visuals.clone(), places)
+    }
+
+    /// The rects drawn with a line of `colour`, `width` points wide, with their clips.
+    fn stroked(
+        shapes: &[egui::epaint::ClippedShape],
+        colour: egui::Color32,
+        width: f32,
+    ) -> Vec<(egui::Rect, egui::Rect)> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.stroke.color == colour && rect.stroke.width == width =>
+                {
+                    Some((rect.rect, clipped.clip_rect))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_marked_item_is_framed_round_its_place_in_the_accent_colour_and_one_not_marked_is_not() {
+        let text = |id: &str, mark: bool| {
+            item(serde_json::json!({
+                "id": id, "title": "A note", "caption": "its caption", "mark": mark,
+                "content": {"kind": "text", "hash": "00000000000000000000000000000000", "size": 3},
+            }))
+        };
+        let items = [
+            text("plain", false),
+            text("marked", true),
+            text("after", false),
+        ];
+
+        let (shapes, visuals, places) = drawn_shapes(&items, serde_json::json!({}));
+        let (unmarked, _, _) = drawn_shapes(&[text("marked", false)], serde_json::json!({}));
+        let accent = visuals.selection.stroke.color;
+
+        let frames = stroked(&shapes, accent, 2.0);
+        let place = places[&Id::new("marked").unwrap()].rect;
+        assert_eq!(
+            frames.iter().map(|(frame, _)| *frame).collect::<Vec<_>>(),
+            [egui::Rect::from_min_max(
+                egui::pos2(place.left() - 3.0, place.top() + 4.0),
+                place.max + egui::vec2(3.0, 2.0)
+            )],
+            "one frame, round the marked item's place"
+        );
+        assert!(
+            frames[0].0.bottom() < places[&Id::new("after").unwrap()].rect.top() + 8.0,
+            "the frame keeps out of the next item's words"
+        );
+        assert!(stroked(&unmarked, accent, 2.0).is_empty());
+    }
+
+    /// Items drawn pass after pass in one egui context, as the window draws the board in front, with live controls,
+    /// their contents made ready from a store by loaders of their own.
+    struct Passes {
+        ctx: egui::Context,
+        shown: Shown,
+        loader: Loader,
+        values: State,
+        time: f64,
+    }
+
+    /// What a pass drew: every shape, with its clip, and where each item was drawn.
+    type Pass = (
+        Vec<egui::epaint::ClippedShape>,
+        HashMap<Id, crate::controls::Place>,
+    );
+
+    /// How far the clock moves in a pass, in seconds: a frame at 60 frames a second.
+    const FRAME: f64 = 1.0 / 60.0;
+
+    impl Passes {
+        fn new(store: Store) -> Self {
+            let (wake, _wakes) = mpsc::channel();
+            Self {
+                ctx: egui::Context::default(),
+                shown: Shown::default(),
+                loader: Loader::start(store, Waker::Headless(wake)).unwrap(),
+                values: State::new(),
+                time: 0.0,
+            }
+        }
+
+        /// One pass of `items` on a screen of `size`, `after` seconds after the pass before, with `events`.
+        fn pass(
+            &mut self,
+            items: &[HeldItem],
+            size: egui::Vec2,
+            after: f64,
+            events: Vec<egui::Event>,
+        ) -> Pass {
+            self.time += after;
+            self.shown.take_ready(&self.loader, &self.ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(self.time),
+                events,
+                ..egui::RawInput::default()
+            };
+            let (shown, loader, values) = (&mut self.shown, &self.loader, &self.values);
+            let mut places = HashMap::new();
+            let mut output = self.ctx.run_ui(input, |ui| {
+                let mut controls = Controls::live(values, egui::Id::new("board"));
+                shown.draw(ui, items, None, loader, &mut controls);
+                places = controls.finish().items;
+            });
+            output.textures_delta.clear();
+            (output.shapes, places)
+        }
+
+        /// Passes of `items` on a screen of `size` until every content asked for is ready, and one after.
+        fn ready(&mut self, items: &[HeldItem], size: egui::Vec2) -> Pass {
+            let until = Instant::now() + Duration::from_secs(20);
+            self.pass(items, size, FRAME, Vec::new());
+            while self.shown.waiting() {
+                assert!(Instant::now() < until, "the contents are made ready");
+                thread::sleep(Duration::from_millis(5));
+                self.pass(items, size, FRAME, Vec::new());
+            }
+            self.pass(items, size, FRAME, Vec::new())
+        }
+
+        /// The theme's accent colour, and the rim's.
+        fn colours(&self) -> (egui::Color32, egui::Color32) {
+            let visuals = &self.ctx.global_style().visuals;
+            (visuals.selection.stroke.color, visuals.extreme_bg_color)
+        }
+    }
+
+    /// An image item of `size` pixels, without a title or a caption, its content a PNG of that size put in `store`,
+    /// marked as `marks` says.
+    fn photo(store: &Store, id: &str, size: [u32; 2], marks: serde_json::Value) -> HeldItem {
+        let mut photo = held(
+            store,
+            id,
+            |hash, bytes| HeldContent::Image {
+                hash,
+                format: symbios_canvas_protocol::ImageFormat::Png,
+                size: bytes,
+                width: size[0],
+                height: size[1],
+                alt: None,
+            },
+            &png(size[0], size[1]),
+        );
+        photo.title = None;
+        photo.caption = None;
+        photo.marks = serde_json::from_value(marks).unwrap();
+        photo
+    }
+
+    /// Where an image of `size` points, as `item` was drawn, is: below the room above its title, which it has none of.
+    fn image_place(item: &crate::controls::Place, size: egui::Vec2) -> egui::Rect {
+        egui::Rect::from_min_size(item.rect.min + egui::vec2(0.0, 8.0), size)
+    }
+
+    /// The words drawn, each with where its galley was drawn and its clip.
+    fn words_drawn(
+        shapes: &[egui::epaint::ClippedShape],
+    ) -> Vec<(Arc<egui::Galley>, egui::Pos2, egui::Rect)> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.clone(), text.pos, clipped.clip_rect)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The rects filled with `fill`, in the order drawn.
+    fn filled(shapes: &[egui::epaint::ClippedShape], fill: egui::Color32) -> Vec<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The centres and radii of the rings drawn in `colour`.
+    fn rings(
+        shapes: &[egui::epaint::ClippedShape],
+        colour: egui::Color32,
+    ) -> Vec<(egui::Pos2, f32)> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(circle) if circle.stroke.color == colour => {
+                    Some((circle.center, circle.radius))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_images_marks_are_drawn_over_it_as_it_is_scaled_with_their_words_and_cut_at_its_edges() {
+        let dir = TestDir::new("shown-image-marks");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let photo = photo(
+            &store,
+            "photo",
+            [200, 100],
+            serde_json::json!([
+                {"at": [20, 10], "size": [50, 30], "label": "here"},
+                {"at": [150, 50]},
+                {"at": [180, 90], "size": [100, 100]},
+                {"at": [300, 10], "size": [5, 5], "label": "past its edge"}
+            ]),
+        );
+        let mut large = photo.clone();
+        large.id = Id::new("large").unwrap();
+        if let HeldContent::Image { width, height, .. } = &mut large.content {
+            // The same picture stored at four times the size: drawn at the board's width, half of it.
+            (*width, *height) = (1568, 784);
+        }
+        large.marks =
+            serde_json::from_value(serde_json::json!([{"at": [784, 392], "size": [392, 196]}]))
+                .unwrap();
+        let items = [photo, large];
+        let mut passes = Passes::new(store);
+
+        let (shapes, places) = passes.ready(&items, egui::vec2(800.0, 600.0));
+        let (accent, rim) = passes.colours();
+
+        let place = image_place(
+            &places[&Id::new("photo").unwrap()],
+            egui::vec2(200.0, 100.0),
+        );
+        let at = |x: f32, y: f32| place.min + egui::vec2(x, y);
+        let lines = stroked(&shapes, accent, 2.0);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|(rect, _)| *rect)
+                .take(2)
+                .collect::<Vec<_>>(),
+            [
+                egui::Rect::from_min_max(at(20.0, 10.0), at(70.0, 40.0)),
+                egui::Rect::from_min_max(at(180.0, 90.0), at(200.0, 100.0)),
+            ],
+            "a rectangle at its pixels, and one past the edge cut to it; one wholly past it draws nothing"
+        );
+        assert!(
+            lines.iter().take(2).all(|(_, clip)| *clip == place),
+            "cut at the image's edges"
+        );
+        assert_eq!(
+            stroked(&shapes, rim, 4.0).len(),
+            3,
+            "each line over a rim that shows on any picture"
+        );
+        assert_eq!(rings(&shapes, accent), [(at(150.0, 50.0), RING_RADIUS)]);
+        let words: Vec<(String, egui::Pos2)> = words_drawn(&shapes)
+            .into_iter()
+            .map(|(galley, pos, _)| (galley.text().to_owned(), pos))
+            .collect();
+        assert_eq!(
+            words,
+            [(
+                "here".to_owned(),
+                at(20.0 + WORDS_PAD, 40.0 + WORDS_GAP + WORDS_PAD)
+            )],
+            "its words below the rectangle, on their patch; those of a mark past the edge are not drawn"
+        );
+        // Scaled to the board's width: the region's pixels are the place's at the image's scale.
+        let large = places[&Id::new("large").unwrap()].rect;
+        let scaled = egui::Rect::from_min_size(
+            large.min + egui::vec2(0.0, 8.0),
+            egui::vec2(large.width(), large.width() / 2.0),
+        );
+        assert_eq!(
+            lines[2].0,
+            egui::Rect::from_min_max(
+                scaled.min + scaled.size() / 2.0,
+                scaled.min + scaled.size() * 0.75
+            )
+        );
+        assert!(large.width() < 1568.0, "drawn smaller than it is stored");
+    }
+
+    #[test]
+    fn a_marks_words_show_on_one_line_cut_to_40_characters_and_to_the_images_width_and_none_on_one_too_narrow()
+     {
+        let dir = TestDir::new("shown-mark-words");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let long = "the crack that runs along the left wall, from the door down";
+        let items = [
+            photo(
+                &store,
+                "wide",
+                [400, 200],
+                serde_json::json!([
+                    {"at": [10, 10], "size": [50, 20], "label": long},
+                    {"at": [10, 120], "size": [20, 20], "label": "ok"},
+                    {"at": [200, 120], "size": [20, 20], "label": "two\nlines"}
+                ]),
+            ),
+            photo(
+                &store,
+                "narrow",
+                [120, 60],
+                serde_json::json!([{"at": [5, 5], "size": [20, 10], "label": "a long label of words that runs on"}]),
+            ),
+            photo(
+                &store,
+                "tiny",
+                [20, 20],
+                serde_json::json!([{"at": [2, 2], "size": [4, 4], "label": "words here"}]),
+            ),
+        ];
+        let mut passes = Passes::new(store);
+
+        let (shapes, _) = passes.ready(&items, egui::vec2(800.0, 600.0));
+
+        let words = words_drawn(&shapes);
+        let drawn: Vec<(String, bool, String)> = words
+            .iter()
+            .map(|(galley, _, _)| {
+                let line: String = galley.rows[0]
+                    .row
+                    .glyphs
+                    .iter()
+                    .map(|glyph| glyph.chr)
+                    .collect();
+                (galley.text().to_owned(), galley.elided, line)
+            })
+            .collect();
+        let forty = format!("{}…", long.chars().take(40).collect::<String>());
+        assert_eq!(
+            drawn[..3],
+            [
+                (forty.clone(), false, forty),
+                ("ok".to_owned(), false, "ok".to_owned()),
+                ("two lines".to_owned(), false, "two lines".to_owned()),
+            ],
+            "cut to 40 characters, short words whole, and one line"
+        );
+        assert_eq!(drawn.len(), 4, "the tiny image shows none: {drawn:?}");
+        let (narrow, _, clip) = &words[3];
+        let (text, elided, line) = &drawn[3];
+        assert_eq!(text, "a long label of words that runs on");
+        assert!(*elided && line.ends_with('…'), "{line}");
+        assert!(line.chars().count() > MARK_WORDS_FEWEST, "{line}");
+        assert!(
+            narrow.size().x <= 120.0 - 2.0 * WORDS_PAD,
+            "within the image's width: {:?}",
+            narrow.size()
+        );
+        assert_eq!(clip.width(), 120.0, "cut at the narrow image's edges");
+        assert!(words.iter().all(|(galley, _, _)| galley.rows.len() == 1));
+    }
+
+    #[test]
+    fn a_marks_words_go_beside_it_on_a_patch_the_picture_shows_through_and_never_on_it() {
+        let dir = TestDir::new("shown-mark-patches");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let items = [photo(
+            &store,
+            "photo",
+            [400, 200],
+            serde_json::json!([
+                {"at": [150, 40], "size": [100, 40], "label": "middle"},
+                {"at": [150, 170], "size": [100, 25], "label": "bottom"},
+                {"at": [60, 150], "label": "ring"},
+                {"at": [395, 30], "label": "edge"},
+                {"at": [370, 100], "size": [20, 10], "label": "a little further"}
+            ]),
+        )];
+        let mut passes = Passes::new(store);
+
+        let (shapes, places) = passes.ready(&items, egui::vec2(800.0, 600.0));
+        let (accent, rim) = passes.colours();
+
+        let place = image_place(
+            &places[&Id::new("photo").unwrap()],
+            egui::vec2(400.0, 200.0),
+        );
+        let at = |x: f32, y: f32| place.min + egui::vec2(x, y);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let patches = filled(&shapes, rim.gamma_multiply(WORDS_OPACITY));
+        assert_eq!(patches.len(), 5, "{patches:?}");
+        assert!(rim.gamma_multiply(WORDS_OPACITY).a() < 255, "translucent");
+        let regions: Vec<egui::Rect> = stroked(&shapes, accent, 2.0)
+            .into_iter()
+            .map(|(rect, _)| rect)
+            .collect();
+        let circles = rings(&shapes, accent);
+        let marked = [
+            regions[0],
+            regions[1],
+            egui::Rect::from_center_size(circles[0].0, egui::Vec2::splat(2.0 * RING_RADIUS)),
+            egui::Rect::from_center_size(circles[1].0, egui::Vec2::splat(2.0 * RING_RADIUS)),
+            regions[2],
+        ];
+        for (patch, region) in patches.iter().zip(marked) {
+            assert!(!patch.intersects(region), "{patch:?} on {region:?}");
+        }
+        // Below a rectangle; above one with no room below; right of a ring; left of one with no room right.
+        let beside = [
+            near(patches[0].min.x, at(150.0, 0.0).x)
+                && near(patches[0].min.y, at(0.0, 80.0 + WORDS_GAP).y),
+            near(patches[1].min.x, at(150.0, 0.0).x)
+                && near(patches[1].max.y, at(0.0, 170.0 - WORDS_GAP).y),
+            near(patches[2].min.x, at(60.0 + RING_RADIUS + WORDS_GAP, 0.0).x)
+                && near(patches[2].center().y, at(0.0, 150.0).y),
+            near(patches[3].max.x, at(395.0 - RING_RADIUS - WORDS_GAP, 0.0).x)
+                && near(patches[3].center().y, at(0.0, 30.0).y),
+            // Kept inside the image along the side: moved left to fit.
+            near(patches[4].min.y, at(0.0, 110.0 + WORDS_GAP).y)
+                && near(patches[4].max.x, place.right())
+                && patches[4].min.x < at(370.0, 0.0).x,
+        ];
+        assert_eq!(beside, [true; 5], "{patches:?} in {place:?}");
+        for patch in &patches {
+            assert!(
+                place.expand(0.01).contains_rect(*patch),
+                "{patch:?} inside {place:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_image_in_sight_whose_picture_is_there_shows_its_marks() {
+        let dir = TestDir::new("shown-marks-in-sight");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let mark =
+            |words: &str| serde_json::json!([{"at": [20, 10], "size": [50, 30], "label": words}]);
+        let mut gone = photo(&store, "gone", [200, 100], mark("three"));
+        // A content the store lacks: it fails to load.
+        if let HeldContent::Image { hash, .. } = &mut gone.content {
+            *hash = "0e7d91c4b2f35a6819e2d3c4b5a69788".into();
+        }
+        let items = [
+            photo(&store, "first", [200, 100], mark("one")),
+            photo(&store, "second", [200, 101], mark("two")),
+            gone,
+        ];
+        let mut passes = Passes::new(store);
+        let (accent, _) = passes.colours();
+        let shown = |shapes: &[egui::epaint::ClippedShape]| -> (usize, Vec<String>) {
+            let words = words_drawn(shapes)
+                .into_iter()
+                .map(|(galley, _, _)| galley.text().to_owned())
+                .filter(|text| text != "loading…" && !text.starts_with("this content"))
+                .collect();
+            (stroked(shapes, accent, 2.0).len(), words)
+        };
+
+        let (all, places) = passes.ready(&items, egui::vec2(800.0, 600.0));
+        let first = image_place(
+            &places[&Id::new("first").unwrap()],
+            egui::vec2(200.0, 100.0),
+        );
+        let second = image_place(
+            &places[&Id::new("second").unwrap()],
+            egui::vec2(200.0, 101.0),
+        );
+        // A screen that ends just above the second image: its picture is kept, but none of it is in sight.
+        let height = second.top() - 2.0;
+        let (short, _) = passes.pass(&items, egui::vec2(800.0, height), FRAME, Vec::new());
+
+        assert_eq!(
+            shown(&all),
+            (2, vec!["one".to_owned(), "two".to_owned()]),
+            "none over the image that failed to load"
+        );
+        assert!(first.bottom() < height, "{first:?} in sight");
+        assert_eq!(shown(&short), (1, vec!["one".to_owned()]));
+    }
+
+    #[test]
+    fn the_pointer_over_a_mark_shows_its_whole_words_in_place_of_the_images_own() {
+        let dir = TestDir::new("shown-mark-tooltips");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let clicked = "the crack that runs along the left wall, from the door to the floor";
+        let plain = "the stain under the window, as large as a hand and darker at its edge";
+        let mut photo_with_do = photo(
+            &store,
+            "clicked",
+            [300, 150],
+            serde_json::json!([{"at": [20, 20], "size": [60, 40], "label": clicked}]),
+        );
+        photo_with_do.actions =
+            serde_json::from_value(serde_json::json!([{"send": "picked"}])).unwrap();
+        let mut without_do = photo(
+            &store,
+            "plain",
+            [300, 151],
+            serde_json::json!([{"at": [20, 20], "size": [60, 40], "label": plain}]),
+        );
+        if let HeldContent::Image { alt, .. } = &mut without_do.content {
+            *alt = Some("the whole picture".into());
+        }
+        let items = [photo_with_do, without_do];
+        let mut passes = Passes::new(store);
+        let size = egui::vec2(800.0, 700.0);
+        let (_, places) = passes.ready(&items, size);
+        let image = |id: &str, height: f32| {
+            image_place(&places[&Id::new(id).unwrap()], egui::vec2(300.0, height))
+        };
+        // The pointer moved to `spot` and kept still there for a second: the words of each tooltip drawn in the pass
+        // after, as egui sizes a tooltip it opens unseen first.
+        let mut rest_at = |spot: egui::Pos2| -> Vec<String> {
+            passes.pass(&items, size, FRAME, vec![egui::Event::PointerMoved(spot)]);
+            passes.pass(&items, size, 1.0, Vec::new());
+            let (shapes, _) = passes.pass(&items, size, FRAME, Vec::new());
+            words_drawn(&shapes)
+                .into_iter()
+                .map(|(galley, _, _)| galley.text().to_owned())
+                .filter(|text| [clicked, plain, "the whole picture"].contains(&text.as_str()))
+                .collect()
+        };
+
+        let over_clicked = rest_at(image("clicked", 150.0).min + egui::vec2(50.0, 40.0));
+        let beside_clicked = rest_at(image("clicked", 150.0).min + egui::vec2(250.0, 120.0));
+        let over_plain = rest_at(image("plain", 151.0).min + egui::vec2(50.0, 40.0));
+        let beside_plain = rest_at(image("plain", 151.0).min + egui::vec2(250.0, 120.0));
+
+        assert_eq!(
+            over_clicked,
+            [clicked],
+            "over the click an item with a `do` takes"
+        );
+        assert!(beside_clicked.is_empty(), "{beside_clicked:?}");
+        assert_eq!(over_plain, [plain], "in place of the image's own words");
+        assert_eq!(beside_plain, ["the whole picture"]);
+    }
+
+    #[test]
+    fn a_live_mark_frames_the_item_while_it_gives_true_in_place_of_its_own_and_not_when_it_gives_no_value()
+     {
+        let v = |name: &str| serde_json::json!({"value": name});
+        let items = [
+            item(serde_json::json!({
+                "id": "a", "mark": true,
+                "content": {"kind": "text", "hash": "00000000000000000000000000000000", "size": 3},
+                "live": {"mark": {"eq": [v("picked"), "a"]}},
+            })),
+            item(serde_json::json!({
+                "id": "b",
+                "content": {"kind": "button", "label": "B", "value": "count"},
+                "live": {"mark": {"eq": [v("picked"), "b"]}},
+            })),
+        ];
+        let framed = |values: serde_json::Value| -> Vec<&'static str> {
+            let (shapes, visuals, places) = drawn_shapes(&items, values);
+            let frames = stroked(&shapes, visuals.selection.stroke.color, 2.0);
+            ["a", "b"]
+                .into_iter()
+                .filter(|name| {
+                    let place = places[&Id::new(*name).unwrap()].rect;
+                    frames
+                        .iter()
+                        .any(|(frame, _)| frame.contains_rect(place.shrink2(egui::vec2(0.0, 4.0))))
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            framed(serde_json::json!({"picked": "b", "count": 0})),
+            ["b"]
+        );
+        assert_eq!(
+            framed(serde_json::json!({"picked": "a", "count": 0})),
+            ["a"]
+        );
+        assert!(
+            framed(serde_json::json!({"picked": "c", "count": 0})).is_empty(),
+            "false in place of `a`'s own mark"
+        );
+        assert!(
+            framed(serde_json::json!({"count": 0})).is_empty(),
+            "a value the board lacks gives none, which frames nothing"
         );
     }
 

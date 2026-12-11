@@ -66,21 +66,6 @@ impl By {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum EventKind {
-    /// The person picked an item.
-    Select {
-        /// The item.
-        item: Id,
-    },
-    /// The person pointed at a spot on an item, in the item's own units: pixels of the stored image, values of a
-    /// chart.
-    Point {
-        /// The item.
-        item: Id,
-        /// Across, from the left.
-        x: f64,
-        /// Down, from the top.
-        y: f64,
-    },
     /// The person wrote a note, on an item or on the board.
     Note {
         /// The item it is on; the board when not given.
@@ -118,6 +103,12 @@ pub enum EventKind {
         /// or a table's title; none when it shows none.
         #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        /// Where the click on an image that ran it fell: `[x, y]` in the stored image's own pixels from its top left,
+        /// each a whole number from 0 to the image's width or height less 1, however the image is drawn scaled. None
+        /// for a click on the item beside the image, such as on its title or its caption, and for anything but a
+        /// click on an image.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        point: Option<[u32; 2]>,
         /// The key whose actions ran it, as the document binds it, such as `Ctrl+S`.
         #[serde(skip_serializing_if = "Option::is_none")]
         key: Option<String>,
@@ -152,24 +143,6 @@ mod tests {
         let head = |seq: u64| json!({ "seq": seq, "time": 1_765_400_000.125, "session": "s1", "board": "plan", "by": "person" });
         for (seq, what, kind, payload) in [
             (
-                1,
-                EventKind::Select {
-                    item: item("before"),
-                },
-                "select",
-                json!({ "item": "before" }),
-            ),
-            (
-                2,
-                EventKind::Point {
-                    item: item("before"),
-                    x: 412.0,
-                    y: 96.5,
-                },
-                "point",
-                json!({ "item": "before", "x": 412.0, "y": 96.5 }),
-            ),
-            (
                 3,
                 EventKind::Note {
                     item: None,
@@ -203,6 +176,7 @@ mod tests {
                     values: State::from([(item("text"), crate::StateValue::Text("hi".into()))]),
                     item: Some(item("box")),
                     label: Some("Note".into()),
+                    point: None,
                     key: None,
                     when: None,
                 },
@@ -216,11 +190,32 @@ mod tests {
                     values: State::new(),
                     item: None,
                     label: None,
+                    point: None,
                     key: Some("Ctrl+N".into()),
                     when: None,
                 },
                 "send",
                 json!({ "what": "next", "values": {}, "key": "Ctrl+N" }),
+            ),
+            (
+                8,
+                EventKind::Send {
+                    what: item("picked"),
+                    values: State::from([(item("picked"), crate::StateValue::Text("b".into()))]),
+                    item: Some(item("b")),
+                    label: Some("Bridge".into()),
+                    point: Some([412, 96]),
+                    key: None,
+                    when: None,
+                },
+                "send",
+                json!({
+                    "what": "picked",
+                    "values": {"picked": "b"},
+                    "item": "b",
+                    "label": "Bridge",
+                    "point": [412, 96]
+                }),
             ),
         ] {
             let mut wire = head(seq);

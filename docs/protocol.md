@@ -160,7 +160,9 @@ JSON object of its `columns` and `rows`, which is what the crate's `Content::sto
 | A table's columns | 1,000 | `too_large` |
 | A table's cells, each row counting as one cell more; and the cells of all the tables one `board_apply` or `board_patch` carries in the call | 250,000 | `too_large` |
 | An image, as it unpacks | 16,384 pixels a side, 50,000,000 pixels in all | `too_large` |
-| A title, a caption, an image's words (`alt`), a control's words (`label`, `placeholder`, an option's `label`), or a board's title | 4,096 bytes | `too_large` |
+| A title, a caption, an image's words (`alt`), a mark's words (`label`), a control's words (`label`, `placeholder`, an option's `label`), or a board's title | 4,096 bytes | `too_large` |
+| An image's marks: the regions its item's `marks` give ([Items](#items)) | 100 | `too_large` |
+| A board's marks: those of all its images together | 1,000 | `too_large`, at the item that takes them past it |
 | A board's items, as every revision keeps them all | 1,000 | `too_large` for a new item |
 | A layout's nodes: its rows, columns and items together | 4,096 | `too_large` |
 | A layout's depth: its nodes from the outermost to an item, both counted | 32 | `bad_layout` |
@@ -205,6 +207,37 @@ table may have a `do` as well, beside `content`: a list of actions the board run
 sends from or clicks the item ([Actions](#actions)). Any item may have `live` beside `content`: properties the board
 works out from its values each time it draws the item, such as whether it is shown, or a label that follows a number
 ([Live properties](#live-properties)).
+
+An agent marks an item for the person to see which one it means. `mark`, `true` or `false`, on any item: a marked
+item is drawn with a frame round its place in the theme's accent colour, and `false` or left out draws none; a live
+`mark` decides it in its place, as the board's values change ([Live properties](#live-properties)). `marks`, on an
+image only, are regions of it in the stored image's own pixels, from its top left, each
+`{"at": [x, y], "size": [w, h], "label": "<words>"}`: a rectangle from its top left corner `at`, or, with `size` left
+out, a ring round the point `at`, drawn over the image as it is scaled, once the image has loaded, and cut at the
+image's edges. `at` is two numbers of at least 0 and `size` two above 0; a region past the image's edge shows what of
+it is on the image, which may be nothing. A mark's `label`, when it has one, is drawn beside its region, never on it:
+below a rectangle, or above it when there is no room below, right of a ring, or left of it, on one line, on a
+translucent patch through which the picture shows, inside the image where it fits and cut at its edges where it does
+not. Words longer than 40 characters, or than the image's drawn width holds, are cut short with an ellipsis, and none
+show where fewer than 4 characters would fit; while the pointer is over the mark, a tooltip shows them whole. An item
+holds at most 100 marks, a board's images at most 1,000 together, and a mark's words at most 4,096 bytes, as a
+title's ([limits](#content-and-limits)). `marks` on an item that is no image, and an `at` or a `size` that does not
+keep to that, are `bad_content`; more marks, or longer words, `too_large`; in a document each is a problem at its
+item, such as `items[2]`, after its `do` and its `live`. Marks past the board's cap are `too_large` at the item that
+takes them past it, counted in the document's order, such as `items[7].marks`, after the document's other problems
+and before the cap of its expressions ([Live properties](#live-properties)); in a patch, at the change that takes
+them past it, the marks it leaves as they were counted first, and in an `item_put` alike. A change that brings no
+marks is never refused for them, so that a board can always have marks taken away. A [board_patch](#board_patch)'s
+`set` gives an item a new `mark` or new `marks`, or takes them away, without sending the item again. A photo, marked,
+with a region and its words, and a point ringed:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "item_put", "board": "review", "item": {"id": "after", "title": "After", "mark": true, "marks": [{"at": [120, 80], "size": [64, 48], "label": "the crack"}, {"at": [410, 96]}], "content": {"kind": "image", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788"}}}}
+{"ok": true, "result": {"board": "review", "item": "after", "revision": 3, "replaced": false}}
+```
+
+A click on an image whose `do` runs tells its agent where it fell, in the stored image's pixels: each `send` its
+actions record carries the pixel as `point` ([Events](#events)).
 
 In place of the field that carries its content, or a table's `columns` and `rows`, a content can give `hash`: the
 hash of a content the canvas's store holds, as [content_put](#content_put) answers it. The canvas reads it back from
@@ -387,7 +420,7 @@ What runs them:
 | --- | --- |
 | A button's `do` | As the person presses the button, in place of its `press` event. A button with a `do` may leave out `value`; one with both counts its presses in `value` as well. |
 | A field's `do` | As the person presses Enter in a field of one line, or Ctrl+Enter in a field of several, where Enter starts a new line. |
-| The `do` of a text, a Markdown, an image or a table | As the person clicks the item. |
+| The `do` of a text, a Markdown, an image or a table | As the person clicks the item. A `send` that a click on the image of an image item ran carries the pixel it fell on, `point` ([Events](#events)). |
 | A key of `keys` | `{"<key>": [<action>, ...], ...}`: as the person presses the key while the board is in front and no widget has the keyboard, so that one press does not do two things: a field has it while the person types into it, a number's box while the person types a number, and a button or a slider the person reached with Tab, which takes Space, Enter or the arrows itself, until Escape or a click elsewhere. A click on a button gives it no keyboard. A key is named as egui names it, such as `ArrowRight`, `Enter`, `Space`, `A`, `Num1` or `F5`, with `Ctrl+`, `Shift+` or `Ctrl+Shift+` before it, in that order; [describe](#describe) lists the names in `key_names`. A key held down runs its actions once. |
 | A `when` | `{"changes": "<name>", "do": [<action>, ...]}`: as the value `changes` names changes, whoever changed it: the person, the stand-in, an agent's [state_set](#state_set), or an action. The `when`s of the values that changed run after the frame's other actions, each once, in the document's order; a value that changed and changed back sets off none. A change the actions of a `when` make sets off no `when`, so that no loop can form. |
 
@@ -457,6 +490,7 @@ The properties, each of the type its expression must give:
 | --- | --- | --- | --- |
 | `shown` | every item, and a layout's node | `true` or `false` | While `false`, or while it gives no value, the item or the node is not drawn and takes no room, nor are the items in the node. |
 | `title`, `caption` | every item | string | Drawn in place of the item's `title` or `caption`: at most its first 4,096 bytes, cut where a character ends, as an item's own words keep to them; an empty string draws none. A `send` by an item that is no control carries its title so. |
+| `mark` | every item | `true` or `false` | While `true`, the item is framed, as its `mark` frames it, in place of its `mark` ([Items](#items)); while `false`, or while it gives no value, it is not. A board can so frame the item the person picked itself, as a value of its state says which one it is. |
 | `enabled` | a control | `true` or `false` | While `false`, or while it gives no value, the control is drawn greyed and takes no input. |
 | `label` | a control | string | The control's words, in place of its `label`, cut as a live `title` is; a press's event carries them, and a `send` by the control. |
 | `text` | a text | string | Drawn in place of the text the content holds, as it would be. |
@@ -477,8 +511,8 @@ The board works the expressions out as it draws, with the values as they stand i
 runs: drawing them adds no frame, so a board that nothing changes draws nothing. Each step of the arithmetic that
 goes past the largest number a number holds gives that number, of its sign, so that a sum of large numbers still
 compares. One that gives no value, as a `format` past a text value's cap of 65,536 bytes, leaves a title, a caption,
-a label, a text or a Markdown as the item gives it, and counts as `false` for `shown` and `enabled`: the item or the
-node is not drawn, and the control is drawn greyed.
+a label, a text or a Markdown as the item gives it, and counts as `false` for `shown`, `enabled` and `mark`: the item
+or the node is not drawn, the control is drawn greyed, and the item is not framed.
 
 Each expression is checked where its document or its patch is, against the board's state as the change meets it, as
 an action's names are ([Actions](#actions)): a property its item's kind lacks is `bad_content`; a name the state does
@@ -511,6 +545,7 @@ kinds: `press`, a button pressed, and `send`, a `send` action run ([Actions](#ac
 ```json
 {"seq": 42, "time": 1765400000.125, "session": "s1", "board": "song", "by": "person", "kind": "press", "payload": {"item": "play", "label": "Play"}}
 {"seq": 43, "time": 1765400004.5, "session": "s1", "board": "deck", "by": "person", "kind": "send", "payload": {"what": "asked", "values": {"question": "Why two?"}, "item": "ask", "label": "Ask"}}
+{"seq": 44, "time": 1765400009.25, "session": "s1", "board": "review", "by": "person", "kind": "send", "payload": {"what": "picked", "values": {"picked": "after"}, "item": "after", "label": "After", "point": [412, 96]}}
 ```
 
 | Field | What |
@@ -525,20 +560,24 @@ kinds: `press`, a button pressed, and `send`, a `send` action run ([Actions](#ac
 
 | Kind | Payload |
 | --- | --- |
-| `select` | `item`: the item the person picked. |
-| `point` | `item`, `x`, `y`: a spot on the item, in its own units: pixels of the stored image, values of a chart. |
 | `note` | `text`: what the person wrote. `item`, when the note is on an item rather than on the board. |
 | `answer` | `question`: the id of the question an agent put. `answer`: the choice the person made, or what the person wrote. |
 | `press` | `item`: the button's item. `label`: the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it. |
-| `send` | `what`: what the action calls it. `values`: each value the action names, with its value as it stood after the actions before it; `{}` for none. One of `item`, `key` and `when`, what ran it: `item`, the item whose `do` ran it, with `label`, the words the person saw on it, a button's or a field's label or another item's title, when it shows any; `key`, the key as the document binds it; `when`, the value whose change the `when` follows. |
+| `send` | `what`: what the action calls it. `values`: each value the action names, with its value as it stood after the actions before it; `{}` for none. One of `item`, `key` and `when`, what ran it: `item`, the item whose `do` ran it, with `label`, the words the person saw on it, a button's or a field's label or another item's title, when it shows any, and `point`, when a click on an image ran it, where it fell; `key`, the key as the document binds it; `when`, the value whose change the `when` follows. |
+
+A `send` that a click on an image item ran carries `point`, `[x, y]`: the pixel of the stored image the click's press
+fell on, wherever near it the button is let go, from its top left, each a whole number from 0 to the image's width or
+height less 1, however the canvas draws the image scaled. A click whose press fell beside the image, as on the item's
+title or its caption, carries none, nor does a click on an image still loading or one that failed to load, a key, a
+`when`, or a click on an item of another kind. So the person's pick, and the spot picked on an image, reach the agent
+as the `send` the item's `do` records. A chart's point, in its data values, comes with the chart (canvas #25).
 
 The canvas of this build sends `press`, each time a button without a `do` is pressed, as a button is how the person
 tells the agent something; the button's count goes up in the board's state as well. It sends `send` each time a `send`
-action runs. `select`, `point`, `note` and `answer` are the
-kinds of the person's channels still to come in milestone M2, and [describe](#describe) lists only the kinds a canvas
-sends, each with its payload's fields. A toggle, a choice, a slider, a number or a field the person changes is
-[state](#state), which the agent reads, and no event, unless a `when` on its value sends one; so is anything an agent
-sets, and a snapshot's controls change nothing.
+action runs. `note` and `answer` are the kinds of the person's channels still to come in milestone M2, and
+[describe](#describe) lists only the kinds a canvas sends, each with its payload's fields. A toggle, a choice, a slider,
+a number or a field the person changes is [state](#state), which the agent reads, and no event, unless a `when` on its
+value sends one; so is anything an agent sets, and a snapshot's controls change nothing.
 
 Each session has its own log, on the canvas's disk, private to its owner, and reads only its own events. An event is
 written to it in the frame it happens, and comes back when the canvas starts again, so its numbers go on. An agent
@@ -591,7 +630,7 @@ that says nothing. The answer, shortened here to one entry of each list but `req
 
 ```json
 {"protocol": 1, "request": {"command": "describe"}}
-{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "content_put", "content_has", "snapshot", "events", "watch", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"], "live": [{"name": "shown", "type": "expression", "required": false, "means": "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in cannot reach it", "since": "0.1.0"}, {"name": "title", "type": "expression", "required": false, "means": "text: the heading above the item, in place of its `title`", "since": "0.1.0"}, {"name": "caption", "type": "expression", "required": false, "means": "text: the line below the item, in place of its `caption`", "since": "0.1.0"}, {"name": "text", "type": "expression", "required": false, "means": "text: what the item shows, in place of its content's text", "since": "0.1.0"}]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type, or an expression that gives one, computed from the values as they stand after the actions before it; an action has exactly one of `set`, `toggle`, `step` and `send`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image or a table; a button with `do` records no `press`, and may leave out `value`", "since": "0.1.0"}], "key_names": ["ArrowDown"], "operators": [{"name": "value", "type": "id", "required": false, "means": "a value of the board's state, by its name, which the state declares: of its type", "since": "0.1.0"}], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "board_expression_nodes": 4096, "board_items": 1000, "content_bytes": 16777216, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "expression_depth": 16, "expression_nodes": 256, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "patch_changes": 1000, "small_line_bytes": 1048576, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
+{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "content_put", "content_has", "snapshot", "events", "watch", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"], "live": [{"name": "shown", "type": "expression", "required": false, "means": "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in cannot reach it", "since": "0.1.0"}, {"name": "title", "type": "expression", "required": false, "means": "text: the heading above the item, in place of its `title`", "since": "0.1.0"}, {"name": "caption", "type": "expression", "required": false, "means": "text: the line below the item, in place of its `caption`", "since": "0.1.0"}, {"name": "mark", "type": "expression", "required": false, "means": "true or false: whether the item is framed for the person to see, in place of its `mark`; one that gives no value frames nothing", "since": "0.1.0"}, {"name": "text", "type": "expression", "required": false, "means": "text: what the item shows, in place of its content's text", "since": "0.1.0"}]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type, or an expression that gives one, computed from the values as they stand after the actions before it; an action has exactly one of `set`, `toggle`, `step` and `send`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image or a table; a button with `do` records no `press`, and may leave out `value`", "since": "0.1.0"}], "key_names": ["ArrowDown"], "operators": [{"name": "value", "type": "id", "required": false, "means": "a value of the board's state, by its name, which the state declares: of its type", "since": "0.1.0"}], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "board_expression_nodes": 4096, "board_items": 1000, "board_marks": 1000, "content_bytes": 16777216, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "expression_depth": 16, "expression_nodes": 256, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "marks": 100, "patch_changes": 1000, "small_line_bytes": 1048576, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
 ```
 
 ### board_new
@@ -663,7 +702,7 @@ as one revision. Each change is an object of one key, which names it:
 | --- | --- |
 | `{"put": <item>}` | Puts an item as [item_put](#item_put) does: one of an id the board has replaces that item in its place, and a new one goes at the end. Its content comes in the call or is named by its hash. |
 | `{"remove": "<item>"}` | Removes an item as [item_remove](#item_remove) does, from the layout too; one the board does not have is no failure. |
-| `{"set": {"item": "<item>", ...}}` | Gives an item on the board new words: `title`, `caption`, and for an image `alt`, each a string, or `null` to take it away. A word left out stays as it is, and the item keeps its content and its place. |
+| `{"set": {"item": "<item>", ...}}` | Gives an item on the board new words: `title`, `caption`, and for an image `alt`, each a string; a new `mark`, `true` or `false`, and for an image new `marks`, a list as an item's ([Items](#items)), which on an item that is no image is `bad_content`; each `null` to take it away. A field left out stays as it is, and the item keeps its content and its place. |
 | `{"layout": <node>}` | Sets the layout as [layout_set](#layout_set) does; `null` goes back to the default, one column. |
 | `{"title": "..."}` | Sets the title on the board's tab. |
 | `{"state": {"<name>": <value>, ...}}` | Declares names of the board's [state](#state), each with its starting value, or with `null` declares a name no more; one the board does not declare, declared no more, is no failure. Each value follows the rule of [State](#state), and the board declares at most 1,000 names after the change, their starting values' texts at most 1,048,576 bytes together. A name a control on the board shows, a `pages` node of its layout turns on, or an action or a `when` of the board uses, is not declared no more, nor given a starting value of another type, while that control, node, action or `when` is there. |
@@ -688,6 +727,14 @@ A third figure, named by its hash, beside the two, and a new title:
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "board_patch", "board": "compare", "changes": [{"put": {"id": "next", "caption": "0.26.4", "content": {"kind": "image", "hash": "5f1c0e9a7b3d2c4e6a8b0d1f3e5c7a92"}}}, {"layout": {"column": [{"item": "intro"}, {"row": [{"item": "before"}, {"item": "after"}, {"item": "next"}]}]}}, {"title": "Three builds"}]}}
 {"ok": true, "result": {"board": "compare", "revision": 3, "changed": true}}
+```
+
+A region of a figure marked, with its words, and the frame taken off another, so that the person sees what the agent
+means:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "board_patch", "board": "compare", "changes": [{"set": {"item": "after", "marks": [{"at": [120, 80], "size": [64, 48], "label": "the crack"}]}}, {"set": {"item": "before", "mark": null}}]}}
+{"ok": true, "result": {"board": "compare", "revision": 4, "changed": true}}
 ```
 
 The canvas checks every change before it changes anything. A patch with problems changes nothing and answers
@@ -983,7 +1030,7 @@ scrolling region is scrolled.
 
 | Step | What it does |
 | --- | --- |
-| `{"click": "<item>"}` | Presses the primary button at the centre of the item's control, or of an item with a `do`, which runs as it is clicked ([Actions](#actions)), and lets it go there; with `"at": [0.25, 0.5]`, at that spot, two fractions of the control's width and height from its top left corner. A click into a field gives it the keyboard focus. |
+| `{"click": "<item>"}` | Presses the primary button at the centre of the item's control, or of an item with a `do`, which runs as it is clicked ([Actions](#actions)), and lets it go there; with `"at": [0.25, 0.5]`, at that spot, two fractions of the control's width and height from its top left corner. Of an image with a `do`, the spot is one of the image as it is drawn, without its title and caption, so that a test aims at a pixel, at its centre, at any scale: `[0, 0]` is the top left pixel, `[1, 1]` the bottom right one, and the `send` the click records carries the pixel in `point` ([Events](#events)). A click into a field gives it the keyboard focus. |
 | `{"drag": "<item>", "from": [0.5, 0.5], "to": [0.9, 0.5]}` | Presses at the spot `from` of the item's control, moves to `to` with the button held, and lets go there. |
 | `{"type": "<text>"}` | Types the text into what has the keyboard focus. |
 | `{"key": "<name>"}` | Presses the key and lets it go, with `"ctrl": true` or `"shift": true` held down: a key as egui names it, such as `Enter`, `Tab`, `Backspace`, `ArrowLeft` or `A`, or as a board binds it, such as `Num1` ([Actions](#actions)). A key the board binds runs its actions unless a field has the keyboard. |

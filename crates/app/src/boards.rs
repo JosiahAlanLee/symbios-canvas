@@ -25,7 +25,9 @@
 //! frame, at most every [`WRITE_EVERY`] while the person keeps changing it.
 //!
 //! A board's expressions keep to their cap together as a change leaves the board, counted after those it leaves as they
-//! were, so that the one a change brings past the cap is told at that change ([`Draft::past_cap`]).
+//! were, so that the one a change brings past the cap is told at that change ([`Draft::past_cap`]); and so do its
+//! images' marks, told at the change that gave an item the marks that take them past their cap
+//! ([`Draft::past_marks`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -44,7 +46,7 @@ use symbios_canvas_protocol::{
     BoardSummary, By, Change, Code, Failure, HeldContent, HeldItem, Id, ItemRemoved, ItemSet,
     ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_KEYS, MAX_STATE_NAMES, MAX_WHENS, Node,
     Problem, State, StateRead, StateType, StateValue, StateWritten, When, check_label,
-    check_state_change, check_state_len,
+    check_marks_kind, check_state_change, check_state_len, past_board_marks,
 };
 
 use crate::control::Waker;
@@ -324,8 +326,8 @@ impl Boards {
     /// revision, or not at all. A patch that leaves the board as it was makes no revision. One with problems changes
     /// nothing, and fails with every problem found, each at its change ([`Failure::patch`]); each change is checked
     /// as if those before it had worked, so that a put with a problem is not told again as a problem of a later
-    /// change that names its item. The board's expressions together are checked last, as the patch leaves the board
-    /// ([`Draft::past_cap`]).
+    /// change that names its item. The board's images' marks together, then its expressions together, are checked
+    /// last, as the patch leaves the board ([`Draft::past_marks`], [`Draft::past_cap`]).
     pub fn patch(
         &mut self,
         session: &Id,
@@ -351,6 +353,12 @@ impl Boards {
             brought.retain(|(_, before)| *before != what);
             brought.push((index, what));
         };
+        // The items whose marks the changes gave, by a put or a `set`, each with its last such change, in their order.
+        let mut marked: Vec<(usize, Id)> = Vec::new();
+        let mut mark = |index: usize, item: &Id| {
+            marked.retain(|(_, before)| before != item);
+            marked.push((index, item.clone()));
+        };
         for (index, (change, kept)) in changes.iter().zip(kept).enumerate() {
             let mut problem = |failure| {
                 problems.push(Problem::new(
@@ -363,7 +371,10 @@ impl Boards {
                 (Change::Put(item), Ok(Some(held))) => {
                     let shown = draft.shows(&held).map_err(|(_, failure)| failure);
                     match shown.and_then(|()| draft.put(held)) {
-                        Ok(_) => bring(index, Brought::Item(item.id.clone())),
+                        Ok(_) => {
+                            bring(index, Brought::Item(item.id.clone()));
+                            mark(index, &item.id);
+                        }
                         Err(failure) => {
                             draft.stand_in(&item.id, item.content.kind());
                             problem(failure);
@@ -387,11 +398,11 @@ impl Boards {
                 (Change::Remove(id), _) => {
                     draft.remove(id);
                 }
-                (Change::Set(set), _) => {
-                    if let Err(failure) = draft.set(set) {
-                        problem(failure);
-                    }
-                }
+                (Change::Set(set), _) => match draft.set(set) {
+                    Ok(()) if set.marks.is_some() => mark(index, &set.item),
+                    Ok(()) => {}
+                    Err(failure) => problem(failure),
+                },
                 (Change::Layout(layout), _) => match draft.lay_out(layout.clone()) {
                     Ok(()) => bring(index, Brought::Layout),
                     Err(failure) => problem(failure),
@@ -407,6 +418,17 @@ impl Boards {
                     }
                 }
             }
+        }
+        if let Some((index, item, failure)) = draft.past_marks(&marked) {
+            let failure = Failure {
+                message: format!("marks: {}", failure.message),
+                ..failure
+            };
+            problems.push(Problem::new(
+                format!("changes[{index}]"),
+                Some(item),
+                failure,
+            ));
         }
         if let Some((index, item, past)) = draft.past_cap(&brought) {
             // A node's failure says its place already, and an item's says it after the item.
@@ -556,8 +578,8 @@ impl Boards {
     /// Puts an item, its content already kept, on the session's board: a new id at the end, and one the board has
     /// already in its place, which keeps its place in the layout too. A put that changes nothing makes no revision.
     /// A board that holds [`MAX_BOARD_ITEMS`] takes no new item, but its items can still be replaced, and the item
-    /// must leave the board's expressions within their cap together ([`Draft::past_cap`]). It is a patch of one
-    /// change, `put`.
+    /// must leave the board's images' marks and its expressions within their caps together ([`Draft::past_marks`],
+    /// [`Draft::past_cap`]). It is a patch of one change, `put`.
     pub fn put_item(
         &mut self,
         session: &Id,
@@ -575,6 +597,13 @@ impl Boards {
             Failure::values(vec![Problem::new(format!("item.{at}"), Some(&id), failure)])
         })?;
         let replaced = draft.put(item)?;
+        if let Some((_, _, failure)) = draft.past_marks(&[(0, id.clone())]) {
+            return Err(Failure::values(vec![Problem::new(
+                "item.marks",
+                Some(&id),
+                failure,
+            )]));
+        }
         if let Some((_, _, past)) = draft.past_cap(&[(0, Brought::Item(id.clone()))]) {
             return Err(Failure::values(vec![Problem::new(
                 format!("item.{}", past.at),
@@ -1436,8 +1465,8 @@ impl<'b> Draft<'b> {
         removed
     }
 
-    /// Gives the item that `set` names its new words, once they are checked ([`ItemSet::check`]): the board must
-    /// have the item, and an item given `alt` must be an image.
+    /// Gives the item that `set` names its new words and marks, once they are checked ([`ItemSet::check`]): the
+    /// board must have the item, and an item given `alt` or marks must be an image ([`check_marks_kind`]).
     fn set(&mut self, set: &ItemSet) -> Result<(), Failure> {
         set.check()?;
         let board = self.board;
@@ -1461,6 +1490,9 @@ impl<'b> Draft<'b> {
                 "leave `alt` out of the `set`, or set it on an image",
             ));
         }
+        if let Some(Some(marks)) = &set.marks {
+            check_marks_kind(kind, marks)?;
+        }
         // An item stood in for has nothing to change.
         let Some(held) = self.items.iter_mut().find(|held| held.id == set.item) else {
             return Ok(());
@@ -1473,6 +1505,12 @@ impl<'b> Draft<'b> {
         }
         if let (Some(alt), HeldContent::Image { alt: words, .. }) = (&set.alt, &mut held.content) {
             words.clone_from(alt);
+        }
+        if let Some(mark) = set.mark {
+            held.mark = mark.unwrap_or_default();
+        }
+        if let Some(marks) = &set.marks {
+            held.marks = marks.clone().unwrap_or_default();
         }
         Ok(())
     }
@@ -1700,6 +1738,38 @@ impl Draft<'_> {
         let past = past_board_cap(before, &holders)?;
         let (index, item) = whose[past.holder];
         Some((index, item, past))
+    }
+
+    /// The item that takes the board's images' marks past
+    /// [`MAX_BOARD_MARKS`](symbios_canvas_protocol::MAX_BOARD_MARKS) together as the draft leaves the board
+    /// ([`past_board_marks`]), with the change that gave it its marks. Those of the items `marked` names, each with the
+    /// last change that gave its marks, a put or a `set`, are counted after all the others, in the order of their
+    /// changes, so that what is told is something the changes brought: an item that is still on the board. None while
+    /// they keep within the cap, or when the changes gave no item marks, so a board past the cap already can still
+    /// have marks taken away. A layout brings none.
+    fn past_marks<'a>(&'a self, marked: &[(usize, Id)]) -> Option<(usize, &'a Id, Failure)> {
+        if marked.is_empty() {
+            return None;
+        }
+        let named: HashSet<&Id> = marked.iter().map(|(_, id)| id).collect();
+        let before = self
+            .items
+            .iter()
+            .filter(|held| !named.contains(&held.id))
+            .map(|held| held.marks.len())
+            .sum();
+        let by_id: HashMap<&Id, &HeldItem> =
+            self.items.iter().map(|held| (&held.id, held)).collect();
+        let (whose, counts): (Vec<(usize, &Id)>, Vec<usize>) = marked
+            .iter()
+            .filter_map(|(index, id)| {
+                let held = by_id.get(id)?;
+                Some(((*index, &held.id), held.marks.len()))
+            })
+            .unzip();
+        let (past, failure) = past_board_marks(before, &counts)?;
+        let (index, item) = whose[past];
+        Some((index, item, failure))
     }
 
     /// Whether a `state` change leaves every name the layout's `pages` nodes turn on declared, a number, and every
@@ -2069,6 +2139,8 @@ mod tests {
 
     fn held(item: &str, text: &str) -> HeldItem {
         HeldItem {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id(item),
@@ -2468,6 +2540,8 @@ mod tests {
     /// An image as a board holds it, whose words a `set` can change.
     fn picture(item: &str) -> HeldItem {
         HeldItem {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id(item),
@@ -2490,11 +2564,15 @@ mod tests {
             title: None,
             caption: None,
             alt: None,
+            mark: None,
+            marks: None,
         }
     }
 
     fn put(item: &str) -> Change {
         Change::Put(Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id(item),
@@ -2694,6 +2772,246 @@ mod tests {
             "the item removed after the layout left it"
         );
         assert_eq!(boards.find(&s1, &plan).unwrap().items[0].caption, None);
+    }
+
+    #[test]
+    fn a_set_gives_and_takes_away_a_mark_and_an_images_marks_and_marks_no_other_kind() {
+        let mut boards = Boards::default();
+        let (s1, plan) = (id("s1"), id("plan"));
+        boards
+            .apply(
+                &s1,
+                &plan,
+                document("The plan", vec![picture("a"), held("b", "2")], None),
+                false,
+            )
+            .unwrap();
+        let region: Vec<symbios_canvas_protocol::Mark> = serde_json::from_value(
+            json!([{"at": [0, 0], "size": [1, 1], "label": "here"}, {"at": [0.5, 0.5]}]),
+        )
+        .unwrap();
+        let given = [
+            Change::Set(ItemSet {
+                mark: Some(Some(true)),
+                marks: Some(Some(region.clone())),
+                ..set("a")
+            }),
+            Change::Set(ItemSet {
+                mark: Some(Some(true)),
+                ..set("b")
+            }),
+        ];
+        let on_text = [Change::Set(ItemSet {
+            marks: Some(Some(region.clone())),
+            ..set("b")
+        })];
+        let taken = [
+            Change::Set(ItemSet {
+                mark: Some(None),
+                marks: Some(None),
+                ..set("a")
+            }),
+            Change::Set(ItemSet {
+                mark: Some(Some(false)),
+                // None to take away from an item that is no image is no problem.
+                marks: Some(None),
+                ..set("b")
+            }),
+        ];
+
+        let gave = boards.patch(&s1, &plan, &given, kept(&given)).unwrap();
+        let marked = boards.find(&s1, &plan).unwrap().items.clone();
+        let refused = boards
+            .patch(&s1, &plan, &on_text, kept(&on_text))
+            .unwrap_err();
+        let took = boards.patch(&s1, &plan, &taken, kept(&taken)).unwrap();
+        let unmarked = boards.find(&s1, &plan).unwrap().items.clone();
+
+        assert_eq!((gave.revision, gave.changed), (2, true));
+        assert!(marked[0].mark && marked[1].mark);
+        assert_eq!(marked[0].marks, region);
+        let problems: Vec<(&str, Option<&str>, Code)> = refused
+            .problems
+            .iter()
+            .map(|problem| {
+                (
+                    problem.at.as_str(),
+                    problem.item.as_ref().map(Id::as_str),
+                    problem.code,
+                )
+            })
+            .collect();
+        assert_eq!(problems, [("changes[0]", Some("b"), Code::BadContent)]);
+        assert_eq!(
+            refused.problems[0].message,
+            "a text takes no `marks`: they are regions of an image, in its pixels"
+        );
+        assert_eq!((took.revision, took.changed), (3, true));
+        assert_eq!(
+            unmarked,
+            vec![picture("a"), held("b", "2")],
+            "as they were before the marks"
+        );
+    }
+
+    #[test]
+    fn a_change_that_takes_the_boards_marks_past_their_cap_is_refused_at_it_and_one_that_brings_none_is_not()
+     {
+        use symbios_canvas_protocol::{MAX_BOARD_MARKS, MAX_MARKS, Mark};
+        let mut boards = Boards::default();
+        let (s1, plan) = (id("s1"), id("plan"));
+        let rings = |count: usize| {
+            vec![
+                Mark {
+                    at: [0.0, 0.0],
+                    size: None,
+                    label: None,
+                };
+                count
+            ]
+        };
+        let marked = |item: &str, count: usize| HeldItem {
+            marks: rings(count),
+            ..picture(item)
+        };
+        // Ten images of 100 marks: the board at its cap.
+        let full: Vec<HeldItem> = (0..MAX_BOARD_MARKS / MAX_MARKS)
+            .map(|number| marked(&format!("p{number}"), MAX_MARKS))
+            .collect();
+        boards
+            .apply(&s1, &plan, document("The plan", full, None), false)
+            .unwrap();
+        let past = |total: usize, of: usize| {
+            format!(
+                "marks: the board's images hold {total} marks together, past the 1000 a board's images hold, and \
+                 this item, with {of}, takes them past it"
+            )
+        };
+        let told = |refused: &Failure| -> Vec<(String, Option<String>, Code, String)> {
+            refused
+                .problems
+                .iter()
+                .map(|problem| {
+                    (
+                        problem.at.clone(),
+                        problem.item.as_ref().map(|item| item.as_str().to_owned()),
+                        problem.code,
+                        problem.message.clone(),
+                    )
+                })
+                .collect()
+        };
+
+        // A put that brings a mark, told at its change, and a `set` that gives one, counted after the marks the
+        // patch leaves as they were.
+        let put_one = [Change::Title("Still the plan".into()), put("q")];
+        let refused = boards
+            .patch(
+                &s1,
+                &plan,
+                &put_one,
+                vec![Ok(None), Ok(Some(marked("q", 1)))],
+            )
+            .unwrap_err();
+        assert_eq!(
+            told(&refused),
+            [(
+                "changes[1]".to_owned(),
+                Some("q".to_owned()),
+                Code::TooLarge,
+                past(1001, 1)
+            )]
+        );
+        let set_two = [
+            put("q"),
+            Change::Set(ItemSet {
+                marks: Some(Some(rings(2))),
+                ..set("q")
+            }),
+        ];
+        let refused = boards
+            .patch(&s1, &plan, &set_two, vec![Ok(Some(picture("q"))), Ok(None)])
+            .unwrap_err();
+        assert_eq!(
+            told(&refused),
+            [(
+                "changes[1]".to_owned(),
+                Some("q".to_owned()),
+                Code::TooLarge,
+                past(1002, 2)
+            )]
+        );
+        // An `item_put` is a patch of one change.
+        let put_refused = boards.put_item(&s1, &plan, marked("q", 1)).unwrap_err();
+        assert_eq!(put_refused.code, Code::BadDocument);
+        assert_eq!(
+            (
+                put_refused.problems[0].at.as_str(),
+                put_refused.problems[0].item.as_ref().map(Id::as_str),
+                put_refused.problems[0].code
+            ),
+            ("item.marks", Some("q"), Code::TooLarge)
+        );
+        assert_eq!(
+            boards.find(&s1, &plan).unwrap().revision,
+            1,
+            "nothing changed"
+        );
+
+        // Counted as the change leaves the board: an item's marks replaced at the cap are no more, and an item
+        // removed makes room.
+        let again = HeldItem {
+            title: Some("p0 again".into()),
+            ..marked("p0", MAX_MARKS)
+        };
+        boards.put_item(&s1, &plan, again).unwrap();
+        let room = [Change::Remove(id("p0")), put("q")];
+        boards
+            .patch(&s1, &plan, &room, vec![Ok(None), Ok(Some(marked("q", 1)))])
+            .unwrap();
+        assert_eq!(boards.find(&s1, &plan).unwrap().revision, 3);
+
+        // A board past the cap already, which no change could make: a change that brings no marks is never refused,
+        // so that marks can always be taken away; one that brings any is.
+        let over: Vec<HeldItem> = (0..12)
+            .map(|number| marked(&format!("p{number}"), MAX_MARKS))
+            .collect();
+        boards
+            .apply(&s1, &plan, document("Over", over, None), false)
+            .unwrap();
+        let none = [
+            Change::Title("Over, still".into()),
+            put("t"),
+            Change::Set(ItemSet {
+                marks: Some(None),
+                ..set("p0")
+            }),
+            Change::Set(ItemSet {
+                caption: Some(Some("fewer".into())),
+                ..set("p1")
+            }),
+        ];
+        boards
+            .patch(&s1, &plan, &none, kept(&none))
+            .expect("a patch that brings no marks, the board past the cap after it");
+        let fewer = [Change::Set(ItemSet {
+            marks: Some(Some(rings(1))),
+            ..set("p1")
+        })];
+        let refused = boards.patch(&s1, &plan, &fewer, kept(&fewer)).unwrap_err();
+        assert_eq!(
+            told(&refused),
+            [(
+                "changes[0]".to_owned(),
+                Some("p1".to_owned()),
+                Code::TooLarge,
+                past(1001, 1)
+            )],
+            "past the cap still, by the marks the other images keep"
+        );
+        boards
+            .put_item(&s1, &plan, marked("p2", 0))
+            .expect("a put that takes an image's marks away");
     }
 
     #[test]
@@ -3778,6 +4096,8 @@ mod tests {
     /// An item that is the control `wire` describes, as the board holds it.
     fn control(item: &str, wire: serde_json::Value) -> HeldItem {
         HeldItem {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id(item),
@@ -3793,6 +4113,8 @@ mod tests {
         wire: serde_json::Value,
     ) -> (Change, Result<Option<HeldItem>, Failure>) {
         let put = Change::Put(Item {
+            mark: false,
+            marks: Vec::new(),
             actions: Vec::new(),
             live: Default::default(),
             id: id(item),
