@@ -616,7 +616,8 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
             });
         }
         Some("board_apply") => {
-            // Its tables share one budget, so that many hold no more than one may.
+            // Its tables share one budget, so that many hold no more than one may, and so do its styled texts and code
+            // views, and its drawings.
             let tables = crate::SharedCells::begin();
             let call: BoardApplyCall<'_> = serde_json::from_str(line).map_err(|error| {
                 crate::item::content_cap_failure(&error)
@@ -663,7 +664,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
             });
         }
         Some("board_patch") => {
-            // Its tables share one budget, as a `board_apply`'s do.
+            // Its tables share one budget, as a `board_apply`'s do, and so do its spans and its drawings.
             let tables = crate::SharedCells::begin();
             let call: BoardPatchCall<'_> = serde_json::from_str(line).map_err(|error| {
                 crate::item::content_cap_failure(&error)
@@ -2266,6 +2267,69 @@ mod tests {
                 crate::Part::Item(id("a"))
             )])))
         );
+    }
+
+    #[test]
+    fn the_drawings_of_a_board_apply_share_one_budget_and_one_read_from_the_store_keeps_its_own() {
+        let drawing = |id: &str, shapes: usize| {
+            format!(
+                r#"{{"id": "{id}", "content": {{"kind": "draw", "view": [0, 0, 10, 10], "shapes": [{}]}}}}"#,
+                vec![r#"{"circle": [5, 5, 1]}"#; shapes].join(",")
+            )
+        };
+        let apply = |items: &[String]| {
+            format!(
+                r#"{{"protocol": 1, "session": "s1", "request": {{"command": "board_apply", "board": "plan", "items": [{}]}}}}"#,
+                items.join(",")
+            )
+        };
+
+        let one = read_call(&apply(&[drawing("a", 6_000)]));
+        let two = read_call(&apply(&[drawing("a", 6_000), drawing("b", 6_000)])).unwrap_err();
+        // A call read after it has the whole budget again.
+        let again = read_call(&apply(&[drawing("a", 6_000)]));
+        // Points too: two drawings of 60,000 points, each within a drawing's own cap.
+        let polylines = |id: &str| {
+            let polyline = format!(
+                r#"{{"polyline": [{}]}}"#,
+                vec!["[0, 0]"; crate::MAX_SHAPE_POINTS].join(",")
+            );
+            format!(
+                r#"{{"id": "{id}", "content": {{"kind": "draw", "view": [0, 0, 1, 1], "shapes": [{}]}}}}"#,
+                vec![polyline; 60_000 / crate::MAX_SHAPE_POINTS].join(",")
+            )
+        };
+        let points = read_call(&apply(&[polylines("a"), polylines("b")])).unwrap_err();
+        // A drawing read from the store's bytes, as the canvas reads one named by its hash, keeps its own budget.
+        let shared = crate::SharedCells::begin();
+        let stored = format!(
+            r#"{{"view": [0, 0, 10, 10], "shapes": [{}]}}"#,
+            vec![r#"{"circle": [5, 5, 1]}"#; 6_000].join(",")
+        );
+        let from_store = (
+            crate::read_draw(stored.as_bytes()),
+            crate::read_draw(stored.as_bytes()),
+        );
+        drop(shared);
+
+        assert!(one.is_ok(), "{one:?}");
+        assert_eq!(two.code, Code::TooLarge, "{}", two.message);
+        assert!(
+            two.message
+                .starts_with("the drawings one call carries hold at most 10000 shapes together"),
+            "{}",
+            two.message
+        );
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(points.code, Code::TooLarge, "{}", points.message);
+        assert!(
+            points
+                .message
+                .starts_with("the drawings one call carries give at most 100000 points together"),
+            "{}",
+            points.message
+        );
+        assert!(from_store.0.is_ok() && from_store.1.is_ok());
     }
 
     #[test]

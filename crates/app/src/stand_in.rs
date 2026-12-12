@@ -1602,6 +1602,7 @@ mod tests {
                         item: Some(id("notes")),
                         label: Some("Notes".into()),
                         point: None,
+                        shape: None,
                         key: None,
                         when: None,
                     }
@@ -1615,6 +1616,7 @@ mod tests {
                         item: Some(id("story")),
                         label: Some("Story".into()),
                         point: None,
+                        shape: None,
                         key: None,
                         when: None,
                     }
@@ -1641,7 +1643,12 @@ mod tests {
         page.events
             .iter()
             .map(|event| match &event.what {
-                symbios_canvas_protocol::EventKind::Send { point, .. } => *point,
+                symbios_canvas_protocol::EventKind::Send { point, .. } => {
+                    point.map(|point| match point {
+                        symbios_canvas_protocol::Point::Pixel(pixel) => pixel,
+                        units => panic!("an image's click at {units:?}"),
+                    })
+                }
                 other => panic!("{other:?}"),
             })
             .collect()
@@ -1721,6 +1728,81 @@ mod tests {
         .unwrap();
 
         assert_eq!(points(&mut world), [None, None]);
+    }
+
+    #[test]
+    fn a_click_on_a_drawing_with_a_do_sends_the_spot_in_its_units_and_the_shape_it_fell_on() {
+        let dir = TestDir::new("stand-in-drawing");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        // 100 units a side drawn at 200 points: two points a unit.
+        let drawing: symbios_canvas_protocol::Content = serde_json::from_value(json!({
+            "kind": "draw", "view": [0, 0, 100, 100], "size": [200, 200], "shapes": [
+                {"id": "under", "rect": [0, 0, 50, 100], "fill": "blue"},
+                {"id": "dot", "circle": [75, 50, 10], "fill": "red"},
+                {"group": [{"circle": [75, 85, 8]}], "id": "ring", "stroke": "green", "stroke_width": 2}
+            ]
+        }))
+        .unwrap();
+        let bytes = drawing.stored().unwrap();
+        let hash = store.put(&bytes).unwrap();
+        let item = HeldItem {
+            actions: serde_json::from_value(json!([{"send": "picked"}])).unwrap(),
+            ..control(
+                "chord",
+                json!({"kind": "draw", "hash": hash.as_str(), "size": bytes.len(), "shapes": 4,
+                       "view": [0, 0, 100, 100], "drawn": [200, 200]}),
+            )
+        };
+        let mut world = canvas(&dir, vec![item], &json!({}));
+
+        // On the rectangle, on the dot, beside both, and on the stroke of a shape with no id in a group with one.
+        run(
+            &mut world,
+            json!([
+                {"click": "chord", "at": [0.25, 0.5]},
+                {"click": "chord", "at": [0.75, 0.5]},
+                {"click": "chord", "at": [0.75, 0.15]},
+                {"click": "chord", "at": [0.83, 0.85]}
+            ]),
+            None,
+        )
+        .unwrap();
+
+        let place = world.resource::<StandIn>().pages[&(id("s1"), id("song"))].places[&id("chord")];
+        assert_eq!(place.rect.size(), egui::vec2(200.0, 200.0));
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0, None);
+        let sent: Vec<([f64; 2], Option<String>)> = page
+            .events
+            .iter()
+            .map(|event| match &event.what {
+                symbios_canvas_protocol::EventKind::Send {
+                    point: Some(symbios_canvas_protocol::Point::Units(point)),
+                    shape,
+                    ..
+                } => (*point, shape.as_ref().map(ToString::to_string)),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        // A spot `at` is half a point inside the drawing's edges: (0.5 + at * 199) / 2 units from its corner.
+        let units = |at: f64| (0.5 + at * 199.0) / 2.0;
+        let expected = [
+            ([0.25, 0.5], Some("under")),
+            ([0.75, 0.5], Some("dot")),
+            ([0.75, 0.15], None),
+            ([0.83, 0.85], Some("ring")),
+        ];
+        assert_eq!(sent.len(), expected.len());
+        for ((point, shape), (at, named)) in sent.iter().zip(expected) {
+            assert_eq!(shape.as_deref(), named, "{point:?}");
+            for (got, at) in point.iter().zip(at) {
+                assert!((got - units(at)).abs() < 0.002, "{point:?} for {at}");
+                // Rounded to 0.001 of a unit.
+                assert!(
+                    ((got * 1000.0).round() - got * 1000.0).abs() < 1e-6,
+                    "{got}"
+                );
+            }
+        }
     }
 
     /// A note as a test reads it: its number, its writer, and its place, item and point.

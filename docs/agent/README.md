@@ -8,33 +8,33 @@ prints what the running canvas has: its kinds of item, the requests it answers a
 [../protocol.md](../protocol.md) is the wire under them.
 
 **What works today (2026-12-12: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
-scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts and whether
-the person is there):** `canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board new`, `apply`,
-`patch`, `list`, `get`, `remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG or JPEG image,
-a table (CSV or JSON), or a styled text or a code view (JSON), from a file or stdin, `item remove`, `canvas kinds`,
-which asks the running canvas what it has, `layout set`, which arranges a board's items in rows, columns, pages,
-scrolling regions and layers, `state get` and `state set`, and `events` and `watch`, which tell you what the person did.
-`board apply` makes a whole board from one document in one call, and `board patch` changes one by a list of small
-changes in one call; `canvas show notes.md plot.png` puts files on a board with no document to write. The canvas keeps
-its own copy of each content, so a board does not miss a source file you delete, and a file travels once: `board apply`,
-`board patch` and `show` send only the files the canvas lacks, and `content put` keeps one by itself, which
-`item put --hash` then names on any board. Every change is a revision on disk: boards survive a restart at their latest
-revision, and `board get <id> --revision N` reads an older one back. `canvas snapshot` draws a board, or one item of it,
-as the window shows it, to a PNG you can read, also while the window is minimized. A board holds named values, its
-state, which its document declares: `state get` reads them and `state set` sets them, and the person changes them with
-its controls, items they operate: a button, a toggle, a choice, a slider, a number and a text field. What the person
-does reaches you as events: `canvas events` reads them, and waits for the next with `--wait`, and `canvas watch` prints
-each as it happens. A board also acts by itself, with no agent attached: a click, a key or a change of a value runs its
-actions, which set, toggle or step its values, turn its pages and send you an event; and a property of an item can
-follow its values, so that the item shows, hides, greys or frames itself as they change. The person leaves notes on a
-board, on an item or at a pixel of an image, which reach you as events, and you answer with notes of your own.
-`canvas ask` puts a question with choices or a field to the person, and each board lets the person say whether it
-helped. `canvas code` shows lines of a file, numbered, coloured and marked, and `canvas diff` what changed between two
-files; a `styled` item shows words in colours, with links that run actions. `canvas chat` puts a conversation on a
-board, where `canvas say` adds your lines and the person writes theirs, which reach you as events. The person sees which
-of their sends you have read, and whether you listen, and `canvas status` tells you what the window knows of whether the
-person is there. `canvas` refuses the commands still to come as `unknown_command`. This page grows with every milestone
-and says what works.
+scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts, whether the
+person is there and drawings):** `canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board new`,
+`apply`, `patch`, `list`, `get`, `remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG or
+JPEG image, a table (CSV or JSON), or a styled text or a code view (JSON), or a drawing (JSON), from a file or stdin,
+`item remove`, `canvas kinds`, which asks the running canvas what it has, `layout set`, which arranges a board's items
+in rows, columns, pages, scrolling regions and layers, `state get` and `state set`, and `events` and `watch`, which tell
+you what the person did. `board apply` makes a whole board from one document in one call, and `board patch` changes one
+by a list of small changes in one call; `canvas show notes.md plot.png` puts files on a board with no document to write.
+The canvas keeps its own copy of each content, so a board does not miss a source file you delete, and a file travels
+once: `board apply`, `board patch` and `show` send only the files the canvas lacks, and `content put` keeps one by
+itself, which `item put --hash` then names on any board. Every change is a revision on disk: boards survive a restart at
+their latest revision, and `board get <id> --revision N` reads an older one back. `canvas snapshot` draws a board, or
+one item of it, as the window shows it, to a PNG you can read, also while the window is minimized. A board holds named
+values, its state, which its document declares: `state get` reads them and `state set` sets them, and the person changes
+them with its controls, items they operate: a button, a toggle, a choice, a slider, a number and a text field. What the
+person does reaches you as events: `canvas events` reads them, and waits for the next with `--wait`, and `canvas watch`
+prints each as it happens. A board also acts by itself, with no agent attached: a click, a key or a change of a value
+runs its actions, which set, toggle or step its values, turn its pages and send you an event; and a property of an item
+can follow its values, so that the item shows, hides, greys or frames itself as they change. The person leaves notes on
+a board, on an item or at a pixel of an image, which reach you as events, and you answer with notes of your own. `canvas
+ask` puts a question with choices or a field to the person, and each board lets the person say whether it helped.
+`canvas code` shows lines of a file, numbered, coloured and marked, and `canvas diff` what changed between two files; a
+`styled` item shows words in colours, with links that run actions. `canvas chat` puts a conversation on a board, where
+`canvas say` adds your lines and the person writes theirs, which reach you as events. The person sees which of their
+sends you have read, and whether you listen, and `canvas status` tells you what the window knows of whether the person
+is there. A `draw` item shows shapes you place in units of your own, and a click on one names it. `canvas` refuses the
+commands still to come as `unknown_command`. This page grows with every milestone and says what works.
 
 | Topic | Read it before |
 | --- | --- |
@@ -319,6 +319,37 @@ A colour is a name the canvas shades for its theme, so that it stays readable on
 `red`, `orange`, `yellow`, `green`, `teal`, `blue`, `purple`, `pink` or `gray`. A `#rrggbb` is drawn as given, and may
 vanish on one of the two. `strong` draws in the theme's strong text colour, as the canvas's font has one weight. A
 click on a link reaches you as a `send`, `by` `person`, with the link's name as `link` and its words as `label`.
+
+## Drawings
+
+A `draw` item shows shapes you place: a chord box, a circle of fifths, a small diagram, a plan whose parts the person
+picks. Write it in units you know, and the canvas scales it: `view`, `[x, y, w, h]`, is the box of your units that is
+shown, y growing downward, and `size`, `[w, h]`, the points it is drawn at, at most 2,048 on its longer side and
+narrowed to the board, keeping its shape; a view of another shape than its `size` is fitted into it and centred. Put one
+with `canvas item put <board> <item> --kind draw --file chord.json`, the file holding `{"view": ..., "size": ...,
+"shapes": [...]}`, or carry it in a document as `{"kind": "draw", "view": ..., ...}` or `{"kind": "draw", "file":
+"chord.json"}`.
+
+The shapes are `line`, `polyline`, `polygon`, `rect` (with `radius`), `circle`, `arc` (a slice with a `fill`, a band
+with `inner` too), `curve`, `text` and `group` (with `move`, `turn` and `scale`). Each takes `stroke`, `stroke_width`,
+`fill`, `opacity`, `tip` and `id`, and a group gives its shapes those they leave out. A chord box, shortened:
+
+```json
+{"kind": "draw", "view": [0, 0, 100, 130], "size": [200, 260], "shapes": [
+  {"text": "C", "at": [50, 12], "size": 18},
+  {"line": [15, 30, 85, 30], "stroke_width": 4},
+  {"group": [{"line": [15, 30, 15, 118]}, {"line": [29, 30, 29, 118]}], "stroke": "gray"},
+  {"group": [{"id": "a3", "circle": [29, 85, 6], "tip": "A string, third fret: C"}], "fill": "blue"}
+]}
+```
+
+A click on a drawing runs its item's `do`, and the `send` carries `point`, where the press fell in your units, and
+`shape`, the `id` of the topmost shape under it that has one. So give an `id` to each thing the person may pick, and
+read `shape` in the event; a shape without one counts as the innermost group round it that has one. While the pointer is
+over a shape with a `tip`, its words show. A text takes its colour from `fill`, and a group's `fill` reaches the texts
+in it: keep labels in a group of their own. A line or a polyline is never filled, so a group's `fill` leaves it in the
+theme's text colour unless it or its group gives a `stroke`. Colours are the span colours (see Code and diffs). The
+protocol page's "Drawings" has every field, the limits, and the chord box and a circle of fifths in full.
 
 ## A canvas older than your command line
 

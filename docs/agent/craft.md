@@ -14,6 +14,9 @@ the board's agent as a `rating` event, and what they press feeds this page.
 - **The lines, not the file.** Code on a board is read, not searched: show the function in question with
   `canvas code --lines`, mark the lines you talk about with `--mark`, and show a change as `canvas diff` with its
   context rather than as two whole files.
+- **Draw what has a shape.** A chord, a key, a layout or a state machine reads at a glance as a drawing and slowly as
+  a table or a paragraph. Give each part the person may pick an `id`, so that their click names it, and a `tip` for
+  what does not fit on it; put labels beside filled areas rather than on them, where they read in both themes.
 - **One question per board.** A board that asks one thing gets an answer; one that asks five gets an answer to the
   question the person happened to read.
 - **Say it in the chat, show it on a board.** A chat line is read as something said: keep it to what you would say

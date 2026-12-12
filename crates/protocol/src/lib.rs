@@ -51,6 +51,9 @@
 //!   a name the canvas shades for its theme or `#rrggbb` ([`Color`]). The canvas knows no languages: the colours are
 //!   the agent's. A styled text's item may have `links` ([`Links`]), lists of actions that a click on a span naming
 //!   one runs in place of the item's `do`.
+//! - A drawing is a 2D scene of shapes in its own units, in a view box the canvas scales ([`draw`]): lines, polylines,
+//!   polygons, rectangles, circles, arcs, curves and text, in groups that move, turn and scale, each [`Shape`] with
+//!   an optional id, which a click on it names in the `send` events the item's `do` records.
 //! - A board holds notes beside it, never in a revision: remarks fixed to the board, to one of its items or to a pixel
 //!   of an image item, each a [`Note`], by the person in the canvas's window or by the session's agent, which
 //!   writes one with `note_add` and reads them all with `note_list` ([`NoteList`]). A note of the person's reaches the
@@ -78,6 +81,7 @@ mod bytes;
 pub mod control;
 pub mod describe;
 mod document;
+pub mod draw;
 mod event;
 pub mod expression;
 mod feed;
@@ -100,7 +104,8 @@ pub use answer::{Answer, Code, Failure, Problem};
 pub use bytes::Bytes;
 pub use control::{Control, Shows, control_problems};
 pub use document::document_problems;
-pub use event::{By, Event, EventKind};
+pub use draw::{Drawing, Geometry, Shape, read_draw};
+pub use event::{By, Event, EventKind, Point};
 pub use expression::{Expression, Live, Operator, board_expression_problem, live_problems};
 pub use feed::{Feed, check_chat_line, check_say};
 pub use hash::{ContentHash, HashError};
@@ -180,6 +185,18 @@ pub const MAX_SPANS: usize = 250_000;
 
 /// The most lines a code view holds ([`CodeView`]). Reading stops where one passes it, with [`Code::TooLarge`].
 pub const MAX_CODE_LINES: usize = 20_000;
+
+/// The most shapes a drawing holds ([`Drawing`]), its groups and what they hold counted. Reading stops where one
+/// passes it, with [`Code::TooLarge`].
+pub const MAX_DRAW_SHAPES: usize = 10_000;
+
+/// The most points one shape of a drawing gives: a polyline's, a polygon's or a curve's ([`Shape::points`]). Past it,
+/// the drawing is refused with [`Code::TooLarge`], at the shape.
+pub const MAX_SHAPE_POINTS: usize = 4_096;
+
+/// The most points a drawing's shapes give together ([`Shape::points`]). Reading stops where one passes it, with
+/// [`Code::TooLarge`].
+pub const MAX_DRAW_POINTS: usize = 100_000;
 
 /// The most bytes of an item's title, its caption, an image's words (`alt`), or a board's title: words read at a
 /// glance, which every revision of the board keeps. Past it, a put or a `board_new` is refused with

@@ -1,6 +1,6 @@
 //! Events: what happened on a board that its session's agent should hear about, as the canvas tells it.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Id, State};
 
@@ -58,6 +58,28 @@ impl By {
             Self::StandIn => "stand_in",
             Self::Agent => "agent",
         }
+    }
+}
+
+/// Where a click that ran a `send` fell on what it clicked, as the event's `point` says it: a pixel of an image, or a
+/// spot of a drawing in its own units.
+///
+/// It reads back as well as it writes, as the canvas keeps its events in a log of its own: a pixel is two whole
+/// numbers, and a drawing's spot two numbers written with a point, so that each reads back as what it was.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Point {
+    /// `[x, y]`, the pixel of the stored image a click on an image item fell on, from its top left, each a whole number
+    /// from 0 to the image's width or height less 1.
+    Pixel([u32; 2]),
+    /// `[x, y]`, the spot of a drawing a click on a drawing item fell on, in the drawing's own units, each rounded to
+    /// 0.001 (canvas #48).
+    Units([f64; 2]),
+}
+
+impl From<[u32; 2]> for Point {
+    fn from(pixel: [u32; 2]) -> Self {
+        Self::Pixel(pixel)
     }
 }
 
@@ -127,12 +149,18 @@ pub enum EventKind {
         /// [`MAX_LABEL_BYTES`](crate::MAX_LABEL_BYTES); none when it shows none.
         #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
-        /// Where the click on an image that ran it fell: `[x, y]` in the stored image's own pixels from its top left,
-        /// each a whole number from 0 to the image's width or height less 1, however the image is drawn scaled. None
-        /// for a click on the item beside the image, such as on its title or its caption, and for anything but a
-        /// click on an image.
+        /// Where the click on an image or a drawing that ran it fell ([`Point`]): on an image, `[x, y]` in the stored
+        /// image's own pixels from its top left, each a whole number from 0 to the image's width or height less 1,
+        /// however the image is drawn scaled; on a drawing, `[x, y]` in the drawing's own units, rounded to 0.001.
+        /// None for a click on the item beside the image or the drawing, such as on its title or its caption, and for
+        /// anything but a click on an image or a drawing.
         #[serde(skip_serializing_if = "Option::is_none")]
-        point: Option<[u32; 2]>,
+        point: Option<Point>,
+        /// Since 0.1.0: the id of the shape a click on a drawing fell on, the topmost shape with an id under the
+        /// click's press, its stroke or its fill counted, a shape without one counting as its innermost group with
+        /// one. None for a click on a drawing beside every such shape, and for anything but a click on a drawing.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        shape: Option<Id>,
         /// The link of a styled text whose actions ran it, as the person clicked a span that names it, in place of the
         /// item's `do`: the link's name, with `item`, and the span's words as `label`. None for anything but a click on
         /// a link.
@@ -249,6 +277,7 @@ mod tests {
                     item: Some(item("box")),
                     label: Some("Note".into()),
                     point: None,
+                    shape: None,
                     link: None,
                     key: None,
                     when: None,
@@ -264,6 +293,7 @@ mod tests {
                     item: None,
                     label: None,
                     point: None,
+                    shape: None,
                     link: None,
                     key: Some("Ctrl+N".into()),
                     when: None,
@@ -278,7 +308,8 @@ mod tests {
                     values: State::from([(item("picked"), crate::StateValue::Text("b".into()))]),
                     item: Some(item("b")),
                     label: Some("Bridge".into()),
-                    point: Some([412, 96]),
+                    point: Some(Point::Pixel([412, 96])),
+                    shape: None,
                     link: None,
                     key: None,
                     when: None,
@@ -300,6 +331,7 @@ mod tests {
                     item: Some(item("intro")),
                     label: Some("the plan".into()),
                     point: None,
+                    shape: None,
                     link: Some(item("open-plan")),
                     key: None,
                     when: None,
@@ -313,12 +345,48 @@ mod tests {
                     "link": "open-plan"
                 }),
             ),
+            (
+                10,
+                EventKind::Send {
+                    what: item("picked"),
+                    values: State::new(),
+                    item: Some(item("chord")),
+                    label: None,
+                    point: Some(Point::Units([12.5, 40.0])),
+                    shape: Some(item("root")),
+                    link: None,
+                    key: None,
+                    when: None,
+                },
+                "send",
+                json!({"what": "picked", "values": {}, "item": "chord", "point": [12.5, 40.0], "shape": "root"}),
+            ),
         ] {
             let mut wire = head(seq);
             wire["kind"] = json!(kind);
             wire["payload"] = payload;
             assert_eq!(serde_json::to_value(event(seq, what)).unwrap(), wire);
         }
+    }
+
+    #[test]
+    fn a_point_reads_back_as_the_pixel_or_the_spot_of_a_drawing_it_was() {
+        for point in [
+            Point::Pixel([412, 96]),
+            Point::Units([12.0, 40.5]),
+            Point::Units([0.001, -3.0]),
+        ] {
+            let written = serde_json::to_string(&point).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Point>(&written).unwrap(),
+                point,
+                "{written}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&Point::Units([12.0, 3.0])).unwrap(),
+            "[12.0,3.0]"
+        );
     }
 
     #[test]

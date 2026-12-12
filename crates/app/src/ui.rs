@@ -1031,7 +1031,14 @@ mod tests {
             .map(|run| match &run.trigger {
                 actions::Trigger::Item {
                     item, label, point, ..
-                } => (item.as_str(), label.as_deref(), *point),
+                } => (
+                    item.as_str(),
+                    label.as_deref(),
+                    point.map(|point| match point {
+                        symbios_canvas_protocol::Point::Pixel(pixel) => pixel,
+                        units => panic!("an image's click at {units:?}"),
+                    }),
+                ),
                 other => panic!("{other:?}"),
             })
             .collect()
@@ -3240,6 +3247,106 @@ mod tests {
         );
     }
 
+    /// A window of a board with two texts a click sends from, one under the other: `card`, with the title `title`, and
+    /// `bare`, without a title (canvas #58).
+    fn titled_and_bare(name: &str, title: &str) -> Windowed {
+        let dir = crate::control::tests::TestDir::new(name);
+        let store =
+            crate::store::Store::open(&dir.join("store"), symbios_canvas_protocol::MAX_STORE_BYTES)
+                .unwrap();
+        let (card, bare) = (b"The card.", b"The bare one.");
+        let items = json!([
+            {"id": "card", "title": title,
+             "content": {"kind": "text", "hash": store.put(card).unwrap().to_string(), "size": card.len()},
+             "do": [{"send": "picked"}]},
+            {"id": "bare",
+             "content": {"kind": "text", "hash": store.put(bare).unwrap().to_string(), "size": bare.len()},
+             "do": [{"send": "tapped"}]}
+        ]);
+        drop(store);
+        Windowed::new(dir, items, (json!({}), json!({})))
+    }
+
+    #[test]
+    fn a_clicked_items_ring_sits_just_before_its_titles_first_line_which_keeps_room_for_it_and_an_untitled_ones_on_its_corner()
+     {
+        // One word too long for a line, which egui breaks anywhere, so that the title wraps.
+        let title = "x".repeat(300);
+        let mut windowed = titled_and_bare("ui-heard-title", &title);
+        let visuals = windowed.ctx.global_style().visuals.clone();
+        let (_, before) = windowed.frame();
+        windowed.click_words("The card.");
+        windowed.click_words("The bare one.");
+        let (_, after) = windowed.frame();
+        let drawn = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == title => {
+                        Some((text.pos, text.galley.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("the title is drawn")
+        };
+        let ((at, galley), (at_before, galley_before)) = (drawn(&after), drawn(&before));
+        // Where each line's first letter starts.
+        let starts: Vec<f32> = galley
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let offset = at.to_vec2() + row.pos.to_vec2();
+                row.glyphs
+                    .iter()
+                    .find(|glyph| !glyph.chr.is_whitespace())
+                    .map(|glyph| glyph.logical_rect().translate(offset).left())
+            })
+            .collect();
+        let first = galley.rows[0].rect().translate(at.to_vec2());
+        let bare = texts(&after)
+            .into_iter()
+            .find(|(text, _)| text == "The bare one.")
+            .unwrap()
+            .1;
+        let (mut rings, checks) = marks_in(&after, &visuals);
+        rings.sort_by(|one, other| one.y.total_cmp(&other.y));
+
+        assert_eq!((rings.len(), checks.len()), (2, 0), "{rings:?}");
+        let (on_title, on_bare) = (rings[0], rings[1]);
+        assert!(starts.len() > 1, "the title wraps: {starts:?}");
+        assert_eq!(
+            (at.x, galley.rect),
+            (at_before.x, galley_before.rect),
+            "the title starts and wraps as it did before any ring showed"
+        );
+        assert!(
+            (on_title.y - first.center().y).abs() < 0.5,
+            "{on_title:?} halfway down the title's first line, {first:?}"
+        );
+        let past_ring = on_title.x + crate::heard::MARK_RADIUS;
+        for start in &starts {
+            assert!(
+                start - 1.0 > past_ring,
+                "a line of the title starts at {start}, past the ring round {on_title:?}"
+            );
+        }
+        assert!(
+            starts[0] - past_ring < 6.0,
+            "the title starts just after the ring, {} past it",
+            starts[0] - past_ring
+        );
+        assert!(
+            (on_title.x - crate::heard::MARK_RADIUS - bare.left()).abs() < 1.0,
+            "{on_title:?} at the item's left edge, where the untitled item's words start, {bare:?}"
+        );
+        assert!(
+            on_bare.x > first.right() - crate::heard::MARK_RADIUS
+                && on_bare.y < bare.top()
+                && on_bare.y > bare.top() - 8.0,
+            "{on_bare:?} on the untitled item's top right corner, above its words, {bare:?}"
+        );
+    }
+
     #[test]
     fn the_line_under_the_title_says_whether_the_agent_listens_when_it_looked_and_how_many_sends_wait()
      {
@@ -3768,5 +3875,55 @@ mod tests {
         painted(&mut windowed, egui::Theme::Dark, 2.0, size)
             .save(dir.join("not-listening-dark.png"))
             .unwrap();
+    }
+
+    /// The protocol page's chord box and circle of fifths on one board, drawn to pictures in the dark and the light
+    /// theme for a person to look at in the directory `CANVAS_EXPORT` names (canvas #48). Run it by hand:
+    /// `CANVAS_EXPORT=exports/48 cargo test -p symbios-canvas --bin symbios-canvas -- --ignored painted`.
+    #[test]
+    #[ignore = "draws pictures for a person to look at, by hand"]
+    fn the_drawings_of_the_protocol_page_painted_in_both_themes() {
+        let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(std::path::PathBuf::from) else {
+            panic!("CANVAS_EXPORT names the directory the pictures go to");
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let test_dir = crate::control::tests::TestDir::new("ui-drawings-painted");
+        let store = crate::store::Store::open(
+            &test_dir.join("store"),
+            symbios_canvas_protocol::MAX_STORE_BYTES,
+        )
+        .unwrap();
+        let items: Vec<serde_json::Value> = include_str!("../../../docs/protocol.md")
+            .split_once("### Drawings")
+            .unwrap()
+            .1
+            .lines()
+            .filter(|line| line.contains(r#""kind": "draw""#))
+            .map(|line| {
+                let item = &serde_json::from_str::<serde_json::Value>(line).unwrap()["request"]["item"];
+                let content: symbios_canvas_protocol::Content =
+                    serde_json::from_value(item["content"].clone()).unwrap();
+                let symbios_canvas_protocol::Content::Draw(drawing) = &content else {
+                    panic!("a drawing");
+                };
+                let bytes = content.stored().unwrap();
+                let hash = store.put(&bytes).unwrap();
+                json!({"id": item["id"], "title": item["title"], "do": item["do"], "content": {
+                    "kind": "draw", "hash": hash.to_string(), "size": bytes.len(), "shapes": drawing.count(),
+                    "view": drawing.view, "drawn": drawing.size
+                }})
+            })
+            .collect();
+        assert_eq!(items.len(), 2, "a chord box and a circle of fifths");
+        drop(store);
+        let mut windowed = Windowed::new(test_dir, json!(items), (json!({}), json!({})));
+        for (name, theme) in [
+            ("drawings-dark.png", egui::Theme::Dark),
+            ("drawings-light.png", egui::Theme::Light),
+        ] {
+            painted(&mut windowed, theme, 1.0, egui::vec2(480.0, 760.0))
+                .save(dir.join(name))
+                .unwrap();
+        }
     }
 }

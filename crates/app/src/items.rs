@@ -12,8 +12,8 @@ use symbios_canvas_protocol::{
     Change, Code, Content, ContentHash, Failure, HeldContent, HeldItem, ImageFormat, Item, Keys,
     Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node, State, When,
     action_problems, board_expression_problem, board_marks_problem, control_problems,
-    document_problems, doing_problems, live_problems, page_problems, read_code, read_styled,
-    read_table, span_links, state_problems,
+    document_problems, doing_problems, live_problems, page_problems, read_code, read_draw,
+    read_styled, read_table, span_links, state_problems,
 };
 
 use crate::store::Store;
@@ -345,6 +345,13 @@ fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure
             lines: count(view.lines.len()),
             diff: view.diff,
         },
+        Content::Draw(drawing) => HeldContent::Draw {
+            hash: store.put(&stored)?.into(),
+            size,
+            shapes: count(drawing.count()),
+            view: drawing.view,
+            drawn: drawing.size,
+        },
         // None comes here: `keep` holds a control as it was put, and `stored` above refuses one.
         Content::Control(control) => {
             return Err(Failure::new(
@@ -379,7 +386,7 @@ fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure
 
 /// Describes a content the store holds, named by its hash, as the board will hold it as `kind`, once its bytes are
 /// read back and checked as a put of the kind checks them: a text's UTF-8, an image decoded whole, a table, a styled
-/// text or a code view read with its caps and checked. An image has no words yet: they are the item's
+/// text, a code view or a drawing read with its caps and checked. An image has no words yet: they are the item's
 /// ([`ReadBack::content`]). Nothing is written: a put keeps nothing it has not checked, but `content_put` keeps bytes
 /// of any kind, and only the item says what they are.
 fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Failure> {
@@ -489,6 +496,16 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Fa
                 size,
                 lines: count(view.lines.len()),
                 diff: view.diff,
+            }
+        }
+        Kind::Draw => {
+            let drawing = read_draw(&bytes)?;
+            HeldContent::Draw {
+                hash: hash_text,
+                size,
+                shapes: count(drawing.count()),
+                view: drawing.view,
+                drawn: drawing.size,
             }
         }
     };

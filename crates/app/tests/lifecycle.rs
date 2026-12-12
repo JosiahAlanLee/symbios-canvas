@@ -4010,6 +4010,246 @@ fn a_styled_text_and_a_diff_of_two_hunks_reach_a_board_and_draw_in_their_colours
     assert!(greens >= 10, "{greens} rows of added lines");
 }
 
+/// The items of the protocol page's two drawings, in its order: the chord box and the circle of fifths, as its
+/// section "Drawings" puts them.
+fn drawings_on_the_page() -> Vec<Value> {
+    include_str!("../../../docs/protocol.md")
+        .split_once("### Drawings")
+        .expect("the page has a section on drawings")
+        .1
+        .lines()
+        .filter(|line| line.contains(r#""kind": "draw""#))
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["request"]["item"].clone())
+        .collect()
+}
+
+/// The pixels of `picture` that `holds` takes: how many, and their centre, `(x, y)`.
+fn centre_of(picture: &image::RgbImage, holds: impl Fn([u8; 3]) -> bool) -> (usize, (f64, f64)) {
+    let (mut count, mut x, mut y) = (0_usize, 0.0, 0.0);
+    for (column, row, pixel) in picture.enumerate_pixels() {
+        if holds(pixel.0) {
+            count += 1;
+            x += f64::from(column);
+            y += f64::from(row);
+        }
+    }
+    let count_f = count.max(1) as f64;
+    (count, (x / count_f, y / count_f))
+}
+
+/// The blue of the page's drawings on the dark theme, and nothing grey or white: blue well above red.
+fn bluish([red, _, blue]: [u8; 3]) -> bool {
+    blue > red.saturating_add(60)
+}
+
+/// The orange of the page's drawings on the dark theme: red well above blue.
+fn orange([red, green, blue]: [u8; 3]) -> bool {
+    red > blue.saturating_add(100) && green > blue.saturating_add(30)
+}
+
+#[test]
+fn snapshots_of_a_chord_box_and_a_circle_of_fifths_show_their_dots_and_bands_and_a_click_names_the_dot()
+ {
+    let place = Place::rendering("drawings");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let drawings = drawings_on_the_page();
+    assert_eq!(drawings.len(), 2, "a chord box and a circle of fifths");
+    let document = json!({
+        "title": "Song",
+        "items": drawings,
+        "layout": {"row": [{"item": "chord"}, {"item": "fifths"}]}
+    });
+    let file = place.dir.join("song.json");
+    fs::write(&file, document.to_string()).unwrap();
+
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "song",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    let board = place.run(&["board", "get", "song", "--session", "s1"]);
+    // The dot on the A string's third fret, [29, 85] of a view 100 by 130 units drawn at 200 by 260 points: a spot
+    // `at` is half a point inside the drawing's edges, (0.5 + at * 199) / 2 units across and (0.5 + at * 259) / 2
+    // down.
+    let clicked = stand_in(
+        &place,
+        "song",
+        json!([
+            {"click": "chord", "at": [57.5 / 199.0, 169.5 / 259.0]},
+            {"click": "chord", "at": [0.5, 0.02]},
+            {"click": "fifths", "at": [0.5, 0.19]}
+        ]),
+    );
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+    let shot = |item: &str, size: (u32, u32)| {
+        let out = place.dir.join(format!("{item}.png"));
+        let taken = place.run(&[
+            "snapshot",
+            "song",
+            "--item",
+            item,
+            "--out",
+            out.to_str().unwrap(),
+            "--size",
+            &format!("{}x{}", size.0, size.1),
+            "--session",
+            "s1",
+        ]);
+        assert!(taken.is_ok(), "{:?}", taken.answer());
+        picture(&out, size.0, size.1)
+    };
+    let (chord, fifths) = (shot("chord", (320, 360)), shot("fifths", (400, 400)));
+    // A person looks at them: `CANVAS_EXPORT=<dir>` keeps a copy of each there.
+    if let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from) {
+        fs::create_dir_all(&dir).unwrap();
+        chord.save(dir.join("chord-box-dark.png")).unwrap();
+        fifths.save(dir.join("circle-of-fifths-dark.png")).unwrap();
+    }
+
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+    let items = result(&board)["items"].as_array().unwrap().clone();
+    assert_eq!(
+        (
+            &items[0]["content"]["kind"],
+            &items[0]["content"]["shapes"],
+            &items[0]["content"]["view"]
+        ),
+        (&json!("draw"), &json!(18), &json!([0.0, 0.0, 100.0, 130.0]))
+    );
+    assert_eq!(
+        (
+            &items[1]["content"]["shapes"],
+            &items[1]["content"]["drawn"]
+        ),
+        (&json!(26), &json!([300.0, 300.0]))
+    );
+    assert_eq!(clicked, json!({}));
+    let sent: Vec<(Value, [f64; 2], Value)> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            let payload = &event["payload"];
+            let point = [0, 1].map(|at| payload["point"][at].as_f64().unwrap());
+            (payload["item"].clone(), point, payload["shape"].clone())
+        })
+        .collect();
+    // The dot, named; above the chord's name, named by nothing; the band of C at the top of the circle: its spot is
+    // (0.5 + 0.19 * 299) points down of 300, which show 260 units from -130. Each spot in the drawing's units,
+    // rounded to 0.001.
+    let expected = [
+        (json!("chord"), [29.0, 85.0], json!("a3")),
+        (json!("chord"), [50.0, 2.84], Value::Null),
+        (
+            json!("fifths"),
+            [0.0, -130.0 + (0.5 + 0.19 * 299.0) * 260.0 / 300.0],
+            json!("c"),
+        ),
+    ];
+    assert_eq!(sent.len(), expected.len(), "{events}");
+    for ((item, point, shape), (want_item, want, want_shape)) in sent.iter().zip(&expected) {
+        assert_eq!((item, shape), (want_item, want_shape), "{events}");
+        for (got, want) in point.iter().zip(want) {
+            assert!((got - want).abs() < 0.002, "{point:?} for {want:?}");
+            assert!(
+                ((got * 1000.0).round() - got * 1000.0).abs() < 1e-6,
+                "{got}"
+            );
+        }
+    }
+
+    // The three dots, blue, where the chord box puts them: the D string's a string right of the A string's, the B
+    // string's three strings right of it; the first fret's two frets above the third, the second's one. 14 units a
+    // string and 22 a fret, two points a unit.
+    // Each dot is a run of columns with blue in them, apart from the next.
+    let columns: Vec<u32> = (0..chord.width())
+        .filter(|x| (0..chord.height()).any(|y| bluish(chord.get_pixel(*x, y).0)))
+        .collect();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for x in columns {
+        match runs.last_mut() {
+            Some((_, to)) if *to + 1 == x => *to = x,
+            _ => runs.push((x, x)),
+        }
+    }
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    let dots: Vec<(usize, (f64, f64))> = runs
+        .iter()
+        .map(|(from, to)| {
+            let mut part = chord.clone();
+            for (x, _, pixel) in part.enumerate_pixels_mut() {
+                if !(from..=to).contains(&&x) {
+                    *pixel = image::Rgb([0, 0, 0]);
+                }
+            }
+            centre_of(&part, bluish)
+        })
+        .collect();
+    for (count, _) in &dots {
+        // A dot of radius 6 units is 12 points: about 452 square points, its rim smoothed.
+        assert!((380..540).contains(count), "{dots:?}");
+    }
+    let (a3, d2, b1) = (dots[0].1, dots[1].1, dots[2].1);
+    let near = |got: f64, want: f64| (got - want).abs() < 1.5;
+    assert!(
+        near(d2.0 - a3.0, 28.0) && near(b1.0 - a3.0, 84.0),
+        "{dots:?}"
+    );
+    assert!(
+        near(a3.1 - d2.1, 44.0) && near(a3.1 - b1.1, 88.0),
+        "{dots:?}"
+    );
+
+    // The circle: eleven blue bands and the orange one of C, on top, its centre above the ring's by the band's
+    // middle, 81.5 units of 260 drawn at 300 points.
+    let (blues, _) = centre_of(&fifths, bluish);
+    let (oranges, top) = centre_of(&fifths, orange);
+    let ring = fifths
+        .enumerate_pixels()
+        .filter(|(_, _, pixel)| bluish(pixel.0) || orange(pixel.0))
+        .fold(
+            [u32::MAX, u32::MAX, 0, 0],
+            |[left, upper, right, lower], (x, y, _)| {
+                [left.min(x), upper.min(y), right.max(x), lower.max(y)]
+            },
+        );
+    let middle = (
+        f64::from(ring[0] + ring[2]) / 2.0,
+        f64::from(ring[1] + ring[3]) / 2.0,
+    );
+    // The ring is 200 units across, its outline's width more: 232 points.
+    let across = f64::from(ring[2] - ring[0]);
+    assert!((across - 232.0).abs() < 4.0, "{ring:?}");
+    // A band is a twelfth of the ring, which covers pi (100 * 100 - 62 * 62) square units: 1,612 square units, or
+    // 2,146 square points, a band, less its outline.
+    assert!(
+        blues > 11 * 1700 && blues < 11 * 2400,
+        "{blues} blue pixels"
+    );
+    assert!(oranges > 1700 && oranges < 2400, "{oranges} orange pixels");
+    assert!((top.0 - middle.0).abs() < 2.0, "{top:?} {middle:?}");
+    // The middle of a band of 30 degrees from 62 to 100 units out is 81.5 units from the centre.
+    assert!(
+        (middle.1 - top.1 - 81.5 * 300.0 / 260.0).abs() < 4.0,
+        "{top:?} {middle:?}"
+    );
+
+    // Every golden is checked before any drift fails the test, so that each one's numbers are said.
+    let drifted: Vec<String> = [
+        ("draw-chord-box-320x360", &chord),
+        ("draw-circle-of-fifths-400x400", &fifths),
+    ]
+    .into_iter()
+    .filter_map(|(name, picture)| against_golden(name, picture))
+    .collect();
+    assert!(drifted.is_empty(), "{}", drifted.join("\n"));
+}
+
 /// How many pixels of `picture` lean to green by more than 60 steps: words drawn green on either theme.
 fn greens(picture: &image::RgbImage) -> usize {
     picture

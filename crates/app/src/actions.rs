@@ -22,8 +22,8 @@ use std::collections::HashSet;
 
 use bevy::log::{debug, warn};
 use symbios_canvas_protocol::{
-    Action, Id, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, SetTo, State,
-    StateValue,
+    Action, Id, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, Point, SetTo,
+    State, StateValue,
 };
 
 use crate::boards::{Boards, Source};
@@ -39,9 +39,12 @@ pub enum Trigger {
         item: Id,
         /// A button's or a field's label, or another item's title; none when it shows none.
         label: Option<String>,
-        /// Where a click on an image fell, `[x, y]` in the stored image's own pixels from its top left; none for a
-        /// click beside the image, and for every other item.
-        point: Option<[u32; 2]>,
+        /// Where a click on an image fell, `[x, y]` in the stored image's own pixels from its top left, or on a
+        /// drawing, in its units; none for a click beside the image or the drawing, and for every other item.
+        point: Option<Point>,
+        /// The shape of a drawing a click fell on, by its id or its innermost group's; none for a click on no shape
+        /// with one, and for every other item.
+        shape: Option<Id>,
         /// The link of a styled text whose span was clicked, which runs its actions in place of the item's `do`; none
         /// for the `do`. Its words are `label`.
         link: Option<Id>,
@@ -219,22 +222,27 @@ pub fn perform(
                         spend(budget, source, session, board, &run.trigger, &cap);
                         break 'runs;
                     }
-                    let (item, label, point, link, key, when) = match &run.trigger {
+                    let (item, label, (point, shape), link, key, when) = match &run.trigger {
                         Trigger::Item {
                             item,
                             label,
                             point,
+                            shape,
                             link,
                         } => (
                             Some(item.clone()),
                             label.clone(),
-                            *point,
+                            (*point, shape.clone()),
                             link.clone(),
                             None,
                             None,
                         ),
-                        Trigger::Key(key) => (None, None, None, None, Some(key.clone()), None),
-                        Trigger::When(name) => (None, None, None, None, None, Some(name.clone())),
+                        Trigger::Key(key) => {
+                            (None, None, (None, None), None, Some(key.clone()), None)
+                        }
+                        Trigger::When(name) => {
+                            (None, None, (None, None), None, None, Some(name.clone()))
+                        }
                     };
                     events.append(
                         session,
@@ -246,6 +254,7 @@ pub fn perform(
                             item,
                             label,
                             point,
+                            shape,
                             link,
                             key,
                             when,
@@ -552,7 +561,8 @@ mod tests {
                 link: None,
                 item: id("box"),
                 label: Some("Note".into()),
-                point: Some([12, 34]),
+                point: Some(Point::Pixel([12, 34])),
+                shape: None,
             },
             json!([
                 {"step": "count"},
@@ -580,7 +590,8 @@ mod tests {
                 values: serde_json::from_value(json!({"text": "hello", "count": 1})).unwrap(),
                 item: Some(id("box")),
                 label: Some("Note".into()),
-                point: Some([12, 34]),
+                point: Some(Point::Pixel([12, 34])),
+                shape: None,
                 key: None,
                 when: None,
             }

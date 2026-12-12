@@ -9,7 +9,8 @@
 //! a button's as it is pressed, in place of its press; a field's as the person presses the key that sends, Enter in a
 //! field of one line and Ctrl+Enter in one of several; and another item's as the person clicks it
 //! ([`Controls::clickable`]), with, on an image, the pixel of the stored image the click fell on ([`pixel_at`],
-//! canvas #18). So are the actions of the keys the board binds, pressed while no widget has the keyboard
+//! canvas #18), and on a drawing, the spot in the drawing's units and the shape it fell on ([`Surface`], canvas
+//! #48). So are the actions of the keys the board binds, pressed while no widget has the keyboard
 //! ([`Controls::press_keys`]), and those of a styled text's link, as the person clicks a span that names it, in place
 //! of the item's `do` ([`Controls::links`], canvas #44).
 //!
@@ -46,10 +47,12 @@ use symbios_canvas_protocol::control::{
     Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, shown,
 };
 use symbios_canvas_protocol::{
-    Control, Expression, HeldContent, HeldItem, Id, Keys, Live, MAX_LABEL_BYTES, State, StateValue,
+    Control, Expression, HeldContent, HeldItem, Id, Keys, Live, MAX_LABEL_BYTES, Point, State,
+    StateValue,
 };
 
 use crate::actions::{Run, Trigger};
+use crate::draw::Placed;
 use crate::feeds::{Feed, Feeds};
 use crate::heard::{Heard, Mark, Owned};
 use crate::notes::{Note, Spot};
@@ -170,6 +173,20 @@ impl Place {
             pixels: None,
         }
     }
+}
+
+/// What of an item a click falls on, for where it tells the click fell ([`Controls::clickable`]): an image's picture,
+/// at its place, and whether it was there to draw; or a drawing, as the pass drew it.
+pub enum Surface<'a> {
+    /// An image's picture.
+    Image {
+        /// Where it is drawn.
+        place: egui::Rect,
+        /// Whether its picture was there: not while it is loading, nor when it failed.
+        ready: bool,
+    },
+    /// A drawing.
+    Drawing(&'a Placed),
 }
 
 /// A button pressed, as its event says it ([`crate::events::Happened::Press`]).
@@ -559,18 +576,20 @@ impl<'v> Controls<'v> {
 
     /// Lets the person click `item`, an item that is no control, drawn at `rect`, when it takes a click
     /// ([`Controls::takes_click`]): a click anywhere on it runs its actions, with the item's title as the words the
-    /// person saw, and, for an image drawn at `image`, the pixel of the stored image that the click's press fell on,
-    /// while the picture is there to click (`image`'s second half); none when the press fell beside the image, or the
-    /// image is still loading or failed to load ([`pixel_at`]). egui gives a click to the widget pressed, wherever
-    /// near it the button is let go, so the pixel is the press's. It is noted where it was drawn, as a control is, so
-    /// that the stand-in clicks it as the person would: an image at the image's own place, with its size in pixels,
-    /// so that a spot the stand-in names is a pixel of the image ([`Place::pixels`]).
+    /// person saw, and, for an image whose picture is drawn as `surface` says, the pixel of the stored image that the
+    /// click's press fell on, while the picture is there to click; none when the press fell beside the image, or the
+    /// image is still loading or failed to load ([`pixel_at`]). For a drawing, the spot the press fell on in the
+    /// drawing's units, and the id of the shape there ([`Placed::shape_at`]), while the drawing is there to click.
+    /// egui gives a click to the widget pressed, wherever near it the button is let go, so the spot is the press's.
+    /// It is noted where it was drawn, as a control is, so that the stand-in clicks it as the person would: an image
+    /// or a drawing at its own place, an image with its size in pixels, so that a spot the stand-in names is a pixel of
+    /// the image ([`Place::pixels`]).
     pub fn clickable(
         &mut self,
         ui: &mut egui::Ui,
         item: &HeldItem,
         rect: egui::Rect,
-        image: Option<(egui::Rect, bool)>,
+        surface: Option<Surface<'_>>,
     ) {
         if !self.takes_click(item) {
             return;
@@ -588,11 +607,12 @@ impl<'v> Controls<'v> {
         };
         self.places.insert(
             item.id.clone(),
-            match image {
-                Some((place, _)) => Place {
+            match &surface {
+                Some(Surface::Image { place, .. }) => Place {
                     pixels: size,
-                    ..Place::of(place, ui.clip_rect())
+                    ..Place::of(*place, ui.clip_rect())
                 },
+                Some(Surface::Drawing(drawn)) => Place::of(drawn.place, ui.clip_rect()),
                 None => Place::of(rect, ui.clip_rect()),
             },
         );
@@ -602,14 +622,17 @@ impl<'v> Controls<'v> {
         let pressed = self.salt.with(("do", item.id.as_str(), "pressed"));
         keep_press(ui, &response, pressed);
         if response.clicked() {
-            let press = press_of_click(ui, pressed);
-            let point = match (size, image, press) {
-                (Some(size), Some((place, true)), Some(at)) if ui.clip_rect().contains(at) => {
-                    pixel_at(place, size, at)
+            let press = press_of_click(ui, pressed).filter(|at| ui.clip_rect().contains(*at));
+            let (point, shape) = match (size, surface, press) {
+                (Some(size), Some(Surface::Image { place, ready: true }), Some(at)) => {
+                    (pixel_at(place, size, at).map(Point::Pixel), None)
                 }
-                _ => None,
+                (_, Some(Surface::Drawing(drawn)), Some(at)) if drawn.ready.is_some() => {
+                    (drawn.units(at).map(Point::Units), drawn.shape_at(at))
+                }
+                _ => (None, None),
             };
-            self.ran(item, self.title_of(item), point);
+            self.ran(item, self.title_of(item), point, shape);
         }
     }
 
@@ -683,6 +706,7 @@ impl<'v> Controls<'v> {
                             item: item.id.clone(),
                             label: Some(words.to_owned()),
                             point: None,
+                            shape: None,
                             link: Some(name.clone()),
                         },
                         actions: actions.clone(),
@@ -774,14 +798,21 @@ impl<'v> Controls<'v> {
     }
 
     /// Takes the actions of `item`'s `do`, run by the person through it, who saw `label` on it, and clicked the pixel
-    /// `point` of it when it is an image.
-    fn ran(&mut self, item: &HeldItem, label: Option<String>, point: Option<[u32; 2]>) {
+    /// `point` of it when it is an image, or the spot `point` of it, on the shape `shape`, when it is a drawing.
+    fn ran(
+        &mut self,
+        item: &HeldItem,
+        label: Option<String>,
+        point: Option<Point>,
+        shape: Option<Id>,
+    ) {
         if self.live && !item.actions.is_empty() {
             self.runs.push(Run {
                 trigger: Trigger::Item {
                     item: item.id.clone(),
                     label,
                     point,
+                    shape,
                     link: None,
                 },
                 actions: item.actions.clone(),
@@ -832,7 +863,7 @@ impl<'v> Controls<'v> {
                 self.set(value, StateValue::Number(count + 1.0));
             }
             if !item.actions.is_empty() {
-                self.ran(item, Some(label.to_owned()), None);
+                self.ran(item, Some(label.to_owned()), None, None);
             } else if self.live {
                 self.pressed.push(Press {
                     item: item.id.clone(),
@@ -1070,7 +1101,7 @@ impl<'v> Controls<'v> {
                 response.lost_focus()
             };
         if sent {
-            self.ran(item, label.map(str::to_owned), None);
+            self.ran(item, label.map(str::to_owned), None, None);
         }
         (response.rect, reaches(&response))
     }

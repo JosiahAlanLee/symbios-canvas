@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::action::check_actions;
 use crate::control::{Button, ChoiceOption, ChoiceStyle, Control, Field, Number, Slider, Toggle};
+use crate::draw::{self, Drawing, Shape, capped_shapes};
 use crate::span::{
     self, CodeLine, CodeMark, CodeView, Span, StoredStyled, WireLines, capped_marks, capped_spans,
     check_styled, wire_lines,
@@ -42,9 +43,9 @@ pub struct Item {
     /// What the item shows.
     pub content: Content,
     /// What the item does by itself, `do` on the wire: the actions a press of a button runs in place of its `press`
-    /// event, those a field runs as the person presses the key that sends (Enter in a field of one line, Ctrl+Enter
-    /// in one of several), and those a text, a Markdown, an image, a table, a styled text or a code view runs as the
-    /// person clicks it. None when not given; a toggle, a choice, a slider and a number take none
+    /// event, those a field runs as the person presses the key that sends (Enter in a field of one line, Ctrl+Enter in
+    /// one of several), and those a text, a Markdown, an image, a table, a styled text, a code view or a drawing runs
+    /// as the person clicks it. None when not given; a toggle, a choice, a slider and a number take none
     /// ([`Item::check_do`]).
     #[serde(rename = "do", default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
@@ -121,8 +122,8 @@ impl Item {
 
 /// The kinds whose item takes a `do`: those the person presses, clicks or sends from. A toggle, a choice, a slider
 /// and a number change a value, which a `when` follows in their place.
-pub const KINDS_WITH_DO: [&str; 8] = [
-    "button", "field", "text", "markdown", "image", "table", "styled", "code",
+pub const KINDS_WITH_DO: [&str; 9] = [
+    "button", "field", "text", "markdown", "image", "table", "styled", "code", "draw",
 ];
 
 /// Whether an item of `kind`, showing `content`, can have `actions` as its `do` ([`Item::check_do`]).
@@ -480,10 +481,12 @@ pub enum Content {
     },
     /// A code view: lines numbered, marked, and in a diff added and removed ([`CodeView`]).
     Code(CodeView),
+    /// A drawing: shapes in its own units, in a view box the canvas scales ([`Drawing`]).
+    Draw(Drawing),
     /// A content the canvas's store holds already, named by its hash in place of the kind's own field, so that it
-    /// travels once: `content_put` keeps one and answers its hash. Its bytes are what [`Content::stored`] gives for
-    /// the kind: a text's UTF-8, an image's file, a table as the JSON object of its columns and rows, a styled text
-    /// or a code view as the JSON object of its fields. The canvas checks them as the kind when an item names them.
+    /// travels once: `content_put` keeps one and answers its hash. Its bytes are what [`Content::stored`] gives for the
+    /// kind: a text's UTF-8, an image's file, a table as the JSON object of its columns and rows, a styled text, a code
+    /// view or a drawing as the JSON object of its fields. The canvas checks them as the kind when an item names them.
     Stored {
         /// The kind it shows as.
         kind: Kind,
@@ -525,6 +528,11 @@ impl Serialize for Content {
                 flat.diff = view.diff.then_some(true);
                 flat.marks = (!view.marks.is_empty()).then_some(&view.marks);
             }
+            Self::Draw(drawing) => {
+                flat.view = Some(&drawing.view);
+                flat.size = drawing.size.as_ref();
+                flat.shapes = Some(&drawing.shapes);
+            }
             Self::Stored { hash, alt, .. } => {
                 flat.hash = Some(hash);
                 flat.alt = alt.as_deref();
@@ -561,6 +569,12 @@ struct ContentOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     marks: Option<&'a [CodeMark]>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    view: Option<&'a [f64; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size: Option<&'a [f64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shapes: Option<&'a [Shape]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     hash: Option<&'a ContentHash>,
     #[serde(skip_serializing_if = "Option::is_none")]
     alt: Option<&'a str>,
@@ -584,6 +598,8 @@ pub enum Kind {
     Styled,
     /// A code view.
     Code,
+    /// A drawing.
+    Draw,
     /// A feed: a conversation's entries.
     Feed,
     /// A button, a control.
@@ -602,13 +618,14 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, in the order of [`Content::KINDS`].
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Text,
         Self::Markdown,
         Self::Image,
         Self::Table,
         Self::Styled,
         Self::Code,
+        Self::Draw,
         Self::Feed,
         Self::Button,
         Self::Toggle,
@@ -627,6 +644,7 @@ impl Kind {
             Self::Table => "table",
             Self::Styled => "styled",
             Self::Code => "code",
+            Self::Draw => "draw",
             Self::Feed => "feed",
             Self::Button => "button",
             Self::Toggle => "toggle",
@@ -650,10 +668,10 @@ impl Kind {
 }
 
 impl Content {
-    /// Every kind's name, as `kind` carries it: the six kinds of content, the feed, then the controls
+    /// Every kind's name, as `kind` carries it: the seven kinds of content, the feed, then the controls
     /// ([`Control::KINDS`]).
-    pub const KINDS: [&'static str; 13] = [
-        "text", "markdown", "image", "table", "styled", "code", "feed", "button", "toggle",
+    pub const KINDS: [&'static str; 14] = [
+        "text", "markdown", "image", "table", "styled", "code", "draw", "feed", "button", "toggle",
         "choice", "slider", "number", "field",
     ];
 
@@ -666,6 +684,7 @@ impl Content {
             Self::Table { .. } => "table",
             Self::Styled { .. } => "styled",
             Self::Code(_) => "code",
+            Self::Draw(_) => "draw",
             Self::Stored { kind, .. } => kind.name(),
             Self::Feed(_) => "feed",
             Self::Control(control) => control.kind(),
@@ -674,7 +693,8 @@ impl Content {
 
     /// Whether the canvas can show this: no content past [`MAX_CONTENT_BYTES`], an image in a format it reads, a
     /// table whose rows and columns agree and that keeps to [`MAX_TABLE_COLUMNS`] and [`MAX_TABLE_CELLS`], a styled
-    /// text as [`check_styled`] checks it, a code view as [`CodeView::check`] checks it, a control as
+    /// text as [`check_styled`] checks it, a code view as [`CodeView::check`] checks it, a drawing as
+    /// [`Drawing::check`] checks it, a control as
     /// [`Control::check`] checks it; a feed has nothing to check. A content named by its hash is checked by the
     /// canvas, from its store, when an item names it.
     pub fn check(&self) -> Result<(), Failure> {
@@ -688,7 +708,8 @@ impl Content {
     /// The content as the canvas keeps it, once [checked](Content::check): the bytes a held item's `hash` names
     /// and its `size` counts. A text's or a Markdown source's UTF-8, an image's file, a table as the JSON object of
     /// its `columns` and `rows` ([`StoredTable`]), a styled text as the JSON object of its `spans` ([`StoredStyled`]),
-    /// and a code view as the JSON object of its fields ([`CodeView`]). A content named by its hash carries no
+    /// and a code view and a drawing as the JSON object of its fields ([`CodeView`], [`Drawing`]). A content named by
+    /// its hash carries no
     /// bytes: the store holds them, and asking for them here is a bug; and so is asking for a control's or a feed's,
     /// which have none.
     pub fn stored(&self) -> Result<Cow<'_, [u8]>, Failure> {
@@ -716,6 +737,10 @@ impl Content {
             Self::Code(view) => {
                 view.check()?;
                 Cow::Owned(as_json(view, "code view")?)
+            }
+            Self::Draw(drawing) => {
+                drawing.check()?;
+                Cow::Owned(as_json(drawing, "drawing")?)
             }
             Self::Stored { hash, .. } => {
                 return Err(Failure::new(
@@ -752,6 +777,7 @@ impl Content {
                     match self.kind() {
                         "styled" => "styled text",
                         "code" => "code view",
+                        "draw" => "drawing",
                         kind => kind,
                     },
                     stored.len()
@@ -851,25 +877,30 @@ thread_local! {
 /// the tables of one call hold no more together than one table may: the canvas reads a `board_apply` or a
 /// `board_patch` so, which may carry many, and a client reads a document or a patch so before it sends one. A table
 /// read past what is left is refused as one past its caps is ([`content_cap_failure`]). The styled texts and code
-/// views a call carries take their spans from one budget of [`MAX_SPANS`](crate::MAX_SPANS) the same way; one read
-/// from a file's or the store's bytes ([`read_styled`](crate::read_styled), [`read_code`](crate::read_code)) travels
+/// views a call carries take their spans from one budget of [`MAX_SPANS`](crate::MAX_SPANS) the same way, and its
+/// drawings their shapes and points from one budget of [`MAX_DRAW_SHAPES`](crate::MAX_DRAW_SHAPES) and
+/// [`MAX_DRAW_POINTS`](crate::MAX_DRAW_POINTS); one read from a file's or the store's bytes
+/// ([`read_styled`](crate::read_styled), [`read_code`](crate::read_code), [`read_draw`](crate::read_draw)) travels
 /// by its hash and keeps a budget of its own. It belongs to the thread it began on.
 pub struct SharedCells {
     /// What was left when it began, given back when it ends.
     before: Option<usize>,
     /// What was left of the spans' budget when it began, given back when it ends.
     spans_before: Option<usize>,
+    /// What was left of the drawings' budget when it began, given back when it ends.
+    draw_before: Option<[usize; 2]>,
     /// Not sent to another thread, whose budget it is not.
     _here: std::marker::PhantomData<*const ()>,
 }
 
 impl SharedCells {
-    /// Begins one budget for the tables read on this thread from now on, and one for the styled texts and code
-    /// views.
+    /// Begins one budget for the tables read on this thread from now on, one for the styled texts and code views,
+    /// and one for the drawings.
     pub fn begin() -> Self {
         Self {
             before: SHARED_CELLS.replace(Some(MAX_TABLE_CELLS)),
             spans_before: span::begin_shared(),
+            draw_before: draw::begin_shared(),
             _here: std::marker::PhantomData,
         }
     }
@@ -879,6 +910,7 @@ impl Drop for SharedCells {
     fn drop(&mut self) {
         SHARED_CELLS.set(self.before);
         span::end_shared(self.spans_before);
+        draw::end_shared(self.draw_before);
     }
 }
 
@@ -929,6 +961,7 @@ pub fn content_cap_failure(error: &serde_json::Error) -> Option<Failure> {
             ..failure
         })
         .or_else(|| span::cap_failure(error))
+        .or_else(|| draw::cap_failure(error))
 }
 
 /// The flat shape [`Content`] is read through: the kind, and every kind's fields, of which the kind's own must be
@@ -957,6 +990,12 @@ struct ContentWire {
     diff: Option<bool>,
     #[serde(default, deserialize_with = "capped_marks")]
     marks: Option<Vec<CodeMark>>,
+    #[serde(default)]
+    view: Option<[f64; 4]>,
+    #[serde(default)]
+    size: Option<[f64; 2]>,
+    #[serde(default, deserialize_with = "capped_shapes")]
+    shapes: Option<Vec<Shape>>,
     #[serde(default)]
     hash: Option<ContentHash>,
     #[serde(default)]
@@ -997,6 +1036,9 @@ impl TryFrom<ContentWire> for Content {
             ("first", wire.first.is_some()),
             ("diff", wire.diff.is_some()),
             ("marks", wire.marks.is_some()),
+            ("view", wire.view.is_some()),
+            ("size", wire.size.is_some()),
+            ("shapes", wire.shapes.is_some()),
             ("hash", wire.hash.is_some()),
             ("alt", wire.alt.is_some()),
             ("label", wire.label.is_some()),
@@ -1021,6 +1063,10 @@ impl TryFrom<ContentWire> for Content {
             Kind::Code => (
                 &["lines", "first", "diff", "marks"],
                 &["lines", "first", "diff", "marks", "hash"],
+            ),
+            Kind::Draw => (
+                &["view", "size", "shapes"],
+                &["view", "size", "shapes", "hash"],
             ),
             Kind::Button | Kind::Toggle => (&[], &["label", "value"]),
             Kind::Choice => (&[], &["label", "value", "options", "style"]),
@@ -1063,11 +1109,12 @@ impl TryFrom<ContentWire> for Content {
             });
         }
         if !carried {
-            // A code view needs its lines; the rest of what it carries may be left out.
-            let needs = if wire.kind == Kind::Code {
-                listed(&["lines"])
-            } else {
-                carries
+            // A code view needs its lines, a drawing its view and shapes; the rest of what each carries may be left
+            // out.
+            let needs = match wire.kind {
+                Kind::Code => listed(&["lines"]),
+                Kind::Draw => listed(&["view", "shapes"]),
+                _ => carries,
             };
             return Err(format!(
                 "a {name} item needs {needs}, or `hash` for a content the canvas's store holds"
@@ -1109,6 +1156,11 @@ impl TryFrom<ContentWire> for Content {
                     marks: wire.marks.unwrap_or_default(),
                 })
             }
+            Kind::Draw => Self::Draw(Drawing {
+                view: wire.view.ok_or_else(|| missing("view"))?,
+                size: wire.size,
+                shapes: wire.shapes.ok_or_else(|| missing("shapes"))?,
+            }),
             // Read above, as a feed or a control.
             Kind::Feed
             | Kind::Button
@@ -1188,6 +1240,7 @@ fn control(wire: ContentWire) -> Result<Control, String> {
         | Kind::Table
         | Kind::Styled
         | Kind::Code
+        | Kind::Draw
         | Kind::Feed => {
             return Err(format!("a {name} item is no control"));
         }
@@ -1495,6 +1548,21 @@ pub enum HeldContent {
         /// Whether it is a diff.
         diff: bool,
     },
+    /// A drawing.
+    Draw {
+        /// The name of the canvas's copy: a hash of the drawing.
+        hash: String,
+        /// The drawing's length in bytes, written as JSON.
+        size: u64,
+        /// How many shapes it holds, its groups and what they hold counted.
+        shapes: u64,
+        /// Its view box, `[x, y, w, h]` in its own units ([`Drawing::view`]).
+        view: [f64; 4],
+        /// The size it is drawn at, `[w, h]` in points, as it was put ([`Drawing::size`]); none when it gives none,
+        /// and it is drawn at its view's width and height.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drawn: Option<[f64; 2]>,
+    },
     /// A feed, held as it was put, with how many entries it has now, which only an answer gives.
     Feed {
         /// Whether the person writes into it, as it was put ([`Feed::chat`]).
@@ -1521,6 +1589,7 @@ impl HeldContent {
             Self::Table { .. } => "table",
             Self::Styled { .. } => "styled",
             Self::Code { .. } => "code",
+            Self::Draw { .. } => "draw",
             Self::Feed { .. } => "feed",
             Self::Control(control) => control.kind(),
         }
@@ -2135,6 +2204,11 @@ mod tests {
             },
             Content::Styled { spans: vec![] },
             Content::Code(CodeView::default()),
+            Content::Draw(Drawing {
+                view: [0.0, 0.0, 1.0, 1.0],
+                size: None,
+                shapes: vec![],
+            }),
             Content::Feed(Feed { chat: true }),
         ]
         .into_iter()
@@ -2207,6 +2281,16 @@ mod tests {
                     diff: false,
                 },
                 json!({ "kind": "code", "hash": "8e01", "size": 120, "lines": 7, "diff": false }),
+            ),
+            (
+                HeldContent::Draw {
+                    hash: "5a5a".into(),
+                    size: 310,
+                    shapes: 12,
+                    view: [0.0, 0.0, 100.0, 120.0],
+                    drawn: Some([200.0, 240.0]),
+                },
+                json!({ "kind": "draw", "hash": "5a5a", "size": 310, "shapes": 12, "view": [0.0, 0.0, 100.0, 120.0], "drawn": [200.0, 240.0] }),
             ),
         ] {
             let held = HeldItem {

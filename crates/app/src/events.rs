@@ -65,7 +65,7 @@ use bevy::prelude::{AppExit, MessageReader, Res, ResMut, Resource};
 use serde::{Deserialize, Serialize};
 use symbios_canvas_protocol::{
     Answer, Code, Event, EventKind, EventPage, Failure, Id, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES,
-    MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_WATCHES, State, Watching,
+    MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_WATCHES, Point, State, Watching,
 };
 
 use crate::boards::Source;
@@ -150,6 +150,7 @@ impl Record {
                     item,
                     label,
                     point,
+                    shape,
                     link,
                     key,
                     when,
@@ -159,6 +160,7 @@ impl Record {
                     item: item.clone(),
                     label: label.clone(),
                     point: *point,
+                    shape: shape.clone(),
                     link: link.clone(),
                     key: key.clone(),
                     when: when.clone(),
@@ -219,9 +221,13 @@ pub enum Happened {
         /// The words the person saw on the item.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
-        /// Where on the image the click that ran it fell, in the stored image's pixels.
+        /// Where on the image the click that ran it fell, in the stored image's pixels, or on the drawing, in its
+        /// units.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        point: Option<[u32; 2]>,
+        point: Option<Point>,
+        /// The shape of the drawing the click that ran it fell on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shape: Option<Id>,
         /// The link of a styled text whose actions ran it, as a span that names it was clicked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link: Option<Id>,
@@ -3042,6 +3048,7 @@ mod tests {
                 item: None,
                 label: None,
                 point: None,
+                shape: None,
                 link: None,
                 key: Some("Space".into()),
                 when: None,

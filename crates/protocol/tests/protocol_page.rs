@@ -15,6 +15,7 @@ use std::fmt::Display;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use symbios_canvas_protocol::draw::{GEOMETRIES, MAX_GROUP_DEPTH, SHAPE_FIELDS, TEXT_SIZE};
 use symbios_canvas_protocol::span::{
     ColorName, MAX_LINE_NUMBER, MAX_SPAN_SIZE, MIN_SPAN_SIZE, Span,
 };
@@ -23,16 +24,17 @@ use symbios_canvas_protocol::{
     By, Code, Content, ContentKept, ContentLacking, Event, EventKind, EventPage, Id, ItemRemoved,
     ItemWritten, LayoutWritten, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS,
     MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CHAT_LINE_BYTES,
-    MAX_CODE_LINES, MAX_CONTENT_BYTES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
-    MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES,
-    MAX_FEEDS_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
-    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES,
-    MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES,
-    MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
-    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES,
-    MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node, Note,
-    NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION, Request, Said, Size, SnapshotSaved,
-    SnapshotTaken, StateRead, StateWritten, Status, Watching, describe, read_call,
+    MAX_CODE_LINES, MAX_CONTENT_BYTES, MAX_DRAW_POINTS, MAX_DRAW_SHAPES, MAX_EVENTS_KEPT,
+    MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH,
+    MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES, MAX_FEEDS_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
+    MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS,
+    MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES, MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS,
+    MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES, MAX_SPANS, MAX_STATE_BYTES,
+    MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
+    MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE,
+    MAX_WATCHES, MAX_WHENS, Node, Note, NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION,
+    Request, Said, Size, SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching,
+    describe, read_call,
 };
 
 const PAGE: &str = include_str!("../../../docs/protocol.md");
@@ -278,6 +280,7 @@ fn rebuild_event(event: &Value) -> Event {
                 serde_json::from_value(point.clone())
                     .unwrap_or_else(|error| panic!("{event}: {error}"))
             }),
+            shape: payload.get("shape").map(id),
             key: payload.get("key").map(text),
             when: payload.get("when").map(id),
         },
@@ -376,6 +379,7 @@ fn event_kinds() -> Vec<String> {
             item: None,
             label: None,
             point: None,
+            shape: None,
             key: None,
             when: None,
         },
@@ -643,6 +647,70 @@ fn the_page_says_what_a_span_and_a_code_view_take_as_the_crate_reads_them() {
 }
 
 #[test]
+fn the_page_says_what_a_drawing_takes_as_the_crate_reads_it() {
+    let section = PAGE
+        .split_once("### Drawings")
+        .and_then(|(_, after)| after.split_once("\n## "))
+        .expect("the page has a section on drawings")
+        .0
+        .replace('\n', " ");
+    // Each geometry and each field a shape reads, each named where it is said what it takes.
+    for field in SHAPE_FIELDS {
+        assert!(
+            section.contains(&format!("`{field}`")),
+            "the page does not name a shape's `{field}`"
+        );
+    }
+    for geometry in GEOMETRIES {
+        assert!(
+            section.contains(&format!("- `{geometry}`:")),
+            "the page does not say what a `{geometry}` takes"
+        );
+    }
+    for said in [
+        format!("{TEXT_SIZE} when not given"),
+        format!("Groups go at most {MAX_GROUP_DEPTH} deep"),
+        format!("at most {} shapes", thousands(MAX_DRAW_SHAPES)),
+        format!("and {} points", thousands(MAX_DRAW_POINTS)),
+        format!("more than {} points", thousands(MAX_SHAPE_POINTS)),
+        format!("of at most {} bytes", thousands(MAX_LABEL_BYTES)),
+        "rounded to 0.001".to_owned(),
+        "such as `items[2].content.shapes[4].group[1].fill`".to_owned(),
+    ] {
+        assert!(section.contains(&said), "the page does not say {said:?}");
+    }
+    // Its examples are a chord box and a circle of fifths, whose shapes with ids a click names.
+    let examples: Vec<Value> = PAGE
+        .split_once("### Drawings")
+        .unwrap()
+        .1
+        .lines()
+        .filter(|line| line.contains(r#""kind": "draw""#))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let ids = |example: &Value| -> Vec<String> {
+        let mut ids = Vec::new();
+        let mut shapes: Vec<&Value> = example["request"]["item"]["content"]["shapes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect();
+        while let Some(shape) = shapes.pop() {
+            if let Some(id) = shape["id"].as_str() {
+                ids.push(id.to_owned());
+            }
+            if let Some(group) = shape["group"].as_array() {
+                shapes.extend(group);
+            }
+        }
+        ids
+    };
+    assert_eq!(examples.len(), 2, "a chord box and a circle of fifths");
+    assert_eq!(ids(&examples[0]).len(), 3, "the chord box's dots");
+    assert_eq!(ids(&examples[1]).len(), 12, "the circle of fifths' bands");
+}
+
+#[test]
 fn the_limits_on_the_page_are_the_crates() {
     let mib = |bytes: usize| format!("{} MiB", bytes / (1024 * 1024));
     let expected = [
@@ -651,6 +719,16 @@ fn the_limits_on_the_page_are_the_crates() {
         ("A table's cells", thousands(MAX_TABLE_CELLS)),
         ("A styled text's spans", thousands(MAX_SPANS)),
         ("A code view's lines", thousands(MAX_CODE_LINES)),
+        ("A drawing's shapes", thousands(MAX_DRAW_SHAPES)),
+        (
+            "A drawing's points",
+            format!(
+                "{} a shape, and {} an item",
+                thousands(MAX_SHAPE_POINTS),
+                thousands(MAX_DRAW_POINTS)
+            ),
+        ),
+        ("A drawing's groups", format!("{MAX_GROUP_DEPTH} deep")),
         (
             "An image",
             format!(

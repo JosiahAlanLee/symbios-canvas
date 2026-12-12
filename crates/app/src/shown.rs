@@ -18,6 +18,11 @@
 //! in sight are laid out ([`styled`]). The pointer over a line of a code view that a mark's words go after shows them
 //! whole.
 //!
+//! A drawing (canvas #48) is made ready once, its groups applied and its curves cut, and scaled to its place and
+//! painted in each pass ([`draw`]). It takes its place before it is ready, as an image does, from the view and the size
+//! its item gives, and is asked for only while that place is in sight. The pointer over one of its shapes with a tip
+//! shows the tip, and a click on it tells the spot in the drawing's units and the shape it fell on ([`Placed`]).
+//!
 //! A control has no content to make ready: it is drawn at once, with the board's values ([`Controls`]).
 //!
 //! An item's live properties (canvas #42) are evaluated as it is drawn, with the values of the pass: an item or a
@@ -48,11 +53,13 @@ use bevy::log::warn;
 use bevy::prelude::Resource;
 use bevy_egui::egui;
 use symbios_canvas_protocol::{
-    Cell, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable, read_code, read_styled,
+    Cell, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable, read_code, read_draw,
+    read_styled,
 };
 
 use crate::control::Waker;
-use crate::controls::{Controls, Guard};
+use crate::controls::{Controls, Guard, Surface};
+use crate::draw::{self, Placed, ShownDrawing};
 use crate::feeds;
 use crate::items;
 use crate::markdown::{self, Block};
@@ -108,6 +115,7 @@ pub enum Ready {
     Table(ShownTable),
     Styled(ShownStyled),
     Code(ShownCode),
+    Draw(ShownDrawing),
 }
 
 /// A table as an item shows it: its columns' names and its first rows, each cell as its text, cut when long.
@@ -180,6 +188,8 @@ enum Entry {
     Table(ShownTable),
     Styled(ShownStyled),
     Code(ShownCode),
+    /// A drawing, shared with the pass's [`Placed`], which a click and the pointer look at after it is painted.
+    Draw(Arc<ShownDrawing>),
     /// It could not be made ready: why, and when that was.
     Failed {
         why: String,
@@ -198,6 +208,7 @@ impl Entry {
             Self::Table(table) => table.bytes(),
             Self::Styled(styled) => styled.bytes(),
             Self::Code(code) => code.bytes(),
+            Self::Draw(drawing) => drawing.bytes(),
             Self::Failed { why, .. } => why.len(),
         }
     }
@@ -213,6 +224,7 @@ pub enum Kind {
     Table,
     Styled,
     Code,
+    Draw,
 }
 
 impl Kind {
@@ -225,6 +237,7 @@ impl Kind {
             HeldContent::Table { hash, .. } => (hash, Self::Table),
             HeldContent::Styled { hash, .. } => (hash, Self::Styled),
             HeldContent::Code { hash, .. } => (hash, Self::Code),
+            HeldContent::Draw { hash, .. } => (hash, Self::Draw),
             HeldContent::Control(_) | HeldContent::Feed { .. } => return None,
         })
     }
@@ -331,6 +344,10 @@ pub fn make_ready(store: &Store, hash: &str, kind: Kind) -> Result<Ready, String
             let view = read_code(&bytes).map_err(|failure| failure.message)?;
             Ready::Code(ShownCode::of(&view))
         }
+        Kind::Draw => {
+            let drawing = read_draw(&bytes).map_err(|failure| failure.message)?;
+            Ready::Draw(ShownDrawing::of(&drawing))
+        }
     })
 }
 
@@ -411,6 +428,7 @@ impl Shown {
                 Ok(Ready::Table(table)) => Entry::Table(table),
                 Ok(Ready::Styled(styled)) => Entry::Styled(styled),
                 Ok(Ready::Code(code)) => Entry::Code(code),
+                Ok(Ready::Draw(drawing)) => Entry::Draw(Arc::new(drawing)),
                 Err(why) => {
                     warn!("content {hash} cannot be shown: {why}");
                     Entry::Failed {
@@ -782,7 +800,9 @@ impl Shown {
     /// of the `do` ([`Controls::links`]). While the person picks a spot for a note, a click anywhere on the item picks
     /// it in place of all that ([`Controls::pickable`]). Over everything else go its notes' pins and badge
     /// ([`draw_notes`]), and last, on a page that shows how the board stands with its agent, the mark of its latest
-    /// send at the top right corner of its control, or of its place ([`crate::heard::draw_mark`]).
+    /// send ([`crate::heard::draw_mark`]): just before the first line of its title, which keeps room for it there
+    /// ([`keeps_mark_room`]), and at the top right corner of its control, or, for an item without a title, of the
+    /// place a click reaches, or of its own.
     fn draw_placed(
         &mut self,
         ui: &mut egui::Ui,
@@ -799,7 +819,7 @@ impl Shown {
         }
         let top_left = ui.cursor().min;
         let width = ui.available_width().max(0.0);
-        let (image, over) = self.draw_item(ui, item, room, loader, controls);
+        let (image, over, title_line) = self.draw_item(ui, item, room, loader, controls);
         let bottom = ui.min_rect().bottom().max(top_left.y);
         let rect = egui::Rect::from_min_max(top_left, egui::pos2(top_left.x + width, bottom));
         controls.placed(&item.id, rect, ui.clip_rect());
@@ -808,12 +828,15 @@ impl Shown {
         }
         // An item that is no control runs its `do` as the person clicks anywhere on it.
         if !matches!(item.content, HeldContent::Control(_)) {
-            controls.clickable(
-                ui,
-                item,
-                rect,
-                image.as_ref().map(|image| (image.place, image.ready)),
-            );
+            let surface = match (&image, &over) {
+                (Some(image), _) => Some(Surface::Image {
+                    place: image.place,
+                    ready: image.ready,
+                }),
+                (None, Some(Over::Drawn(drawn))) => Some(Surface::Drawing(drawn)),
+                _ => None,
+            };
+            controls.clickable(ui, item, rect, surface);
         }
         // Over the click, which egui would let hover nothing under it, the words of the mark the pointer is over.
         if let Some(Picture {
@@ -843,7 +866,23 @@ impl Shown {
             }
             // And over it, a styled text's links, which a click runs in place of the `do`.
             Some(Over::Links(linked)) => controls.links(ui, item, &linked),
-            None => {}
+            // And over the click too, the tip of the drawing's shape the pointer is over.
+            Some(Over::Drawn(drawn))
+                if drawn
+                    .ready
+                    .as_ref()
+                    .is_some_and(|(drawing, _)| drawing.has_tips()) =>
+            {
+                let over = ui.interact(
+                    drawn.place,
+                    controls.salt().with(("tips", item.id.as_str())),
+                    egui::Sense::hover(),
+                );
+                if let Some(tip) = over.hover_pos().and_then(|at| drawn.tip_at(at)) {
+                    over.on_hover_text(egui::RichText::from(cut(&tip, SHOWN_LABEL_CHARS)));
+                }
+            }
+            Some(Over::Drawn(_)) | None => {}
         }
         controls.pickable(
             ui,
@@ -855,17 +894,22 @@ impl Shown {
             draw_notes(ui, item, rect, image.as_ref(), controls);
         }
         if let Some(mark) = controls.mark_of(&item.id) {
-            let at = controls.control_rect(&item.id).unwrap_or(rect);
-            crate::heard::draw_mark(ui.painter(), at, mark, ui.visuals());
+            let centre = match title_line {
+                Some(line) => crate::heard::at_line_start(line),
+                None => crate::heard::on_corner(controls.control_rect(&item.id).unwrap_or(rect)),
+            };
+            crate::heard::draw_mark(ui.painter(), centre, mark, ui.visuals());
         }
     }
 
     /// Draws one item: its title, its content or its control, and its caption, one under another, each as its live
     /// property gives it when it has one ([`Controls::title_of`], [`Shown::draw_live`]). An image's marks are drawn
     /// over its picture once that is there ([`draw_marks`]), and the pointer over one shows its whole words in place
-    /// of the image's own (`alt`). Gives back an image as it is drawn ([`Picture`]), and what goes over the content:
-    /// the line of a code view the pointer is over with its marks' words, or where a styled text drew its links
-    /// ([`draw_entry`]).
+    /// of the image's own (`alt`). The title of an item that keeps room for the mark of its latest send starts past
+    /// that room, whether a mark shows or not ([`keeps_mark_room`]). Gives back an image as it is drawn ([`Picture`]),
+    /// what goes over the content: the line of a code view the pointer is over with its marks' words, or where a
+    /// styled text drew its links ([`draw_entry`]); and where the first line of a title that keeps that room runs:
+    /// across the item's whole width, as high as the line.
     fn draw_item<'i>(
         &mut self,
         ui: &mut egui::Ui,
@@ -873,19 +917,33 @@ impl Shown {
         room: Option<f32>,
         loader: &Loader,
         controls: &mut Controls<'_>,
-    ) -> (Option<Picture<'i>>, Option<Over>) {
-        let (mut image, mut over) = (None, None);
+    ) -> (Option<Picture<'i>>, Option<Over>, Option<egui::Rect>) {
+        let (mut image, mut over, mut title_line) = (None, None, None);
         let top = ui.cursor().min.y;
         ui.add_space(8.0);
         if let Some(title) = &controls.title_of(item) {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(cut(title, SHOWN_LABEL_CHARS))
-                        .strong()
-                        .size(egui::TextStyle::Body.resolve(ui.style()).size * 1.2),
-                )
-                .wrap(),
-            );
+            let size = egui::TextStyle::Body.resolve(ui.style()).size * 1.2;
+            let words = egui::Label::new(
+                egui::RichText::new(cut(title, SHOWN_LABEL_CHARS))
+                    .strong()
+                    .size(size),
+            )
+            .wrap();
+            if keeps_mark_room(item) {
+                let (at, width) = (ui.cursor().min, ui.available_width());
+                // The title's font, as the label picks it: the page's, at the title's size.
+                let mut font = egui::FontSelection::Default.resolve(ui.style());
+                font.size = size;
+                let height = ui.ctx().fonts_mut(|fonts| fonts.row_height(&font));
+                let mut words_place = ui.available_rect_before_wrap();
+                words_place.min.x += crate::heard::MARK_ROOM.min(width);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(words_place), |ui| {
+                    ui.add(words);
+                });
+                title_line = Some(egui::Rect::from_min_size(at, egui::vec2(width, height)));
+            } else {
+                ui.add(words);
+            }
         }
         match &item.content {
             HeldContent::Image {
@@ -939,6 +997,27 @@ impl Shown {
                     marked,
                 });
             }
+            HeldContent::Draw { view, drawn, .. } => {
+                let size = drawing_size(*view, *drawn, ui.available_width());
+                let (place, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                // In sight as an image is: at least a point of its place shows.
+                let seen = place.intersect(ui.clip_rect());
+                let mut ready = None;
+                if ui.is_visible() && seen.width() >= 1.0 && seen.height() >= 1.0 {
+                    match self.kept(&item.content, loader) {
+                        Entry::Draw(drawing) => {
+                            let texts = draw::paint(ui, drawing, place);
+                            ready = Some((Arc::clone(drawing), texts));
+                        }
+                        other => draw_image(ui, other, place),
+                    }
+                }
+                over = Some(Over::Drawn(Placed {
+                    place,
+                    view: *view,
+                    ready,
+                }));
+            }
             HeldContent::Control(control) => controls.draw(ui, item, control),
             // A feed takes the room its layout gives the item, what its title left of it.
             HeldContent::Feed { chat, .. } => {
@@ -959,7 +1038,7 @@ impl Shown {
                     .wrap(),
             );
         }
-        (image, over)
+        (image, over, title_line)
     }
 
     /// Draws what the live `text` or `markdown` of `item` gives in place of its content, as the content would be
@@ -1161,6 +1240,16 @@ fn image_size(width: u32, height: u32, room: f32) -> egui::Vec2 {
     let size = egui::vec2(width.max(1) as f32, height.max(1) as f32);
     let size = size * (DISPLAY_SIDE as f32 / size.max_elem()).min(1.0);
     size * (room.max(0.0) / size.x).min(1.0)
+}
+
+/// The size, in points, that a drawing of the view `view`, given the size `drawn` or none, takes on a board `room`
+/// points wide: its size as the window makes it ready, at most [`DISPLAY_SIDE`] a side ([`draw::drawn_size`]),
+/// narrowed to the board, keeping its shape, never scaled up past it. The window and a snapshot place it so, and a
+/// click and the pointer find its shapes in that place.
+pub(crate) fn drawing_size(view: [f64; 4], drawn: Option<[f64; 2]>, room: f32) -> egui::Vec2 {
+    let [width, height] = draw::drawn_size(view, drawn);
+    let size = egui::vec2(width as f32, height as f32);
+    size * (room.max(0.0) / size.x.max(f32::MIN_POSITIVE)).min(1.0)
 }
 
 /// How far a marked item's frame stands off its place, in points: to its sides, into the gaps beside it, and down,
@@ -1391,6 +1480,15 @@ fn draw_notes(
             });
         }
     }
+}
+
+/// Whether the title of `item` keeps room before its first line for the mark of the item's latest send
+/// ([`crate::heard::MARK_ROOM`]): that of an item that is no control but sends, by its `do` or by its links; a control's
+/// mark goes on its control. It keeps it on every page, a snapshot's too, so that a title starts and wraps where the
+/// window has it.
+fn keeps_mark_room(item: &HeldItem) -> bool {
+    !matches!(item.content, HeldContent::Control(_))
+        && (!item.actions.is_empty() || !item.links.is_empty())
 }
 
 /// Frames a marked item's place, `rect`, so that the person sees which one is meant: a line twice as thick as egui's
@@ -1630,7 +1728,8 @@ fn draw_image(ui: &mut egui::Ui, entry: &Entry, place: egui::Rect) {
         | Entry::Markdown { .. }
         | Entry::Table(_)
         | Entry::Styled(_)
-        | Entry::Code(_) => {}
+        | Entry::Code(_)
+        | Entry::Draw(_) => {}
     }
 }
 
@@ -1640,6 +1739,8 @@ enum Over {
     Words(egui::Rect, String),
     /// Where a styled text drew the words of its links.
     Links(styled::Linked),
+    /// A drawing as the pass drew it, which a click and the pointer look at.
+    Drawn(Placed),
 }
 
 /// Draws the content of an item that is not an image ([`draw_image`]) as the window has it. Gives back, for a code
@@ -1674,8 +1775,8 @@ fn draw_entry(ui: &mut egui::Ui, entry: &Entry, item: &HeldItem) -> Option<Over>
             return styled::draw_code(ui, code, item.id.as_str())
                 .map(|(line, words)| Over::Words(line, words));
         }
-        // Only an image is made ready as one, and it draws in its place.
-        Entry::Image(_) => {}
+        // Only an image is made ready as one, and a drawing, and each draws in its place.
+        Entry::Image(_) | Entry::Draw(_) => {}
     }
     None
 }
@@ -2048,6 +2149,18 @@ mod tests {
         );
         assert_eq!(image_size(4096, 1024, 800.0), egui::vec2(800.0, 200.0));
         assert_eq!(image_size(400, 300, 800.0), egui::vec2(400.0, 300.0));
+        // A drawing is held to the same side, keeping its shape, then narrowed to the board.
+        let huge = [0.0, 0.0, 1_000_000.0, 250_000.0];
+        assert_eq!(drawing_size(huge, None, 4000.0), egui::vec2(2048.0, 512.0));
+        assert_eq!(drawing_size(huge, None, 1024.0), egui::vec2(1024.0, 256.0));
+        assert_eq!(
+            drawing_size([0.0, 0.0, 1.0, 1.0], Some([512.0, 4096.0]), 4000.0),
+            egui::vec2(256.0, 2048.0)
+        );
+        assert_eq!(
+            drawing_size([0.0, 0.0, 100.0, 130.0], Some([200.0, 260.0]), 800.0),
+            egui::vec2(200.0, 260.0)
+        );
     }
 
     #[test]

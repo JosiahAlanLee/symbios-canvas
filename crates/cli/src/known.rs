@@ -793,7 +793,8 @@ pub(crate) mod tests {
                 "the field `hash` of the kind `image`",
                 "the field `hash` of the kind `table`",
                 "the field `hash` of the kind `styled`",
-                "the field `hash` of the kind `code`"
+                "the field `hash` of the kind `code`",
+                "the field `hash` of the kind `draw`"
             ]
         );
     }

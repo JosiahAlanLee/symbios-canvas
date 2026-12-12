@@ -10,7 +10,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
     Bytes, Cell, Code, Content, ContentHash, Control, Failure, Kind, MAX_CONTENT_BYTES,
-    MAX_SMALL_LINE_BYTES, Node, StoredTable, describe, read_code, read_styled,
+    MAX_SMALL_LINE_BYTES, Node, StoredTable, describe, read_code, read_draw, read_styled,
 };
 
 use crate::Env;
@@ -20,7 +20,7 @@ use crate::known::{self, Described};
 /// the order of [`Content::KINDS`], but the controls and the feed, which no file holds ([`CONTROL_FROM`],
 /// [`FEED_FROM`]). `canvas content put` reads a kind from the same, and `--hash` names one the canvas's store holds in
 /// place of any ([`NAMED`]). The rest of what `canvas kinds` says comes from the protocol crate.
-const KINDS: [(&str, &str, &[&str]); 6] = [
+const KINDS: [(&str, &str, &[&str]); 7] = [
     ("text", "a UTF-8 text file, or stdin", &[]),
     ("markdown", "a UTF-8 Markdown file, or stdin", &[]),
     ("image", "a PNG or JPEG file, or stdin", &["--alt"]),
@@ -38,6 +38,12 @@ const KINDS: [(&str, &str, &[&str]); 6] = [
         "code",
         "the JSON object {\"lines\": [...], \"first\": ..., \"diff\": ..., \"marks\": [...]}, of which only `lines` \
          is needed, as a file or stdin",
+        &[],
+    ),
+    (
+        "draw",
+        "the JSON object {\"view\": [...], \"size\": [...], \"shapes\": [...]}, of which `size` may be left out, as \
+         a file or stdin",
         &[],
     ),
 ];
@@ -341,6 +347,7 @@ fn content(kind: &str, bytes: Vec<u8>, alt: Option<&str>) -> Result<Content, Fai
             spans: read_styled(without_bom(&bytes))?,
         },
         "code" => Content::Code(read_code(without_bom(&bytes))?),
+        "draw" => Content::Draw(read_draw(without_bom(&bytes))?),
         other => {
             return Err(Failure::new(
                 Code::Internal,
@@ -653,6 +660,41 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_is_read_from_its_json_kept_as_the_canvas_keeps_it_and_refused_at_its_place() {
+        let read = content(
+            "draw",
+            br#"{"view": [0, 0, 10, 10], "shapes": [{"circle": [5, 5, 2], "id": "dot", "fill": "blue"}]}"#.to_vec(),
+            None,
+        )
+        .unwrap();
+        let carried: Content = serde_json::from_value(json!({
+            "kind": "draw", "view": [0, 0, 10, 10], "shapes": [{"id": "dot", "circle": [5, 5, 2], "fill": "blue"}]
+        }))
+        .unwrap();
+
+        // Kept as a call that carries the same drawing keeps it, so that both sides name it by one hash.
+        assert_eq!(read, carried);
+        assert_eq!(read.stored().unwrap(), carried.stored().unwrap());
+        for (bytes, code, says) in [
+            (&b"[1, 2]"[..], Code::BadContent, "not a drawing"),
+            (
+                br#"{"view": [0, 0, 10, 10], "shapes": [{"group": [{"polygon": [[0, 0], [2, 2], [2, 0], [0, 2]]}]}]}"#,
+                Code::BadContent,
+                "`content.shapes[0].group[0].polygon`",
+            ),
+            (
+                br#"{"view": [0, 0, 10, 10], "shapes": [{"circle": [5, 5, 2], "id": "a/b"}]}"#,
+                Code::BadId,
+                "`content.shapes[0].id`",
+            ),
+        ] {
+            let failure = content("draw", bytes.to_vec(), None).unwrap_err();
+            assert_eq!(failure.code, code, "{}", failure.message);
+            assert!(failure.message.contains(says), "{}", failure.message);
+        }
+    }
+
+    #[test]
     fn content_is_read_from_a_file_or_stdin_and_never_past_the_cap() {
         let dir = std::env::temp_dir().join(format!("scc-content-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -702,7 +744,7 @@ mod tests {
             assert!(kind["from"].is_string(), "{kind}");
             assert_eq!(kind["options"].is_array(), !in_none, "{kind}");
         }
-        let feed = &listed["kinds"][6];
+        let feed = &listed["kinds"][7];
         assert_eq!(feed["kind"], "feed");
         assert_eq!(feed["from"], FEED_FROM);
         assert_eq!(

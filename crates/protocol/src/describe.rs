@@ -21,18 +21,20 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::action::KEY_NAMES;
+use crate::draw::{MAX_GROUP_DEPTH, TEXT_SIZE};
 use crate::span::{ColorName, MAX_LINE_NUMBER, MAX_SPAN_SIZE, MIN_SPAN_SIZE};
 use crate::{
     By, Id, Live, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_EXPRESSION_NODES,
     MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CHAT_LINE_BYTES, MAX_CODE_LINES, MAX_CONTENT_BYTES,
-    MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES,
-    MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES, MAX_FEEDS_BYTES,
-    MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
+    MAX_DRAW_POINTS, MAX_DRAW_SHAPES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
+    MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES,
+    MAX_FEEDS_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
     MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES,
-    MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS, MAX_SMALL_LINE_BYTES, MAX_SPANS,
-    MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS,
-    MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS,
-    MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
+    MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS, MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES,
+    MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
+    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES,
+    MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node,
+    PROTOCOL_VERSION, Request, Step,
 };
 
 /// The build of the canvas this crate belongs to, as `status` reports a running canvas's in `app`.
@@ -97,7 +99,8 @@ pub struct FieldInfo {
     /// `string[]`, an array of strings; `cell[][]`, an array of rows, each an array of cells; `node[]`, an array of a
     /// layout's nodes; `item[]`, an array of items; `option[]`, an array of a choice's options, each a number, a
     /// string or an object; `mark[]`, an array of marks, each an object, an image's regions or a code view's lines;
-    /// `span[]`, an array of spans, each an object; `line[]`, an array of a code view's lines, each a string, an
+    /// `span[]`, an array of spans, each an object; `shape[]`, an array of a drawing's shapes, each an object;
+    /// `line[]`, an array of a code view's lines, each a string, an
     /// array of spans or an object; `expression`, a literal or an object of one operator; `expression[]`, an array of
     /// them; `array`, an array of anything; or `object`.
     #[serde(default)]
@@ -406,7 +409,7 @@ pub fn item_fields() -> Vec<FieldInfo> {
                 "what the item does by itself, a list of at most {MAX_ACTIONS} actions run in their order: a button's \
                  as it is pressed, in place of its `press` event; a field's as the person presses Enter in a field of \
                  one line or Ctrl+Enter in one of several; a text's, a Markdown's, an image's, a table's, a styled \
-                 text's or a code view's as the person clicks it. A toggle, a choice, a slider and a number take none: a `when` on their value does \
+                 text's, a code view's or a drawing's as the person clicks it. A toggle, a choice, a slider and a number take none: a `when` on their value does \
                  what one would"
             ),
         ),
@@ -562,8 +565,9 @@ pub fn step_fields() -> Vec<FieldInfo> {
             "number[]",
             false,
             "with `click`: the spot, two fractions of the control's width and height from its top left corner, each \
-             from 0 to 1, of an image with a `do` the image's as it is drawn, so that a spot names a pixel; the \
-             centre when not given. With `note` and `on`, an image: the spot of the image as it is drawn whose pixel \
+             from 0 to 1, of an image with a `do` the image's as it is drawn, so that a spot names a pixel, and of a \
+             drawing with a `do` the drawing's as it is drawn, its view's top left corner [0, 0]; the centre when not \
+             given. With `note` and `on`, an image: the spot of the image as it is drawn whose pixel \
              the note is at, read as a click's",
         ),
         field(
@@ -940,9 +944,19 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     "point",
                     "number[]",
                     false,
-                    "with `item`, when a click on an image ran it: [x, y], where the click fell, in the stored \
-                     image's own pixels from its top left, each a whole number from 0 to its width or height less 1, \
-                     however the image is drawn; left out for a click beside the image, on its title or its caption",
+                    "with `item`, when a click on an image or a drawing ran it: [x, y], where the click fell, on an \
+                     image in the stored image's own pixels from its top left, each a whole number from 0 to its \
+                     width or height less 1, however the image is drawn, and on a drawing in the drawing's own units, \
+                     rounded to 0.001; left out for a click beside the image or the drawing, on its title or its \
+                     caption",
+                ),
+                field(
+                    "shape",
+                    "id",
+                    false,
+                    "with `item`, a drawing, when a click on it ran it: the id of the topmost shape with an id under \
+                     the click, its stroke or its fill counted, a shape without one counting as its innermost group \
+                     with one; left out when the click fell on no such shape",
                 ),
                 field(
                     "link",
@@ -1128,9 +1142,9 @@ pub fn trigger_fields() -> Vec<FieldInfo> {
             "action[]",
             false,
             "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one \
-             of several, or clicks a text, a Markdown, an image, a table, a styled text or a code view; a button \
-             with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that names \
-             one of its item's `links` runs that link's actions in its place",
+             of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view or a drawing; a \
+             button with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that \
+             names one of its item's `links` runs that link's actions in its place",
         ),
         field(
             "keys",
@@ -1577,6 +1591,99 @@ pub fn kinds() -> Vec<KindInfo> {
                 ),
                 format!("at most {content} as the JSON object of its fields"),
                 spans_together,
+                call.clone(),
+            ],
+        ),
+        kind(
+            "draw",
+            "a 2D scene of shapes in the drawing's own units, its view box fitted into its size and centred, as SVG's \
+             xMidYMid meet, at most 2,048 points a side and narrowed to the board, keeping its shape, as an image is; \
+             each shape drawn in its order over the ones before it, its \
+             fill under its stroke, in its colours and opacity; a shape with neither stroke nor fill, its groups' \
+             counted, stroked in the theme's text colour, and a text without a fill drawn in it. The pointer over a \
+             shape with a `tip` shows its words. A click on the drawing runs the item's `do`, whose `send`s carry \
+             where it fell in the drawing's units as `point`, and the id of the shape it fell on as `shape`",
+            vec![
+                field(
+                    "view",
+                    "number[]",
+                    true,
+                    "the drawing's units, as an SVG viewBox: [x, y, w, h], the top left corner and the width and \
+                     height, both at least 0.000001; y grows downward; or `hash` in place of `view`, `size` and \
+                     `shapes`",
+                ),
+                field(
+                    "size",
+                    "number[]",
+                    false,
+                    "the size it is drawn at, [w, h] in points, held to 2,048 points on its longer side and narrowed \
+                     to the board's width, both keeping its shape, never scaled up past it; the view's width and \
+                     height taken as points when left out. A view of another shape is fitted into it as SVG's \
+                     default, xMidYMid meet, does: scaled by the smaller of the two ratios and centred",
+                ),
+                field(
+                    "shapes",
+                    "shape[]",
+                    true,
+                    format!(
+                        "the shapes, drawn in their order, each an object of exactly one geometry key: `line`, [x1, \
+                         y1, x2, y2]; `polyline`, 2 points or more, [[x, y], ...]; `polygon`, 3 points or more, \
+                         closed, whose edges do not cross; `rect`, [x, y, w, h], with `radius` for rounded corners; \
+                         `circle`, [cx, cy, r]; `arc`, [cx, cy, r, from, to], the angles in degrees clockwise from \
+                         the x axis, at most 360 apart, turning from `from` to `to`, clockwise when `to` is greater \
+                         and counterclockwise when it is less, whose fill fills the slice to the centre, or with \
+                         `inner`, a radius below r, the band between, and whose stroke draws its curve alone, the \
+                         slice's outline with a fill, and the band's with `inner`, filled or not; `curve`, 3 points, a quadratic Bézier curve, or 4, a \
+                         cubic one, whose fill fills it closed by the line between its ends; `text`, one line of \
+                         words, with `at`, [x, y], `size`, its height in units, {TEXT_SIZE} when left out, `align`, \
+                         `left`, `center` or `right`, and `valign`, `top`, `middle` or `bottom`, both centred when \
+                         left out, in the colour of its `fill`; `group`, a list of shapes, with `move`, [dx, dy], \
+                         `turn`, degrees clockwise, and `scale`, a number or [sx, sy], each optional, applied as \
+                         SVG's translate, rotate and scale, in that order, round the group's origin, at most \
+                         {MAX_GROUP_DEPTH} groups deep. And, each optional: `id`, unique in the item, its groups \
+                         included, of an item's id's form; `stroke`, {colors}; `stroke_width`, in the drawing's \
+                         units, scaled with it, 1 when left out; `fill`, a colour of the same kinds; `opacity`, 0 to \
+                         1, 1 when left out; `arrow` on a line, a polyline, an arc or a curve, `start`, `end` or \
+                         `both`, a head in the stroke's colour sized from its width, each of two at most half the \
+                         line, shorter and narrower where it has less room; and `tip`, words shown while the pointer \
+                         is over the shape, at most {} bytes. A group's `stroke`, `stroke_width`, `fill` and `tip` \
+                         are its shapes' when they give none, and its `opacity` multiplies theirs. A line and a \
+                         polyline have no area: a fill does not fill them, nor keep them from the default stroke. A \
+                         shape with no geometry key, two, or a field no shape takes does not read: `bad_request` in \
+                         a call, `bad_document` in a document `canvas board apply` or `canvas board patch` reads, \
+                         and `bad_content` read from a file or the store; a field its geometry does not take is \
+                         `bad_content`. Or `hash` in place of `view`, `size` and `shapes`",
+                        thousands(MAX_LABEL_BYTES)
+                    ),
+                ),
+                hash_field(
+                    "`view`, `size` and `shapes`",
+                    "a drawing, the JSON object of its fields,",
+                ),
+            ],
+            vec![
+                format!(
+                    "at most {} shapes, its groups and what they hold counted, groups at most {MAX_GROUP_DEPTH} deep",
+                    thousands(MAX_DRAW_SHAPES)
+                ),
+                format!(
+                    "at most {} points a shape, a polyline's, a polygon's or a curve's, and {} points together, a \
+                     line counting two and each other shape but a group one",
+                    thousands(MAX_SHAPE_POINTS),
+                    thousands(MAX_DRAW_POINTS)
+                ),
+                format!(
+                    "the drawings one `board_apply` or `board_patch` carries hold at most {} shapes and {} points \
+                     together, in one call, counted as each counts its own; one named by its hash is not counted",
+                    thousands(MAX_DRAW_SHAPES),
+                    thousands(MAX_DRAW_POINTS)
+                ),
+                "its numbers finite and at most 1,000,000 in magnitude".to_owned(),
+                format!(
+                    "a text's words and a tip at most {} bytes",
+                    thousands(MAX_LABEL_BYTES)
+                ),
+                format!("at most {content} as the JSON object of its fields"),
                 call,
             ],
         ),
@@ -1640,6 +1747,10 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("table_cells", count(MAX_TABLE_CELLS)),
         ("spans", count(MAX_SPANS)),
         ("code_lines", count(MAX_CODE_LINES)),
+        ("draw_shapes", count(MAX_DRAW_SHAPES)),
+        ("shape_points", count(MAX_SHAPE_POINTS)),
+        ("draw_points", count(MAX_DRAW_POINTS)),
+        ("group_depth", count(MAX_GROUP_DEPTH)),
         ("label_bytes", count(MAX_LABEL_BYTES)),
         ("marks", count(MAX_MARKS)),
         ("board_marks", count(MAX_BOARD_MARKS)),
@@ -1830,6 +1941,12 @@ mod tests {
                 "lines": 3,
                 "placeholder": "a note"
             }),
+            "draw" => json!({
+                "kind": "draw",
+                "view": [0, 0, 100, 60],
+                "size": [300, 180],
+                "shapes": [{"id": "dot", "circle": [50, 30, 8], "fill": "red"}, {"text": "C", "at": [50, 52]}]
+            }),
             "feed" => json!({"kind": "feed", "chat": true}),
             _ => panic!("the tests have no content of the kind `{kind}`: add one"),
         }
@@ -1861,7 +1978,7 @@ mod tests {
             "cell[][]" => value
                 .as_array()
                 .is_some_and(|rows| rows.iter().all(Value::is_array)),
-            "action[]" | "when[]" | "mark[]" | "span[]" => value
+            "action[]" | "when[]" | "mark[]" | "span[]" | "shape[]" => value
                 .as_array()
                 .is_some_and(|list| list.iter().all(Value::is_object)),
             "line[]" => value.as_array().is_some_and(|lines| {
@@ -2549,7 +2666,7 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 47);
+        assert_eq!(described.limits.len(), 51);
         assert_eq!(described.limits["feed_entries"], 1_000);
         assert_eq!(described.limits["feeds_bytes"], 2 * 1_048_576);
         assert_eq!(described.limits["say_spans"], 1_000);
@@ -2653,7 +2770,8 @@ mod tests {
                 )]),
                 item: Some(item),
                 label: Some("Note".into()),
-                point: Some([3, 4]),
+                point: Some(crate::Point::Units([3.0, 4.5])),
+                shape: Some(Id::new("dot").unwrap()),
                 key: Some("Ctrl+Enter".into()),
                 when: Some(Id::new("text").unwrap()),
             },
@@ -2850,7 +2968,7 @@ mod tests {
         assert_eq!(described.limits["board_expression_nodes"], 4_096);
         assert_eq!(described.operators, operators);
         let written = serde_json::to_value(&described).unwrap();
-        assert_eq!(written["kinds"][7]["live"][1]["name"], "enabled");
+        assert_eq!(written["kinds"][8]["live"][1]["name"], "enabled");
         let older: KindInfo = serde_json::from_value(json!({"kind": "text"})).unwrap();
         assert!(
             older.live.is_empty(),

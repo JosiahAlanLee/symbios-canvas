@@ -19,8 +19,10 @@
 //!
 //! The window shows it on the board in front ([`Heard`]): on the line under the board's title, in words
 //! ([`Heard::words`]); on each item whose press, click, Enter or choice made the person's latest send, a small ring
-//! at its top right corner while that event is unread, and a check for [`CHECK_FOR`] once it is read
-//! ([`draw_mark`]); and on each of the person's chat entries and notes, "sent" or "read" ([`Heard::receipt`]). A mark
+//! while that event is unread, and a check for [`CHECK_FOR`] once it is read ([`draw_mark`]): just before the first
+//! line of its title, in the room the title of an item that is no control but sends keeps free for it there
+//! ([`MARK_ROOM`]), and at the top right corner of a control, or of an item without a title; and on each of the
+//! person's chat entries and notes, "sent" or "read" ([`Heard::receipt`]). A mark
 //! and a receipt are shown only for an event the log still keeps, and a receipt only when the event the log keeps
 //! under the entry's or the note's number is that entry's or that note's own ([`Owned`]): a log that let the event
 //! go, or that started anew, as when it was set aside, says nothing of it. The stand-in's page draws them as the
@@ -45,7 +47,7 @@ pub const LISTEN_AFTER: Duration = Duration::from_secs(10);
 pub const CHECK_FOR: Duration = Duration::from_secs(3);
 
 /// The radius of the patch a ring or a check is drawn on, in points.
-const MARK_RADIUS: f32 = 5.5;
+pub(crate) const MARK_RADIUS: f32 = 5.5;
 
 /// The radius of a ring, in points.
 pub(crate) const RING_RADIUS: f32 = 3.0;
@@ -56,6 +58,15 @@ const MARK_STROKE: f32 = 1.5;
 /// Where a mark's centre is from the top right corner of what it marks, in points: on the corner, a little inside, so
 /// that it covers little of a button's label and is seldom cut at the edge of what holds the item.
 const MARK_OFF: egui::Vec2 = egui::vec2(-1.5, 1.5);
+
+/// The room between the patch of the mark before a title's first line and the title's words, in points.
+const MARK_GAP: f32 = 3.0;
+
+/// The room the title of an item that is no control but sends, by its `do` or its links, keeps free before its lines
+/// for the mark of the item's latest send, in points: the mark's patch and a gap after it ([`at_line_start`]). It is
+/// kept whether a mark shows or not, so that the title's words never run under the mark and never move as it comes and
+/// goes.
+pub const MARK_ROOM: f32 = 2.0 * MARK_RADIUS + MARK_GAP;
 
 /// The numbers of events, as ranges from one number to another, both in: kept sorted, none overlapping or touching
 /// another, so that `[[1, 40], [43, 50]]` holds the numbers 1 to 40 and 43 to 50.
@@ -282,12 +293,23 @@ pub fn mark_colours(visuals: &egui::Visuals) -> (egui::Color32, egui::Color32) {
     (visuals.extreme_bg_color, visuals.strong_text_color())
 }
 
-/// Draws `mark` on the top right corner of `rect`, an item's control or the item's place, with `painter`, the item's
-/// own: a small round patch and on it a ring, for a send that waits, or a check, for one just read. It takes no room
-/// and no input, and is cut where the item is cut.
-pub fn draw_mark(painter: &egui::Painter, rect: egui::Rect, mark: Mark, visuals: &egui::Visuals) {
+/// Where a mark on the top right corner of `rect` has its centre: on the corner, a little inside.
+pub fn on_corner(rect: egui::Rect) -> egui::Pos2 {
+    rect.right_top() + MARK_OFF
+}
+
+/// Where the mark before a title's first line `line` has its centre, `line` running across the item's whole width, as
+/// high as the line: halfway down the line, its patch against the line's left end, in the room the title keeps free
+/// there ([`MARK_ROOM`]).
+pub fn at_line_start(line: egui::Rect) -> egui::Pos2 {
+    egui::pos2(line.left() + MARK_RADIUS, line.center().y)
+}
+
+/// Draws `mark` round `centre` ([`on_corner`], [`at_line_start`]) with `painter`, the item's own: a small round patch
+/// and on it a ring, for a send that waits, or a check, for one just read. It takes no room and no input, and is cut
+/// where the item is cut.
+pub fn draw_mark(painter: &egui::Painter, centre: egui::Pos2, mark: Mark, visuals: &egui::Visuals) {
     let (under, line) = mark_colours(visuals);
-    let centre = rect.right_top() + MARK_OFF;
     painter.circle_filled(centre, MARK_RADIUS, under);
     let stroke = egui::Stroke::new(MARK_STROKE, line);
     match mark {

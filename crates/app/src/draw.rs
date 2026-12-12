@@ -1,0 +1,1947 @@
+//! Drawings as the window draws them (canvas #48): a drawing's shapes made ready once, by the loaders, in the
+//! drawing's own units ([`ShownDrawing`]), then scaled to their place and painted in each pass ([`paint`]), and found
+//! under the pointer for a click or a tip ([`Placed`]).
+//!
+//! A drawing is drawn at its size, or its view's width and height taken as points, held to [`DISPLAY_SIDE`] on its
+//! longer side as an image is, and narrowed to the board ([`drawn_size`]); its view is fitted into that place and
+//! centred, as SVG's default `xMidYMid meet` fits a view box ([`Fit`]). The window, a snapshot, a click and the
+//! pointer all place it so.
+//!
+//! Making a drawing ready does what does not change from one pass to the next. Each group's move, turn and scale
+//! is applied as SVG applies them, so every point is in the view's units; arcs, circles, rounded corners and curves
+//! are cut into straight pieces fine enough for the size the drawing is drawn at, which it never passes
+//! ([`FLATNESS`]), and coarser where the points they would make pass [`MOST_DRAWN_POINTS`], which are counted first,
+//! without making them ([`drawn_points`]); and each fill is cut into triangles. egui's painter fills a convex path only, smoothed at its edge,
+//! so a convex fill is painted so; a concave one, a polygon, a closed curve, an arc's band or a slice past 180
+//! degrees, is painted as a mesh of its triangles, whose edges egui does not smooth, with a hairline of the fill's
+//! colour round it, which it does, when it has no stroke. A polygon's triangles come from ear clipping
+//! ([`ear_clip`]), sound on points in a line and points given twice; a band is cut as the strip between its two arcs,
+//! and a slice as the fan from its centre, which are exact.
+//!
+//! A stroke's width is in the drawing's units, scaled with the drawing and its groups: by the square root of the
+//! magnitude of a group's scale's determinant, so that a scale of two numbers widens a line by their geometric mean,
+//! the width that keeps its area. A text's size is scaled the same way, and it turns with its groups; its height on
+//! the page is held to [`TEXT_POINTS`], and to whole half points, so that resizing the window does not make egui lay
+//! its glyphs out at a new size in every pass. A line or a polyline has no area: a fill does not fill it, and does not
+//! keep it from being stroked in the theme's text colour. A path of fewer than two points apart on the page, and a
+//! text whose size is not finite, are passed over, so that nothing epaint cannot draw reaches it.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bevy_egui::egui;
+use symbios_canvas_protocol::draw::{Align, Arrow, Geometry, TEXT_SIZE, Valign};
+use symbios_canvas_protocol::{Color, Drawing, Id, Shape};
+
+use crate::shown::DISPLAY_SIDE;
+use crate::styled::shade;
+
+/// The most a curve strays from the straight pieces it is drawn with, in points at the size the drawing is drawn at,
+/// its largest: a quarter of a point keeps a circle round at any size the board narrows it to.
+pub const FLATNESS: f64 = 0.25;
+
+/// The most straight pieces one arc or curve is cut into, however large it is drawn.
+const MOST_PIECES: usize = 2_048;
+
+/// The most points a drawing is drawn with, its given points and those its arcs, circles, rounded corners and curves
+/// are cut into together: past it, they are cut coarser ([`ShownDrawing::of`]), so that no drawing makes a frame
+/// paint more.
+pub const MOST_DRAWN_POINTS: usize = 250_000;
+
+/// The tallest and the least a drawing's text is drawn, in points: egui keeps the glyphs of every size it lays out,
+/// so a text of a huge size is drawn at this one.
+pub const TEXT_POINTS: [f32; 2] = [1.0, 400.0];
+
+/// How far from a shape's stroke a press still counts as on it, in points.
+pub const HIT_POINTS: f64 = 3.0;
+
+/// A point of the drawing, in its units.
+type Point = [f64; 2];
+
+/// An affine map of the plane, as SVG's `matrix(a, b, c, d, e, f)`: `(x, y)` goes to `(a x + c y + e, b x + d y + f)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Transform([f64; 6]);
+
+impl Transform {
+    /// The map that leaves every point where it is.
+    pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    /// `self` after `then` is applied first: the map of a group inside `self`'s.
+    fn then(self, then: Self) -> Self {
+        let [a, b, c, d, e, f] = self.0;
+        let [g, h, i, j, k, l] = then.0;
+        Self([
+            a * g + c * h,
+            b * g + d * h,
+            a * i + c * j,
+            b * i + d * j,
+            a * k + c * l + e,
+            b * k + d * l + f,
+        ])
+    }
+
+    /// The map of a group's `move`, `turn` and `scale`, applied as SVG's `translate`, `rotate` and `scale`, in that
+    /// order: the scale first on a point, then the turn, then the move.
+    pub fn of_group(moved: Option<[f64; 2]>, turn: Option<f64>, scale: Option<[f64; 2]>) -> Self {
+        let [dx, dy] = moved.unwrap_or([0.0, 0.0]);
+        let (sin, cos) = turn.unwrap_or(0.0).to_radians().sin_cos();
+        let [sx, sy] = scale.unwrap_or([1.0, 1.0]);
+        Self([1.0, 0.0, 0.0, 1.0, dx, dy])
+            .then(Self([cos, sin, -sin, cos, 0.0, 0.0]))
+            .then(Self([sx, 0.0, 0.0, sy, 0.0, 0.0]))
+    }
+
+    /// Where `point` goes.
+    pub fn apply(self, [x, y]: Point) -> Point {
+        let [a, b, c, d, e, f] = self.0;
+        [a * x + c * y + e, b * x + d * y + f]
+    }
+
+    /// How much it scales a width: the square root of its determinant's magnitude.
+    fn width_scale(self) -> f64 {
+        let [a, b, c, d, ..] = self.0;
+        (a * d - b * c).abs().sqrt()
+    }
+
+    /// The most it stretches a length, along either axis: what a flatness in the view's units is divided by to give
+    /// the flatness in a group's own.
+    fn stretch(self) -> f64 {
+        let [a, b, c, d, ..] = self.0;
+        a.hypot(b).max(c.hypot(d))
+    }
+
+    /// The angle it turns the x axis by, in radians, clockwise on the page.
+    fn angle(self) -> f64 {
+        self.0[1].atan2(self.0[0])
+    }
+}
+
+/// The size a drawing of the view `view`, given the size `size` or none, is drawn at before the board narrows it, in
+/// points: `size`, or the view's width and height taken as points, held to [`DISPLAY_SIDE`] on its longer side,
+/// keeping its shape, as an image is. The window and a snapshot place it at this size narrowed to the board
+/// ([`crate::shown`]), and it is made ready for this size, the largest it is drawn at ([`ShownDrawing::of`]).
+pub fn drawn_size(view: [f64; 4], size: Option<[f64; 2]>) -> [f64; 2] {
+    let [width, height] = size.unwrap_or([view[2], view[3]]);
+    let factor = (f64::from(DISPLAY_SIDE) / width.max(height).max(f64::MIN_POSITIVE)).min(1.0);
+    [width * factor, height * factor]
+}
+
+/// How a drawing's view is fitted into its place on the page, as SVG's default, `xMidYMid meet`, fits a view box:
+/// scaled by the smaller of the place's width over the view's and its height over the view's, so that the whole view
+/// shows and keeps its shape, and centred in the place. Making the drawing ready, painting it, and finding the spot
+/// and the shape under the pointer all take it from here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fit {
+    /// The view, `[x, y, w, h]` in the drawing's units.
+    view: [f64; 4],
+    /// Points on the page a unit of the drawing is.
+    scale: f64,
+    /// Where on the page the view's top left corner is.
+    origin: [f64; 2],
+}
+
+impl Fit {
+    /// The view `view` fitted into the place `[x, y, w, h]` on the page, in points.
+    pub fn new(view: [f64; 4], [x, y, width, height]: [f64; 4]) -> Self {
+        let scale = (width / view[2]).min(height / view[3]).max(0.0);
+        Self {
+            view,
+            scale,
+            origin: [
+                x + (width - view[2] * scale) / 2.0,
+                y + (height - view[3] * scale) / 2.0,
+            ],
+        }
+    }
+
+    /// The view `view` fitted into `place`.
+    pub fn into_rect(view: [f64; 4], place: egui::Rect) -> Self {
+        Self::new(
+            view,
+            [
+                f64::from(place.min.x),
+                f64::from(place.min.y),
+                f64::from(place.width()),
+                f64::from(place.height()),
+            ],
+        )
+    }
+
+    /// Points on the page a unit of the drawing is.
+    pub fn scale(self) -> f64 {
+        self.scale
+    }
+
+    /// Where the point `point` of the drawing is on the page.
+    pub fn on_page(self, [x, y]: Point) -> egui::Pos2 {
+        egui::pos2(
+            (self.origin[0] + (x - self.view[0]) * self.scale) as f32,
+            (self.origin[1] + (y - self.view[1]) * self.scale) as f32,
+        )
+    }
+
+    /// The spot `at` of the page in the drawing's units.
+    pub fn in_units(self, at: egui::Pos2) -> Point {
+        [
+            self.view[0] + (f64::from(at.x) - self.origin[0]) / self.scale,
+            self.view[1] + (f64::from(at.y) - self.origin[1]) / self.scale,
+        ]
+    }
+}
+
+/// A stroke as it is made ready: its colour, or the theme's text colour, and its width in the view's units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Stroke {
+    color: Option<Color>,
+    width: f64,
+}
+
+/// A filled area: its outline, and the triangles that cover it, three indices into the outline each; and whether it
+/// is convex, which egui's painter fills smoothed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Area {
+    pub outline: Vec<Point>,
+    pub triangles: Vec<[u32; 3]>,
+    pub convex: bool,
+}
+
+/// What one shape draws, in the view's units.
+#[derive(Debug, Clone, PartialEq)]
+enum Form {
+    /// A line, an outline or a filled area, with arrows' heads.
+    Path {
+        /// The lines the stroke draws, each with whether it closes.
+        lines: Vec<(Vec<Point>, bool)>,
+        /// The area the fill fills.
+        area: Option<Area>,
+        /// The arrows' heads, each a triangle filled in the stroke's colour.
+        heads: Vec<[Point; 3]>,
+    },
+    /// One line of words.
+    Text {
+        words: String,
+        at: Point,
+        /// Its height in the view's units.
+        size: f64,
+        /// How far it turns, in radians, clockwise.
+        angle: f64,
+        align: Align,
+        valign: Valign,
+    },
+}
+
+/// One shape made ready: what it draws and how, and what a click and the pointer find of it.
+#[derive(Debug, Clone, PartialEq)]
+struct Ready {
+    form: Form,
+    stroke: Option<Stroke>,
+    fill: Option<Color>,
+    opacity: f32,
+    /// The id a click on it names: its own, or its innermost group's that has one.
+    named: Option<Id>,
+    /// The words the pointer over it shows: its own, or its innermost group's that has some.
+    tip: Option<Arc<str>>,
+}
+
+/// A drawing made ready to draw: its view, and each shape of it in the order it is drawn, groups gone, in the view's
+/// units.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShownDrawing {
+    view: [f64; 4],
+    shapes: Vec<Ready>,
+}
+
+/// What a group gives the shapes in it: its map, and what they take from it where they give none.
+#[derive(Clone)]
+struct Inherited {
+    transform: Transform,
+    stroke: Option<Color>,
+    stroke_width: Option<f64>,
+    fill: Option<Color>,
+    tip: Option<Arc<str>>,
+    opacity: f64,
+    named: Option<Id>,
+}
+
+impl ShownDrawing {
+    /// `drawing` made ready, its curves cut fine enough for its drawn size ([`drawn_size`]), the largest the window
+    /// draws it at, or coarser, fourfold at a time, while the points they would make pass [`MOST_DRAWN_POINTS`]
+    /// ([`drawn_points`]).
+    pub fn of(drawing: &Drawing) -> Self {
+        let [width, height] = drawn_size(drawing.view, drawing.size);
+        // A view unit is this many points at the drawn size.
+        let points = Fit::new(drawing.view, [0.0, 0.0, width, height])
+            .scale()
+            .max(f64::MIN_POSITIVE);
+        let mut flatness = FLATNESS / points;
+        // Each round cuts every curve about half as fine; past the least pieces a curve takes, a round changes
+        // nothing, so a drawing whose least is within the budget, as every drawing's is, ends well before the last.
+        for _ in 0..64 {
+            if drawn_points(&drawing.shapes, Transform::IDENTITY, flatness) <= MOST_DRAWN_POINTS {
+                break;
+            }
+            flatness *= 4.0;
+        }
+        let mut shapes = Vec::new();
+        let top = Inherited {
+            transform: Transform::IDENTITY,
+            stroke: None,
+            stroke_width: None,
+            fill: None,
+            tip: None,
+            opacity: 1.0,
+            named: None,
+        };
+        ready_all(&drawing.shapes, &top, flatness, &mut shapes);
+        Self {
+            view: drawing.view,
+            shapes,
+        }
+    }
+
+    /// About how many bytes it holds.
+    pub fn bytes(&self) -> usize {
+        self.shapes
+            .iter()
+            .map(|shape| {
+                size_of::<Ready>()
+                    + match &shape.form {
+                        Form::Path { lines, area, heads } => {
+                            lines
+                                .iter()
+                                .map(|(points, _)| points.len() * 16)
+                                .sum::<usize>()
+                                + area.as_ref().map_or(0, |area| {
+                                    area.outline.len() * 16 + area.triangles.len() * 12
+                                })
+                                + heads.len() * 48
+                        }
+                        Form::Text { words, .. } => words.len(),
+                    }
+                    + shape.tip.as_ref().map_or(0, |tip| tip.len())
+            })
+            .sum()
+    }
+
+    /// Whether any of its shapes shows a tip.
+    pub fn has_tips(&self) -> bool {
+        self.shapes.iter().any(|shape| shape.tip.is_some())
+    }
+}
+
+/// The colour `given` names, which a check found to keep the rules.
+fn color(given: Option<&String>) -> Option<Color> {
+    given.and_then(|given| Color::parse(given))
+}
+
+/// Makes `shapes` ready, inside groups that give `outer`, cut to `flatness` in the view's units, into `out`.
+fn ready_all(shapes: &[Shape], outer: &Inherited, flatness: f64, out: &mut Vec<Ready>) {
+    for shape in shapes {
+        let opacity = outer.opacity * shape.opacity.unwrap_or(1.0);
+        let named = shape
+            .id
+            .as_deref()
+            .and_then(|id| Id::new(id).ok())
+            .or_else(|| outer.named.clone());
+        let tip = shape
+            .tip
+            .as_deref()
+            .map(Arc::from)
+            .or_else(|| outer.tip.clone());
+        let inherited = Inherited {
+            transform: outer.transform,
+            stroke: color(shape.stroke.as_ref()).or(outer.stroke),
+            stroke_width: shape.stroke_width.or(outer.stroke_width),
+            fill: color(shape.fill.as_ref()).or(outer.fill),
+            tip,
+            opacity,
+            named,
+        };
+        if let Geometry::Group(inner) = &shape.geometry {
+            let group = Inherited {
+                transform: outer.transform.then(group_map(shape)),
+                ..inherited
+            };
+            ready_all(inner, &group, flatness, out);
+            continue;
+        }
+        out.push(ready(shape, &inherited, flatness));
+    }
+}
+
+/// The map of the group `shape`'s `move`, `turn` and `scale`.
+fn group_map(shape: &Shape) -> Transform {
+    Transform::of_group(
+        shape.moved,
+        shape.turn,
+        shape.scale.map(|scale| scale.pair()),
+    )
+}
+
+/// The flatness, in a shape's own units, of `flatness` in the view's, inside groups whose map is `map`.
+fn local_flatness(flatness: f64, map: Transform) -> f64 {
+    flatness / map.stretch().max(f64::MIN_POSITIVE)
+}
+
+/// The radius a rectangle `w` by `h` rounds its corners by, given `radius`: at most half its shorter side.
+fn corner_radius(w: f64, h: f64, radius: f64) -> f64 {
+    radius.min(w / 2.0).min(h / 2.0).max(0.0)
+}
+
+/// How many points `shapes`, inside groups whose map is `map`, are drawn with, cut to `flatness` in the view's units,
+/// counted without making them: a line's two, a polyline's or a polygon's own, a text's one, and the points an arc, a
+/// circle, a rectangle's rounded corners or a curve is cut into, by the same counts as the cut ([`pieces`],
+/// [`bezier_pieces`]), an arc's band twice its curve's and a slice one more, for its centre.
+pub fn drawn_points(shapes: &[Shape], map: Transform, flatness: f64) -> usize {
+    let local = local_flatness(flatness, map);
+    shapes
+        .iter()
+        .map(|shape| match &shape.geometry {
+            Geometry::Group(inner) => drawn_points(inner, map.then(group_map(shape)), flatness),
+            Geometry::Line(_) => 2,
+            Geometry::Polyline(points) | Geometry::Polygon(points) => points.len(),
+            Geometry::Text(_) => 1,
+            Geometry::Rect([_, _, w, h]) => {
+                let radius = corner_radius(*w, *h, shape.radius.unwrap_or(0.0));
+                if radius == 0.0 {
+                    4
+                } else {
+                    4 * (pieces(radius, 90.0, local) + 1)
+                }
+            }
+            Geometry::Circle([_, _, r]) => pieces(*r, 360.0, local) + 1,
+            Geometry::Arc([_, _, r, from, to]) => {
+                let curve = pieces(*r, to - from, local) + 1;
+                if shape.inner.is_some() {
+                    2 * curve
+                } else {
+                    curve + 1
+                }
+            }
+            Geometry::Curve(points) => bezier_pieces(points, local) + 1,
+        })
+        .sum()
+}
+
+/// One shape made ready, with what it takes from its groups in `given`.
+fn ready(shape: &Shape, given: &Inherited, flatness: f64) -> Ready {
+    let map = given.transform;
+    // The flatness in the shape's own units, which the map stretches.
+    let local = local_flatness(flatness, map);
+    let stroke_given = given.stroke.is_some() || shape.stroke.is_some();
+    let is_text = matches!(shape.geometry, Geometry::Text(_));
+    // A line or a polyline has no area: a fill, its own or its group's, neither fills it nor changes how it draws.
+    let fill = given
+        .fill
+        .filter(|_| !matches!(shape.geometry, Geometry::Line(_) | Geometry::Polyline(_)));
+    // A shape with neither stroke nor fill is stroked in the theme's text colour; a text is drawn in its fill.
+    let stroke = (!is_text && (stroke_given || fill.is_none())).then(|| Stroke {
+        color: given.stroke,
+        width: given.stroke_width.unwrap_or(1.0) * map.width_scale(),
+    });
+    let place = |points: Vec<Point>| -> Vec<Point> {
+        points.into_iter().map(|point| map.apply(point)).collect()
+    };
+    let arrow = shape.arrow;
+    let form = match &shape.geometry {
+        Geometry::Line([x1, y1, x2, y2]) => {
+            open(place(vec![[*x1, *y1], [*x2, *y2]]), None, arrow, stroke)
+        }
+        Geometry::Polyline(points) => open(place(points.clone()), None, arrow, stroke),
+        Geometry::Polygon(points) => {
+            let outline = place(points.clone());
+            closed(outline.clone(), fill.map(|_| area_of(outline)))
+        }
+        Geometry::Rect([x, y, w, h]) => {
+            let outline = place(rounded(*x, *y, *w, *h, shape.radius.unwrap_or(0.0), local));
+            closed(outline.clone(), fill.map(|_| convex_area(outline)))
+        }
+        Geometry::Circle([cx, cy, r]) => {
+            let mut outline = place(arc_points([*cx, *cy], *r, 0.0, 360.0, local));
+            outline.pop();
+            closed(outline.clone(), fill.map(|_| convex_area(outline)))
+        }
+        Geometry::Arc([cx, cy, r, from, to]) => {
+            let curve = arc_points([*cx, *cy], *r, *from, *to, local);
+            let round = (*to - *from).abs() >= 360.0;
+            match (shape.inner, fill) {
+                (None, None) => open(place(curve), None, arrow, stroke),
+                (inner, fill) => {
+                    let area = arc_area([*cx, *cy], *r, inner, &curve, *to - *from);
+                    let area = Area {
+                        outline: place(area.outline),
+                        ..area
+                    };
+                    // The outline of what is filled; all the way round, its circles, without the seam between them: a
+                    // slice's curve, past its centre, which its outline starts with, or a band's two.
+                    let lines = if round {
+                        let count = curve.len();
+                        match inner {
+                            None => vec![(area.outline[1..count].to_vec(), true)],
+                            Some(_) => vec![
+                                (area.outline[..count - 1].to_vec(), true),
+                                (area.outline[count..2 * count - 1].to_vec(), true),
+                            ],
+                        }
+                    } else {
+                        vec![(area.outline.clone(), true)]
+                    };
+                    Form::Path {
+                        lines,
+                        area: fill.map(|_| area),
+                        heads: Vec::new(),
+                    }
+                }
+            }
+        }
+        Geometry::Curve(points) => {
+            let curve = place(bezier(points, local));
+            let area = fill.map(|_| area_of(curve.clone()));
+            open(curve, area, arrow, stroke)
+        }
+        Geometry::Text(words) => {
+            let size = shape.size.unwrap_or(TEXT_SIZE) * map.width_scale();
+            Form::Text {
+                words: words.clone(),
+                at: map.apply(shape.at.unwrap_or([0.0, 0.0])),
+                size,
+                angle: map.angle(),
+                align: shape.align.unwrap_or(Align::Center),
+                valign: shape.valign.unwrap_or(Valign::Middle),
+            }
+        }
+        // Groups are walked by `ready_all`, and never come here.
+        Geometry::Group(_) => Form::Path {
+            lines: Vec::new(),
+            area: None,
+            heads: Vec::new(),
+        },
+    };
+    Ready {
+        form,
+        stroke,
+        fill,
+        opacity: given.opacity.clamp(0.0, 1.0) as f32,
+        named: given.named.clone(),
+        tip: given.tip.clone(),
+    }
+}
+
+/// A closed shape: its outline stroked closed, and its area filled.
+fn closed(outline: Vec<Point>, area: Option<Area>) -> Form {
+    Form::Path {
+        lines: vec![(outline, true)],
+        area,
+        heads: Vec::new(),
+    }
+}
+
+/// An open shape: its line, with the arrows' heads `arrow` asks for at its ends, drawn by `stroke`, the line drawn up
+/// to each head's base; and the area a fill closes, when it has one. Both heads are made from the line as given, and
+/// each takes at most the line's length, or half of it when both ends have one, so that two never cross ([`head`]).
+fn open(
+    mut line: Vec<Point>,
+    area: Option<Area>,
+    arrow: Option<Arrow>,
+    stroke: Option<Stroke>,
+) -> Form {
+    let mut heads = Vec::new();
+    if let (Some(arrow), Some(stroke)) = (arrow, stroke) {
+        let (start, end) = match arrow {
+            Arrow::Start => (true, false),
+            Arrow::End => (false, true),
+            Arrow::Both => (true, true),
+        };
+        let length: f64 = line.windows(2).map(|piece| apart(piece[0], piece[1])).sum();
+        let room = if start && end { length / 2.0 } else { length };
+        let at_end = end.then(|| head(&line, room, stroke.width)).flatten();
+        let mut reversed = line.clone();
+        reversed.reverse();
+        let at_start = start.then(|| head(&reversed, room, stroke.width)).flatten();
+        if let Some((tip, long)) = at_end {
+            shorten(&mut line, long);
+            heads.push(tip);
+        }
+        if let Some((tip, long)) = at_start {
+            line.reverse();
+            shorten(&mut line, long);
+            line.reverse();
+            heads.push(tip);
+        }
+    }
+    Form::Path {
+        lines: vec![(line, false)],
+        area,
+        heads,
+    }
+}
+
+/// How far `a` is from `b`.
+fn apart(a: Point, b: Point) -> f64 {
+    (b[0] - a[0]).hypot(b[1] - a[1])
+}
+
+/// The head of an arrow at the last point of `line`, drawn by a stroke `width` wide, with `room` along the line to
+/// take: a triangle five widths long and four wide, pointing along the line's last piece that has a length, scaled
+/// down, its width with it, where it is longer than its room; and how long it is, which the line is shortened by, so
+/// that the line does not show past its tip. None for a line of no length, or no width.
+fn head(line: &[Point], room: f64, width: f64) -> Option<([Point; 3], f64)> {
+    let tip = *line.last()?;
+    let back = line.iter().rev().find(|point| **point != tip)?;
+    let (dx, dy) = (tip[0] - back[0], tip[1] - back[1]);
+    let length = dx.hypot(dy);
+    if length == 0.0 || width <= 0.0 || room <= 0.0 {
+        return None;
+    }
+    let (ux, uy) = (dx / length, dy / length);
+    let shrink = (room / (5.0 * width)).min(1.0);
+    let long = 5.0 * width * shrink;
+    let half = 2.0 * width * shrink;
+    let base = [tip[0] - ux * long, tip[1] - uy * long];
+    Some((
+        [
+            tip,
+            [base[0] - uy * half, base[1] + ux * half],
+            [base[0] + uy * half, base[1] - ux * half],
+        ],
+        long,
+    ))
+}
+
+/// Shortens `line` by `by` along its pieces from its last point, dropping the points it passes; one point is always
+/// left.
+fn shorten(line: &mut Vec<Point>, mut by: f64) {
+    while by > 0.0 && line.len() >= 2 {
+        let count = line.len();
+        let (a, b) = (line[count - 2], line[count - 1]);
+        let piece = apart(a, b);
+        if piece > by {
+            let kept = (piece - by) / piece;
+            line[count - 1] = [a[0] + (b[0] - a[0]) * kept, a[1] + (b[1] - a[1]) * kept];
+            return;
+        }
+        by -= piece;
+        line.pop();
+    }
+}
+
+/// How many straight pieces an arc of radius `radius` sweeping `sweep` degrees is cut into, so that it strays at most
+/// `flatness` from them: more for a larger arc, or a finer flatness, at least one a quarter turn, at most
+/// [`MOST_PIECES`].
+pub fn pieces(radius: f64, sweep: f64, flatness: f64) -> usize {
+    let sweep = sweep.abs().to_radians();
+    let least = (sweep / std::f64::consts::FRAC_PI_2).ceil().max(1.0);
+    let step = if flatness >= radius {
+        std::f64::consts::PI
+    } else {
+        2.0 * (1.0 - flatness / radius).acos()
+    };
+    let wanted = if step > 0.0 {
+        (sweep / step).ceil()
+    } else {
+        MOST_PIECES as f64
+    };
+    (wanted.max(least) as usize).min(MOST_PIECES)
+}
+
+/// The points of an arc round `centre` of radius `radius`, from `from` to `to` degrees clockwise from the x axis
+/// (y down), both ends included, cut to `flatness`.
+pub fn arc_points(centre: Point, radius: f64, from: f64, to: f64, flatness: f64) -> Vec<Point> {
+    let count = pieces(radius, to - from, flatness);
+    (0..=count)
+        .map(|step| {
+            let angle = (from + (to - from) * step as f64 / count as f64).to_radians();
+            [
+                centre[0] + radius * angle.cos(),
+                centre[1] + radius * angle.sin(),
+            ]
+        })
+        .collect()
+}
+
+/// The area an arc's fill fills: the slice to `centre` from its `curve`, or with `inner`, the band between the curve
+/// and the arc of that radius. A slice is the fan of triangles from its centre and a band the strip between its two
+/// arcs, which cover it exactly, whatever its sweep; a slice of at most 180 degrees is convex.
+fn arc_area(centre: Point, radius: f64, inner: Option<f64>, curve: &[Point], sweep: f64) -> Area {
+    let count = curve.len() as u32;
+    match inner {
+        None => {
+            let mut outline = vec![centre];
+            outline.extend_from_slice(curve);
+            let triangles = (1..count).map(|at| [0, at, at + 1]).collect();
+            Area {
+                outline,
+                triangles,
+                convex: sweep.abs() <= 180.0,
+            }
+        }
+        Some(inner) => {
+            // The inner arc at the outer one's angles, so that the strip pairs them.
+            let ratio = inner / radius.max(f64::MIN_POSITIVE);
+            let mut outline = curve.to_vec();
+            outline.extend(curve.iter().rev().map(|point| {
+                [
+                    centre[0] + (point[0] - centre[0]) * ratio,
+                    centre[1] + (point[1] - centre[1]) * ratio,
+                ]
+            }));
+            let total = 2 * count;
+            let mut triangles = Vec::with_capacity(2 * count as usize);
+            for at in 0..count - 1 {
+                // The outer point `at` is paired with the inner point `total - 1 - at`.
+                let (outer, next) = (at, at + 1);
+                let (inner_at, inner_next) = (total - 1 - at, total - 2 - at);
+                triangles.push([outer, next, inner_next]);
+                triangles.push([outer, inner_next, inner_at]);
+            }
+            Area {
+                outline,
+                triangles,
+                convex: false,
+            }
+        }
+    }
+}
+
+/// The outline of a rectangle at `x`, `y`, `w` by `h`, its corners rounded by `radius`, at most half its shorter side,
+/// cut to `flatness`, clockwise from its top left.
+fn rounded(x: f64, y: f64, w: f64, h: f64, radius: f64, flatness: f64) -> Vec<Point> {
+    let radius = corner_radius(w, h, radius);
+    if radius == 0.0 {
+        return vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+    }
+    let mut outline = Vec::new();
+    for (centre, from) in [
+        ([x + w - radius, y + radius], -90.0),
+        ([x + w - radius, y + h - radius], 0.0),
+        ([x + radius, y + h - radius], 90.0),
+        ([x + radius, y + radius], 180.0),
+    ] {
+        outline.extend(arc_points(centre, radius, from, from + 90.0, flatness));
+    }
+    outline
+}
+
+/// How many straight pieces a Bézier curve of `points`, quadratic of three or cubic of four, is cut into, so that it
+/// strays at most `flatness` from them: at least one, at most [`MOST_PIECES`]. Points of another count, which a check
+/// refuses, are drawn as they are given, one piece fewer than they are.
+pub fn bezier_pieces(points: &[Point], flatness: f64) -> usize {
+    let second =
+        |a: Point, b: Point, c: Point| (a[0] - 2.0 * b[0] + c[0]).hypot(a[1] - 2.0 * b[1] + c[1]);
+    let (bend, factor) = match points {
+        [a, b, c] => (second(*a, *b, *c), 0.25),
+        [a, b, c, d] => (second(*a, *b, *c).max(second(*b, *c, *d)), 0.75),
+        _ => return points.len().saturating_sub(1),
+    };
+    ((bend * factor / flatness.max(f64::MIN_POSITIVE))
+        .sqrt()
+        .ceil() as usize)
+        .clamp(1, MOST_PIECES)
+}
+
+/// The points of a Bézier curve, quadratic of three points or cubic of four, cut to `flatness` ([`bezier_pieces`]),
+/// both ends included.
+pub fn bezier(points: &[Point], flatness: f64) -> Vec<Point> {
+    if !(3..=4).contains(&points.len()) {
+        return points.to_vec();
+    }
+    let count = bezier_pieces(points, flatness);
+    (0..=count)
+        .map(|step| {
+            let t = step as f64 / count as f64;
+            let u = 1.0 - t;
+            let weights: Vec<f64> = if points.len() == 3 {
+                vec![u * u, 2.0 * u * t, t * t]
+            } else {
+                vec![u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t]
+            };
+            points
+                .iter()
+                .zip(&weights)
+                .fold([0.0, 0.0], |sum, (point, weight)| {
+                    [sum[0] + point[0] * weight, sum[1] + point[1] * weight]
+                })
+        })
+        .collect()
+}
+
+/// A convex outline's area: the fan of triangles from its first point.
+fn convex_area(outline: Vec<Point>) -> Area {
+    let count = outline.len() as u32;
+    let triangles = (1..count.saturating_sub(1))
+        .map(|at| [0, at, at + 1])
+        .collect();
+    Area {
+        outline,
+        triangles,
+        convex: true,
+    }
+}
+
+/// The area within `outline`, closed: convex, as egui fills it, when every turn goes one way and it goes round once;
+/// cut by ear clipping otherwise ([`ear_clip`]).
+fn area_of(outline: Vec<Point>) -> Area {
+    if is_convex(&outline) {
+        return convex_area(outline);
+    }
+    let triangles = ear_clip(&outline);
+    Area {
+        outline,
+        triangles,
+        convex: false,
+    }
+}
+
+/// Twice the signed area of the triangle `a`, `b`, `c`.
+fn cross(a: Point, b: Point, c: Point) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// The signed area of the closed outline `points`.
+pub fn signed_area(points: &[Point]) -> f64 {
+    let count = points.len();
+    (0..count)
+        .map(|at| {
+            let (a, b) = (points[at], points[(at + 1) % count]);
+            a[0] * b[1] - b[0] * a[1]
+        })
+        .sum::<f64>()
+        / 2.0
+}
+
+/// Whether the closed outline `points` is convex: every turn, past points given twice and points in a line, one way,
+/// and the turns together one round.
+fn is_convex(points: &[Point]) -> bool {
+    let mut corners: Vec<Point> = Vec::with_capacity(points.len());
+    for point in points {
+        if corners.last() != Some(point) {
+            corners.push(*point);
+        }
+    }
+    while corners.len() > 1 && corners.first() == corners.last() {
+        corners.pop();
+    }
+    let count = corners.len();
+    if count < 3 {
+        return false;
+    }
+    let (mut sign, mut turned) = (0.0_f64, 0.0_f64);
+    for at in 0..count {
+        let (a, b, c) = (
+            corners[(at + count - 1) % count],
+            corners[at],
+            corners[(at + 1) % count],
+        );
+        let turn = cross(a, b, c);
+        if turn != 0.0 {
+            if sign != 0.0 && turn.signum() != sign {
+                return false;
+            }
+            sign = turn.signum();
+        }
+        let (one, two) = (
+            (b[1] - a[1]).atan2(b[0] - a[0]),
+            (c[1] - b[1]).atan2(c[0] - b[0]),
+        );
+        let mut by = two - one;
+        while by > std::f64::consts::PI {
+            by -= std::f64::consts::TAU;
+        }
+        while by < -std::f64::consts::PI {
+            by += std::f64::consts::TAU;
+        }
+        turned += by;
+    }
+    sign != 0.0 && turned.abs() < std::f64::consts::TAU + 1e-6
+}
+
+/// Whether `p` is inside the triangle `a`, `b`, `c`, or on its edge, of either winding.
+fn in_triangle(p: Point, a: Point, b: Point, c: Point) -> bool {
+    let (one, two, three) = (cross(a, b, p), cross(b, c, p), cross(c, a, p));
+    let below = one < 0.0 || two < 0.0 || three < 0.0;
+    let above = one > 0.0 || two > 0.0 || three > 0.0;
+    !(below && above)
+}
+
+/// The triangles that cover the simple polygon `points`, closed, three indices into it each, by ear clipping. A point
+/// given twice in a row is one point, and a corner in a line with its neighbours is dropped with no triangle, so that
+/// points in a line and points given twice cut nothing wrong. An ear is a corner that turns the polygon's way with
+/// no other corner on or in its triangle but those at its own corners' places. Where none is left, as in an outline
+/// that crosses itself, which a closed curve can, the first corner that turns the polygon's way is cut anyway, so that
+/// it always ends.
+pub fn ear_clip(points: &[Point]) -> Vec<[u32; 3]> {
+    let mut left: Vec<usize> = Vec::with_capacity(points.len());
+    for (at, point) in points.iter().enumerate() {
+        if left.last().is_none_or(|last| points[*last] != *point) {
+            left.push(at);
+        }
+    }
+    while left.len() > 1 && points[left[0]] == points[*left.last().unwrap_or(&0)] {
+        left.pop();
+    }
+    let mut triangles = Vec::with_capacity(points.len().saturating_sub(2));
+    let way = signed_area(&left.iter().map(|at| points[*at]).collect::<Vec<_>>()).signum();
+    if way == 0.0 {
+        return triangles;
+    }
+    // The corner looked at next, and how many were looked at since the last cut.
+    let (mut at, mut tried) = (0, 0);
+    while left.len() > 3 {
+        let count = left.len();
+        at %= count;
+        let corner = |index: usize| {
+            let (before, here, after) = (
+                left[(index + count - 1) % count],
+                left[index],
+                left[(index + 1) % count],
+            );
+            (
+                [before, here, after],
+                [points[before], points[here], points[after]],
+            )
+        };
+        let ([before, here, after], [a, b, c]) = corner(at);
+        let turn = cross(a, b, c);
+        let ear = turn.signum() == way
+            && left.iter().all(|other| {
+                let p = points[*other];
+                p == a || p == b || p == c || !in_triangle(p, a, b, c)
+            });
+        if turn == 0.0 {
+            // In a line with its neighbours, or folded back on them: it covers nothing, and goes with no triangle.
+        } else if ear {
+            triangles.push([before as u32, here as u32, after as u32]);
+        } else if tried < count {
+            at += 1;
+            tried += 1;
+            continue;
+        } else {
+            // No ear in a whole round: cut the first corner that turns the polygon's way, or this one.
+            at = (0..count)
+                .map(|step| (at + step) % count)
+                .find(|index| {
+                    let (_, [a, b, c]) = corner(*index);
+                    cross(a, b, c).signum() == way
+                })
+                .unwrap_or(at);
+            let ([before, here, after], _) = corner(at);
+            triangles.push([before as u32, here as u32, after as u32]);
+        }
+        left.remove(at);
+        // The corner before the one cut has new neighbours: look at it again first.
+        at = (at + left.len() - 1) % left.len();
+        tried = 0;
+    }
+    if left.len() == 3 && cross(points[left[0]], points[left[1]], points[left[2]]) != 0.0 {
+        triangles.push([left[0] as u32, left[1] as u32, left[2] as u32]);
+    }
+    triangles
+}
+
+/// The colour `color` names on the theme `visuals`, or the theme's text colour for none, at `opacity`.
+fn paint_color(color: Option<Color>, visuals: &egui::Visuals, opacity: f32) -> egui::Color32 {
+    let base = color.map_or_else(
+        || visuals.text_color(),
+        |color| shade(color, visuals.dark_mode),
+    );
+    base.gamma_multiply(opacity)
+}
+
+/// Where a pass drew a drawing's texts: each by its shape's place in the drawing's order, as four corners in its
+/// units.
+pub type Texts = Vec<(usize, [Point; 4])>;
+
+/// A drawing as a pass drew it at its place: what a click on it and the pointer over it find there.
+#[derive(Clone)]
+pub struct Placed {
+    /// Its place on the page.
+    pub place: egui::Rect,
+    /// Its view, `[x, y, w, h]` in its units.
+    pub view: [f64; 4],
+    /// The drawing, when it was there to draw, with where each of its texts was drawn, by the shape's place in the
+    /// drawing's order, as four corners in its units.
+    pub ready: Option<(Arc<ShownDrawing>, Texts)>,
+}
+
+impl Placed {
+    /// How its view is fitted into its place.
+    fn fit(&self) -> Fit {
+        Fit::into_rect(self.view, self.place)
+    }
+
+    /// The spot `at` of the page in the drawing's units, each rounded to 0.001; none for a spot beside its place.
+    pub fn units(&self, at: egui::Pos2) -> Option<Point> {
+        let round = |value: f64| (value * 1000.0).round() / 1000.0;
+        self.exact(at).map(|[x, y]| [round(x), round(y)])
+    }
+
+    /// The id of the topmost shape with an id, its own or its group's, under the spot `at` of the page: its fill, its
+    /// stroke within [`HIT_POINTS`] of it, or its words.
+    pub fn shape_at(&self, at: egui::Pos2) -> Option<Id> {
+        let (drawing, texts) = self.ready.as_ref()?;
+        let point = self.exact(at)?;
+        let found = topmost(
+            drawing,
+            texts,
+            point,
+            HIT_POINTS / self.fit().scale(),
+            |shape| shape.named.is_some(),
+        )?;
+        drawing.shapes[found].named.clone()
+    }
+
+    /// The tip of the topmost shape with one under the spot `at` of the page.
+    pub fn tip_at(&self, at: egui::Pos2) -> Option<Arc<str>> {
+        let (drawing, texts) = self.ready.as_ref()?;
+        let point = self.exact(at)?;
+        let found = topmost(
+            drawing,
+            texts,
+            point,
+            HIT_POINTS / self.fit().scale(),
+            |shape| shape.tip.is_some(),
+        )?;
+        drawing.shapes[found].tip.clone()
+    }
+
+    /// The spot `at` in the drawing's units, not rounded; none beside its place.
+    fn exact(&self, at: egui::Pos2) -> Option<Point> {
+        let fit = self.fit();
+        if !self.place.contains(at) || !self.place.is_positive() || fit.scale() <= 0.0 {
+            return None;
+        }
+        Some(fit.in_units(at))
+    }
+}
+
+/// The place in the drawing's order of the topmost shape that `wanted` takes and `point`, in the view's units, falls
+/// on: in a triangle of its fill, within half its stroke's width and `reach` of its line or in an arrow's head, or
+/// in the four corners `texts` gives its words.
+fn topmost(
+    drawing: &ShownDrawing,
+    texts: &[(usize, [Point; 4])],
+    point: Point,
+    reach: f64,
+    wanted: impl Fn(&Ready) -> bool,
+) -> Option<usize> {
+    let words: HashMap<usize, &[Point; 4]> =
+        texts.iter().map(|(at, corners)| (*at, corners)).collect();
+    (0..drawing.shapes.len()).rev().find(|at| {
+        let shape = &drawing.shapes[*at];
+        if !wanted(shape) {
+            return false;
+        }
+        match &shape.form {
+            Form::Text { .. } => words.get(at).is_some_and(|[a, b, c, d]| {
+                in_triangle(point, *a, *b, *c) || in_triangle(point, *a, *c, *d)
+            }),
+            Form::Path { lines, area, heads } => {
+                let filled = shape.fill.is_some()
+                    && area.as_ref().is_some_and(|area| {
+                        area.triangles.iter().any(|[a, b, c]| {
+                            in_triangle(
+                                point,
+                                area.outline[*a as usize],
+                                area.outline[*b as usize],
+                                area.outline[*c as usize],
+                            )
+                        })
+                    });
+                let stroked = shape.stroke.is_some_and(|stroke| {
+                    let near = stroke.width / 2.0 + reach;
+                    lines
+                        .iter()
+                        .any(|(points, closes)| near_line(points, *closes, point, near))
+                        || heads.iter().any(|[a, b, c]| in_triangle(point, *a, *b, *c))
+                });
+                filled || stroked
+            }
+        }
+    })
+}
+
+/// Whether `point` is within `near` of the line through `points`, closed when `closes`.
+fn near_line(points: &[Point], closes: bool, point: Point, near: f64) -> bool {
+    let count = points.len();
+    if count == 1 {
+        return (point[0] - points[0][0]).hypot(point[1] - points[0][1]) <= near;
+    }
+    let pieces = if closes {
+        count
+    } else {
+        count.saturating_sub(1)
+    };
+    (0..pieces).any(|at| distance(point, points[at], points[(at + 1) % count]) <= near)
+}
+
+/// How far `p` is from the segment `a`-`b`.
+fn distance(p: Point, a: Point, b: Point) -> f64 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let length = dx * dx + dy * dy;
+    let t = if length == 0.0 {
+        0.0
+    } else {
+        (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / length).clamp(0.0, 1.0)
+    };
+    (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+}
+
+/// The points `points` on the page, each given twice in a row given once, and for a closed path the last not given
+/// again as the first; none for fewer than `least` points apart, which epaint cannot draw a path of.
+fn apart_on_page(points: Vec<egui::Pos2>, closes: bool, least: usize) -> Option<Vec<egui::Pos2>> {
+    let mut kept: Vec<egui::Pos2> = Vec::with_capacity(points.len());
+    for point in points {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return None;
+        }
+        if kept.last() != Some(&point) {
+            kept.push(point);
+        }
+    }
+    if closes {
+        while kept.len() > 1 && kept.first() == kept.last() {
+            kept.pop();
+        }
+    }
+    (kept.len() >= least).then_some(kept)
+}
+
+/// Paints `drawing` fitted into `place` ([`Fit`]), cut at its edges, in the theme of `ui`: each shape in its order,
+/// its fill under its stroke, then its arrows' heads; a text in its fill, or the theme's text colour. A path of fewer
+/// than two points apart on the page, a fill of fewer than three, and a text whose size on the page is not finite are
+/// passed over. Gives back where each text was drawn, as four corners in the drawing's units, for a click and the
+/// pointer to find it ([`Placed`]).
+pub fn paint(ui: &egui::Ui, drawing: &ShownDrawing, place: egui::Rect) -> Texts {
+    let painter = ui.painter().with_clip_rect(place.intersect(ui.clip_rect()));
+    let visuals = ui.visuals();
+    let fit = Fit::into_rect(drawing.view, place);
+    let scale = fit.scale();
+    if scale <= 0.0 || !scale.is_finite() {
+        return Vec::new();
+    }
+    let on_page = |point: Point| fit.on_page(point);
+    let in_units = |at: egui::Pos2| fit.in_units(at);
+    let hairline = 1.0 / ui.ctx().pixels_per_point();
+    let mut texts = Vec::new();
+    for (index, shape) in drawing.shapes.iter().enumerate() {
+        match &shape.form {
+            Form::Path { lines, area, heads } => {
+                if let (Some(fill), Some(area)) = (shape.fill, area) {
+                    let color = paint_color(Some(fill), visuals, shape.opacity);
+                    let outline: Vec<egui::Pos2> =
+                        area.outline.iter().map(|point| on_page(*point)).collect();
+                    if area.convex {
+                        if let Some(outline) = apart_on_page(outline, true, 3) {
+                            painter.add(egui::epaint::PathShape::convex_polygon(
+                                outline,
+                                color,
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                    } else if outline
+                        .iter()
+                        .all(|point| point.x.is_finite() && point.y.is_finite())
+                    {
+                        let mut mesh = egui::Mesh::default();
+                        for point in &outline {
+                            mesh.colored_vertex(*point, color);
+                        }
+                        for [a, b, c] in &area.triangles {
+                            mesh.add_triangle(*a, *b, *c);
+                        }
+                        painter.add(egui::Shape::mesh(mesh));
+                        if shape.stroke.is_none()
+                            && let Some(outline) = apart_on_page(outline, true, 2)
+                        {
+                            painter.add(egui::epaint::PathShape::closed_line(
+                                outline,
+                                egui::Stroke::new(hairline, color),
+                            ));
+                        }
+                    }
+                }
+                if let Some(stroke) = shape.stroke {
+                    let color = paint_color(stroke.color, visuals, shape.opacity);
+                    let width = (stroke.width * scale) as f32;
+                    for (points, closes) in lines.iter().filter(|_| width > 0.0) {
+                        let Some(points) = apart_on_page(
+                            points.iter().map(|point| on_page(*point)).collect(),
+                            *closes,
+                            2,
+                        ) else {
+                            continue;
+                        };
+                        let stroke = egui::Stroke::new(width, color);
+                        painter.add(if *closes {
+                            egui::epaint::PathShape::closed_line(points, stroke)
+                        } else {
+                            egui::epaint::PathShape::line(points, stroke)
+                        });
+                    }
+                    for head in heads {
+                        if let Some(head) = apart_on_page(
+                            head.iter().map(|point| on_page(*point)).collect(),
+                            true,
+                            3,
+                        ) {
+                            painter.add(egui::epaint::PathShape::convex_polygon(
+                                head,
+                                color,
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                    }
+                }
+            }
+            Form::Text {
+                words,
+                at,
+                size,
+                angle,
+                align,
+                valign,
+            } => {
+                let color = paint_color(shape.fill, visuals, shape.opacity);
+                let points = (*size * scale) as f32;
+                let anchor = on_page(*at);
+                if !points.is_finite() || !anchor.x.is_finite() || !anchor.y.is_finite() {
+                    continue;
+                }
+                let points = points.clamp(TEXT_POINTS[0], TEXT_POINTS[1]);
+                let points = (points * 2.0).round() / 2.0;
+                let galley = painter.layout_no_wrap(
+                    words.clone(),
+                    egui::FontId::proportional(points),
+                    color,
+                );
+                let size = galley.size();
+                let across = match align {
+                    Align::Left => 0.0,
+                    Align::Center => size.x / 2.0,
+                    Align::Right => size.x,
+                };
+                let down = match valign {
+                    Valign::Top => 0.0,
+                    Valign::Middle => size.y / 2.0,
+                    Valign::Bottom => size.y,
+                };
+                let (sin, cos) = (*angle as f32).sin_cos();
+                let turn = |x: f32, y: f32| egui::vec2(x * cos - y * sin, x * sin + y * cos);
+                let top_left = anchor - turn(across, down);
+                let corners = [
+                    top_left,
+                    top_left + turn(size.x, 0.0),
+                    top_left + turn(size.x, size.y),
+                    top_left + turn(0.0, size.y),
+                ];
+                texts.push((index, corners.map(in_units)));
+                painter.add(
+                    egui::epaint::TextShape::new(top_left, galley, color).with_angle(*angle as f32),
+                );
+            }
+        }
+    }
+    texts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    /// The drawing `wire`, read and checked as a put of it is.
+    fn drawing(wire: Value) -> Drawing {
+        let drawing: Drawing = serde_json::from_value(wire).unwrap();
+        drawing.check().unwrap();
+        drawing
+    }
+
+    /// The area the triangles `triangles` of `points` cover together.
+    fn covered(points: &[Point], triangles: &[[u32; 3]]) -> f64 {
+        triangles
+            .iter()
+            .map(|[a, b, c]| {
+                cross(
+                    points[*a as usize],
+                    points[*b as usize],
+                    points[*c as usize],
+                )
+                .abs()
+                    / 2.0
+            })
+            .sum()
+    }
+
+    /// Whether `p` is inside the closed outline `points`, by the even-odd rule.
+    fn inside(points: &[Point], p: Point) -> bool {
+        let count = points.len();
+        let mut odd = false;
+        for at in 0..count {
+            let (a, b) = (points[at], points[(at + count - 1) % count]);
+            if (a[1] > p[1]) != (b[1] > p[1])
+                && p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0]
+            {
+                odd = !odd;
+            }
+        }
+        odd
+    }
+
+    /// Checks that `triangles` cover the polygon `points` exactly: their areas sum to its own, and each one's middle is
+    /// inside it.
+    fn covers_exactly(points: &[Point], triangles: &[[u32; 3]], what: &str) {
+        let area = signed_area(points).abs();
+        let sum = covered(points, triangles);
+        assert!(
+            (sum - area).abs() <= 1e-9 * area.max(1.0),
+            "{what}: {sum} against {area}"
+        );
+        for [a, b, c] in triangles {
+            let (a, b, c) = (
+                points[*a as usize],
+                points[*b as usize],
+                points[*c as usize],
+            );
+            let middle = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
+            assert!(
+                inside(points, middle),
+                "{what}: a triangle {a:?} {b:?} {c:?} outside it"
+            );
+        }
+    }
+
+    #[test]
+    fn ear_clipping_covers_a_polygon_exactly_and_nothing_outside_it_with_points_in_a_line_and_given_twice()
+     {
+        let star: Vec<Point> = (0..10)
+            .map(|at| {
+                let angle = f64::from(at) * std::f64::consts::PI / 5.0;
+                let radius = if at % 2 == 0 { 10.0 } else { 4.0 };
+                [radius * angle.cos(), radius * angle.sin()]
+            })
+            .collect();
+        let cases: Vec<(&str, Vec<Point>)> = vec![
+            (
+                "convex",
+                vec![[0.0, 0.0], [4.0, 0.0], [5.0, 3.0], [2.0, 5.0], [-1.0, 3.0]],
+            ),
+            (
+                "concave",
+                vec![[0.0, 0.0], [6.0, 0.0], [6.0, 6.0], [3.0, 2.0], [0.0, 6.0]],
+            ),
+            (
+                "an arrow's notch",
+                vec![[0.0, 0.0], [4.0, 2.0], [0.0, 4.0], [1.0, 2.0]],
+            ),
+            ("a star", star),
+            (
+                "collinear",
+                vec![
+                    [0.0, 0.0],
+                    [2.0, 0.0],
+                    [4.0, 0.0],
+                    [4.0, 2.0],
+                    [4.0, 4.0],
+                    [2.0, 2.0],
+                    [0.0, 4.0],
+                    [0.0, 2.0],
+                ],
+            ),
+            (
+                "repeated",
+                vec![
+                    [0.0, 0.0],
+                    [0.0, 0.0],
+                    [6.0, 0.0],
+                    [6.0, 6.0],
+                    [6.0, 6.0],
+                    [3.0, 2.0],
+                    [0.0, 6.0],
+                    [0.0, 0.0],
+                ],
+            ),
+            (
+                "an L, the other way round",
+                vec![
+                    [0.0, 0.0],
+                    [0.0, 6.0],
+                    [6.0, 6.0],
+                    [6.0, 4.0],
+                    [2.0, 4.0],
+                    [2.0, 0.0],
+                ],
+            ),
+        ];
+        for (what, points) in cases {
+            let triangles = ear_clip(&points);
+            covers_exactly(&points, &triangles, what);
+            assert!(
+                triangles.iter().all(|[a, b, c]| a != b && b != c && a != c),
+                "{what}: a triangle of a point given twice"
+            );
+        }
+    }
+
+    #[test]
+    fn a_band_and_a_slice_past_180_degrees_are_covered_exactly_and_a_slice_within_180_is_convex() {
+        let flatness = 0.01;
+        let curve = arc_points([0.0, 0.0], 10.0, 0.0, 270.0, flatness);
+        let slice = arc_area([0.0, 0.0], 10.0, None, &curve, 270.0);
+        assert!(!slice.convex);
+        covers_exactly(&slice.outline, &slice.triangles, "a slice of 270 degrees");
+        let band = arc_area([0.0, 0.0], 10.0, Some(6.0), &curve, 270.0);
+        assert!(!band.convex);
+        covers_exactly(&band.outline, &band.triangles, "a band of 270 degrees");
+        // A band all the way round covers the ring.
+        let ring = arc_points([0.0, 0.0], 10.0, 0.0, 360.0, flatness);
+        let whole = arc_area([0.0, 0.0], 10.0, Some(6.0), &ring, 360.0);
+        let outer = signed_area(&ring[..ring.len() - 1]).abs();
+        let inner = outer * 0.36;
+        assert!((covered(&whole.outline, &whole.triangles) - (outer - inner)).abs() < 1e-9 * outer);
+        let quarter = arc_points([0.0, 0.0], 10.0, -45.0, 45.0, flatness);
+        assert!(arc_area([0.0, 0.0], 10.0, None, &quarter, 90.0).convex);
+    }
+
+    #[test]
+    fn a_curve_is_cut_finer_the_larger_it_is_drawn() {
+        let count = |size: f64| {
+            let shown = ShownDrawing::of(&drawing(json!({
+                "view": [0, 0, 100, 100], "size": [size, size],
+                "shapes": [{"circle": [50, 50, 40]}, {"curve": [[0, 0], [50, 100], [100, 0]]}]
+            })));
+            shown
+                .shapes
+                .iter()
+                .map(|shape| match &shape.form {
+                    Form::Path { lines, .. } => lines[0].0.len(),
+                    _ => 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (small, large) = (count(100.0), count(800.0));
+        assert!(
+            large[0] > small[0] && large[1] > small[1],
+            "{small:?} and {large:?}"
+        );
+        assert!(pieces(40.0, 360.0, 0.25) > pieces(40.0, 360.0, 1.0));
+        assert!(pieces(40.0, 90.0, 0.25) < pieces(40.0, 360.0, 0.25));
+        assert_eq!(
+            pieces(1.0, 360.0, 100.0),
+            4,
+            "at least one piece a quarter turn"
+        );
+        // At the drawn size, no piece of the circle strays from it by more than the flatness.
+        let shown = ShownDrawing::of(&drawing(
+            json!({"view": [0, 0, 100, 100], "shapes": [{"circle": [50, 50, 40]}]}),
+        ));
+        let Form::Path { lines, .. } = &shown.shapes[0].form else {
+            panic!("a circle is a closed line");
+        };
+        let (points, true) = &lines[0] else {
+            panic!("a circle's line closes");
+        };
+        for at in 0..points.len() {
+            let (a, b) = (points[at], points[(at + 1) % points.len()]);
+            let middle = [(a[0] + b[0]) / 2.0 - 50.0, (a[1] + b[1]) / 2.0 - 50.0];
+            assert!(40.0 - middle[0].hypot(middle[1]) <= FLATNESS + 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_groups_move_turn_and_scale_put_a_point_where_svg_does() {
+        let close = |one: Point, other: Point| {
+            (one[0] - other[0]).abs() < 1e-9 && (one[1] - other[1]).abs() < 1e-9
+        };
+        // translate(10, 20) rotate(90) scale(2): (1, 0) is scaled to (2, 0), turned to (0, 2), moved to (10, 22).
+        let map = Transform::of_group(Some([10.0, 20.0]), Some(90.0), Some([2.0, 2.0]));
+        assert!(
+            close(map.apply([1.0, 0.0]), [10.0, 22.0]),
+            "{:?}",
+            map.apply([1.0, 0.0])
+        );
+        assert!(
+            close(map.apply([0.0, 1.0]), [8.0, 20.0]),
+            "{:?}",
+            map.apply([0.0, 1.0])
+        );
+        // A group in a group: the outer map after the inner one.
+        let inner = Transform::of_group(Some([1.0, 0.0]), None, Some([1.0, 3.0]));
+        let both = map.then(inner);
+        assert!(close(
+            both.apply([0.0, 1.0]),
+            map.apply(inner.apply([0.0, 1.0]))
+        ));
+        assert!(close(both.apply([0.0, 1.0]), [4.0, 22.0]));
+        // A stroke widens by the geometric mean of a scale of two numbers, a text's size too.
+        let shown = ShownDrawing::of(&drawing(json!({"view": [0, 0, 100, 100], "shapes": [
+            {"group": [{"line": [0, 0, 1, 0], "stroke_width": 2}, {"text": "a", "at": [1, 1], "size": 10}],
+             "scale": [2, 8], "turn": 30, "move": [5, 5]}
+        ]})));
+        assert_eq!(shown.shapes[0].stroke.unwrap().width, 2.0 * 4.0);
+        let Form::Text {
+            size, angle, at, ..
+        } = &shown.shapes[1].form
+        else {
+            panic!("a text");
+        };
+        assert!((size - 40.0).abs() < 1e-9 && (angle.to_degrees() - 30.0).abs() < 1e-9);
+        let expected =
+            Transform::of_group(Some([5.0, 5.0]), Some(30.0), Some([2.0, 8.0])).apply([1.0, 1.0]);
+        assert!(close(*at, expected));
+    }
+
+    #[test]
+    fn what_a_shape_takes_from_its_groups_and_what_it_draws_with_neither_stroke_nor_fill() {
+        let shown = ShownDrawing::of(&drawing(json!({"view": [0, 0, 100, 100], "shapes": [
+            {"group": [
+                {"group": [{"circle": [0, 0, 1], "opacity": 0.5}], "id": "inner", "opacity": 0.5},
+                {"circle": [0, 0, 1], "fill": "red", "id": "own", "tip": "mine"}
+            ], "id": "outer", "stroke": "blue", "stroke_width": 3, "fill": "green", "tip": "the group"},
+            {"circle": [0, 0, 1]},
+            {"text": "a", "at": [0, 0]}
+        ]})));
+        let first = &shown.shapes[0];
+        assert_eq!(first.named.as_ref().map(Id::as_str), Some("inner"));
+        assert_eq!(first.opacity, 0.25);
+        assert_eq!(first.fill, Color::parse("green"));
+        assert_eq!(
+            first.stroke,
+            Some(Stroke {
+                color: Color::parse("blue"),
+                width: 3.0
+            })
+        );
+        assert_eq!(first.tip.as_deref(), Some("the group"));
+        let second = &shown.shapes[1];
+        assert_eq!(second.named.as_ref().map(Id::as_str), Some("own"));
+        assert_eq!(
+            (second.fill, second.tip.as_deref()),
+            (Color::parse("red"), Some("mine"))
+        );
+        // Neither stroke nor fill: stroked in the theme's text colour, named by nothing.
+        let bare = &shown.shapes[2];
+        assert_eq!(
+            (bare.fill, bare.stroke, bare.named.as_ref()),
+            (
+                None,
+                Some(Stroke {
+                    color: None,
+                    width: 1.0
+                }),
+                None
+            )
+        );
+        // A text has no stroke, and is drawn in its fill or the theme's text colour.
+        assert_eq!((shown.shapes[3].stroke, shown.shapes[3].fill), (None, None));
+    }
+
+    /// The drawing `wire` as a pass draws it at `place` on a page of the dark theme, with where its texts went.
+    fn drawn(wire: Value, place: egui::Rect) -> Placed {
+        let shown = Arc::new(ShownDrawing::of(&drawing(wire.clone())));
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ui| texts = paint(ui, &shown, place),
+        )
+        .textures_delta
+        .clear();
+        Placed {
+            place,
+            view: shown.view,
+            ready: Some((shown, texts)),
+        }
+    }
+
+    #[test]
+    fn a_click_names_the_topmost_shape_with_an_id_under_it_its_fill_its_stroke_or_its_words() {
+        // 100 by 100 units drawn at 200 by 200 points from (10, 10): two points a unit.
+        let place = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 200.0));
+        let on_page = |x: f32, y: f32| egui::pos2(10.0 + 2.0 * x, 10.0 + 2.0 * y);
+        let drawn = drawn(
+            json!({"view": [0, 0, 100, 100], "shapes": [
+                {"id": "under", "rect": [10, 10, 40, 40], "fill": "blue"},
+                {"id": "over", "circle": [30, 30, 10], "fill": "red"},
+                {"id": "line", "line": [60, 10, 90, 10], "stroke_width": 2},
+                {"id": "words", "text": "Am", "at": [75, 50], "size": 10},
+                {"group": [{"group": [{"rect": [-5, -2, 10, 4], "fill": "green"}], "turn": 90}], "move": [75, 80],
+                 "id": "turned"},
+                {"polyline": [[10, 90], [40, 90]], "stroke": "gray"}
+            ]}),
+            place,
+        );
+        let at = |x: f32, y: f32| {
+            drawn
+                .shape_at(on_page(x, y))
+                .map(|id| id.as_str().to_owned())
+        };
+        assert_eq!(
+            at(30.0, 30.0).as_deref(),
+            Some("over"),
+            "the topmost of two"
+        );
+        assert_eq!(at(15.0, 15.0).as_deref(), Some("under"));
+        // The line is 2 units wide, one each side, and the press counts 3 points, 1.5 units, past that.
+        assert_eq!(at(75.0, 12.4).as_deref(), Some("line"));
+        assert_eq!(at(75.0, 13.0), None, "past the stroke's reach");
+        assert_eq!(at(75.0, 50.0).as_deref(), Some("words"));
+        // Turned a quarter: the rect stands 4 wide and 10 tall round (75, 80).
+        assert_eq!(at(75.0, 84.0).as_deref(), Some("turned"));
+        assert_eq!(at(79.0, 80.0), None, "where the rect lay before it turned");
+        // A shape with no id in no group with one names nothing; nor does a spot of nothing, or one beside the place.
+        assert_eq!(at(25.0, 90.0), None);
+        assert_eq!(at(60.0, 70.0), None);
+        assert_eq!(drawn.shape_at(egui::pos2(5.0, 5.0)), None);
+        assert_eq!(drawn.units(on_page(12.3456, 7.0)), Some([12.346, 7.0]));
+        assert_eq!(drawn.units(egui::pos2(300.0, 5.0)), None);
+    }
+
+    #[test]
+    fn the_pointer_over_a_shape_finds_its_tip_or_its_groups() {
+        let place = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let drawn = drawn(
+            json!({"view": [0, 0, 100, 100], "shapes": [
+                {"group": [{"circle": [20, 20, 10], "fill": "red"}], "tip": "the root"},
+                {"circle": [60, 60, 10], "fill": "blue", "tip": "the fifth"},
+                {"circle": [60, 60, 4], "fill": "teal"}
+            ]}),
+            place,
+        );
+        assert_eq!(
+            drawn.tip_at(egui::pos2(20.0, 20.0)).as_deref(),
+            Some("the root")
+        );
+        // The teal dot has no tip: the blue one's under it shows.
+        assert_eq!(
+            drawn.tip_at(egui::pos2(60.0, 60.0)).as_deref(),
+            Some("the fifth")
+        );
+        assert_eq!(drawn.tip_at(egui::pos2(90.0, 10.0)), None);
+    }
+
+    /// The points of each line the shape at `at` of `shown` strokes.
+    fn lines_of(shown: &ShownDrawing, at: usize) -> Vec<(Vec<Point>, bool)> {
+        match &shown.shapes[at].form {
+            Form::Path { lines, .. } => lines.clone(),
+            Form::Text { .. } => panic!("a text has no lines"),
+        }
+    }
+
+    #[test]
+    fn a_drawing_is_made_ready_for_its_size_held_to_the_display_side_as_an_image_is() {
+        assert_eq!(
+            drawn_size([0.0, 0.0, 100.0, 130.0], Some([200.0, 260.0])),
+            [200.0, 260.0]
+        );
+        assert_eq!(drawn_size([0.0, 0.0, 1e6, 5e5], None), [2048.0, 1024.0]);
+        assert_eq!(
+            drawn_size([0.0, 0.0, 1.0, 1.0], Some([1024.0, 8192.0])),
+            [256.0, 2048.0]
+        );
+        // A circle in a view a million wide is cut for 2,048 points, not a million.
+        let shown = ShownDrawing::of(&drawing(json!({
+            "view": [0, 0, 1_000_000, 1_000_000], "shapes": [{"circle": [500_000, 500_000, 400_000]}]
+        })));
+        let flatness = FLATNESS / (2048.0 / 1e6);
+        assert_eq!(
+            lines_of(&shown, 0)[0].0.len(),
+            pieces(400_000.0, 360.0, flatness)
+        );
+    }
+
+    #[test]
+    fn ten_thousand_large_circles_are_made_ready_within_the_budget_in_well_under_a_second() {
+        let circles: Vec<Value> = (0..10_000)
+            .map(|at| json!({"circle": [500_000 + at, 500_000, 400_000]}))
+            .collect();
+        let read = drawing(json!({"view": [0, 0, 1_000_000, 1_000_000], "shapes": circles}));
+        let fine = FLATNESS / (2048.0 / 1e6);
+        assert!(
+            drawn_points(&read.shapes, Transform::IDENTITY, fine) > MOST_DRAWN_POINTS,
+            "the drawing is past the budget at the finest flatness"
+        );
+
+        let started = std::time::Instant::now();
+        let shown = ShownDrawing::of(&read);
+        let took = started.elapsed();
+
+        let drawn: usize = (0..shown.shapes.len())
+            .map(|at| {
+                lines_of(&shown, at)
+                    .iter()
+                    .map(|(points, _)| points.len())
+                    .sum::<usize>()
+            })
+            .sum();
+        assert_eq!(shown.shapes.len(), 10_000);
+        assert!(drawn <= MOST_DRAWN_POINTS, "{drawn} points drawn");
+        assert!(
+            drawn > MOST_DRAWN_POINTS / 8,
+            "{drawn} points: coarser than it needs to be"
+        );
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+    }
+
+    #[test]
+    fn the_count_of_drawn_points_is_the_number_the_cut_makes() {
+        let read = drawing(json!({"view": [0, 0, 100, 100], "shapes": [
+            {"group": [
+                {"circle": [0, 0, 30]},
+                {"rect": [0, 0, 40, 20], "radius": 6},
+                {"arc": [0, 0, 30, 10, 250], "inner": 12, "fill": "red"},
+                {"arc": [0, 0, 30, -30, 300], "fill": "red"},
+                {"curve": [[0, 0], [30, 90], [60, -40], [90, 10]]},
+                {"polyline": [[0, 0], [5, 5], [9, 0]]},
+                {"line": [0, 0, 1, 1]}
+            ], "scale": [3, 0.5], "turn": 20}
+        ]}));
+        for flatness in [0.01, 0.25, 4.0] {
+            let mut shapes = Vec::new();
+            let top = Inherited {
+                transform: Transform::IDENTITY,
+                stroke: None,
+                stroke_width: None,
+                fill: None,
+                tip: None,
+                opacity: 1.0,
+                named: None,
+            };
+            ready_all(&read.shapes, &top, flatness, &mut shapes);
+            let made: usize = shapes
+                .iter()
+                .map(|shape| match &shape.form {
+                    // A filled arc is counted by its area's outline, which its lines are cut from.
+                    Form::Path { lines, area, .. } => area.as_ref().map_or_else(
+                        || lines.iter().map(|(points, _)| points.len()).sum(),
+                        |area| area.outline.len(),
+                    ),
+                    Form::Text { .. } => 1,
+                })
+                .sum::<usize>()
+                // The circle's line leaves out its last point, which is its first.
+                + 1;
+            assert_eq!(
+                drawn_points(&read.shapes, Transform::IDENTITY, flatness),
+                made,
+                "at {flatness}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_circle_slice_and_a_full_band_stroke_their_curves_and_never_the_centre() {
+        let shown = ShownDrawing::of(&drawing(json!({"view": [-50, -50, 100, 100], "shapes": [
+            {"arc": [0, 0, 40, 0, 360], "fill": "blue", "stroke": "gray", "id": "slice"},
+            {"arc": [0, 0, 40, 90, -270], "inner": 25, "fill": "blue", "stroke": "gray"}
+        ]})));
+        let radius = |point: &Point| point[0].hypot(point[1]);
+        let slice = lines_of(&shown, 0);
+        assert_eq!(slice.len(), 1, "one circle");
+        assert!(slice[0].1, "closed");
+        assert!(
+            slice[0]
+                .0
+                .iter()
+                .all(|point| (radius(point) - 40.0).abs() < 1e-9),
+            "a point off the curve: {:?}",
+            slice[0].0
+        );
+        let band = lines_of(&shown, 1);
+        assert_eq!(band.len(), 2, "two circles");
+        for ((points, closes), expected) in band.iter().zip([40.0, 25.0]) {
+            assert!(*closes);
+            assert!(
+                points
+                    .iter()
+                    .all(|point| (radius(point) - expected).abs() < 1e-9)
+            );
+        }
+        // The seam is not drawn twice: no point given again as the first.
+        assert_ne!(slice[0].0.first(), slice[0].0.last());
+        // A press at the slice's centre finds its fill, and one just past its curve its stroke.
+        let place = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let drawn = drawn(
+            json!({"view": [-50, -50, 100, 100], "shapes": [
+                {"arc": [0, 0, 40, 0, 360], "stroke": "gray", "id": "ring"}
+            ]}),
+            place,
+        );
+        assert_eq!(
+            drawn.shape_at(egui::pos2(50.0, 50.0)),
+            None,
+            "a stroke alone: no centre"
+        );
+        assert_eq!(
+            drawn
+                .shape_at(egui::pos2(91.0, 50.0))
+                .as_ref()
+                .map(Id::as_str),
+            Some("ring")
+        );
+    }
+
+    #[test]
+    fn a_line_in_a_filled_group_is_stroked_in_the_text_colour_and_not_filled() {
+        let shown = ShownDrawing::of(&drawing(json!({"view": [0, 0, 100, 100], "shapes": [
+            {"group": [
+                {"line": [0, 0, 10, 10]},
+                {"polyline": [[0, 0], [5, 9], [10, 0]], "fill": "red"},
+                {"circle": [5, 5, 2]}
+            ], "fill": "green"}
+        ]})));
+        let text_coloured = Some(Stroke {
+            color: None,
+            width: 1.0,
+        });
+        for at in [0, 1] {
+            assert_eq!(
+                (shown.shapes[at].stroke, shown.shapes[at].fill),
+                (text_coloured, None),
+                "shape {at}"
+            );
+            let Form::Path { area, .. } = &shown.shapes[at].form else {
+                panic!("a path");
+            };
+            assert_eq!(area, &None);
+        }
+        // A circle in the group is filled, with no stroke of its own.
+        assert_eq!(
+            (shown.shapes[2].stroke, shown.shapes[2].fill),
+            (None, Color::parse("green"))
+        );
+    }
+
+    #[test]
+    fn a_view_of_another_shape_than_its_size_is_fitted_and_centred_as_svg_does() {
+        // View 100 by 100 in a place 200 by 100 from (10, 10): one point a unit, the view centred across.
+        let place = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 100.0));
+        let fit = Fit::into_rect([0.0, 0.0, 100.0, 100.0], place);
+        assert_eq!(fit.scale(), 1.0);
+        assert_eq!(fit.on_page([50.0, 50.0]), place.center());
+        assert_eq!(fit.on_page([0.0, 0.0]), egui::pos2(60.0, 10.0));
+        assert_eq!(fit.on_page([100.0, 100.0]), egui::pos2(160.0, 110.0));
+        let drawn = drawn(
+            json!({"view": [0, 0, 100, 100], "size": [200, 100], "shapes": [
+                {"circle": [50, 50, 5], "fill": "red", "id": "middle"},
+                {"rect": [0, 90, 100, 10], "fill": "blue", "id": "bottom"}
+            ]}),
+            place,
+        );
+        assert_eq!(drawn.units(place.center()), Some([50.0, 50.0]));
+        assert_eq!(
+            drawn.shape_at(place.center()).as_ref().map(Id::as_str),
+            Some("middle")
+        );
+        // The bottom of the view is drawn at the bottom of the place, not cut off below it.
+        assert_eq!(
+            drawn
+                .shape_at(egui::pos2(110.0, 105.0))
+                .as_ref()
+                .map(Id::as_str),
+            Some("bottom")
+        );
+        // Beside the view, in the place's margin, a spot is past the view's edge.
+        assert_eq!(drawn.units(egui::pos2(35.0, 60.0)), Some([-25.0, 50.0]));
+        // Made ready for the scale of the fit, the smaller of the two.
+        let tall = ShownDrawing::of(&drawing(json!({
+            "view": [0, 0, 100, 100], "size": [800, 100], "shapes": [{"circle": [50, 50, 40]}]
+        })));
+        assert_eq!(lines_of(&tall, 0)[0].0.len(), pieces(40.0, 360.0, FLATNESS));
+    }
+
+    #[test]
+    fn arrows_at_both_ends_of_a_short_line_draw_two_heads_that_do_not_cross() {
+        let shown = ShownDrawing::of(&drawing(json!({"view": [0, 0, 100, 100], "shapes": [
+            {"line": [0, 0, 15, 0], "stroke_width": 4, "arrow": "both"},
+            {"polyline": [[0, 50], [60, 50], [60, 80]], "stroke_width": 2, "arrow": "both"}
+        ]})));
+        let Form::Path { heads, lines, .. } = &shown.shapes[0].form else {
+            panic!("a path");
+        };
+        assert_eq!(heads.len(), 2);
+        let tips: Vec<Point> = heads.iter().map(|head| head[0]).collect();
+        assert!(
+            tips.contains(&[15.0, 0.0]) && tips.contains(&[0.0, 0.0]),
+            "{tips:?}"
+        );
+        for head in heads {
+            let (low, high) = if head[0] == [15.0, 0.0] {
+                (7.5, 15.0)
+            } else {
+                (0.0, 7.5)
+            };
+            for point in head {
+                assert!(
+                    point[0] >= low - 1e-9 && point[0] <= high + 1e-9,
+                    "{head:?} past its half"
+                );
+            }
+            // Scaled down to its room, its width with it: 7.5 long, 6 wide.
+            let width = (head[1][1] - head[2][1]).abs();
+            assert!((width - 6.0).abs() < 1e-9, "{head:?}");
+        }
+        // The line is drawn up to the heads' bases, which meet in its middle.
+        assert!(lines[0].0.iter().all(|point| (point[0] - 7.5).abs() < 1e-9));
+        // A long polyline keeps heads of their full size, 10 long, and is drawn between their bases.
+        let Form::Path { heads, lines, .. } = &shown.shapes[1].form else {
+            panic!("a path");
+        };
+        assert_eq!(heads.len(), 2);
+        let near = |one: &Point, other: Point| apart(*one, other) < 1e-9;
+        assert!(near(&lines[0].0[0], [10.0, 50.0]), "{:?}", lines[0].0);
+        assert!(near(&lines[0].0[1], [60.0, 50.0]), "{:?}", lines[0].0);
+        assert!(near(&lines[0].0[2], [60.0, 70.0]), "{:?}", lines[0].0);
+    }
+
+    #[test]
+    fn shapes_of_no_size_are_painted_with_nothing_epaint_cannot_draw() {
+        let shown = Arc::new(ShownDrawing::of(&drawing(json!({
+            "view": [0, 0, 100, 100], "shapes": [
+                {"circle": [5, 5, 0], "fill": "red", "stroke": "blue"},
+                {"rect": [10, 10, 0, 0], "radius": 3, "fill": "red"},
+                {"line": [20, 20, 20, 20], "arrow": "both"},
+                {"arc": [30, 30, 0, 0, 360], "fill": "red", "stroke": "gray"},
+                {"polygon": [[40, 40], [41, 40], [40, 41]], "fill": "red"},
+                {"text": "a", "at": [50, 50]}
+            ]
+        }))));
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                paint(
+                    ui,
+                    &shown,
+                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0)),
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+        let mut vertices = 0;
+        for primitive in meshes {
+            if let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive {
+                vertices += mesh.vertices.len();
+                assert!(
+                    mesh.vertices
+                        .iter()
+                        .all(|vertex| vertex.pos.x.is_finite() && vertex.pos.y.is_finite()),
+                    "a vertex that is not finite"
+                );
+            }
+        }
+        assert!(vertices > 0, "the polygon and the text are drawn");
+    }
+}

@@ -19,6 +19,7 @@ mod boards;
 mod clock;
 mod control;
 mod controls;
+mod draw;
 mod events;
 mod feeds;
 mod heard;

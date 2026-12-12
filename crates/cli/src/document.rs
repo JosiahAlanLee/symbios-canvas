@@ -289,16 +289,17 @@ pub fn read(path: Option<&str>, env: &Env) -> Result<Document, Failure> {
     read_text(&text_of(path, env, Failure::document)?, env)
 }
 
-/// Each styled text and code view `document` carries in its items, named by its hash in its item's place, and held
-/// among its files ([`Named::held`]), so that it is sent only when the canvas's store lacks it, as a file is: what a
-/// kit command wrote, such as the code view of `canvas code`, travels once, and the same command again sends none.
-/// The document was read and checked, so each one keeps its rules; one the store cannot hold fails, as it would at
-/// its put.
+/// Each styled text, code view and drawing `document` carries in its items, named by its hash in its item's place,
+/// and held among its files ([`Named::held`]), so that it is sent only when the canvas's store lacks it, as a file
+/// is: what a kit command wrote, such as the code view of `canvas code`, travels once, and the same command again
+/// sends none. The document was read and checked, so each one keeps its rules; one the store cannot hold fails, as
+/// it would at its put.
 pub fn by_hash(document: &mut Document) -> Result<(), Failure> {
     for (index, item) in document.items.iter_mut().enumerate() {
         let kind = match &item.content {
             Content::Styled { .. } => Kind::Styled,
             Content::Code(_) => Kind::Code,
+            Content::Draw(_) => Kind::Draw,
             _ => continue,
         };
         let bytes = item.content.stored()?.into_owned();
@@ -367,8 +368,8 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
     let mut read_at = Vec::with_capacity(glanced.len());
     let mut files: Vec<Named> = Vec::new();
     let mut named = HashSet::new();
-    // The tables the items carry share one budget, as the canvas reads them in the call; a table read from a file
-    // travels by its hash, and is not counted.
+    // The tables the items carry share one budget, as the canvas reads them in the call, and so do their spans and
+    // their drawings; a content read from a file travels by its hash, and is not counted.
     let tables = SharedCells::begin();
     let mut problems = document_problems(
         written.title.as_deref(),
@@ -775,7 +776,8 @@ pub fn read_patch(path: Option<&str>, env: &Env) -> Result<Patch, Failure> {
     let mut named = HashSet::new();
     let mut problems = Vec::new();
     let mut layouts = 0;
-    // The tables the puts carry share one budget, as the canvas reads them in the call.
+    // The tables the puts carry share one budget, as the canvas reads them in the call, and so do their spans and
+    // their drawings.
     let tables = SharedCells::begin();
     for (index, raw) in written.iter().enumerate() {
         let at = format!("changes[{index}]");

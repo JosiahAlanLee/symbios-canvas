@@ -3210,7 +3210,9 @@ mod tests {
             .iter()
             .map(|kind| kind["kind"].as_str().unwrap())
             .collect();
-        let mut lesser_kinds = vec!["text", "markdown", "image", "styled", "code", "feed"];
+        let mut lesser_kinds = vec![
+            "text", "markdown", "image", "styled", "code", "draw", "feed",
+        ];
         lesser_kinds.extend(symbios_canvas_protocol::Control::KINDS);
         assert_eq!(names, lesser_kinds);
         // The command line's own reading of a kind is joined to the canvas's description of it.
