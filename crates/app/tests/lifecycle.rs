@@ -4847,6 +4847,284 @@ fn code_and_a_diff_reach_their_boards_coloured_and_a_click_on_a_link_records_its
     );
 }
 
+/// Whether `pixel` is `colour`, each channel within 12 steps: a colour a drawing gives as `#rrggbb`, which a snapshot
+/// draws as given, away from the smoothed edges of its shapes.
+fn is_colour(pixel: [u8; 3], colour: [u8; 3]) -> bool {
+    pixel
+        .iter()
+        .zip(colour)
+        .all(|(got, want)| got.abs_diff(want) <= 12)
+}
+
+/// The orange of a guitar board's root, `#d9480f`.
+fn root_orange(pixel: [u8; 3]) -> bool {
+    is_colour(pixel, [0xd9, 0x48, 0x0f])
+}
+
+/// The blue of a guitar board's other notes, `#1c7ed6`.
+fn note_blue(pixel: [u8; 3]) -> bool {
+    is_colour(pixel, [0x1c, 0x7e, 0xd6])
+}
+
+/// The light orange of the bands of a marked key's other chords on the circle of fifths, `#ffa94d`.
+fn near_orange(pixel: [u8; 3]) -> bool {
+    is_colour(pixel, [0xff, 0xa9, 0x4d])
+}
+
+/// The patches of `picture` that `holds` takes, each of pixels joined at a side or at a corner, so that a thin ring's
+/// smoothed edge does not split it, with at least `least` pixels: each one's count and centre, from the left.
+fn patches(
+    picture: &image::RgbImage,
+    holds: impl Fn([u8; 3]) -> bool,
+    least: usize,
+) -> Vec<(usize, (f64, f64))> {
+    let (width, height) = picture.dimensions();
+    let mut seen = vec![false; (width * height) as usize];
+    let mut found = Vec::new();
+    for start in 0..width * height {
+        if seen[start as usize] || !holds(picture.get_pixel(start % width, start / width).0) {
+            continue;
+        }
+        seen[start as usize] = true;
+        let mut open = vec![start];
+        let (mut count, mut across, mut down) = (0_usize, 0.0, 0.0);
+        while let Some(at) = open.pop() {
+            let (x, y) = (at % width, at / width);
+            count += 1;
+            across += f64::from(x);
+            down += f64::from(y);
+            let (west, east, north, south) = (x > 0, x + 1 < width, y > 0, y + 1 < height);
+            let next = [
+                west.then(|| at - 1),
+                east.then(|| at + 1),
+                north.then(|| at - width),
+                south.then(|| at + width),
+                (west && north).then(|| at - width - 1),
+                (east && north).then(|| at - width + 1),
+                (west && south).then(|| at + width - 1),
+                (east && south).then(|| at + width + 1),
+            ];
+            for next in next.into_iter().flatten() {
+                if !seen[next as usize] && holds(picture.get_pixel(next % width, next / width).0) {
+                    seen[next as usize] = true;
+                    open.push(next);
+                }
+            }
+        }
+        if count >= least {
+            let count_f = count as f64;
+            found.push((count, (across / count_f, down / count_f)));
+        }
+    }
+    found.sort_by(|one, other| one.1.0.total_cmp(&other.1.0));
+    found
+}
+
+/// The smallest box round the pixels of `picture` that `holds` takes: `[left, top, right, bottom]`.
+fn bounds(picture: &image::RgbImage, holds: impl Fn([u8; 3]) -> bool) -> [f64; 4] {
+    let [left, top, right, bottom] = picture
+        .enumerate_pixels()
+        .filter(|(_, _, pixel)| holds(pixel.0))
+        .fold(
+            [u32::MAX, u32::MAX, 0, 0],
+            |[left, top, right, bottom], (x, y, _)| {
+                [left.min(x), top.min(y), right.max(x), bottom.max(y)]
+            },
+        );
+    [left, top, right, bottom].map(f64::from)
+}
+
+#[test]
+fn guitar_boards_draw_the_root_orange_where_a_chord_a_scale_and_a_key_put_it_and_a_click_on_the_circle_names_the_band()
+ {
+    let place = Place::rendering("guitar");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let png = |name: &str| place.dir.join(format!("{name}.png"));
+    let (chord_png, scale_png, circle_png) = (png("chord"), png("scale"), png("circle"));
+
+    // 1. A7, each fingering the kit knows: the open one, then its E shape at the fifth fret and its A shape at the
+    // twelfth, a box each in one row.
+    let chord = place.run(&[
+        "guitar",
+        "chord",
+        "song",
+        "A7",
+        "--all",
+        "--snapshot",
+        chord_png.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    // 2. A minor pentatonic on frets 0 to 12.
+    let scale = place.run(&[
+        "guitar",
+        "scale",
+        "neck",
+        "A",
+        "minor",
+        "pentatonic",
+        "--snapshot",
+        scale_png.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    // 3. The circle of fifths with A major marked, and a click on its band and on F#m's, the middle of each: 103 and
+    // 63 units right of the centre of a view 260 units across, drawn at 390 points, a spot `at` half a point inside
+    // the drawing's edges.
+    let circle = place.run(&[
+        "guitar",
+        "circle",
+        "keys",
+        "A",
+        "--snapshot",
+        circle_png.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    let clicked = stand_in(
+        &place,
+        "keys",
+        json!([
+            {"click": "circle", "at": [349.0 / 389.0, 0.5]},
+            {"click": "circle", "at": [289.0 / 389.0, 0.5]}
+        ]),
+    );
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+    let board = place.run(&["board", "get", "keys", "--session", "s1"]);
+    let [chord_shot, scale_shot, circle_shot] =
+        [&chord_png, &scale_png, &circle_png].map(|path| image::open(path).unwrap().to_rgb8());
+    // A person looks at them: `CANVAS_EXPORT=<dir>` keeps a copy of each there.
+    if let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from) {
+        fs::create_dir_all(&dir).unwrap();
+        chord_shot.save(dir.join("guitar-chord-dark.png")).unwrap();
+        scale_shot.save(dir.join("guitar-scale-dark.png")).unwrap();
+        circle_shot
+            .save(dir.join("guitar-circle-dark.png"))
+            .unwrap();
+    }
+
+    let (chord, scale, circle) = (result(&chord), result(&scale), result(&circle));
+    for answer in [chord, scale, circle] {
+        assert_eq!(answer["snapshot"]["ok"], true, "{answer}");
+    }
+    let frets: Vec<&Value> = chord["chords"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chord| &chord["frets"])
+        .collect();
+    assert_eq!(
+        frets,
+        [
+            &json!("x02020"),
+            &json!("575655"),
+            &json!("x-12-14-12-14-12")
+        ]
+    );
+    assert_eq!(scale["scale"]["notes"], json!(["A", "C", "D", "E", "G"]));
+    assert_eq!(circle["circle"]["key"], "A major");
+
+    // A7's open box: its root, the open A string's, a ring of orange over the nut, the leftmost orange of the row;
+    // the D string's E and the B string's C#, blue dots at the second fret, one string and three strings right of it
+    // and two frets and a half below. 16 units a string and 20 a fret, 1.5 points a unit.
+    let roots = patches(&chord_shot, root_orange, 15);
+    let (ring_count, ring) = roots[0];
+    assert!((15..120).contains(&ring_count), "{roots:?}");
+    let dots: Vec<(f64, f64)> = patches(&chord_shot, note_blue, 120)
+        .into_iter()
+        .map(|(_, at)| at)
+        .filter(|(x, _)| *x < ring.0 + 100.0)
+        .collect();
+    assert_eq!(dots.len(), 2, "{dots:?} near the ring at {ring:?}");
+    let near = |got: (f64, f64), want: (f64, f64)| {
+        (got.0 - want.0).abs() < 2.0 && (got.1 - want.1).abs() < 2.0
+    };
+    assert!(
+        near(dots[0], (ring.0 + 24.0, ring.1 + 60.0)),
+        "{dots:?} {ring:?}"
+    );
+    assert!(
+        near(dots[1], (ring.0 + 72.0, ring.1 + 60.0)),
+        "{dots:?} {ring:?}"
+    );
+    // The E shape's two roots, on the low and the high E string, and the A shape's one, dots of orange to its right.
+    assert_eq!(roots.len(), 4, "{roots:?}");
+    assert!(
+        roots[1..].iter().all(|(count, _)| *count > 120),
+        "{roots:?}"
+    );
+
+    // The scale: A where it sounds on each string, the open A string's left of the nut, from the low E string's fifth
+    // fret to the high E string's; 20 units a string and 34 a fret. The other four notes blue, 28 dots of them.
+    let roots = patches(&scale_shot, root_orange, 100);
+    assert_eq!(roots.len(), 7, "{roots:?}");
+    assert_eq!(patches(&scale_shot, note_blue, 100).len(), 28);
+    let open_a = roots[0].1;
+    for (string, fret, units) in [
+        ("low E", 5, (171.0, 20.0)),
+        ("A", 12, (409.0, 0.0)),
+        ("D", 7, (239.0, -20.0)),
+        ("G", 2, (69.0, -40.0)),
+        ("B", 10, (341.0, -60.0)),
+        ("high E", 5, (171.0, -80.0)),
+    ] {
+        let want = (open_a.0 + units.0 * 1.5, open_a.1 + units.1 * 1.5);
+        assert!(
+            roots.iter().any(|(_, at)| near(*at, want)),
+            "no root on the {string} string's fret {fret} at {want:?}: {roots:?}"
+        );
+    }
+
+    // The circle: the band of A orange at the right, level with the centre, which the lighter bands of D, E, Bm, C#m
+    // and F#m reach over and under alike; a band 30 degrees wide from 82 to 124 units out.
+    let [left, top, right, bottom] = bounds(&circle_shot, root_orange);
+    assert!(
+        (right - left - 66.0).abs() < 5.0 && (bottom - top - 95.0).abs() < 6.0,
+        "{:?}",
+        [left, top, right, bottom]
+    );
+    let around = bounds(&circle_shot, near_orange);
+    assert!(
+        ((top + bottom) / 2.0 - (around[1] + around[3]) / 2.0).abs() < 1.5,
+        "{:?} {around:?}",
+        [left, top, right, bottom]
+    );
+    // From 44 units out at 45 degrees, the inner corner of Bm's band and of C#m's, to 124 units out at 15 degrees.
+    assert!(
+        (right - around[0] - 138.0).abs() < 5.0,
+        "{right} {around:?}"
+    );
+    assert!((around[3] - around[1] - 261.0).abs() < 6.0, "{around:?}");
+    assert_eq!(clicked, json!({}));
+    let sent: Vec<(&Value, &Value, [f64; 2])> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "send")
+        .map(|event| {
+            let payload = &event["payload"];
+            let point = [0, 1].map(|at| payload["point"][at].as_f64().unwrap());
+            (&payload["what"], &payload["shape"], point)
+        })
+        .collect();
+    assert_eq!(sent.len(), 2, "{events}");
+    for ((what, shape, point), (band, x)) in sent
+        .iter()
+        .zip([("major-a", 103.0), ("minor-f-sharp", 63.0)])
+    {
+        assert_eq!((*what, *shape), (&json!("key"), &json!(band)), "{events}");
+        assert!(
+            (point[0] - x).abs() < 0.002 && point[1].abs() < 0.002,
+            "{point:?}"
+        );
+    }
+    assert_eq!(
+        result(&board)["items"][0]["content"]["drawn"],
+        json!([390.0, 390.0])
+    );
+}
+
 /// The number of entries the feed `chat` of session `s1`'s board `talk` has, as `board get` answers it.
 fn entries(place: &Place) -> u64 {
     let got = place.run(&["board", "get", "talk", "--session", "s1"]);
@@ -6104,4 +6382,350 @@ fn a_frame_of_a_strip_draws_an_item_alone_as_a_picture_of_its_size_does() {
         under, 0,
         "the field is whole above the picture's bottom edge"
     );
+}
+
+/// The twelve-bar blues in A, written out, as `canvas guitar progression` takes it.
+const BLUES: &str = "A7 | D7 | A7 | A7 | D7 | D7 | A7 | A7 | E7 | D7 | A7 | E7";
+
+/// The blue of the light on the bar a progression plays, `#1c7ed6` at 0.4 over the dark theme's ground: blue above
+/// red and green, which no gray of the chart is.
+fn lit_blue([red, green, blue]: [u8; 3]) -> bool {
+    blue >= red.saturating_add(20) && blue >= green.saturating_add(10)
+}
+
+/// The yellow of a frame on the dark theme, as the canvas shades the name `yellow`.
+fn frame_yellow(pixel: [u8; 3]) -> bool {
+    is_colour(pixel, [240, 215, 90])
+}
+
+/// The frames of the strip of moments `answer` describes, cut from the picture at `path`, in the order of the moments.
+fn frames_of(answer: &Value, path: &Path) -> Vec<image::RgbImage> {
+    let (width, height) = (
+        u32::try_from(answer["width"].as_u64().unwrap()).unwrap(),
+        u32::try_from(answer["height"].as_u64().unwrap()).unwrap(),
+    );
+    let strip = picture(path, width, height);
+    answer["frames"]
+        .as_array()
+        .expect("a strip says where its frames are")
+        .iter()
+        .map(|frame| {
+            let at = |key: &str| u32::try_from(frame[key].as_u64().unwrap()).unwrap();
+            image::imageops::crop_imm(&strip, at("x"), at("y"), at("width"), at("height"))
+                .to_image()
+        })
+        .collect()
+}
+
+#[test]
+fn guitar_progression_in_numerals_is_the_blues_written_out_keeps_the_sliders_tempo_and_its_strips_show_it_in_step()
+ {
+    let place = Place::rendering("progression");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    let board_png = place.dir.join("blues.png");
+
+    // 1. The blues written out, and in numerals with --key A: the same board.
+    let written = s1(&[
+        "guitar",
+        "progression",
+        "blues",
+        BLUES,
+        "--key",
+        "A",
+        "--snapshot",
+        board_png.to_str().unwrap(),
+    ]);
+    let numerals = s1(&[
+        "guitar",
+        "progression",
+        "numerals",
+        "I7 | IV7 | I7 | I7 | IV7 | IV7 | I7 | I7 | V7 | IV7 | I7 | V7",
+        "--key",
+        "A",
+    ]);
+    let (written, numerals) = (result(&written).clone(), result(&numerals).clone());
+    assert_eq!(written["snapshot"]["ok"], true, "{written}");
+    assert_eq!(written["chords"], numerals["chords"]);
+    assert_eq!(written["chords"].as_array().unwrap().len(), 9);
+    let (blues, in_numerals) = (
+        result(&s1(&["board", "get", "blues"])).clone(),
+        result(&s1(&["board", "get", "numerals"])).clone(),
+    );
+    for field in [
+        "title", "layout", "items", "state", "keys", "clocks", "tracks",
+    ] {
+        assert_eq!(blues[field], in_numerals[field], "{field}");
+    }
+    assert!(blues["items"][3]["content"]["hash"].is_string(), "{blues}");
+
+    // 2. The person sets the tempo with the slider, far from the 90 it starts at, about 219 at 0.9 of its width, and
+    // the clock keeps to it: two looks at it a known time apart.
+    let values = stand_in(
+        &place,
+        "blues",
+        json!([{"click": "tempo", "at": [0.9, 0.5]}]),
+    );
+    let bpm = values["bpm"].as_f64().unwrap();
+    assert!((200.0..=240.0).contains(&bpm), "{values}");
+    assert!(s1(&["clock", "blues", "song", "seek", "0"]).is_ok());
+    assert!(s1(&["clock", "blues", "song", "play"]).is_ok());
+    let look = || {
+        let before = Instant::now();
+        let clock = result(&s1(&["state", "get", "blues"]))["clocks"]["song"].clone();
+        (before, Instant::now(), clock)
+    };
+    let first = look();
+    thread::sleep(Duration::from_millis(1500));
+    let second = look();
+    assert!(s1(&["clock", "blues", "song", "pause"]).is_ok());
+    let position = |clock: &Value| clock["position"].as_f64().unwrap();
+    let went = position(&second.2) - position(&first.2);
+    let (least, most) = (
+        second.0.duration_since(first.1).as_secs_f64(),
+        second.1.duration_since(first.0).as_secs_f64(),
+    );
+    eprintln!(
+        "tempo: the slider set {bpm} beats a minute; the clock went {went:.3} beats in {least:.3} to {most:.3} s"
+    );
+    assert_eq!(second.2["tempo"].as_f64(), Some(bpm), "{}", second.2);
+    assert!(
+        went >= bpm / 60.0 * least - 0.01 && went <= bpm / 60.0 * most + 0.01,
+        "{went} beats at {bpm} beats a minute in {least} to {most} s"
+    );
+
+    // 3. A strip of the chords and one of the bars at beats 0, 14, 16, 32 and 44.
+    let beats: [f64; 5] = [0.0, 14.0, 16.0, 32.0, 44.0];
+    let strip = |item: &str, size: &str| {
+        let out = place.dir.join(format!("{item}-strip.png"));
+        let mut line = vec![
+            "snapshot",
+            "blues",
+            "--item",
+            item,
+            "--out",
+            out.to_str().unwrap(),
+            "--size",
+            size,
+        ];
+        for beat in ["0", "14", "16", "32", "44"] {
+            line.extend(["--at", beat]);
+        }
+        let taken = s1(&line);
+        assert!(taken.is_ok(), "{:?}", taken.answer());
+        frames_of(result(&taken), &out)
+    };
+    let chords = strip("chords", "800x300");
+    let bars = strip("bars", "1000x360");
+    let board_shot = image::open(&board_png).unwrap().to_rgb8();
+    if let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from) {
+        fs::create_dir_all(&dir).unwrap();
+        board_shot.save(dir.join("progression-board.png")).unwrap();
+        for (index, (chord, bar)) in chords.iter().zip(&bars).enumerate() {
+            chord
+                .save(dir.join(format!("progression-chords-{}.png", beats[index])))
+                .unwrap();
+            bar.save(dir.join(format!("progression-bars-{}.png", beats[index])))
+                .unwrap();
+        }
+    }
+
+    // The chord in the frame, by the strings its root's orange rings are on, a dot only that chord has: A7's on the A
+    // string, D7's on the D string, E7's on both E strings. The frame is units 2 to 124 of the strip, whose strings
+    // are 16 units apart from 32, at 1.5 points a unit.
+    let mut seen = Vec::new();
+    for (frame, beat) in chords.iter().zip(beats) {
+        let [left, _, right, _] = bounds(frame, frame_yellow);
+        let middle = (left + right + 1.0) / 2.0;
+        assert!(
+            (right + 1.0 - left - 124.0 * 1.5).abs() < 3.0,
+            "the frame at beat {beat}: {left} to {right}"
+        );
+        let mut strings: Vec<i64> = patches(frame, root_orange, 15)
+            .into_iter()
+            .filter(|(_, (x, _))| *x > left && *x < right)
+            .map(|(_, (x, _))| ((x + 0.5 - middle) / 1.5 + 63.0 - 32.0) / 16.0)
+            .map(|string| string.round() as i64)
+            .collect();
+        strings.dedup();
+        seen.push(match strings[..] {
+            [1] => "A7",
+            [2] => "D7",
+            [0, 5] => "E7",
+            _ => panic!("at beat {beat}, roots on the strings {strings:?}"),
+        });
+    }
+    assert_eq!(seen, ["A7", "A7", "D7", "E7", "E7"]);
+
+    // The bars: the light on the bar of each beat, and the playhead where its track puts it, within a pixel. The
+    // light in the frame of beat 14, bar 4's, where the playhead lies inside it and covers neither of its edges,
+    // places the drawing: bars 144 units wide from 10, lines 66 units apart, 36 units a beat, 1.5 points a unit. At
+    // a bar's first beat the playhead covers the light's left edge, so each frame's light is found by its right edge,
+    // its distance from the middle measured in that frame too.
+    let light = |frame: &image::RgbImage| {
+        let [left, top, right, bottom] = bounds(frame, lit_blue);
+        (
+            (left + right + 1.0) / 2.0,
+            (top + bottom + 1.0) / 2.0,
+            right + 1.0,
+            right + 1.0 - left,
+        )
+    };
+    let (x14, y14, right14, width) = light(&bars[1]);
+    // The bar lines, a unit wide, cover its edges alike on both sides.
+    assert!(
+        (width - 144.0 * 1.5).abs() < 5.0,
+        "the light is a bar wide: {width}"
+    );
+    let (origin, middle, half) = (x14 - (82.0 + 144.0 * 3.0) * 1.5, y14, right14 - x14);
+    let mut columns = Vec::new();
+    let mut lights = Vec::new();
+    for (frame, beat) in bars.iter().zip(beats) {
+        let (bar, row) = ((beat / 4.0).floor(), (beat / 16.0).floor());
+        let (_, lit_y, lit_right, _) = light(frame);
+        let lit_x = lit_right - half;
+        let want_lit = (
+            origin + (82.0 + 144.0 * (bar % 4.0)) * 1.5,
+            middle + 66.0 * 1.5 * row,
+        );
+        lights.push((beat, lit_x - want_lit.0, lit_y - want_lit.1));
+        assert!(
+            (lit_x - want_lit.0).abs() <= 1.0 && (lit_y - want_lit.1).abs() <= 1.0,
+            "the light at beat {beat}: {:?} for {want_lit:?}",
+            (lit_x, lit_y)
+        );
+        let (count, (x, y)) = centre_of(frame, root_orange);
+        assert!(
+            count > 50,
+            "the playhead is drawn at beat {beat}: {count} pixels"
+        );
+        let column = x + 0.5;
+        let expected = origin + (10.0 + 36.0 * (beat % 16.0)) * 1.5;
+        columns.push((beat, column, expected));
+        assert!(
+            (y + 0.5 - (middle + 66.0 * 1.5 * row)).abs() <= 1.0,
+            "the playhead on line {row} at beat {beat}: {y}"
+        );
+    }
+    eprintln!(
+        "progression strip, the chart from x {origin:.2}: {}; the light's offsets {}",
+        columns
+            .iter()
+            .map(|(beat, column, expected)| format!(
+                "beat {beat}: column {column:.2} for {expected:.2}, off by {:.2}",
+                column - expected
+            ))
+            .collect::<Vec<_>>()
+            .join("; "),
+        lights
+            .iter()
+            .map(|(beat, x, y)| format!("beat {beat}: {x:.2}, {y:.2}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    for (beat, column, expected) in &columns {
+        assert!(
+            (column - expected).abs() <= 1.0,
+            "the playhead at column {column} at beat {beat}, where its track puts it at {expected}"
+        );
+    }
+}
+
+#[test]
+fn guitar_progression_of_two_parts_loops_the_part_picked_and_the_whole_song_seeks_nothing() {
+    let place = Place::new("progression-loop");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    let file = place.dir.join("blues.txt");
+    fs::write(
+        &file,
+        "title: Blues in A\nkey: A\n[Verse]\n| I7 | IV7 | I7 | I7 |\n| IV7 | IV7 | I7 | I7 |\n[Turnaround]\n\
+         | V7 | IV7 | I7 | V7 |\n",
+    )
+    .unwrap();
+    let applied = s1(&[
+        "guitar",
+        "progression",
+        "loop",
+        "--file",
+        file.to_str().unwrap(),
+        "--tempo",
+        "240",
+    ]);
+    assert_eq!(
+        result(&applied)["parts"],
+        json!([{"label": "Verse", "from": 0, "to": 32}, {"label": "Turnaround", "from": 32, "to": 48}])
+    );
+    let clock = || result(&s1(&["state", "get", "loop"])).clone();
+    // Plays for `secs` seconds and pauses, and gives the positions it looked at, each 50 ms apart.
+    let played = |secs: f64| {
+        assert!(s1(&["clock", "loop", "song", "play"]).is_ok());
+        let started = Instant::now();
+        let mut positions = Vec::new();
+        while started.elapsed().as_secs_f64() < secs {
+            positions.push(clock()["clocks"]["song"]["position"].as_f64().unwrap());
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(s1(&["clock", "loop", "song", "pause"]).is_ok());
+        positions
+    };
+    // Whether the clock came back: a look well behind the one before it.
+    let came_back = |positions: &[f64]| positions.windows(2).any(|pair| pair[1] < pair[0] - 8.0);
+
+    // 1. The turnaround, bars 9-12, the part that ends where the song does: picking it seeks to its start, and the
+    // clock at 4 beats a second comes back to bar 9 at its end and never reaches bar 1.
+    assert!(s1(&["state", "set", "loop", "part=32"]).is_ok());
+    let picked = clock();
+    assert_eq!(picked["state"]["part"], 32, "{picked}");
+    assert_eq!(picked["clocks"]["song"]["position"], 32.0, "{picked}");
+    let turnaround = played(5.5);
+    eprintln!("the turnaround looped: {turnaround:?}");
+    assert!(
+        turnaround.iter().all(|at| (32.0..=48.0).contains(at)),
+        "{turnaround:?}"
+    );
+    assert!(came_back(&turnaround), "{turnaround:?}");
+
+    // The arrows wrap round the part looped: with the clock paused in bar 12, ArrowRight goes to bar 9, and from
+    // there ArrowLeft to bar 12.
+    assert!(s1(&["clock", "loop", "song", "seek", "45"]).is_ok());
+    let position = |clocks: &Value| clocks["song"]["position"].as_f64().unwrap();
+    let right = stand_in_clocks(&place, "loop", json!([{"key": "ArrowRight"}]));
+    let left = stand_in_clocks(&place, "loop", json!([{"key": "ArrowLeft"}]));
+    eprintln!(
+        "the arrows from beat 45: right to {}, then left to {}",
+        position(&right),
+        position(&left)
+    );
+    assert_eq!(
+        (position(&right), position(&left)),
+        (32.0, 44.0),
+        "{right} {left}"
+    );
+    assert_eq!(right["song"]["playing"], false, "{right}");
+
+    // 2. The whole song seeks nothing.
+    let stood = clock()["clocks"]["song"]["position"].as_f64().unwrap();
+    assert!(s1(&["state", "set", "loop", "part=-1"]).is_ok());
+    assert_eq!(clock()["clocks"]["song"]["position"].as_f64(), Some(stood));
+
+    // 3. The verse, bars 1-8, whose cue is at its end, at 16 beats a second as an agent may set it: it comes back to
+    // bar 1 and never reaches bar 9.
+    assert!(s1(&["state", "set", "loop", "bpm=960", "part=0"]).is_ok());
+    assert_eq!(clock()["clocks"]["song"]["position"], 0.0);
+    let verse = played(3.0);
+    eprintln!("the verse looped: {verse:?}");
+    assert!(
+        verse.iter().all(|at| (0.0..=32.0).contains(at)),
+        "{verse:?}"
+    );
+    assert!(came_back(&verse), "{verse:?}");
 }

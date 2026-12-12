@@ -19,6 +19,7 @@ pub mod chat;
 pub mod code;
 pub mod colour;
 pub mod diff;
+pub mod guitar;
 pub mod show;
 pub mod source;
 
@@ -41,6 +42,15 @@ pub enum Kit {
     Diff,
     /// `canvas chat`: a board of one feed the person writes in, a conversation with the agent ([`chat`]).
     Chat,
+    /// `canvas guitar chord`: a box for each chord, with its fingering ([`guitar::chord`]).
+    GuitarChord,
+    /// `canvas guitar scale`: a scale's notes on a fretboard ([`guitar::scale`]).
+    GuitarScale,
+    /// `canvas guitar circle`: the circle of fifths, with a key marked ([`guitar::circle`]).
+    GuitarCircle,
+    /// `canvas guitar progression`: a board that plays a song's chords at a tempo the person sets
+    /// ([`guitar::progression`]).
+    GuitarProgression,
 }
 
 impl Kit {
@@ -53,6 +63,10 @@ impl Kit {
             Self::Code => code::board(words),
             Self::Diff => diff::board(words),
             Self::Chat => chat::board(words),
+            Self::GuitarChord
+            | Self::GuitarScale
+            | Self::GuitarCircle
+            | Self::GuitarProgression => guitar::board(words),
         }
     }
 
@@ -65,6 +79,10 @@ impl Kit {
             Self::Code => code::write(words, env),
             Self::Diff => diff::write(words, env),
             Self::Chat => chat::write(words),
+            Self::GuitarChord => guitar::chord::write(words),
+            Self::GuitarScale => guitar::scale::write(words),
+            Self::GuitarCircle => guitar::circle::write(words),
+            Self::GuitarProgression => guitar::progression::write(words, env),
         }
     }
 }

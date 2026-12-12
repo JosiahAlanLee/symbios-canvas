@@ -9,35 +9,37 @@ prints what the running canvas has: its kinds of item, the requests it answers a
 
 **What works today (2026-12-12: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
 scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts and whether
-the person is there, and of M3 drawings, clocks, tracks, transitions and snapshots at a moment):** `canvas help`,
-`start`, `status`, `stop`, `restart`, the board commands `board new`, `apply`, `patch`, `list`, `get`, `remove` and
-`show`, and items: `item put` of a text, a Markdown document, a PNG or JPEG image, a table (CSV or JSON), or a styled
-text or a code view (JSON), or a drawing (JSON), from a file or stdin, `item remove`, `canvas kinds`, which asks the
-running canvas what it has, `layout set`, which arranges a board's items in rows, columns, pages, scrolling regions and
-layers, `state get` and `state set`, `clock`, which plays, pauses and seeks a board's clocks, and `events` and `watch`,
-which tell you what the person did. `board apply` makes a whole board from one document in one call, and `board patch`
-changes one by a list of small changes in one call; `canvas show notes.md plot.png` puts files on a board with no
-document to write. The canvas keeps its own copy of each content, so a board does not miss a source file you delete, and
-a file travels once: `board apply`, `board patch` and `show` send only the files the canvas lacks, and `content put`
-keeps one by itself, which `item put --hash` then names on any board. Every change is a revision on disk: boards survive
-a restart at their latest revision, and `board get <id> --revision N` reads an older one back. `canvas snapshot` draws a
-board, or one item of it, as the window shows it, to a PNG you can read, also while the window is minimized. A board
-holds named values, its state, which its document declares: `state get` reads them and `state set` sets them, and the
-person changes them with its controls, items they operate: a button, a toggle, a choice, a slider, a number and a text
-field. What the person does reaches you as events: `canvas events` reads them, and waits for the next with `--wait`, and
-`canvas watch` prints each as it happens. A board also acts by itself, with no agent attached: a click, a key or a
-change of a value runs its actions, which set, toggle or step its values, turn its pages and send you an event; and a
-property of an item can follow its values, so that the item shows, hides, greys or frames itself as they change. The
-person leaves notes on a board, on an item or at a pixel of an image, which reach you as events, and you answer with
-notes of your own. `canvas ask` puts a question with choices or a field to the person, and each board lets the person
-say whether it helped. `canvas code` shows lines of a file, numbered, coloured and marked, and `canvas diff` what
-changed between two files; a `styled` item shows words in colours, with links that run actions. `canvas chat` puts a
-conversation on a board, where `canvas say` adds your lines and the person writes theirs, which reach you as events. The
-person sees which of their sends you have read, and whether you listen, and `canvas status` tells you what the window
-knows of whether the person is there. A `draw` item shows shapes you place in units of your own, and a click on one
-names it. A board keeps time by itself: a clock with a tempo runs actions on its beats and moves properties along
-tracks, and `canvas snapshot --at` draws the board as it would stand at a moment. `canvas` refuses the commands still to
-come as `unknown_command`. This page grows with every milestone and says what works.
+the person is there, and of M3 drawings, clocks, tracks, transitions, snapshots at a moment and the guitar boards):**
+`canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board new`, `apply`, `patch`, `list`, `get`,
+`remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG or JPEG image, a table (CSV or JSON),
+or a styled text or a code view (JSON), or a drawing (JSON), from a file or stdin, `item remove`, `canvas kinds`, which
+asks the running canvas what it has, `layout set`, which arranges a board's items in rows, columns, pages, scrolling
+regions and layers, `state get` and `state set`, `clock`, which plays, pauses and seeks a board's clocks, and `events`
+and `watch`, which tell you what the person did. `board apply` makes a whole board from one document in one call, and
+`board patch` changes one by a list of small changes in one call; `canvas show notes.md plot.png` puts files on a board
+with no document to write. The canvas keeps its own copy of each content, so a board does not miss a source file you
+delete, and a file travels once: `board apply`, `board patch` and `show` send only the files the canvas lacks, and
+`content put` keeps one by itself, which `item put --hash` then names on any board. Every change is a revision on disk:
+boards survive a restart at their latest revision, and `board get <id> --revision N` reads an older one back. `canvas
+snapshot` draws a board, or one item of it, as the window shows it, to a PNG you can read, also while the window is
+minimized. A board holds named values, its state, which its document declares: `state get` reads them and `state set`
+sets them, and the person changes them with its controls, items they operate: a button, a toggle, a choice, a slider, a
+number and a text field. What the person does reaches you as events: `canvas events` reads them, and waits for the next
+with `--wait`, and `canvas watch` prints each as it happens. A board also acts by itself, with no agent attached: a
+click, a key or a change of a value runs its actions, which set, toggle or step its values, turn its pages and send you
+an event; and a property of an item can follow its values, so that the item shows, hides, greys or frames itself as they
+change. The person leaves notes on a board, on an item or at a pixel of an image, which reach you as events, and you
+answer with notes of your own. `canvas ask` puts a question with choices or a field to the person, and each board lets
+the person say whether it helped. `canvas code` shows lines of a file, numbered, coloured and marked, and `canvas diff`
+what changed between two files; a `styled` item shows words in colours, with links that run actions. `canvas chat` puts
+a conversation on a board, where `canvas say` adds your lines and the person writes theirs, which reach you as events.
+The person sees which of their sends you have read, and whether you listen, and `canvas status` tells you what the
+window knows of whether the person is there. A `draw` item shows shapes you place in units of your own, and a click on
+one names it. A board keeps time by itself: a clock with a tempo runs actions on its beats and moves properties along
+tracks, and `canvas snapshot --at` draws the board as it would stand at a moment. `canvas guitar` writes boards for
+practising guitar: chord boxes, a scale on a fretboard, the circle of fifths, and a song's chords that play at a tempo
+the person sets. `canvas` refuses the commands still to come as `unknown_command`. This page grows with every milestone
+and says what works.
 
 | Topic | Read it before |
 | --- | --- |
@@ -383,6 +385,56 @@ You cannot watch a board move, so read it from pictures. `canvas snapshot song -
 without moving the board the person sees; a bare `--at 8` names the board's one clock, and `--state part=1` puts a value
 in place in every moment. No cue runs in a moment. The answer's `frames` say where each frame is in the picture. The
 protocol page's "Clocks", "Tracks and transitions" and "snapshot" have every field and limit.
+
+## Guitar boards
+
+Four commands each write a whole board for practising guitar, in standard tuning, and their answers say what you need
+next without reading the board back. `canvas guitar chord song A7 D7 E7 --show` draws a box for each chord, 1 to 24: the
+fingers, a barre, the open and muted strings, the notes under the strings and a tip on each dot, with the chord's notes
+in its caption. A chord is a root, a quality in its usual spellings (m, 7, maj7, m7b5, dim7, sus4, add9 and the rest
+`canvas help guitar` lists) and a bass after `/`, such as D/F#; `--all` draws every fingering the kit knows, and
+`Am=x02210` draws one you give. `canvas guitar scale neck A minor pentatonic` draws a scale's notes on a fretboard, up
+to 24 frets, by name or with `--degrees`. `canvas guitar circle keys F# minor` draws the circle of fifths with the key
+marked and its chords' numerals on their bands. A click on a band sends `key`, its `shape` the band's id, such as
+`major-a` or `minor-f-sharp`; a click between the bands sends one without a `shape`: pass over it. `--left-handed`
+mirrors a box and a fretboard, never their words. A word the kit cannot read is refused at that word, with what it
+knows.
+
+`canvas guitar progression` writes a board that plays a song's chords: its bars as one argument, `"A7 | D7 | A7 | E7"`,
+or a song file with `--file`:
+
+```text
+title: Twelve-bar blues in A
+key: A
+tempo: 90
+time: 4/4
+# The verse, then the turnaround
+[Verse]
+| I7 | IV7 | I7 | I7 |
+| IV7 | IV7 | I7 | I7 |
+[Turnaround]
+| V7 | IV7 | I7 | V7 |
+```
+
+A line of bars is a line of the board, and `[Name]` starts a part. A bar holds one chord, one word a beat with `.`
+holding the chord before (`| C . . G |`), or as many chords as divide it evenly (`| C G |` in 4/4); `%` repeats the bar
+before and `N.C.` is no chord. With a key, a numeral stands for a chord, uppercase major and lowercase minor, with `b`
+or `#` before it and the quality after it, so that I7 IV7 V7 in A are A7 D7 E7; in a minor key III, VI and VII are the
+natural minor's, with a `b` or without (C, F and G in A minor), and vii° stands on the raised seventh (G#dim). After a
+numeral, a bass is a degree of the key, IV/6 being D/F# in A, so that `--key` moves the whole song. A board shows at
+most 20 lines of up to 8 bars, and 100 changes of chord.
+
+The person plays and pauses it with the transport or Space, goes from the top with one bar to count in with its button
+or Enter, sets the tempo with the slider or ArrowUp and ArrowDown, steps a bar with ArrowLeft and ArrowRight, and, on a
+song of two parts or more, loops one with the `loop` choice, round which the arrows then wrap. A strip shows the chord
+being played in a frame and the next three, and eases on as each change comes; the chart below lights the bar being
+played, and a playhead crosses it. The board's clock is `song`, and its state holds `bpm`, the tempo, and `part`: -1 for
+the whole song, or the beat the part looped starts at. `canvas state get blues` shows both and where the clock stands;
+`canvas state set blues bpm=100` sets the tempo, and `part=32` loops the part that starts at beat 32, as the person's
+pick does. The answer gives `beats_per_bar`, the `parts` with the beats each goes `from` and `to`, and the `chords` with
+theirs, so that `canvas snapshot blues --out bars.png --at 0 --at 16 --at 32` shows the board at bars 1, 5 and 9 without
+moving what the person sees. The same command again keeps the person's tempo, part and clock: `--tempo` gives a new
+board its tempo, and `state set` changes it on a board in use.
 
 ## A canvas older than your command line
 

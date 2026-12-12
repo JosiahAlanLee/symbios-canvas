@@ -18,7 +18,7 @@ use symbios_canvas_protocol::{
 use crate::Env;
 use crate::client::{self, Refusal, Reply};
 use crate::document::Document;
-use crate::kit::{Kit, Wait, Written, ask, chat, code, diff, show};
+use crate::kit::{Kit, Wait, Written, ask, chat, code, diff, guitar, show};
 use crate::known::{self, Described};
 use crate::words::{Takes, Words, id, refused};
 use crate::{content, document, launch};
@@ -161,7 +161,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 33] = [
+static COMMANDS: [Command; 37] = [
     Command {
         takes: Takes {
             name: "help",
@@ -263,6 +263,30 @@ static COMMANDS: [Command; 33] = [
         does: chat::DOES,
         example: chat::EXAMPLE,
         runs: Runs::Kit(Kit::Chat),
+    },
+    Command {
+        takes: guitar::CHORD_TAKES,
+        does: guitar::CHORD_DOES,
+        example: guitar::CHORD_EXAMPLE,
+        runs: Runs::Kit(Kit::GuitarChord),
+    },
+    Command {
+        takes: guitar::SCALE_TAKES,
+        does: guitar::SCALE_DOES,
+        example: guitar::SCALE_EXAMPLE,
+        runs: Runs::Kit(Kit::GuitarScale),
+    },
+    Command {
+        takes: guitar::CIRCLE_TAKES,
+        does: guitar::CIRCLE_DOES,
+        example: guitar::CIRCLE_EXAMPLE,
+        runs: Runs::Kit(Kit::GuitarCircle),
+    },
+    Command {
+        takes: guitar::PROGRESSION_TAKES,
+        does: guitar::PROGRESSION_DOES,
+        example: guitar::PROGRESSION_EXAMPLE,
+        runs: Runs::Kit(Kit::GuitarProgression),
     },
     Command {
         takes: Takes {
@@ -2580,6 +2604,10 @@ mod tests {
                     "code",
                     "diff",
                     "chat",
+                    "guitar chord",
+                    "guitar scale",
+                    "guitar circle",
+                    "guitar progression",
                     "board new",
                     "board apply",
                     "board patch",
@@ -4529,6 +4557,135 @@ mod tests {
             assert!(text.contains(takes), "{name}: {text}");
             assert!(text.contains(&format!("canvas {name} ")), "{name}: {text}");
         }
+    }
+
+    #[test]
+    fn help_guitar_names_its_three_boards_with_what_each_takes_and_guitar_alone_names_them_too() {
+        let Answer::Done(help) = help(&["guitar"]) else {
+            panic!("no help for `guitar`");
+        };
+        let names: Vec<&str> = help["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|command| command["name"].as_str().unwrap())
+            .collect();
+        let text = help.to_string();
+        let alone = run(&args(&["guitar"]), &Env::default());
+
+        assert_eq!(
+            names,
+            [
+                "guitar chord",
+                "guitar scale",
+                "guitar circle",
+                "guitar progression"
+            ]
+        );
+        for takes in [
+            "canvas guitar chord <board> <chord>... [--all] [--left-handed]",
+            "canvas guitar scale <board> <root> [<scale>...] [--frets <last>] [--degrees] [--left-handed]",
+            "canvas guitar circle <board> [<key>...]",
+            "canvas guitar progression <board> (<bars> | --file <path>) [--key <key>] [--tempo <bpm>]",
+        ] {
+            assert!(text.contains(takes), "{takes}: {text}");
+        }
+        assert_eq!(failure(&alone).code, Code::UnknownCommand);
+        assert!(
+            failure(&alone)
+                .message
+                .contains("`guitar` needs one of: chord, scale, circle, progression"),
+            "{}",
+            failure(&alone).message
+        );
+    }
+
+    #[test]
+    fn a_guitar_board_goes_up_in_one_apply_and_its_answer_adds_what_it_shows_and_a_word_that_is_no_chord_sends_nothing()
+     {
+        let dir = TestDir::new("guitar-kit");
+        let socket = dir.join("c.sock");
+        // The store holds every content already: each board is one look at the store and one apply.
+        let canvas = canvas_by_command(&socket, 6, |call| {
+            let request = &call["request"];
+            let result = match request["command"].as_str().unwrap() {
+                "content_has" => json!({"lacking": []}),
+                "board_apply" => {
+                    json!({"board": request["board"], "revision": 1, "created": true, "changed": true})
+                }
+                other => panic!("the command line sent `{other}`"),
+            };
+            json!({"ok": true, "result": result}).to_string()
+        });
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+
+        let refused = run(&args(&["guitar", "chord", "song", "A7", "H7"]), &env);
+        let chord = run(
+            &args(&["guitar", "chord", "song", "A7", "D/F#", "--show"]),
+            &env,
+        );
+        let scale = run(
+            &args(&["guitar", "scale", "neck", "A", "minor", "pentatonic"]),
+            &env,
+        );
+        let circle = run(&args(&["guitar", "circle", "keys", "F#", "minor"]), &env);
+
+        let calls = canvas.join().unwrap();
+        let commands: Vec<&str> = calls
+            .iter()
+            .map(|call| call["request"]["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "content_has",
+                "board_apply",
+                "content_has",
+                "board_apply",
+                "content_has",
+                "board_apply"
+            ]
+        );
+        assert_eq!(failure(&refused).code, Code::BadArguments);
+        assert!(
+            failure(&refused).message.contains("`H7` is no chord"),
+            "{}",
+            failure(&refused).message
+        );
+        let applied = &calls[1]["request"];
+        assert_eq!(
+            (&applied["board"], &applied["title"], &applied["show"]),
+            (&json!("song"), &json!("A7 D/F#"), &json!(true))
+        );
+        assert_eq!(
+            applied["items"][1]["caption"],
+            "D major over F sharp: D F# A"
+        );
+        assert!(applied["items"][1]["content"]["hash"].is_string());
+        let Answer::Done(chord) = chord.answer() else {
+            panic!("{:?}", chord.answer());
+        };
+        assert_eq!(
+            (&chord["board"], &chord["chords"][1]["frets"]),
+            (&json!("song"), &json!("2x0232"))
+        );
+        let Answer::Done(scale) = scale.answer() else {
+            panic!("{:?}", scale.answer());
+        };
+        assert_eq!(scale["scale"]["notes"], json!(["A", "C", "D", "E", "G"]));
+        let Answer::Done(circle) = circle.answer() else {
+            panic!("{:?}", circle.answer());
+        };
+        assert_eq!(
+            (&circle["board"], &circle["circle"]["key"]),
+            (&json!("keys"), &json!("F# minor"))
+        );
     }
 
     #[test]
