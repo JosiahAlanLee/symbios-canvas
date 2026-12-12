@@ -7,7 +7,9 @@ use serde::de::{self, DeserializeSeed, Deserializer, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::action::check_actions;
-use crate::control::{Button, ChoiceOption, ChoiceStyle, Control, Field, Number, Slider, Toggle};
+use crate::control::{
+    Button, ChoiceOption, ChoiceStyle, Control, Field, Number, Slider, Toggle, TransportControl,
+};
 use crate::draw::{self, Drawing, Shape, capped_shapes};
 use crate::span::{
     self, CodeLine, CodeMark, CodeView, Span, StoredStyled, WireLines, capped_marks, capped_spans,
@@ -614,11 +616,13 @@ pub enum Kind {
     Number,
     /// A text field, a control.
     Field,
+    /// A clock's transport, a control (canvas #49).
+    Transport,
 }
 
 impl Kind {
     /// Every kind, in the order of [`Content::KINDS`].
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Text,
         Self::Markdown,
         Self::Image,
@@ -633,6 +637,7 @@ impl Kind {
         Self::Slider,
         Self::Number,
         Self::Field,
+        Self::Transport,
     ];
 
     /// The kind's name, as `kind` carries it.
@@ -652,6 +657,7 @@ impl Kind {
             Self::Slider => "slider",
             Self::Number => "number",
             Self::Field => "field",
+            Self::Transport => "transport",
         }
     }
 
@@ -670,9 +676,22 @@ impl Kind {
 impl Content {
     /// Every kind's name, as `kind` carries it: the seven kinds of content, the feed, then the controls
     /// ([`Control::KINDS`]).
-    pub const KINDS: [&'static str; 14] = [
-        "text", "markdown", "image", "table", "styled", "code", "draw", "feed", "button", "toggle",
-        "choice", "slider", "number", "field",
+    pub const KINDS: [&'static str; 15] = [
+        "text",
+        "markdown",
+        "image",
+        "table",
+        "styled",
+        "code",
+        "draw",
+        "feed",
+        "button",
+        "toggle",
+        "choice",
+        "slider",
+        "number",
+        "field",
+        "transport",
     ];
 
     /// The kind's name, as `kind` carries it.
@@ -1019,6 +1038,10 @@ struct ContentWire {
     placeholder: Option<String>,
     #[serde(default)]
     chat: Option<bool>,
+    #[serde(default)]
+    clock: Option<Id>,
+    #[serde(default)]
+    range: Option<[f64; 2]>,
 }
 
 impl TryFrom<ContentWire> for Content {
@@ -1051,6 +1074,8 @@ impl TryFrom<ContentWire> for Content {
             ("lines", wire.lines.is_some()),
             ("placeholder", wire.placeholder.is_some()),
             ("chat", wire.chat.is_some()),
+            ("clock", wire.clock.is_some()),
+            ("range", wire.range.is_some()),
         ];
         // The kind's own fields, those that carry its content first, in the order `describe` lists them. A control
         // carries no content: its fields are all its own.
@@ -1073,6 +1098,7 @@ impl TryFrom<ContentWire> for Content {
             Kind::Slider | Kind::Number => (&[], &["label", "value", "min", "max", "step"]),
             Kind::Field => (&[], &["label", "value", "lines", "placeholder"]),
             Kind::Feed => (&[], &["chat"]),
+            Kind::Transport => (&[], &["label", "clock", "range"]),
         };
         if let Some((field, _)) = present
             .iter()
@@ -1168,7 +1194,8 @@ impl TryFrom<ContentWire> for Content {
             | Kind::Choice
             | Kind::Slider
             | Kind::Number
-            | Kind::Field => {
+            | Kind::Field
+            | Kind::Transport => {
                 return Err(format!("a {name} item is a control, and has no content"));
             }
         })
@@ -1189,6 +1216,13 @@ fn control(wire: ContentWire) -> Result<Control, String> {
     let name = wire.kind.name();
     let missing = |field: &str| format!("a {name} item needs `{field}`");
     let label = wire.label;
+    if wire.kind == Kind::Transport {
+        return Ok(Control::Transport(TransportControl {
+            label,
+            clock: wire.clock.ok_or_else(|| missing("clock"))?,
+            range: wire.range,
+        }));
+    }
     if wire.kind == Kind::Button {
         // A button may leave out its value when its item has `do`, which the item's check sees.
         return Ok(Control::Button(Button {
@@ -1198,7 +1232,7 @@ fn control(wire: ContentWire) -> Result<Control, String> {
     }
     let value = wire.value.ok_or_else(|| missing("value"))?;
     Ok(match wire.kind {
-        Kind::Button => return Err(format!("a {name} item is read above")),
+        Kind::Button | Kind::Transport => return Err(format!("a {name} item is read above")),
         Kind::Toggle => Control::Toggle(Toggle { label, value }),
         Kind::Choice => Control::Choice(crate::control::Choice {
             label,
@@ -2220,6 +2254,7 @@ mod tests {
                 json!({"kind": "slider", "value": "v", "min": 0, "max": 1}),
                 json!({"kind": "number", "value": "v"}),
                 json!({"kind": "field", "value": "t"}),
+                json!({"kind": "transport", "clock": "c"}),
             ]
             .map(|wire| serde_json::from_value::<Content>(wire).unwrap()),
         )

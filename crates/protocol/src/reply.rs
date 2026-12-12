@@ -2,7 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Bytes, ContentHash, Event, HeldItem, Id, Keys, Node, Note, State, When};
+use std::collections::BTreeMap;
+
+use crate::{
+    Bytes, ClockNow, Clocks, ContentHash, Event, HeldItem, Id, Keys, Node, Note, State, Track,
+    Transition, When,
+};
 
 /// What `status` answers. `app` and `protocol` keep their names and meanings in every version, since `status` is
 /// answered whatever the version. The other fields may change in a later version: they read as 0 when a canvas
@@ -185,6 +190,16 @@ pub struct Board {
     /// The values its document follows at this revision, each with its actions; left out when it follows none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub when: Vec<When>,
+    /// Since 0.1.0 (canvas #49): the clocks its document declares at this revision, each with its tempo, its loop and
+    /// its cues; left out when it declares none. Whether each runs, and where it stands, `state_get` reads.
+    #[serde(default, skip_serializing_if = "Clocks::is_empty")]
+    pub clocks: Clocks,
+    /// Since 0.1.0 (canvas #50): the tracks its document gives at this revision; left out when it gives none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<Track>,
+    /// Since 0.1.0 (canvas #50): the transitions its document gives at this revision; left out when it gives none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<Transition>,
 }
 
 /// What `board_remove` answers.
@@ -245,6 +260,27 @@ pub struct StateRead {
     pub board: Id,
     /// The values asked for, or every value the board holds, in the order of their names.
     pub state: State,
+    /// Since 0.1.0 (canvas #49): each clock the board's document declares, by its name, as it stands now: whether it
+    /// runs, its position in beats and its tempo ([`ClockNow`]); left out when it declares none, and when the call
+    /// names values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub clocks: BTreeMap<Id, ClockNow>,
+}
+
+/// What the request `clock` answers (canvas #49): the clock as it stands once the call is done.
+///
+/// ```json
+/// {"board": "song", "clock": "song", "playing": true, "position": 0, "tempo": 90}
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClockRead {
+    /// The board.
+    pub board: Id,
+    /// The clock.
+    pub clock: Id,
+    /// Whether it runs, its position and its tempo now.
+    #[serde(flatten)]
+    pub now: ClockNow,
 }
 
 /// What `state_set` answers.
@@ -285,6 +321,43 @@ pub struct SnapshotTaken {
     pub height: u32,
     /// The board's revision the picture shows.
     pub revision: u64,
+    /// Since 0.1.0 (canvas #47): when the picture's pixels came back from the GPU, before its PNG was written, in
+    /// microseconds since the Unix epoch by the system's real-time clock: when the frame that shows the board was
+    /// drawn. Left out by a canvas from before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn_at: Option<u64>,
+    /// Since 0.1.0 (canvas #51): how many moments the picture draws, as the call asked for them; left out for a
+    /// picture of the board as it stands now, which the call asked for with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moments: Option<u32>,
+    /// Since 0.1.0 (canvas #51): for a strip, a picture of two moments or more, where each moment's frame is in it, in
+    /// the order of the moments. Empty, and left out, for a picture of one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<SnapshotFrame>,
+}
+
+/// Where one moment's frame is in a strip (canvas #51): the board's picture at the moment, of the snapshot's size,
+/// and above it, in the rows from `y - band` to `y`, a band whose `words` name the moment.
+///
+/// ```json
+/// {"x": 320, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song 8, bar=2"}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFrame {
+    /// The column of the frame's left edge in the strip, in pixels from its left.
+    pub x: u32,
+    /// The row of the top of the board's picture in the strip, below its band, in pixels from its top.
+    pub y: u32,
+    /// The width of the board's picture, the snapshot's.
+    pub width: u32,
+    /// The height of the board's picture, the snapshot's, its band not counted.
+    pub height: u32,
+    /// The height of the band above it, in pixels.
+    pub band: u32,
+    /// The words of the band, which name the moment: each clock with its position as the call gave it, then each
+    /// name `=` its value, such as `song 8, bar=2`; `now` for a moment that gives neither. They are one line, cut past
+    /// [`MAX_BAND_CHARS`](crate::MAX_BAND_CHARS) characters ([`Moment::words`](crate::Moment::words)).
+    pub words: String,
 }
 
 /// What the command line prints for `snapshot`, in place of the canvas's [`SnapshotTaken`]: it writes the picture
@@ -300,6 +373,18 @@ pub struct SnapshotSaved {
     pub height: u32,
     /// The board's revision the picture shows.
     pub revision: u64,
+    /// Since 0.1.0 (canvas #47): when the picture's pixels came back from the GPU, in microseconds since the Unix
+    /// epoch, as the canvas's [`SnapshotTaken`] says it; left out when the canvas's answer leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn_at: Option<u64>,
+    /// Since 0.1.0 (canvas #51): how many moments the picture draws, as the canvas's [`SnapshotTaken`] says it;
+    /// left out for a picture of now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moments: Option<u32>,
+    /// Since 0.1.0 (canvas #51): for a strip, where each moment's frame is in the picture, as the canvas's
+    /// [`SnapshotTaken`] says it; left out for a picture of one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<SnapshotFrame>,
 }
 
 /// What `watch` answers, as the first line of its connection, before the events it sends one a line: where it
@@ -490,6 +575,9 @@ mod tests {
             &Board {
                 keys: Default::default(),
                 when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 board: id("plan"),
                 session: id("s1"),
                 title: "The plan".into(),
@@ -566,6 +654,7 @@ mod tests {
                     (id("playing"), StateValue::Bool(false)),
                     (id("swing"), StateValue::Number(0.5)),
                 ]),
+                clocks: Default::default(),
             },
             json!({ "board": "plan", "state": { "bpm": 90, "key": "Am", "playing": false, "swing": 0.5 } }),
         );
@@ -596,8 +685,13 @@ mod tests {
                 width: 640,
                 height: 400,
                 revision: 7,
+                drawn_at: Some(1_765_400_000_125_000),
+                moments: None,
+                frames: Vec::new(),
             },
-            json!({ "png": "iVBORw==", "width": 640, "height": 400, "revision": 7 }),
+            json!({
+                "png": "iVBORw==", "width": 640, "height": 400, "revision": 7, "drawn_at": 1_765_400_000_125_000_u64
+            }),
         );
         round_trip(
             &SnapshotSaved {
@@ -605,8 +699,52 @@ mod tests {
                 width: 640,
                 height: 400,
                 revision: 7,
+                drawn_at: Some(1_765_400_000_125_000),
+                moments: None,
+                frames: Vec::new(),
             },
-            json!({ "path": "/home/me/plan.png", "width": 640, "height": 400, "revision": 7 }),
+            json!({
+                "path": "/home/me/plan.png", "width": 640, "height": 400, "revision": 7,
+                "drawn_at": 1_765_400_000_125_000_u64
+            }),
+        );
+        let frame = |x: u32, words: &str| SnapshotFrame {
+            x,
+            y: 22,
+            width: 320,
+            height: 200,
+            band: 22,
+            words: words.into(),
+        };
+        round_trip(
+            &SnapshotTaken {
+                png: Bytes(b"\x89PNG".to_vec()),
+                width: 640,
+                height: 222,
+                revision: 7,
+                drawn_at: Some(1_765_400_000_125_000),
+                moments: Some(2),
+                frames: vec![frame(0, "song 0"), frame(320, "song 8, bar=2")],
+            },
+            json!({
+                "png": "iVBORw==", "width": 640, "height": 222, "revision": 7, "drawn_at": 1_765_400_000_125_000_u64,
+                "moments": 2, "frames": [
+                    {"x": 0, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song 0"},
+                    {"x": 320, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song 8, bar=2"}
+                ]
+            }),
+        );
+        round_trip(
+            &SnapshotSaved {
+                path: "/home/me/song.png".into(),
+                width: 320,
+                height: 200,
+                revision: 7,
+                drawn_at: None,
+                moments: Some(1),
+                frames: Vec::new(),
+            },
+            json!({"path": "/home/me/song.png", "width": 320, "height": 200, "revision": 7, "moments": 1}),
         );
         round_trip(
             &NoteAdded {
@@ -681,10 +819,36 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_from_a_canvas_that_does_not_say_when_it_was_drawn_still_reads_and_passes_on_without_it()
+     {
+        let taken = serde_json::from_value::<SnapshotTaken>(
+            json!({ "png": "iVBORw==", "width": 640, "height": 400, "revision": 7 }),
+        )
+        .unwrap();
+        assert_eq!(taken.drawn_at, None);
+        let saved = SnapshotSaved {
+            path: "/home/me/plan.png".into(),
+            width: taken.width,
+            height: taken.height,
+            revision: taken.revision,
+            drawn_at: taken.drawn_at,
+            moments: taken.moments,
+            frames: taken.frames,
+        };
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            json!({ "path": "/home/me/plan.png", "width": 640, "height": 400, "revision": 7 })
+        );
+    }
+
+    #[test]
     fn a_board_without_a_layout_says_so_with_null() {
         let board = Board {
             keys: Default::default(),
             when: Vec::new(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
             board: id("plan"),
             session: id("s1"),
             title: "The plan".into(),

@@ -2,18 +2,20 @@
 //! of the items a patch puts ([`keep_patch`]), and how an image is read, for a put and for showing it ([`decode`]).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Cursor};
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 
 use image::{DynamicImage, ImageReader, Limits};
 use symbios_canvas_protocol::span::missing_link;
+use symbios_canvas_protocol::track::{self, Listed, Track, Transition};
 use symbios_canvas_protocol::{
-    Change, Code, Content, ContentHash, Failure, HeldContent, HeldItem, ImageFormat, Item, Keys,
-    Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node, State, When,
-    action_problems, board_expression_problem, board_marks_problem, control_problems,
-    document_problems, doing_problems, live_problems, page_problems, read_code, read_draw,
-    read_styled, read_table, span_links, state_problems,
+    Change, Clocks, Code, Content, ContentHash, Failure, HeldContent, HeldItem, Id, ImageFormat,
+    Item, Keys, Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node,
+    Problem, State, When, action_problems, board_expression_problem, board_marks_problem,
+    clock_problems, clock_use_problems, control_problems, document_problems, doing_problems,
+    live_problems, page_problems, read_code, read_draw, read_styled, read_table, span_links,
+    state_problems, track_problems,
 };
 
 use crate::store::Store;
@@ -174,18 +176,20 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
 /// as [`state_problems`] finds them in its state, then as [`control_problems`] finds them in the values its controls
 /// show, as [`page_problems`] finds them in the values its layout's pages turn on, as [`doing_problems`] finds them
 /// in its keys and whens, as [`action_problems`] finds them in the values its actions and whens name, as
-/// [`live_problems`] finds them in the expressions of its items' and its layout's live properties, as
-/// [`board_marks_problem`] finds its images' marks past their cap together, and last as
-/// [`board_expression_problem`] finds its expressions past their cap together. A failure that is the canvas's rather
-/// than the document's, a store that is full or a disk that fails, ends the check: no item after it is kept, and the
-/// call fails with it.
+/// [`live_problems`] finds them in the expressions of its items' and its layout's live properties (its clocks checked
+/// before them, as [`clock_problems`] finds their problems, and after them as [`clock_use_problems`] finds the clocks
+/// the board names that it does not declare), as [`board_marks_problem`] finds its images' marks past their cap
+/// together, and last as [`board_expression_problem`] finds its expressions past their cap together. A failure that
+/// is the canvas's rather than the document's, a store that is full or a disk that fails, ends the check: no item
+/// after it is kept, and the call fails with it.
 pub fn keep_document(
     store: &Store,
     title: Option<&str>,
     items: &[Item],
     layout: Option<&Node>,
     state: &State,
-    (keys, when): (&Keys, &[When]),
+    (keys, when, clocks): (&Keys, &[When], &Clocks),
+    (tracks, transitions): (&[Track], &[Transition]),
 ) -> Result<Vec<HeldItem>, Failure> {
     let mut held = Vec::with_capacity(items.len().min(MAX_BOARD_ITEMS));
     // Where each item kept is among the document's items, for the checks of its controls.
@@ -240,12 +244,41 @@ pub fn keep_document(
         when,
         declared,
     ));
+    problems.extend(clock_problems(clocks, declared));
     problems.extend(live_problems(
         held_at
             .iter()
             .map(|index| (*index, &items[*index].id, &items[*index].live)),
         layout,
         declared,
+    ));
+    problems.extend(clock_use_problems(
+        held_at.iter().map(|index| {
+            let item = &items[*index];
+            let control = match &item.content {
+                Content::Control(control) => Some(control),
+                _ => None,
+            };
+            (
+                *index,
+                &item.id,
+                item.actions.as_slice(),
+                &item.links,
+                &item.live,
+                control,
+            )
+        }),
+        layout,
+        keys,
+        when,
+        clocks,
+    ));
+    problems.extend(motion_problems(
+        store,
+        (tracks, transitions),
+        clocks,
+        (items, &held, &held_at),
+        layout,
     ));
     problems.extend(board_marks_problem(held_at.iter().map(|index| {
         (*index, &items[*index].id, items[*index].marks.as_slice())
@@ -264,12 +297,64 @@ pub fn keep_document(
         layout,
         keys,
         when,
+        clocks,
     ));
     if problems.is_empty() {
         Ok(held)
     } else {
         Err(Failure::document(problems))
     }
+}
+
+/// The problems of a document's tracks and transitions (canvas #50), as [`track_problems`] finds them, against the
+/// items it keeps, `held`, each from the document's `items` at its index in `held_at`, its layout and its clocks. The
+/// shapes a track names are looked for in its item's drawing, read back from the store, where it was kept: once for
+/// each drawing a track names a shape of, and only then. A drawing that does not read back says nothing of its
+/// shapes, and the store's own failure is told when the board draws it.
+fn motion_problems(
+    store: &Store,
+    (tracks, transitions): (&[Track], &[Transition]),
+    clocks: &Clocks,
+    (items, held, held_at): (&[Item], &[HeldItem], &[usize]),
+    layout: Option<&Node>,
+) -> Vec<Problem> {
+    if tracks.is_empty() && transitions.is_empty() {
+        return Vec::new();
+    }
+    let named: HashSet<&Id> = tracks
+        .iter()
+        .filter(|track| track.shape.is_some())
+        .filter_map(|track| track.item.as_ref())
+        .collect();
+    let shapes: HashMap<&Id, HashMap<Id, bool>> = held
+        .iter()
+        .filter(|item| named.contains(&item.id))
+        .filter_map(|item| {
+            let HeldContent::Draw { hash, .. } = &item.content else {
+                return None;
+            };
+            let drawing = read_draw(&store.get(hash).ok()?).ok()?;
+            Some((&item.id, drawing.shape_ids()))
+        })
+        .collect();
+    let by_id: HashMap<&Id, &HeldItem> = held.iter().map(|item| (&item.id, item)).collect();
+    let given: HashSet<&Id> = items.iter().map(|item| &item.id).collect();
+    debug_assert_eq!(held.len(), held_at.len());
+    track_problems(
+        Listed::all(tracks),
+        Listed::all(transitions),
+        clocks,
+        |id| match by_id.get(id) {
+            Some(item) => track::Found::Item {
+                kind: item.content.kind(),
+                live: &item.live,
+                shapes: shapes.get(id),
+            },
+            None if given.contains(id) => track::Found::Unread,
+            None => track::Found::Missing,
+        },
+        layout,
+    )
 }
 
 /// Keeps each item a patch puts as [`keep`] does, in the patch's order: for a put, its item as the board will hold
@@ -413,6 +498,7 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Fa
         | Kind::Slider
         | Kind::Number
         | Kind::Field
+        | Kind::Transport
         | Kind::Feed => {
             return Err(Failure::new(
                 Code::Internal,
@@ -1217,7 +1303,8 @@ pub(crate) mod tests {
                 Id::new("bpm").unwrap(),
                 symbios_canvas_protocol::StateValue::Number(90.0),
             )]),
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap();
         let refused = keep_document(
@@ -1244,7 +1331,8 @@ pub(crate) mod tests {
                     "w".repeat(symbios_canvas_protocol::MAX_STATE_TEXT_BYTES + 1),
                 ),
             )]),
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap_err();
 
@@ -1306,7 +1394,8 @@ pub(crate) mod tests {
             &[control("tempo", &tempo)],
             None,
             &State::from([bpm.clone()]),
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap();
         let refused = keep_document(
@@ -1335,7 +1424,8 @@ pub(crate) mod tests {
                     StateValue::Text("w".repeat(MAX_STATE_TEXT_BYTES + 1)),
                 ),
             ]),
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap_err();
 
@@ -1426,7 +1516,8 @@ pub(crate) mod tests {
             &[photo.clone(), note.clone(), sized.clone()],
             None,
             &State::new(),
-            (&Keys::default(), &[]),
+            (&Keys::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap_err();
 
@@ -1478,8 +1569,16 @@ pub(crate) mod tests {
         let keys: Keys =
             serde_json::from_value(serde_json::json!({"Foo": [{"send": "foo"}]})).unwrap();
 
-        let refused =
-            keep_document(&store, None, &[gain], None, &State::new(), (&keys, &[])).unwrap_err();
+        let refused = keep_document(
+            &store,
+            None,
+            &[gain],
+            None,
+            &State::new(),
+            (&keys, &[], &Default::default()),
+            (&[], &[]),
+        )
+        .unwrap_err();
 
         let found: Vec<(&str, Code)> = refused
             .problems
@@ -1516,7 +1615,8 @@ pub(crate) mod tests {
             &items,
             Some(&layout),
             &State::from([(name("mood"), StateValue::Bool(true))]),
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap_err();
         let kept = keep_document(
@@ -1528,7 +1628,8 @@ pub(crate) mod tests {
                 (name("mood"), StateValue::Number(1.0)),
                 (name("slide"), StateValue::Number(0.0)),
             ]),
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap();
 
@@ -1579,7 +1680,8 @@ pub(crate) mod tests {
             &full,
             None,
             &state,
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap();
         assert_eq!(kept.len(), 16, "at the cap");
@@ -1596,7 +1698,8 @@ pub(crate) mod tests {
             &one_more,
             None,
             &state,
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap_err();
         assert_eq!(refused.problems.len(), 1);
@@ -1632,7 +1735,8 @@ pub(crate) mod tests {
             &past,
             None,
             &state,
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap_err();
 
@@ -1699,7 +1803,8 @@ pub(crate) mod tests {
                 items,
                 None,
                 &state,
-                (&Default::default(), &[]),
+                (&Default::default(), &[], &Default::default()),
+                (&[], &[]),
             )
         };
         assert_eq!(check(&full).unwrap().len(), 10, "at the cap");
@@ -1765,7 +1870,8 @@ pub(crate) mod tests {
             &many,
             None,
             &State::new(),
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap_err();
         let full = keep_document(
@@ -1774,7 +1880,8 @@ pub(crate) mod tests {
             &many[..1],
             None,
             &State::new(),
-            (&Default::default(), &[]),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
         )
         .unwrap_err();
 

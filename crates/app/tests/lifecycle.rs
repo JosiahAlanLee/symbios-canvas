@@ -15,6 +15,16 @@
 //! With no golden, as on a fresh clone or on CI, there is nothing to hold them against, and the test says so on
 //! stderr, which `--nocapture` shows. A test that fails keeps its place, the pictures and the canvas's log in it, and
 //! says where.
+//!
+//! Two tests measure lag (canvas #47), each the median of 20 runs held under the owner's bound: from a stand-in press
+//! to its line on a watcher's stdout, and from the command line starting an apply to the frame that shows it. Each
+//! prints its least, median and most on stderr; with `CANVAS_LAG_OUT` set it also appends every figure to the file
+//! that names, a path from the directory the test runs in, `crates/app`, unless absolute; with `CI` set it holds them
+//! to no bound:
+//!
+//! ```sh
+//! CANVAS_LAG_OUT="$PWD/exports/lag.txt" cargo test --offline -p symbios-canvas --test lifecycle lag_ -- --nocapture
+//! ```
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -1498,6 +1508,363 @@ fn a_watcher_gets_the_press_the_stand_in_makes_as_its_next_line_and_hears_when_t
         assert!(!output.is_ok());
         assert!(lines.try_recv().is_err(), "no line more");
     }
+}
+
+/// The variable that makes this test binary the `canvas` command line (canvas #47): set to the words of a command
+/// line as a JSON array, the binary run again with the arguments of [`canvas_child`] runs them as the `canvas` binary
+/// does ([`the_command_line_as_a_child_of_a_lag_test`]). The lag tests spawn command lines as an agent does, and the
+/// `canvas` binary itself is not built for this package's tests, so its library, built here, stands in for it.
+const AS_CANVAS: &str = "SCL_AS_CANVAS";
+
+/// How many runs a lag figure is the median of (owner, 2026-12-12).
+const LAG_RUNS: usize = 20;
+
+/// The owner's bound for the median lag from an input to its event's line on a watcher (2026-12-12).
+const PRESS_TO_LINE_BOUND: Duration = Duration::from_millis(50);
+
+/// The owner's bound for the median lag from the command line starting an apply to the frame that shows it
+/// (2026-12-12).
+const APPLY_TO_FRAME_BOUND: Duration = Duration::from_millis(100);
+
+/// Not a test: the `canvas` command line, run as a child process of a lag test ([`canvas_child`]), which reads what
+/// it prints. It prints as the `canvas` binary does, each line straight to stdout past the test harness's capture, and
+/// exits with the binary's code. Run as a test, without [`AS_CANVAS`] set, it does nothing.
+#[test]
+#[ignore = "the command line a lag test runs as a child process, not a test of its own"]
+fn the_command_line_as_a_child_of_a_lag_test() {
+    let Some(words) = std::env::var_os(AS_CANVAS) else {
+        return;
+    };
+    let words: Vec<String> = serde_json::from_str(words.to_str().unwrap()).unwrap();
+    let mut stdout = std::io::stdout().lock();
+    let output = run_to(&words, &Env::of_process(), &mut stdout);
+    writeln!(stdout, "{}", output.line().unwrap()).unwrap();
+    stdout.flush().unwrap();
+    std::process::exit(if output.is_ok() { 0 } else { 1 });
+}
+
+/// The command line `line` as a child process of this place, as an agent runs `canvas`: this test binary run again as
+/// the command line ([`AS_CANVAS`]), its stdout piped. The test harness writes a line of its own to stdout before the
+/// command line's, which [`answer_lines`] passes over.
+fn canvas_child(place: &Place, line: &[&str]) -> Command {
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--ignored",
+            "--exact",
+            "the_command_line_as_a_child_of_a_lag_test",
+            "--test-threads=1",
+            "-q",
+        ])
+        .env(AS_CANVAS, serde_json::to_string(line).unwrap())
+        .envs(place.vars())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    child
+}
+
+/// The lines of a command line's stdout that are JSON objects, each as it is read, with when: the command line's
+/// own, passing over what the test harness of [`canvas_child`] writes around them.
+fn answer_lines(stdout: impl std::io::Read + Send + 'static) -> mpsc::Receiver<(String, Instant)> {
+    let (each, lines) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            let at = Instant::now();
+            if line.starts_with('{') && each.send((line, at)).is_err() {
+                return;
+            }
+        }
+    });
+    lines
+}
+
+/// The median of `figures`: the middle one, or the mean of the two middle ones of an even count.
+fn median(figures: &[Duration]) -> Duration {
+    let mut sorted = figures.to_vec();
+    sorted.sort();
+    let middle = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        (sorted[middle - 1] + sorted[middle]) / 2
+    } else {
+        sorted[middle]
+    }
+}
+
+/// `duration` in milliseconds, to two places.
+fn ms(duration: Duration) -> String {
+    format!("{:.2}", duration.as_secs_f64() * 1000.0)
+}
+
+/// The date and time now, in UTC, as `2026-12-12 14:03:07 UTC`.
+fn utc_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (days, of_day) = (secs / 86_400, secs % 86_400);
+    // Days since 1970-01-01 to a civil date, after Howard Hinnant's `civil_from_days`.
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let of_era = shifted % 146_097;
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60
+    )
+}
+
+/// The figures of a lag test (canvas #47): their least, median and most on stderr, which `--nocapture` shows; with
+/// `CANVAS_LAG_OUT` set, every figure and then those three appended to the file it names, as a block headed by the
+/// test's name and the date, and never without it. On this machine the median is then held under `bound`; with `CI`
+/// set it is held to no bound, as the bounds are this machine's and a shared runner's software renderer is neither.
+fn hold_lag(test: &str, what: &str, figures: &[Duration], bound: Duration) {
+    let (least, middle, most) = (
+        *figures.iter().min().unwrap(),
+        median(figures),
+        *figures.iter().max().unwrap(),
+    );
+    let summary = format!(
+        "min {} ms, median {} ms, max {} ms over {} runs",
+        ms(least),
+        ms(middle),
+        ms(most),
+        figures.len()
+    );
+    eprintln!("lag, {what}: {summary}");
+    if let Some(out) = std::env::var_os("CANVAS_LAG_OUT") {
+        let runs: Vec<String> = figures.iter().map(|figure| ms(*figure)).collect();
+        let block = format!(
+            "{test}, {}\n{what}, in ms, run by run: {}\n{summary}\n\n",
+            utc_now(),
+            runs.join(" ")
+        );
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&out)
+            .unwrap_or_else(|error| {
+                panic!("CANVAS_LAG_OUT {}: {error}", Path::new(&out).display())
+            });
+        file.write_all(block.as_bytes()).unwrap();
+    }
+    if std::env::var_os("CI").is_some() {
+        eprintln!("lag, {what}: on CI, held to no bound");
+        return;
+    }
+    assert!(
+        middle < bound,
+        "lag, {what}: the median, {} ms, passes the owner's bound of {} ms ({summary})",
+        ms(middle),
+        ms(bound)
+    );
+}
+
+#[test]
+fn lag_from_a_stand_in_press_to_its_line_on_a_watchers_stdout_is_held_under_50_ms_at_the_median_of_20()
+ {
+    let place = Place::new("lag-press");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let document = place.dir.join("song.json");
+    fs::write(
+        &document,
+        json!({
+            "title": "Song",
+            "items": [{"id": "play", "content": {"kind": "button", "label": "Play", "value": "plays"}}],
+            "state": {"plays": 0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "song",
+        "--file",
+        document.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+
+    // The watcher: `canvas watch` as a child process, whose stdout is read line by line as it comes.
+    let mut watcher = canvas_child(&place, &["watch", "--session", "s1"])
+        .spawn()
+        .unwrap();
+    let lines = answer_lines(watcher.stdout.take().unwrap());
+    let within = Duration::from_secs(10);
+    let (answer, _) = lines.recv_timeout(within).expect("the watch's answer line");
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).unwrap(),
+        json!({"ok": true, "result": {"since": 0, "dropped": 0}})
+    );
+
+    // One press at a time, each sent once the line of the one before was read, and timed from just before its
+    // request is sent to the moment its line is read.
+    let mut figures = Vec::new();
+    for press in 1..=LAG_RUNS {
+        let sent = Instant::now();
+        let values = stand_in(&place, "song", json!([{"click": "play"}]));
+        let (line, at) = lines
+            .recv_timeout(within)
+            .unwrap_or_else(|_| panic!("press {press}: no line on the watcher"));
+        figures.push(at.saturating_duration_since(sent));
+        assert_eq!(values, json!({"plays": press}), "press {press}");
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["seq"], press, "press {press}: its own event: {event}");
+        assert_eq!(
+            (event["session"].as_str(), event["board"].as_str()),
+            (Some("s1"), Some("song")),
+            "{event}"
+        );
+        assert_eq!(event["by"], "stand_in", "{event}");
+        assert_eq!(event["kind"], "press", "{event}");
+        assert_eq!(
+            event["payload"],
+            json!({"item": "play", "label": "Play"}),
+            "{event}"
+        );
+    }
+
+    assert!(place.run(&["stop"]).is_ok());
+    let deadline = Instant::now() + within;
+    while watcher.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if watcher.try_wait().unwrap().is_none() {
+        // INTENTIONAL: best effort; the assertion below says what went wrong.
+        let _ = watcher.kill();
+        let _ = watcher.wait();
+        panic!("the watcher did not end with the canvas");
+    }
+    let (last, _) = lines.recv_timeout(within).expect("the watch's last line");
+    assert_eq!(
+        serde_json::from_str::<Value>(&last).unwrap()["error"]["code"],
+        "not_running",
+        "the canvas ended the watch: {last}"
+    );
+    hold_lag(
+        "lag_from_a_stand_in_press_to_its_line_on_a_watchers_stdout",
+        "from a stand-in press to its line on a watcher's stdout",
+        &figures,
+        PRESS_TO_LINE_BOUND,
+    );
+}
+
+#[test]
+fn lag_from_the_command_line_starting_an_apply_to_the_frame_that_shows_it_is_held_under_100_ms_at_the_median_of_20()
+ {
+    let place = Place::rendering("lag-apply");
+    // Small pictures: the figure is of the path, not of a large picture's pixels.
+    let started = run(
+        &["start".to_owned()],
+        &Env::new(
+            place
+                .vars()
+                .into_iter()
+                .chain([("CANVAS_RENDER_SIZE", OsString::from("320x200"))]),
+            None,
+        ),
+    );
+    place.watch(pid(result(&started)));
+    let path = |name: &str| place.dir.join(name).to_str().unwrap().to_owned();
+
+    let mut figures = Vec::new();
+    let mut before: Option<image::RgbImage> = None;
+    for apply in 1..=LAG_RUNS {
+        // Each apply a new revision: the title and the text change.
+        let document = path(&format!("lag-{apply}.json"));
+        fs::write(
+            &document,
+            json!({
+                "title": format!("Lag {apply}"),
+                "items": [{"id": "count", "content": {"kind": "text", "text": format!("Applied {apply} times")}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let picture = path(&format!("lag-{apply}.png"));
+        let mut command = canvas_child(
+            &place,
+            &[
+                "board",
+                "apply",
+                "lag",
+                "--file",
+                &document,
+                "--snapshot",
+                &picture,
+                "--session",
+                "s1",
+            ],
+        );
+        let spawned = std::time::SystemTime::now();
+        let child = command.output().unwrap();
+        let printed = String::from_utf8_lossy(&child.stdout);
+        let line = printed
+            .lines()
+            .rfind(|line| line.starts_with('{'))
+            .unwrap_or_else(|| {
+                panic!("apply {apply}: the command line printed no answer: {printed}")
+            });
+        let answer: Value = serde_json::from_str(line).unwrap();
+        assert!(child.status.success(), "apply {apply}: {answer}");
+        let made = &answer["result"];
+        assert_eq!(
+            made["revision"], apply,
+            "apply {apply}: a new revision: {made}"
+        );
+        let saved = &made["snapshot"]["result"];
+        assert_eq!(
+            saved["revision"], made["revision"],
+            "apply {apply}: the picture shows the applied revision: {made}"
+        );
+        assert_eq!(
+            (&saved["width"], &saved["height"]),
+            (&json!(320), &json!(200)),
+            "{made}"
+        );
+        let drawn_at = saved["drawn_at"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("apply {apply}: no drawn_at: {made}"));
+        let spawned_at = spawned
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_micros();
+        let lag = u128::from(drawn_at)
+            .checked_sub(spawned_at)
+            .unwrap_or_else(|| {
+                panic!("apply {apply}: drawn at {drawn_at} us, before the spawn at {spawned_at} us")
+            });
+        figures.push(Duration::from_micros(u64::try_from(lag).unwrap()));
+        // And the picture differs from the one before, as its title and its text do.
+        let shown = image::open(&picture).unwrap().into_rgb8();
+        if let Some(before) = &before {
+            assert_ne!(
+                before, &shown,
+                "apply {apply}: the picture changed with the board"
+            );
+        }
+        before = Some(shown);
+    }
+    hold_lag(
+        "lag_from_the_command_line_starting_an_apply_to_the_frame_that_shows_it",
+        "from the command line starting an apply to the frame that shows it",
+        &figures,
+        APPLY_TO_FRAME_BOUND,
+    );
 }
 
 #[test]
@@ -4018,7 +4385,9 @@ fn drawings_on_the_page() -> Vec<Value> {
         .expect("the page has a section on drawings")
         .1
         .lines()
-        .filter(|line| line.contains(r#""kind": "draw""#))
+        .filter(|line| {
+            line.contains(r#""command": "item_put""#) && line.contains(r#""kind": "draw""#)
+        })
         .map(|line| serde_json::from_str::<Value>(line).unwrap()["request"]["item"].clone())
         .collect()
 }
@@ -5096,5 +5465,643 @@ fn a_waiting_events_call_whose_client_went_stops_listening_at_once_and_a_later_p
         after,
         json!({"session": "s1", "watches": 0, "waiting": 0, "read": 0, "newest": 2, "looked": null}),
         "the later press is unread, and nobody listens"
+    );
+}
+
+/// The done test of canvas #49: a clock at 90 beats a minute, played from the command line, read against the system's
+/// clock over several seconds, with a cue every beat whose events are timed as they reach a waiting agent; then what
+/// pause, seek and toggle answer, and the clock standing still after a restart. The worst offsets are printed, which
+/// `--nocapture` shows; the bounds asserted are loose, as a test machine may be loaded.
+#[test]
+fn a_clock_keeps_to_the_system_clock_its_cues_come_on_the_beat_and_it_stands_still_after_a_restart()
+{
+    const TEMPO: f64 = 90.0;
+    const BEATS: usize = 9;
+    let beat_secs = 60.0 / TEMPO;
+    let place = Place::new("clock");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    let document = place.dir.join("song.json");
+    fs::write(
+        &document,
+        json!({"title": "Song", "items": [
+            {"id": "go", "content": {"kind": "transport", "label": "Song", "clock": "song"}}
+        ], "clocks": {"song": {"tempo": TEMPO, "loop": [0, 64], "cues": [
+            {"every": 1, "do": [{"send": "beat"}]}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let applied = s1(&[
+        "board",
+        "apply",
+        "song",
+        "--file",
+        document.to_str().unwrap(),
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let standing = result(&s1(&["state", "get", "song"]))["clocks"]["song"].clone();
+    assert_eq!(
+        standing,
+        json!({"playing": false, "position": 0, "tempo": 90})
+    );
+
+    // The agent waits for the beats' events on a thread of its own, and notes when each page reaches it.
+    let vars = place.vars();
+    let agent = thread::spawn(move || {
+        let mut since = 0;
+        let mut arrived: Vec<(Value, f64)> = Vec::new();
+        let until = Instant::now() + Duration::from_secs(30);
+        while arrived.len() < BEATS && Instant::now() < until {
+            let line: Vec<String> = [
+                "events",
+                "--since",
+                &since.to_string(),
+                "--wait",
+                "10",
+                "--session",
+                "s1",
+            ]
+            .map(String::from)
+            .to_vec();
+            let output = run(&line, &Env::new(vars.clone(), None));
+            let at = unix_now();
+            let Answer::Done(page) = output.answer() else {
+                panic!("{:?}", output.answer());
+            };
+            since = page["next"].as_u64().unwrap();
+            for event in page["events"].as_array().unwrap() {
+                arrived.push((event.clone(), at));
+            }
+        }
+        arrived
+    });
+    thread::sleep(Duration::from_millis(300));
+
+    let before = unix_now();
+    let played = result(&s1(&["clock", "song", "song", "play"])).clone();
+    let after = unix_now();
+    // The canvas set the clock going between the two.
+    let started = f64::midpoint(before, after);
+    let bracket = after - before;
+    assert_eq!(played["playing"], true);
+    assert_eq!(played["tempo"], 90);
+
+    // The position read now and then over several seconds, against the time passed on the system's clock. Each
+    // read is held to what it can tell: the canvas read the clock somewhere within the read's round trip, and set it
+    // going somewhere within the play's, so only what lies past half of both is the clock's own error.
+    let mut worst_position: f64 = 0.0;
+    let mut worst_beyond: f64 = f64::NEG_INFINITY;
+    let mut worst_trip: f64 = 0.0;
+    let mut reads = 0;
+    let reading_until = Instant::now() + Duration::from_secs_f64(beat_secs * BEATS as f64 - 0.2);
+    while Instant::now() < reading_until {
+        let asked = unix_now();
+        let read = result(&s1(&["state", "get", "song"]))["clocks"]["song"].clone();
+        let answered = unix_now();
+        let expected = (f64::midpoint(asked, answered) - started) * TEMPO / 60.0;
+        let off = (read["position"].as_f64().unwrap() - expected) * 60.0 / TEMPO;
+        worst_position = worst_position.max(off.abs());
+        worst_beyond = worst_beyond.max(off.abs() - (answered - asked + bracket) / 2.0);
+        worst_trip = worst_trip.max(answered - asked);
+        reads += 1;
+        thread::sleep(Duration::from_millis(200));
+    }
+    let arrived = agent.join().unwrap();
+
+    // Each beat's event, by the clock, at its beat, as the canvas recorded it and as it reached the agent.
+    let mut worst_recorded: f64 = 0.0;
+    let mut worst_arrival: f64 = 0.0;
+    assert!(arrived.len() >= BEATS, "{arrived:?}");
+    for (index, (event, at)) in arrived.iter().take(BEATS).enumerate() {
+        assert_eq!(event["by"], "clock", "{event}");
+        assert_eq!(event["kind"], "send");
+        let beat = index as f64;
+        assert_eq!(
+            event["payload"],
+            json!({"what": "beat", "values": {}, "clock": "song", "at": index})
+        );
+        let due = started + beat * beat_secs;
+        worst_recorded = worst_recorded.max((event["time"].as_f64().unwrap() - due).abs());
+        // A page that reached the agent before the beat was due would be a cue run early.
+        assert!(
+            *at + 0.005 >= due - bracket,
+            "beat {index} reached the agent {}s early",
+            due - at
+        );
+        worst_arrival = worst_arrival.max(at - due);
+    }
+    eprintln!(
+        "clock at {TEMPO} beats a minute: {reads} reads over {:.1} s, the position at most {:.2} ms off the system \
+         clock, at most {:.2} ms past what the reads can tell (each read's round trip at most {:.2} ms); {BEATS} cues \
+         every beat: recorded at most {:.1} ms off their beat, reached the waiting agent at most {:.1} ms after it; \
+         the play's own bracket {:.2} ms",
+        beat_secs * BEATS as f64,
+        worst_position * 1000.0,
+        worst_beyond.max(0.0) * 1000.0,
+        worst_trip * 1000.0,
+        worst_recorded * 1000.0,
+        worst_arrival * 1000.0,
+        bracket * 1000.0
+    );
+    assert!(
+        worst_beyond < 0.005,
+        "the position strays {worst_beyond} s past what the reads can tell"
+    );
+    assert!(worst_recorded < 0.25, "a cue strays {worst_recorded} s");
+    assert!(
+        worst_arrival < 0.5,
+        "a cue reaches the agent {worst_arrival} s late"
+    );
+
+    // Pause, seek and toggle each answer where the clock stands then; paused, it stands still.
+    let paused = result(&s1(&["clock", "song", "song", "pause"])).clone();
+    assert_eq!(paused["playing"], false);
+    thread::sleep(Duration::from_millis(300));
+    let still = result(&s1(&["state", "get", "song"]))["clocks"]["song"].clone();
+    assert_eq!(still["position"], paused["position"]);
+    let sought = result(&s1(&["clock", "song", "song", "seek", "4"])).clone();
+    assert_eq!(
+        sought,
+        json!({"board": "song", "clock": "song", "playing": false, "position": 4, "tempo": 90})
+    );
+    let toggled = result(&s1(&["clock", "song", "song", "toggle"])).clone();
+    assert_eq!(toggled["playing"], true);
+    assert_eq!(
+        code(&s1(&["clock", "song", "ghost", "play"])),
+        Code::NoSuchClock
+    );
+    let events_before_stop = result(&s1(&["events", "--since", "0"]))["events"]
+        .as_array()
+        .unwrap()
+        .len();
+
+    // The canvas ends while the clock plays: it comes back standing still where it was.
+    thread::sleep(Duration::from_millis(400));
+    assert!(place.run(&["stop"]).is_ok());
+    assert!(ends(first), "the first canvas ended");
+    let second = pid(result(&place.run(&["start"])));
+    place.watch(second);
+    let back = result(&s1(&["state", "get", "song"]))["clocks"]["song"].clone();
+    thread::sleep(Duration::from_millis(500));
+    let later = result(&s1(&["state", "get", "song"]))["clocks"]["song"].clone();
+    assert_eq!(back["playing"], false, "{back}");
+    let stood = back["position"].as_f64().unwrap();
+    assert!(stood > 4.5 && stood < 6.0, "it stood where it was: {back}");
+    assert_eq!(later, back, "and stands still");
+    let events_after = result(&s1(&["events", "--since", "0"]))["events"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!(events_after >= events_before_stop);
+}
+
+/// The clocks of session `s1`'s board `board` after the stand-in's steps `input` ran on it, as [`stand_in`] sends them.
+fn stand_in_clocks(place: &Place, board: &str, input: Value) -> Value {
+    let call = Call::new(
+        Some(Id::new("s1").unwrap()),
+        Request::StandIn {
+            board: Id::new(board).unwrap(),
+            input: serde_json::from_value(input).unwrap(),
+            size: None,
+        },
+    );
+    match client::call(&place.socket(), &call).unwrap().answer {
+        Answer::Done(result) => result["clocks"].clone(),
+        Answer::Failed(failure) => panic!("failed: {failure:?}"),
+    }
+}
+
+#[test]
+fn the_stand_in_plays_and_pauses_a_clock_with_its_transports_button_and_seeks_it_with_its_slider() {
+    let place = Place::new("transport");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let document = place.dir.join("song.json");
+    fs::write(
+        &document,
+        json!({"title": "Song", "items": [
+            {"id": "go", "content": {"kind": "transport", "clock": "song", "range": [0, 16]}}
+        ], "clocks": {"song": {"tempo": 60}}})
+        .to_string(),
+    )
+    .unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "song",
+        "--file",
+        document.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+
+    // The button is the first thing in the transport's top row, the slider its whole bottom row.
+    let played = stand_in_clocks(&place, "song", json!([{"click": "go", "at": [0.02, 0.25]}]));
+    let paused = stand_in_clocks(&place, "song", json!([{"click": "go", "at": [0.02, 0.25]}]));
+    let sought = stand_in_clocks(&place, "song", json!([{"click": "go", "at": [0.5, 0.8]}]));
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+
+    assert_eq!(played["song"]["playing"], true, "{played}");
+    assert_eq!(paused["song"]["playing"], false, "{paused}");
+    let position = sought["song"]["position"].as_f64().unwrap();
+    assert_eq!(sought["song"]["playing"], false, "{sought}");
+    assert!(
+        (position - 8.0).abs() < 1.0,
+        "half way along a slider over 0 to 16: {sought}"
+    );
+    assert_eq!(
+        events,
+        json!([]),
+        "the stand-in's use of a transport is no event"
+    );
+}
+
+/// The columns of the middle row of `picture` that `holds` takes: the first and the last.
+fn columns_in_middle(
+    picture: &image::RgbImage,
+    holds: impl Fn([u8; 3]) -> bool,
+) -> Option<(u32, u32)> {
+    let rows: Vec<u32> = (0..picture.height())
+        .filter(|row| (0..picture.width()).any(|column| holds(picture.get_pixel(column, *row).0)))
+        .collect();
+    let row = rows[rows.len() / 2];
+    let columns: Vec<u32> = (0..picture.width())
+        .filter(|column| holds(picture.get_pixel(*column, row).0))
+        .collect();
+    Some((*columns.first()?, *columns.last()?))
+}
+
+#[test]
+fn a_playhead_crosses_its_drawing_in_time_with_its_clock_and_stands_where_the_clock_stands_when_paused()
+ {
+    let place = Place::rendering("tracks");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    // A drawing 640 units wide, its ground green, its playhead a blue bar 6 units wide round its group's 0, which a
+    // track moves across it over 16 beats of a clock at 120 beats a minute.
+    let document = json!({
+        "title": "Song",
+        "items": [{"id": "bars", "content": {"kind": "draw", "view": [0, 0, 640, 100], "shapes": [
+            {"rect": [0, 0, 640, 100], "fill": "#00a000"},
+            {"id": "playhead", "group": [{"rect": [-3, 0, 6, 100], "fill": "#0000ff"}]}
+        ]}}],
+        "clocks": {"song": {"tempo": 120}},
+        "tracks": [{"clock": "song", "item": "bars", "shape": "playhead", "property": "move",
+                    "keys": [[0, [0, 0]], [16, [640, 0]]]}]
+    });
+    let file = place.dir.join("song.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = s1(&["board", "apply", "song", "--file", file.to_str().unwrap()]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let read_back = result(&s1(&["board", "get", "song"]))["tracks"].clone();
+    assert_eq!(read_back, document["tracks"]);
+    let shot = |name: &str| {
+        let out = place.dir.join(name);
+        let taken = s1(&[
+            "snapshot",
+            "song",
+            "--item",
+            "bars",
+            "--out",
+            out.to_str().unwrap(),
+            "--size",
+            "800x200",
+        ]);
+        assert!(taken.is_ok(), "{:?}", taken.answer());
+        picture(&out, 800, 200)
+    };
+    let green = |[red, green, blue]: [u8; 3]| green > 120 && red < 60 && blue < 60;
+    let blue = |[red, green, blue]: [u8; 3]| blue > 150 && red < 60 && green < 60;
+    // The playhead's column, as the centre of its pixels, each pixel counted at its middle.
+    let playhead = |picture: &image::RgbImage| {
+        let (count, (x, _)) = centre_of(picture, blue);
+        assert!(count > 100, "the playhead is drawn: {count} pixels");
+        x + 0.5
+    };
+
+    let played = s1(&["clock", "song", "song", "play"]);
+    assert!(played.is_ok(), "{:?}", played.answer());
+    // A beat in, clear of the drawing's left edge, and another beat on: 40 units a beat.
+    thread::sleep(Duration::from_millis(500));
+    let first = shot("first.png");
+    thread::sleep(Duration::from_millis(500));
+    let second = shot("second.png");
+    let paused = s1(&["clock", "song", "song", "pause"]);
+    assert!(paused.is_ok(), "{:?}", paused.answer());
+    let stands = result(&s1(&["state", "get", "song"]))["clocks"]["song"].clone();
+    let still = shot("paused.png");
+    if let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from) {
+        fs::create_dir_all(&dir).unwrap();
+        for (name, picture) in [("first", &first), ("second", &second), ("paused", &still)] {
+            picture
+                .save(dir.join(format!("playhead-{name}.png")))
+                .unwrap();
+        }
+    }
+
+    let (one, two) = (playhead(&first), playhead(&second));
+    assert!(
+        two > one + 20.0,
+        "the second snapshot shows it further right: {one} then {two}"
+    );
+    assert_eq!(stands["playing"], false);
+    let position = stands["position"].as_f64().unwrap();
+    assert!(position > 0.0 && position < 16.0, "{stands}");
+    // Where the drawing is in the picture: its green ground, which the playhead covers a bar of.
+    let (left, right) = columns_in_middle(&still, green).expect("the ground is drawn");
+    let scale = f64::from(right + 1 - left) / 640.0;
+    let expected = f64::from(left) + position * 40.0 * scale;
+    let column = playhead(&still);
+    eprintln!(
+        "playhead: {one:.2} then {two:.2} as the clock played; paused at beat {position:.4}, column {column:.2} for \
+         {expected:.2} (the ground from {left} to {right}, {scale:.4} pixels a unit)"
+    );
+    assert!(
+        (column - expected).abs() <= 1.0,
+        "the playhead at column {column}, the position {position} puts it at {expected}"
+    );
+}
+
+#[test]
+fn a_strip_of_five_moments_of_a_running_progression_shows_the_playhead_at_five_places_and_moves_nothing()
+ {
+    let place = Place::rendering("strip");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    // As the playhead test's progression (#50), its view wide enough round its green ground of 640 units that the
+    // playhead, a blue bar 6 units wide, is whole at both ends: a track moves it 40 units a beat over 16 beats.
+    let document = json!({
+        "title": "Song",
+        "items": [{"id": "bars", "content": {"kind": "draw", "view": [-20, 0, 680, 100], "shapes": [
+            {"rect": [0, 0, 640, 100], "fill": "#00a000"},
+            {"id": "playhead", "group": [{"rect": [-3, 0, 6, 100], "fill": "#0000ff"}]}
+        ]}}],
+        "state": {"part": 0, "seen": false},
+        // Were a moment's value set on the board, this would set another and record an event.
+        "when": [{"changes": "part", "do": [{"set": {"seen": true}}, {"send": "part", "values": ["part"]}]}],
+        "clocks": {"song": {"tempo": 120}},
+        "tracks": [{"clock": "song", "item": "bars", "shape": "playhead", "property": "move",
+                    "keys": [[0, [0, 0]], [16, [640, 0]]]}]
+    });
+    let file = place.dir.join("song.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = s1(&["board", "apply", "song", "--file", file.to_str().unwrap()]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let played = s1(&["clock", "song", "song", "play"]);
+    assert!(played.is_ok(), "{:?}", played.answer());
+    // The clock runs on through the strip at 2 beats a second: the time from before the first look at it to after
+    // the last bounds how far it may go, which a moment's position reaching it would pass.
+    let started = Instant::now();
+    let before = result(&s1(&["state", "get", "song"])).clone();
+
+    let out = place.dir.join("strip.png");
+    let taken = s1(&[
+        "snapshot",
+        "song",
+        "--item",
+        "bars",
+        "--out",
+        out.to_str().unwrap(),
+        "--size",
+        "640x240",
+        "--at",
+        "0",
+        "--at",
+        "4",
+        "--at",
+        "8",
+        "--at",
+        "12",
+        "--at",
+        "16",
+        "--state",
+        "part=1",
+    ]);
+    assert!(taken.is_ok(), "{:?}", taken.answer());
+    let answer = result(&taken).clone();
+    let after = result(&s1(&["state", "get", "song"])).clone();
+    let elapsed = started.elapsed().as_secs_f64();
+    let events = result(&s1(&["events", "--since", "0"]))["events"].clone();
+    let revision = result(&s1(&["board", "get", "song"]))["revision"].clone();
+
+    // Five frames of 640x240 in one row, as 6 fit in 4,096 pixels, each under a band.
+    assert_eq!(answer["moments"], 5, "{answer}");
+    let frames = answer["frames"]
+        .as_array()
+        .expect("a strip says where its frames are");
+    assert_eq!(frames.len(), 5);
+    let band = frames[0]["band"].as_u64().unwrap();
+    assert!(band >= 16, "a band of one line: {band}");
+    assert_eq!(answer["width"], 3200);
+    assert_eq!(answer["height"], 240 + band);
+    let strip = picture(&out, 3200, 240 + u32::try_from(band).unwrap());
+    if let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from) {
+        fs::create_dir_all(&dir).unwrap();
+        strip.save(dir.join("strip.png")).unwrap();
+    }
+    let beats = [0.0, 4.0, 8.0, 12.0, 16.0];
+    let green = |[red, green, blue]: [u8; 3]| green > 120 && red < 60 && blue < 60;
+    let blue = |[red, green, blue]: [u8; 3]| blue > 150 && red < 60 && green < 60;
+    let crops: Vec<(image::RgbImage, image::RgbImage)> = frames
+        .iter()
+        .zip(beats)
+        .enumerate()
+        .map(|(index, (frame, beat))| {
+            let at = |key: &str| u32::try_from(frame[key].as_u64().unwrap()).unwrap();
+            assert_eq!(
+                (
+                    at("x"),
+                    at("y"),
+                    at("width"),
+                    at("height"),
+                    u64::from(at("band"))
+                ),
+                (
+                    640 * u32::try_from(index).unwrap(),
+                    at("band"),
+                    640,
+                    240,
+                    band
+                ),
+                "{frame}"
+            );
+            assert_eq!(frame["words"], format!("song {beat}, part=1"), "{frame}");
+            let board = image::imageops::crop_imm(&strip, at("x"), at("y"), 640, 240).to_image();
+            let above = image::imageops::crop_imm(&strip, at("x"), 0, 640, at("band")).to_image();
+            (board, above)
+        })
+        .collect();
+    // Where the ground is, from the frame whose playhead stands in its middle, clear of both its ends; every frame
+    // places the drawing alike.
+    let (left, right) = columns_in_middle(&crops[2].0, green).expect("the ground is drawn");
+    let scale = f64::from(right + 1 - left) / 640.0;
+    let mut columns = Vec::new();
+    for ((board, above), beat) in crops.iter().zip(beats) {
+        let (count, (x, _)) = centre_of(board, blue);
+        assert!(
+            count > 100,
+            "the playhead is drawn at beat {beat}: {count} pixels"
+        );
+        let column = x + 0.5;
+        let expected = f64::from(left) + beat * 40.0 * scale;
+        columns.push((beat, column, expected));
+        // The band names its moment in the theme's text colour, over a ground of its own, and holds none of the board.
+        let ground = above.get_pixel(above.width() - 1, 0).0;
+        let words = above
+            .pixels()
+            .filter(|pixel| (0..3).any(|channel| pixel.0[channel].abs_diff(ground[channel]) > 50))
+            .count();
+        assert!(
+            words > 30,
+            "the band at beat {beat} shows its words: {words} pixels"
+        );
+        assert_eq!(
+            above
+                .pixels()
+                .filter(|pixel| green(pixel.0) || blue(pixel.0))
+                .count(),
+            0
+        );
+    }
+    eprintln!(
+        "strip: the ground from {left} to {right}, {scale:.4} pixels a unit; {}",
+        columns
+            .iter()
+            .map(|(beat, column, expected)| format!(
+                "beat {beat}: column {column:.2} for {expected:.2}"
+            ))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    for (beat, column, expected) in &columns {
+        assert!(
+            (column - expected).abs() <= 1.0,
+            "the playhead at column {column} at beat {beat}, where its track puts it at {expected}"
+        );
+    }
+    for (one, other) in crops.iter().zip(crops.iter().skip(1)) {
+        assert_ne!(one.1, other.1, "each band names its own moment");
+    }
+
+    // Nothing of it reached the board: its clock plays on from where it stood, at its tempo, its values and revision
+    // are as they were, no `when` ran, and no event was recorded.
+    assert_eq!(before["clocks"]["song"]["playing"], true, "{before}");
+    assert_eq!(after["clocks"]["song"]["playing"], true, "{after}");
+    let (was, is) = (
+        before["clocks"]["song"]["position"].as_f64().unwrap(),
+        after["clocks"]["song"]["position"].as_f64().unwrap(),
+    );
+    assert!(is > was, "the clock ran on: {was} then {is}");
+    assert!(
+        is - was <= 2.0 * elapsed + 0.5,
+        "the clock ran on at its tempo alone: {was} then {is} in {elapsed:.2} s"
+    );
+    assert_eq!(after["state"], before["state"]);
+    assert_eq!(after["state"], json!({"part": 0, "seen": false}));
+    assert_eq!(revision, 1);
+    assert_eq!(events, json!([]), "the snapshot recorded no event");
+}
+
+#[test]
+fn a_frame_of_a_strip_draws_an_item_alone_as_a_picture_of_its_size_does() {
+    let place = Place::rendering("strip-feed");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    // A chat of more lines than its picture holds, which sticks to its newest line over its field, on a board with a
+    // clock for the moments: the feed takes the height its picture leaves it, and a frame under a band is no taller.
+    let document = json!({
+        "title": "Talk",
+        "items": [{"id": "chat", "title": "Chat", "content": {"kind": "feed", "chat": true}}],
+        "clocks": {"song": {}}
+    });
+    let file = place.dir.join("talk.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = s1(&["board", "apply", "talk", "--file", file.to_str().unwrap()]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    for line in 1..=12 {
+        let said = place.run_with_input(
+            &["say", "talk", "--stdin", "--session", "s1"],
+            format!("Line {line} of the talk.").as_bytes(),
+        );
+        assert!(said.is_ok(), "{:?}", said.answer());
+    }
+    let (one, two) = (place.dir.join("one.png"), place.dir.join("two.png"));
+    let alone = s1(&[
+        "snapshot",
+        "talk",
+        "--item",
+        "chat",
+        "--size",
+        "400x300",
+        "--out",
+        one.to_str().unwrap(),
+    ]);
+    assert!(alone.is_ok(), "{:?}", alone.answer());
+    let strip = s1(&[
+        "snapshot",
+        "talk",
+        "--item",
+        "chat",
+        "--size",
+        "400x300",
+        "--out",
+        two.to_str().unwrap(),
+        "--at",
+        "0",
+        "--at",
+        "1",
+    ]);
+    assert!(strip.is_ok(), "{:?}", strip.answer());
+    let band = u32::try_from(result(&strip)["frames"][0]["band"].as_u64().unwrap()).unwrap();
+    let one = picture(&one, 400, 300);
+    let two = picture(&two, 800, 300 + band);
+    if let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from) {
+        fs::create_dir_all(&dir).unwrap();
+        one.save(dir.join("feed-alone.png")).unwrap();
+        two.save(dir.join("feed-strip.png")).unwrap();
+    }
+    for frame in 0..2 {
+        let drawn = image::imageops::crop_imm(&two, 400 * frame, band, 400, 300).to_image();
+        let off = drawn
+            .pixels()
+            .zip(one.pixels())
+            .filter(|(this, that)| {
+                (0..3).any(|channel| this.0[channel].abs_diff(that.0[channel]) > 2)
+            })
+            .count();
+        assert!(
+            off <= 400 * 300 / 200,
+            "frame {frame} draws the feed as the picture of its size does: {off} pixels differ"
+        );
+    }
+    // The feed fits its picture: its field is whole, and the picture's last rows, under it, are the ground alone.
+    let ground = one.get_pixel(399, 299).0;
+    let under = (290..300)
+        .flat_map(|y| (0..400).map(move |x| (x, y)))
+        .filter(|&(x, y)| one.get_pixel(x, y).0 != ground)
+        .count();
+    assert_eq!(
+        under, 0,
+        "the field is whole above the picture's bottom edge"
     );
 }

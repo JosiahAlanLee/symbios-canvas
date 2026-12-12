@@ -33,7 +33,7 @@ pub struct Event {
 }
 
 /// What set an event off, as an event says it in `by`, or who wrote a note ([`Note`](crate::Note)). Only
-/// [`By::Person`] is the person's own; more causes come with later builds, such as a board's clock.
+/// [`By::Person`] is the person's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum By {
@@ -45,11 +45,14 @@ pub enum By {
     /// event; or, for a note, the agent of the board's session, which wrote it with `note_add`. An agent's note is no
     /// event.
     Agent,
+    /// Since 0.1.0 (canvas #49): a clock of the board, whose cue ran the actions that sent the event, or changed a
+    /// value a `when` of the board follows. A clock writes no note.
+    Clock,
 }
 
 impl By {
     /// Every cause this build names, in its order.
-    pub const ALL: [Self; 3] = [Self::Person, Self::StandIn, Self::Agent];
+    pub const ALL: [Self; 4] = [Self::Person, Self::StandIn, Self::Agent, Self::Clock];
 
     /// Its name, as an event carries it in `by`.
     pub fn name(self) -> &'static str {
@@ -57,6 +60,7 @@ impl By {
             Self::Person => "person",
             Self::StandIn => "stand_in",
             Self::Agent => "agent",
+            Self::Clock => "clock",
         }
     }
 }
@@ -135,7 +139,8 @@ pub enum EventKind {
         label: String,
     },
     /// A `send` action ran ([`Action::Send`](crate::Action::Send)), with the values it names as they stood after the
-    /// actions before it, and what ran it: an item, a key or a value's change, one of `item`, `key` and `when`.
+    /// actions before it, and what ran it: an item, a key, a value's change or a clock's cue, one of `item`, `key`,
+    /// `when` and `clock`.
     Send {
         /// What the board calls it, as the action gives it.
         what: Id,
@@ -172,6 +177,16 @@ pub enum EventKind {
         /// The value whose change a `when` follows, whose actions ran it.
         #[serde(skip_serializing_if = "Option::is_none")]
         when: Option<Id>,
+        /// Since 0.1.0 (canvas #49): the clock whose cue ran it, with `at`; the event says `by` `clock`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        clock: Option<Id>,
+        /// Since 0.1.0 (canvas #49): with `clock`, the beat of the cue that ran it: its `at`, or the position of an
+        /// `every` it passed.
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "crate::control::write_some_number"
+        )]
+        at: Option<f64>,
     },
 }
 
@@ -281,6 +296,8 @@ mod tests {
                     link: None,
                     key: None,
                     when: None,
+                    clock: None,
+                    at: None,
                 },
                 "send",
                 json!({ "what": "note", "values": {"text": "hi"}, "item": "box", "label": "Note" }),
@@ -297,6 +314,8 @@ mod tests {
                     link: None,
                     key: Some("Ctrl+N".into()),
                     when: None,
+                    clock: None,
+                    at: None,
                 },
                 "send",
                 json!({ "what": "next", "values": {}, "key": "Ctrl+N" }),
@@ -313,6 +332,8 @@ mod tests {
                     link: None,
                     key: None,
                     when: None,
+                    clock: None,
+                    at: None,
                 },
                 "send",
                 json!({
@@ -335,6 +356,8 @@ mod tests {
                     link: Some(item("open-plan")),
                     key: None,
                     when: None,
+                    clock: None,
+                    at: None,
                 },
                 "send",
                 json!({
@@ -357,9 +380,29 @@ mod tests {
                     link: None,
                     key: None,
                     when: None,
+                    clock: None,
+                    at: None,
                 },
                 "send",
                 json!({"what": "picked", "values": {}, "item": "chord", "point": [12.5, 40.0], "shape": "root"}),
+            ),
+            (
+                11,
+                EventKind::Send {
+                    what: item("beat"),
+                    values: State::new(),
+                    item: None,
+                    label: None,
+                    point: None,
+                    shape: None,
+                    link: None,
+                    key: None,
+                    when: None,
+                    clock: Some(item("song")),
+                    at: Some(4.0),
+                },
+                "send",
+                json!({"what": "beat", "values": {}, "clock": "song", "at": 4}),
             ),
         ] {
             let mut wire = head(seq);

@@ -35,6 +35,9 @@ pub enum Control {
     Number(Number),
     /// Text typed, on one line or several.
     Field(Field),
+    /// Since 0.1.0 (canvas #49): a clock's transport: play and pause in one button, the position, and a slider that
+    /// seeks.
+    Transport(TransportControl),
 }
 
 /// A button the person presses.
@@ -299,10 +302,52 @@ impl Field {
     pub const MOST_LINES: u32 = 40;
 }
 
+/// A clock's transport, which the person plays, pauses and seeks the clock with (canvas #49): one button that plays
+/// the clock while it stands and pauses it while it runs, its position in beats, to one decimal, and a slider that
+/// seeks it, over `range`, or over the clock's loop without one; with neither, no slider. It shows no value of the
+/// board's state: the clock's run is the board's own, and the person's use of it is no event, as a slider's move is
+/// not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransportControl {
+    /// Words beside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The clock, which the board's document declares.
+    pub clock: Id,
+    /// `[from, to]` in beats, `from` below `to`, the ends of its slider; the clock's loop when not given.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "write_some_pair"
+    )]
+    pub range: Option<[f64; 2]>,
+}
+
+/// Writes two numbers that are given as [`write_number`] writes one.
+fn write_some_pair<S: Serializer>(
+    pair: &Option<[f64; 2]>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match pair {
+        Some([from, to]) => {
+            [StateValue::Number(*from), StateValue::Number(*to)].serialize(serializer)
+        }
+        None => serializer.serialize_none(),
+    }
+}
+
 impl Control {
     /// Every control's kind, as `kind` carries it.
-    pub const KINDS: [&'static str; 6] =
-        ["button", "toggle", "choice", "slider", "number", "field"];
+    pub const KINDS: [&'static str; 7] = [
+        "button",
+        "toggle",
+        "choice",
+        "slider",
+        "number",
+        "field",
+        "transport",
+    ];
 
     /// Its kind's name, as `kind` carries it.
     pub fn kind(&self) -> &'static str {
@@ -313,6 +358,7 @@ impl Control {
             Self::Slider(_) => "slider",
             Self::Number(_) => "number",
             Self::Field(_) => "field",
+            Self::Transport(_) => "transport",
         }
     }
 
@@ -326,6 +372,7 @@ impl Control {
             Self::Slider(slider) => (&slider.value, StateType::Number),
             Self::Number(number) => (&number.value, StateType::Number),
             Self::Field(field) => (&field.value, StateType::Text),
+            Self::Transport(_) => return None,
         };
         Some(Shows {
             kind: self.kind(),
@@ -343,7 +390,8 @@ impl Control {
             | Self::Choice(Choice { label, .. })
             | Self::Slider(Slider { label, .. })
             | Self::Number(Number { label, .. })
-            | Self::Field(Field { label, .. }) => label.as_deref(),
+            | Self::Field(Field { label, .. })
+            | Self::Transport(TransportControl { label, .. }) => label.as_deref(),
         };
         let mut words: Vec<(String, &str)> = label
             .map(|label| ("label".to_owned(), label))
@@ -420,6 +468,30 @@ impl Control {
                 }
                 check_step("number", number.step)
             }
+            Self::Transport(transport) => match transport.range {
+                Some([from, to]) => crate::clock::check_beats("range", from)
+                    .and_then(|()| crate::clock::check_beats("range", to))
+                    .and_then(|()| {
+                        if from < to {
+                            Ok(())
+                        } else {
+                            Err(Failure::new(
+                                Code::BadContent,
+                                format!(
+                                    "a transport's `range` goes from a position below the one it goes to, and this \
+                                     one goes from {from} to {to}"
+                                ),
+                                "give the range as [from, to] in beats, such as [0, 64], or leave it out for the \
+                                 clock's loop",
+                            ))
+                        }
+                    })
+                    .map_err(|failure| Failure {
+                        code: Code::BadContent,
+                        ..failure
+                    }),
+                None => Ok(()),
+            },
             Self::Field(field) => match field.lines {
                 Some(lines) if !(1..=Field::MOST_LINES).contains(&lines) => Err(Failure::new(
                     Code::BadContent,
@@ -693,8 +765,20 @@ mod tests {
             json!({"kind": "field", "label": "Notes", "value": "notes", "lines": 4, "placeholder": "say it"}),
         );
         round_trip(json!({"kind": "field", "value": "title"}));
+        let transport = round_trip(
+            json!({"kind": "transport", "label": "Song", "clock": "song", "range": [0, 64]}),
+        );
+        round_trip(json!({"kind": "transport", "clock": "song"}));
+        assert_eq!(
+            transport.shows(),
+            None,
+            "a transport shows no value of the state"
+        );
 
-        let kinds = [&button, &toggle, &choice, &slider, &number, &field].map(Control::kind);
+        let kinds = [
+            &button, &toggle, &choice, &slider, &number, &field, &transport,
+        ]
+        .map(Control::kind);
         assert_eq!(kinds, Control::KINDS);
         let needs = [&button, &toggle, &choice, &slider, &number, &field]
             .map(|control| control.shows().unwrap().needs);

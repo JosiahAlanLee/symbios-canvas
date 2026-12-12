@@ -67,14 +67,15 @@ its own, such as `canvas start`, which `canvas help` describes. Each request's r
 | `session_required` | A request that needs a session came without one. |
 | `bad_id` | A name breaks the rules for ids. |
 | `no_such_board` | The session has no board of that id. |
-| `no_such_item` | The board has no item of that id. |
+| `no_such_item` | The board has no item of that id; or, since 0.1.0, a track or a transition of a document names an item the document lacks ([Tracks and transitions](#tracks-and-transitions)). |
 | `no_such_note` | The board has no note of that number: a [note_add](#note_add)'s `to` names no note of its board. |
 | `no_such_revision` | The board has no revision of that number. |
 | `no_such_state` | The board's document declares no such name in its [state](#state). |
+| `no_such_clock` | Since 0.1.0: the board's document declares no such clock in its `clocks`, which a [clock](#clock) request, an action, an expression, a transport or a track names ([Clocks](#clocks), [Tracks and transitions](#tracks-and-transitions)). |
 | `no_such_content` | The canvas's store has no content of that hash, or only a copy the disk spoiled: put it with [content_put](#content_put), which mends a spoiled copy too. |
 | `bad_content` | Content the canvas cannot show: an image that is neither PNG nor JPEG, or that does not decode, a table whose rows and columns disagree, a snapshot size out of range; or a note whose text is blank, or whose `point` is on an item that is no image, or past its pixels ([Notes](#notes)). |
-| `bad_layout` | A layout the board cannot take: an empty row or column, a weight that is not a positive number, weights in one row or column that add up past what a number can hold, an item named twice or not on the board, rows and columns nested past the cap. |
-| `too_large` | Content, a table, a title, a board's items, a layout, a patch's changes, a board's state or a text value of it, a note's text, or a call line past its cap; a note on a board that holds 200 notes already; or a [watch](#watch) past the watches open at once ([Content and limits](#content-and-limits)). |
+| `bad_layout` | A layout the board cannot take: an empty row or column, a weight that is not a positive number, weights in one row or column that add up past what a number can hold, an item named twice or not on the board, rows and columns nested past the cap; or, since 0.1.0, a live `shown` on a node whose `shown` a track moves ([Tracks and transitions](#tracks-and-transitions)). |
+| `too_large` | Content, a table, a title, a board's items, a layout, a patch's changes, a board's state or a text value of it, a board's tracks, a track's keys or a board's transitions, a note's text, or a call line past its cap; a note on a board that holds 200 notes already; or a [watch](#watch) past the watches open at once ([Content and limits](#content-and-limits)). |
 | `bad_document` | A whole board, a patch or a state's values, as [board_apply](#board_apply), [board_patch](#board_patch) or [state_set](#state_set) gives them, or the file of `canvas board apply`, `canvas board patch` or `canvas state set`, has problems, each listed in the error's `problems`; nothing was changed. |
 | `store_full` | The canvas's store has no room for more content. |
 | `fell_behind` | A [watch](#watch) fell behind: its reader read more slowly than its session's events came, and the canvas held 1,000 events for it that it could not send yet. It is the watch's last line, after the events held; watch again from the last `seq` read. |
@@ -175,7 +176,7 @@ the crate's `Content::stored` writes.
 | A layout's nodes: its rows, columns and items together | 4,096 | `too_large` |
 | A layout's depth: its nodes from the outermost to an item, both counted | 32 | `bad_layout` |
 | A patch's changes | 1,000 | `too_large` |
-| A list of actions: an item's `do`, a key's, a `when`'s ([Actions](#actions)) | 32 | `too_large` |
+| A list of actions: an item's `do`, a key's, a `when`'s, a cue's ([Actions](#actions)) | 32 | `too_large` |
 | The values one action names: a `set`'s, or a `send`'s `values` | 32 | `too_large` |
 | A board's keys | 100 | `too_large` |
 | A board's `when`s | 100 | `too_large` |
@@ -187,11 +188,21 @@ the crate's `Content::stored` writes.
 | A board's state: the names its document declares | 1,000 | `too_large` |
 | A text value of a board's state | 65,536 bytes | `too_large` |
 | The text of a board's state: its starting values' texts together, and its values' texts together | 1,048,576 bytes | `too_large` |
+| A board's clocks ([Clocks](#clocks)) | 16 | `too_large` |
+| A clock's cues | 256 | `too_large` |
+| The cues one clock runs in a frame, when a frame comes late | 32 | the rest are passed over, and the canvas's log counts them |
+| A clock's tempo, in beats a minute | 1 to 1,000 | `bad_document`; a tempo that follows the board's state and gives one outside it holds its clock |
+| A position in beats: a seek, a cue's `at` and `from`, a loop's ends, a transport's `range`, a track's key, a snapshot's moment | 1,000,000 either side of 0 | `bad_document`; `bad_request` for the request `clock` and a snapshot's moment |
+| A board's tracks ([Tracks and transitions](#tracks-and-transitions)) | 256 | `too_large` |
+| A track's keys; and the keys of all a board's tracks together | 1,000 a track, and 10,000 a board | `too_large`, at the track that takes them past it |
+| A board's transitions | 256 | `too_large` |
+| A transition's time, its `secs` | 10 seconds | `bad_document`; and for 0 or less |
 | An `item_put`, `content_put`, `board_apply`, `board_patch` or `state_set` line: an image at the cap in base64, and a mebibyte | 23,418,200 bytes | `too_large` |
 | The line of any other call; the layout a `board_apply` carries, and the layouts of a `board_patch` together, as JSON | 1,048,576 bytes | `too_large` |
 | An id | 64 bytes | `bad_id` |
 | A snapshot's side, and the side of the page a [stand_in](#stand_in) meets | 16 to 4,096 pixels | `bad_content` |
 | A snapshot's PNG | 16 MiB | `too_large` |
+| A snapshot's moments ([snapshot](#snapshot)); and a strip of them, its frames and their bands together | 16, and 4,096 pixels a side | `too_large` |
 | Everything the canvas's store keeps: each content its boards show or a client put, once | 2 GiB | `store_full` |
 | How long `events` waits | 110 seconds | waits 110 seconds |
 | How long the canvas takes to answer a call, after the wait of an `events` call | 30 seconds | `internal` |
@@ -280,9 +291,10 @@ view and a drawing must read and keep to their rules and caps. A hash the store 
 | `slider` | `label`, optional: words above the slider. `value`: the name of a number in the board's state. `min`: its left end. `max`: its right end, above `min`. `step`, optional: what a move keeps to, counted from `min`; any value within the range when not given. A value out of the range shows at the nearer end and stays as it is until the person moves the slider, which sets a value within the range. |
 | `number` | `label`, optional: words beside the box. `value`: the name of a number in the board's state, which the person drags left or right to change, or clicks to type into; a number typed counts once Enter is pressed or the box is left. `min`, optional: the least value it sets. `max`, optional: the most. `step`, optional: what the values keep to, counted from `min`, or from 0 without one, and how much a drag of one point changes the value; 1 a point, and any value, when not given. |
 | `field` | `label`, optional: words above the box. `value`: the name of a string in the board's state, which follows the text as the person types. `lines`, optional: 1 to 40, how many lines the box shows, 1 when not given; a box of one line takes no line end. `placeholder`, optional: words shown, greyed, while the text is empty. |
+| `transport` | Since 0.1.0. `label`, optional: words above it. `clock`: the name of a clock the board's `clocks` declares ([Clocks](#clocks)). `range`, optional: `[from, to]` in beats, `from` below `to`, each within 1,000,000 either side of 0, the ends of its slider; the clock's loop when not given, and no slider when the clock has none. It shows a button that plays the clock while it stands and pauses it while it runs, the clock's position in beats to one decimal, and the slider, which seeks it. |
 
-The last six kinds are controls, which the person operates. Each names with `value` a value of the board's
-[state](#state), as a button with a `do` need not, shows it as it stands, and changes it in the frame the person touches it, without the agent, which
+The last seven kinds are controls, which the person operates. Each but a transport, which names a clock in its
+place ([Clocks](#clocks)), names with `value` a value of the board's [state](#state), as a button with a `do` need not, shows it as it stands, and changes it in the frame the person touches it, without the agent, which
 reads what the person set with [state_get](#state_get). Its `value` must be a name the board's `state` declares, of
 the type the control shows: a number for a button, a slider and a number, `true` or `false` for a toggle, a string
 for a field, and for a choice the type of its options. A `board_apply` checks the document as a whole, its items
@@ -322,6 +334,7 @@ board survives its source changing or going away.
 | `slider` | The fields it was put with: `value`, `min` and `max`, and `label` and `step` when it has them. |
 | `number` | The fields it was put with: `value`, and `label`, `min`, `max` and `step` when it has them. |
 | `field` | The fields it was put with: `value`, and `label`, `lines` and `placeholder` when it has them. |
+| `transport` | The fields it was put with: `clock`, and `label` and `range` when it has them. |
 
 ### Styled text and code
 
@@ -580,8 +593,8 @@ values alone, and a board removed takes its values with it.
 
 A board can do things by itself, in the frame the person acts, without its agent. An item's `do`, each of a styled
 text's `links`, each key of the document's `keys`, and each `when` of the document hold a list of actions, at most 32,
-run in their order, each on the values as the actions before it left them. An action is an object with exactly one of
-`set`, `toggle`, `step` and `send`:
+run in their order, each on the values as the actions before it left them; so do a clock's cues ([Clocks](#clocks)).
+An action is an object with exactly one of `set`, `toggle`, `step`, `send` and, since 0.1.0, `clock`:
 
 | Action | Does |
 | --- | --- |
@@ -589,6 +602,7 @@ run in their order, each on the values as the actions before it left them. An ac
 | `{"toggle": "<name>"}` | Flips a `true` or `false` value. |
 | `{"step": "<name>", "by": 1, "min": 0, "max": 3, "wrap": true}` | Adds `by`, a finite number other than 0 and 1 when not given, to a number. The number stops at `min` and `max`, each optional; with `"wrap": true`, which needs both, a number outside them, as an agent may set one, is brought within them first, and then a step past `max` goes to `min`, and one below `min` to `max`. Turning a page is a step of the number its `pages` node shows ([Layouts](#layouts)). |
 | `{"send": "<what>", "values": ["<name>", ...]}` | Records an event of the kind `send` for the board's agent ([Events](#events)), with `what` as the action gives it, each value `values` names, at most 32 and each once, as it stands after the actions before it, and what ran it. |
+| `{"clock": "<name>", "transport": "play", "seek": 0}` | Since 0.1.0: moves a clock the board's document declares ([Clocks](#clocks)). `seek`, optional: the position it goes to first, in beats, a number within 1,000,000 either side of 0, or an [expression](#live-properties) that gives one; one that gives no value, or one out of range, seeks nothing. `transport`, optional: `play`, `pause`, or `toggle`, which plays a clock that stands and pauses one that runs. It has one of them or both. A seek passes no cue. |
 
 What runs them:
 
@@ -600,6 +614,7 @@ What runs them:
 | A styled text's link | `{"links": {"<name>": [<action>, ...]}}`: as the person clicks a span whose `link` names it, in place of the item's `do`. A `send` it runs carries the span's words as `label` and the link's name as `link` ([Styled text and code](#styled-text-and-code)). |
 | A key of `keys` | `{"<key>": [<action>, ...], ...}`: as the person presses the key while the board is in front and no widget has the keyboard, so that one press does not do two things: a field has it while the person types into it, a number's box while the person types a number, and a button or a slider the person reached with Tab, which takes Space, Enter or the arrows itself, until Escape or a click elsewhere. A click on a button gives it no keyboard. A key is named as egui names it, such as `ArrowRight`, `Enter`, `Space`, `A`, `Num1` or `F5`, with `Ctrl+`, `Shift+` or `Ctrl+Shift+` before it, in that order; [describe](#describe) lists the names in `key_names`. A key held down runs its actions once. |
 | A `when` | `{"changes": "<name>", "do": [<action>, ...]}`: as the value `changes` names changes, whoever changed it: the person, the stand-in, an agent's [state_set](#state_set), or an action. The `when`s of the values that changed run after the frame's other actions, each once, in the document's order; a value that changed and changed back sets off none. A change the actions of a `when` make sets off no `when`, so that no loop can form. |
+| A clock's cue | `{"at": 4, "do": [<action>, ...]}` or `{"every": 1, "from": 0, "do": [<action>, ...]}` in a clock's `cues`, since 0.1.0: as the running clock passes the cue's position ([Clocks](#clocks)). |
 
 A digit or a punctuation key, every key named neither a letter nor a key that makes no character (an arrow, `Enter`,
 `Space`, `Escape`, `Tab`, `Backspace`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `F1` to `F35` and
@@ -611,7 +626,8 @@ makes no character keep Shift: `Shift+N` and `N` are two keys. A board cannot bi
 `Tab`, with or without Ctrl or Shift, which moves the keyboard from one widget to the next, and `Ctrl+Plus`,
 `Ctrl+Equals`, `Ctrl+Minus` and `Ctrl+Num0`, which zoom the page; a binding on one is `bad_document`.
 
-One trigger, a press, a click, a key, a field's send, a stand-in's step or an agent's [state_set](#state_set), with
+One trigger, a press, a click, a key, a field's send, a stand-in's step, an agent's [state_set](#state_set) or a
+clock's cue, with
 the `when`s it sets off, runs at most 256 actions, and records at most 8 `send` events, whose values come to at most
 1 MiB of JSON together ([limits](#content-and-limits)), so that no board floods its session's events. Past any of
 them, the rest of that trigger's actions do not run: those before keep what they did, a `send` that would pass a cap
@@ -620,8 +636,8 @@ input, which are rarely more than one, share the caps.
 
 A toggle, a choice, a slider and a number take no `do`: a `when` on the value each changes does what one would, and a
 `do` on one is refused, `bad_content`, as is a button with neither `value` nor `do`. Every event an action records
-says by whom in `by`: the person, the stand-in, or `agent` for the actions of a `when` that an agent's `state_set` set
-off.
+says by whom in `by`: the person, the stand-in, `agent` for the actions of a `when` that an agent's `state_set` set
+off, or, since 0.1.0, `clock` for a cue's actions and those of the `when`s they set off.
 
 Each name an action uses must be one the board's state declares, `no_such_state` otherwise, of the type the action
 needs, `bad_document` otherwise: a `set`'s value, or what its expression gives, of its name's type, a `toggle`'s a
@@ -652,6 +668,8 @@ an operator, whose value is what it works on:
 | Expression | Gives |
 | --- | --- |
 | `{"value": "<name>"}` | The value `<name>` of the board's state holds, of its type. |
+| `{"clock": "<name>"}` | Since 0.1.0: the position of a clock the board's document declares, in beats, a number, as it stands as the expression is worked out ([Clocks](#clocks)); not in a clock's `tempo`. |
+| `{"playing": "<name>"}` | Since 0.1.0: `true` while the clock runs, and `false` while it stands; not in a clock's `tempo`. |
 | `{"eq": [a, b]}`, `{"ne": [a, b]}` | `true` while two expressions of one type are equal, or differ. |
 | `{"lt": [a, b]}`, `{"le": [a, b]}`, `{"gt": [a, b]}`, `{"ge": [a, b]}` | `true` while the first number is below, at most, above or at least the second. |
 | `{"and": [a, b, ...]}`, `{"or": [a, b, ...]}` | `true` while every one, or one, of two or more `true` or `false` is. |
@@ -714,6 +732,156 @@ step at a control not enabled fails before it moves the pointer, and says so. A 
 draws the live properties as the window does. [describe](#describe) lists the operators in `operators`, and each
 kind's live properties in its `live`.
 
+## Clocks
+
+Since 0.1.0. A board keeps time by itself, with no agent attached: a song's beat, a slide show's pace, a timer. Its
+document declares its clocks in `clocks`, at most 16, each by a name, an id, as an object of:
+
+| Field | What |
+| --- | --- |
+| `tempo`, optional | Beats a minute, from 1 to 1,000; 60 when not given, so that a clock without a tempo counts seconds. Or an [expression](#live-properties) of the board's state that gives one, such as `{"value": "bpm"}`: as the value changes, the clock goes on at the new tempo from where it stands. While it gives no value, or one outside 1 to 1,000, the clock is held where it stands, and runs on once it gives one again. A tempo follows the board's state alone: `clock` and `playing` in it are `bad_document`. |
+| `loop`, optional | `[from, to]` in beats, at least 1/64 of a beat long: a running clock at `to` or past it goes on from `from`, the overshoot kept, so that no time is lost at the wrap, wherever it was played or sought from; one before `from` runs into the loop. Without a loop a clock runs on. |
+| `cues`, optional | At most 256, each `{"at": <beat>, "do": [<action>, ...]}`, or `{"every": <beats>, "from": <beat>, "do": [<action>, ...]}`: the actions `do` runs, 1 to 32 ([Actions](#actions)), as the running clock passes the cue's position, `at` one beat, or each `every` beats from `from`, 0 when not given; `every` is at least 1/64 of a beat. |
+
+Whether a clock runs, and where it stands, is the board's state, never its document, and no revision. A clock new to
+a board stands at 0, paused, until something plays it: a `clock` action ([Actions](#actions)), the request
+[clock](#clock), which `canvas clock` sends, or the person with a `transport` control ([Items](#items)). The person's
+use of a transport is no event, as a slider's move is not; a [stand_in](#stand_in)'s `click`, `at` a point of the
+item, presses its button or seeks with its slider. Expressions read a clock with `{"clock": "<name>"}`, its position
+in beats, and `{"playing": "<name>"}`, whether it runs ([Live properties](#live-properties)). [state_get](#state_get)
+answers where each clock stands in `clocks`, beside the values: `playing`, `position` in beats, and `tempo`, left out
+while the clock is held.
+
+A clock keeps to the system's clock, not to frames: each play, pause, seek and change of tempo takes where the clock
+stands, and when, as its new start, and its position is worked out from that start as it is read, so that a frame
+that comes late loses no time. A cue runs as the running clock passes its position, from where it stood at the frame
+before, its own position counted, up to where it stands, once each pass, and again each time its loop brings it
+round. A seek or a play passes nothing: a clock that plays from a cue's position, or that a seek brings to one, runs
+that cue as it starts, and no cue between where it stood and where it was sought to; but a cue whose own actions play
+or seek its clock does not run again where they leave it, though the clock's other cues there do. The canvas wakes
+for the next cue when it is due, and no sooner than a millisecond after its last frame, whether its window is in
+front or not, and runs it at the start of the first frame after. A frame that comes late runs the cues it passed in
+their order, at most 32 a clock, so 512 a board, and the canvas's log counts those it passes over; once a cue plays,
+pauses or seeks its own clock, the cues of that clock after it in that frame do not run. Each cue's actions are a
+trigger of their own, with the `when`s they set off ([Actions](#actions)), and the events they record say `by`
+`clock`: a `send` carries `clock`, the clock, and `at`, the cue's beat, in place of an item, a key or a `when`, and a
+`send` of a `when` that a cue set off carries that `when` ([Events](#events)). Neither marks anything unread. While a
+clock of the board in front runs, the window draws every frame the screen shows, so that what follows a clock moves
+smoothly; once every one stands, it draws only as anything else changes.
+
+In a window, a frame comes when the window system gives one, so that a cue runs up to a frame after its beat while
+the window draws every frame, and later while it is minimized, when it is given fewer frames; the events the cue
+records carry its beat all the same, in `at`, and when it ran, in `time`.
+
+A `board_apply` that declares a clock the board has already keeps where it stands and whether it runs, a changed loop
+wrapping it from there; a clock new to the board stands at 0, paused; and a clock the document declares no more goes.
+`reset_state` leaves the clocks as they are. A [board_patch](#board_patch) keeps the board's clocks, as it keeps its
+keys and its `when`s, and [board_get](#board_get) answers them as the document declares them. Where each clock stands
+is kept on the canvas's disk beside the board's values as it is played, paused or sought, and as the canvas ends,
+never while it only runs; a canvas started again finds each clock where it stood, paused, as a clock never runs by
+itself. A file of them that does not read is set aside, and the board's clocks stand at 0.
+
+Each clock is checked with its document, each problem at its place, such as `clocks.song.tempo`, `clocks.song.loop`
+or `clocks.song.cues[3].every`: past 16 clocks, or 256 cues, `too_large`; a tempo, a loop or a position out of its
+range or of another type, and a tempo's expression as any expression is ([Live properties](#live-properties)),
+`bad_document`; and a cue's actions as any actions are, at `clocks.song.cues[3].do[0].set.bar`. A clock that an
+action, an expression or a transport names must be one the document declares, `no_such_clock` otherwise, at its
+place, such as `items[2].content.clock`, `keys.Space[0].clock` or `items[1].live.text`; a patch's changes and an
+`item_put` meet the board's clocks as they are.
+
+A song at 90 beats a minute that loops over four bars of four beats, sends its agent each beat, counts its bars, and
+plays and pauses with its transport or the space bar:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "song", "title": "The song", "items": [{"id": "play", "content": {"kind": "transport", "label": "Song", "clock": "song"}}, {"id": "bar", "content": {"kind": "text", "text": "bar"}, "live": {"text": {"format": ["bar {} of 4", {"add": [{"value": "bar"}, 1]}]}}}], "state": {"bar": 0}, "keys": {"Space": [{"clock": "song", "transport": "toggle"}]}, "clocks": {"song": {"tempo": 90, "loop": [0, 16], "cues": [{"every": 1, "do": [{"send": "beat", "values": ["bar"]}]}, {"every": 4, "do": [{"step": "bar", "min": 0, "max": 3, "wrap": true}]}]}}}}
+{"ok": true, "result": {"board": "song", "revision": 1, "created": true, "changed": true}}
+{"protocol": 1, "session": "s1", "request": {"command": "clock", "board": "song", "clock": "song", "transport": "play"}}
+{"ok": true, "result": {"board": "song", "clock": "song", "playing": true, "position": 0, "tempo": 90}}
+{"protocol": 1, "session": "s1", "request": {"command": "state_get", "board": "song"}}
+{"ok": true, "result": {"board": "song", "state": {"bar": 1}, "clocks": {"song": {"playing": true, "position": 6.25, "tempo": 90}}}}
+```
+
+## Tracks and transitions
+
+Since 0.1.0. A board's properties move by themselves: with a clock, as a playhead crosses a progression, or as they
+change, as a deck's page slides to the next. A track moves a property with a [clock](#clocks), and a transition eases
+a property to its new value over a while of the system's clock.
+
+A document's `tracks`, at most 256, are each an object of:
+
+| Field | What |
+| --- | --- |
+| `clock` | The clock whose position the track follows, as its loop wraps it, so that a track loops with its clock. The document declares it. |
+| `item`, `shape`, `node` | What it moves: `item`, an item's id; with `shape`, the id of a shape in that item's drawing ([Drawings](#drawings)), a group's moving the shapes it holds; or `node`, the id of a layout's node ([Layouts](#layouts)). |
+| `property` | The property it moves, one its target takes, as below. |
+| `keys` | `[[beat, value], ...]`, 1 to 1,000 a track and 10,000 the board's tracks together, each value of the property's type. Beats are within 1,000,000 either side of 0, in order and never decreasing: two keys at one beat make a jump there. |
+| `ease`, optional | How a number, a point or a colour goes from a key to the next: `step`, `linear`, `in`, `out` or `in_out`, the last three cubic; `linear` when not given. A property of true or false or of strings always steps, and another ease on it is `bad_document`. |
+
+A track's value at a position is its first key's before the first key, its last key's at the last key and after it,
+and between two keys the way from the one to the next as its ease takes it: `step` holds a key's value until the next
+key, `in` starts slowly, `out` ends slowly, and `in_out` does both. A colour goes from key to key in linear light, as
+the window blends, each shaded for the theme first, as a named colour is.
+
+What a track moves, each property of one type:
+
+| Target | Properties |
+| --- | --- |
+| An item, by `item` | Its [live properties](#live-properties), each where its kind has it: `shown`, `mark` and `enabled`, true or false; `title`, `caption` and `label`, strings of at most 4,096 bytes; `text` and `markdown`, strings of at most 65,536 bytes. |
+| A layout's node, by `node`, its `id` | `shown`, true or false; and a pages node's `page`, a number, the page it then shows in place of its value's, its whole part counted as a value's is. |
+| A drawing's shape, by `item` and `shape`, its `id` | `shown`, true or false: a shape is shown unless a track hides it; `opacity`, from 0 to 1; `fill` and `stroke`, colours, a name or `#rrggbb`; `stroke_width`, at least 0. |
+| A drawing's group, by `item` and `shape` | What a shape takes, and its `move`, a point `[dx, dy]`; its `turn`, in degrees; and its `scale`, a number or `[sx, sy]`, as the group's own are. |
+
+At most one track moves a property, and a property a track moves has no live expression: a second track is
+`bad_document` at the track, and a track beside a live expression `bad_document` at its `property`. A later change
+that gives such a property a live expression is refused too: a put of the item, by [item_put](#item_put) or a patch,
+is `bad_document` at the item's `live.<property>`, or at its change, and a layout, by [layout_set](#layout_set) or a
+patch, is `bad_layout`. The track's value takes the place of the document's in all that follows from it: what the
+window draws, where a click on a drawing falls and which shape it names, a tip, a press's label, a snapshot, and
+where a [stand_in](#stand_in)'s step aims. A track's value follows from its clock's position alone: while a clock of
+the board in front runs, the window draws every frame ([Clocks](#clocks)), and a paused clock's tracks stand where it
+stands, and move as it is sought.
+
+A drawing a track moves is made ready once for the tracks that move it, never again as they move: the shapes under a
+group a track moves are made ready in the group's own units, their curves cut fine enough for the largest scale the
+track's keys reach, up to 64 times, and placed by the group's transform in each frame, from the values the tracks give
+then. A group scaled past 64 times shows its curves' pieces. A document applied with other tracks for a drawing has
+it made ready again, for them, and the window shows it as loading until it is, as it does a drawing whose content
+changed. A text that a group's scale shrinks to nothing is not drawn.
+
+A document's `transitions`, at most 256, each name their target as a track does, by `item` or by `node`, with:
+
+| Field | What |
+| --- | --- |
+| `property` | `page`, of a pages node: the page slides. To a higher page the new one comes in from the right as the old one leaves to the left; to a lower page, the other way. Or `shown`, of an item or a node: it fades in as it is shown, taking its room at once, and fades out as it is hidden, keeping its room until it has faded. |
+| `secs` | How long it takes: above 0, and at most 10 seconds. |
+| `ease`, optional | As a track's, `in_out` when not given; never `step`. |
+
+A transition starts in the frame its value changes, whatever changed it: the person, an action, a
+[state_set](#state_set), a cue or a track. It runs in the time of the system's clock, not a board's: a paused clock
+does not stop it. One that starts while another of its property is under way takes over from it: the one before ends
+at once, and the new one starts from the value it went to. While one is under way the window draws every frame, until
+it ends, and what leaves the page, the old page or what fades out, takes no input. A snapshot draws each transition as
+it ends, and a [stand_in](#stand_in)'s step aims at what will be drawn. At most one transition eases a property.
+
+Each track and transition is checked with its document, each problem at its place, such as `tracks[3].keys[2]` or
+`transitions[0].secs`, with the code a problem of its kind has: a clock the document does not declare,
+`no_such_clock`; an item the document lacks, `no_such_item`; a node id the layout lacks, or a shape id the drawing
+lacks, `bad_document`; a property the target lacks, `bad_content`, as for a live property; a key of another type,
+beats out of order, a beat or a number out of range, a string past its property's cap, an ease a property does not
+take, and `secs` out of its range, `bad_document`, the string `too_large`; and past a cap, `too_large`. A later change
+that takes a track's target away, an `item_remove`, an `item_put` or a `layout_set`, leaves the track in the
+document, where it moves nothing until a change brings the target back. A [board_patch](#board_patch) keeps a board's
+tracks and transitions, as it keeps its clocks; the document applied again changes them, and
+[board_get](#board_get) answers them as the document gives them.
+
+A song at 120 beats a minute whose playhead crosses four bars of four beats on a drawing 640 units wide, with the part
+it plays under the drawing, and the words of each part on a deck whose page slides as it turns:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "song", "title": "The song", "items": [{"id": "play", "content": {"kind": "transport", "label": "Song", "clock": "song"}}, {"id": "bars", "content": {"kind": "draw", "view": [0, 0, 640, 100], "shapes": [{"rect": [0, 0, 640, 100], "stroke": "gray"}, {"id": "playhead", "group": [{"line": [0, 0, 0, 100], "stroke": "orange", "stroke_width": 3}]}]}}, {"id": "verse", "content": {"kind": "markdown", "markdown": "The verse's words"}}, {"id": "chorus", "content": {"kind": "markdown", "markdown": "The chorus's words"}}, {"id": "turn", "content": {"kind": "button", "label": "Turn"}, "do": [{"step": "part", "min": 0, "max": 1, "wrap": true}]}], "layout": {"column": [{"item": "play"}, {"item": "bars"}, {"id": "words", "pages": [{"item": "verse"}, {"item": "chorus"}], "page": "part"}, {"item": "turn"}]}, "state": {"part": 0}, "clocks": {"song": {"tempo": 120, "loop": [0, 16]}}, "tracks": [{"clock": "song", "item": "bars", "shape": "playhead", "property": "move", "keys": [[0, [0, 0]], [16, [640, 0]]]}, {"clock": "song", "item": "bars", "property": "caption", "keys": [[0, "verse"], [8, "chorus"]]}], "transitions": [{"node": "words", "property": "page", "secs": 0.4}]}}
+{"ok": true, "result": {"board": "song", "revision": 1, "created": true, "changed": true}}
+```
+
 ## Events
 
 An event is something that happened on a board that its session's agent should hear about. This build sends five
@@ -730,6 +898,7 @@ feed ([Chat](#chat)):
 {"seq": 46, "time": 1765400012.5, "session": "s1", "board": "review", "by": "person", "kind": "note", "payload": {"note": 1, "item": "after", "point": [240, 160], "text": "Less shine here."}}
 {"seq": 47, "time": 1765400020.75, "session": "s1", "board": "review", "by": "person", "kind": "rating", "payload": {"helpful": true, "revision": 3}}
 {"seq": 48, "time": 1765400031.5, "session": "s1", "board": "talk", "by": "person", "kind": "chat", "payload": {"item": "chat", "entry": 2, "text": "Yes, go ahead."}}
+{"seq": 49, "time": 1765400040.0, "session": "s1", "board": "song", "by": "clock", "kind": "send", "payload": {"what": "beat", "values": {"bar": 1}, "clock": "song", "at": 5}}
 ```
 
 | Field | What |
@@ -738,7 +907,7 @@ feed ([Chat](#chat)):
 | `time` | When it happened, in seconds since the Unix epoch, to the millisecond. |
 | `session` | The session whose board it happened on. |
 | `board` | The board. |
-| `by` | What set it off: `person`, the person in the canvas's window; `stand_in`, input in the person's place on a canvas started for tests ([stand_in](#stand_in)); or `agent`, the actions of a `when` that an agent's [state_set](#state_set) set off. Only an event by `person` is the person's. A note says who wrote it with the same names ([Notes](#notes)). |
+| `by` | What set it off: `person`, the person in the canvas's window; `stand_in`, input in the person's place on a canvas started for tests ([stand_in](#stand_in)); `agent`, the actions of a `when` that an agent's [state_set](#state_set) set off; or, since 0.1.0, `clock`, the actions of a clock's cue, and those of the `when`s they set off ([Clocks](#clocks)). Only an event by `person` is the person's. A note says who wrote it with the same names ([Notes](#notes)). |
 | `kind` | What happened: one of the kinds below. |
 | `payload` | The kind's fields. |
 
@@ -748,7 +917,7 @@ feed ([Chat](#chat)):
 | `rating` | `helpful`: `true` for Helpful, `false` for Not helpful. `revision`: the board's revision the person rated. |
 | `chat` | `item`: the feed. `entry`: the entry's number in the feed. `text`: the line the person sent, not blank. |
 | `press` | `item`: the button's item. `label`: the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it. |
-| `send` | `what`: what the action calls it. `values`: each value the action names, with its value as it stood after the actions before it; `{}` for none. One of `item`, `key` and `when`, what ran it: `item`, the item whose `do` or link ran it, with `label`, the words the person saw on it, a button's or a field's label or another item's title, when it shows any, or the words of the span of a link clicked, `point`, when a click on an image or a drawing ran it, where it fell, `shape`, since 0.1.0, when a click on a shape of a drawing with an `id` ran it, that id, and `link`, since 0.1.0, when a click on a styled text's link ran it, the link's name; `key`, the key as the document binds it; `when`, the value whose change the `when` follows. |
+| `send` | `what`: what the action calls it. `values`: each value the action names, with its value as it stood after the actions before it; `{}` for none. One of `item`, `key`, `when` and, since 0.1.0, `clock`, what ran it: `item`, the item whose `do` or link ran it, with `label`, the words the person saw on it, a button's or a field's label or another item's title, when it shows any, or the words of the span of a link clicked, `point`, when a click on an image or a drawing ran it, where it fell, `shape`, since 0.1.0, when a click on a shape of a drawing with an `id` ran it, that id, and `link`, since 0.1.0, when a click on a styled text's link ran it, the link's name; `key`, the key as the document binds it; `when`, the value whose change the `when` follows; `clock`, the clock whose cue ran it, with `at`, the cue's beat: its `at`, or the position of its `every` that the clock passed. |
 
 A `send` that a click on an image item ran carries `point`, `[x, y]`: the pixel of the stored image the click's press
 fell on, wherever near it the button is let go, from its top left, each a whole number from 0 to the image's width or
@@ -833,7 +1002,8 @@ In the window, the board in front shows it:
   way in on every page, mark or not, so that its words never run under the mark and never move as it comes and goes.
   On a control, and on an item without a title, it sits at the top right corner. Neither moves anything or takes
   input, and each reads at a contrast of 3:1 or more on the patch it is drawn on, in the dark and the light theme. An
-  event by `agent`, from a `when` an agent's `state_set` set off, shows nothing. The rings are kept in memory only.
+  event by `agent`, from a `when` an agent's `state_set` set off, or by `clock`, from a cue, shows nothing. The rings
+  are kept in memory only.
 - The person's chat entries say "sent" or "read" in their who-line ([Chat](#chat)), and the person's notes beside who
   wrote them in the panel of notes ([Notes](#notes)).
 - A ring, a check and a receipt are shown only for an event the log still keeps. An entry or a note says "sent" or
@@ -1011,7 +1181,9 @@ its limits, the fields of a layout's node, the fields of a `board_apply` (`apply
 (`events`), the keys of a [stand_in](#stand_in)'s step (`steps`) when it was started for tests, the keys of an
 [action](#actions) (`actions`), what runs actions (`triggers`), the names of the keys a board may bind
 (`key_names`), the operators of an expression (`operators`), each kind's [live properties](#live-properties) in its
-`live`, and its limits by name, in bytes, pixels, counts and seconds. It needs no session. A request the protocol has that a build does not answer yet is left
+`live`, since 0.1.0 the fields of a track (`tracks`) and of a transition (`transitions`), what each target of one
+takes (`targets`) and their eases (`eases`) ([Tracks and transitions](#tracks-and-transitions)), and the fields of a
+[snapshot](#snapshot)'s moment (`moments`), and its limits by name, in bytes, pixels, counts and seconds. It needs no session. A request the protocol has that a build does not answer yet is left
 out of `requests`, and so is [stand_in](#stand_in) by a canvas with a window, as only a canvas started for tests
 answers it; this page shows a canvas that answers them all. A client reads a description of another build
 leniently: it passes over keys it does not know, as later builds add to it, and takes a list that is missing as one
@@ -1019,7 +1191,7 @@ that says nothing. The answer, shortened here to one entry of each list but `req
 
 ```json
 {"protocol": 1, "request": {"command": "describe"}}
-{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "content_put", "content_has", "snapshot", "events", "watch", "note_add", "note_list", "note_remove", "say", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"], "live": [{"name": "shown", "type": "expression", "required": false, "means": "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in cannot reach it", "since": "0.1.0"}, {"name": "title", "type": "expression", "required": false, "means": "text: the heading above the item, in place of its `title`", "since": "0.1.0"}, {"name": "caption", "type": "expression", "required": false, "means": "text: the line below the item, in place of its `caption`", "since": "0.1.0"}, {"name": "mark", "type": "expression", "required": false, "means": "true or false: whether the item is framed for the person to see, in place of its `mark`; one that gives no value frames nothing", "since": "0.1.0"}, {"name": "text", "type": "expression", "required": false, "means": "text: what the item shows, in place of its content's text", "since": "0.1.0"}]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type, or an expression that gives one, computed from the values as they stand after the actions before it; an action has exactly one of `set`, `toggle`, `step` and `send`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view or a drawing; a button with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that names one of its item's `links` runs that link's actions in its place", "since": "0.1.0"}], "key_names": ["ArrowDown"], "operators": [{"name": "value", "type": "id", "required": false, "means": "a value of the board's state, by its name, which the state declares: of its type", "since": "0.1.0"}], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "board_expression_nodes": 4096, "board_items": 1000, "board_marks": 1000, "chat_line_bytes": 4096, "code_lines": 20000, "content_bytes": 16777216, "draw_points": 100000, "draw_shapes": 10000, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "expression_depth": 16, "expression_nodes": 256, "feed_entries": 1000, "feeds_bytes": 2097152, "group_depth": 16, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "links": 100, "marks": 100, "note_bytes": 4096, "notes": 200, "patch_changes": 1000, "say_bytes": 16384, "say_spans": 1000, "shape_points": 4096, "small_line_bytes": 1048576, "spans": 250000, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
+{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "clock", "content_put", "content_has", "snapshot", "events", "watch", "note_add", "note_list", "note_remove", "say", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"], "live": [{"name": "shown", "type": "expression", "required": false, "means": "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in cannot reach it", "since": "0.1.0"}, {"name": "title", "type": "expression", "required": false, "means": "text: the heading above the item, in place of its `title`", "since": "0.1.0"}, {"name": "caption", "type": "expression", "required": false, "means": "text: the line below the item, in place of its `caption`", "since": "0.1.0"}, {"name": "mark", "type": "expression", "required": false, "means": "true or false: whether the item is framed for the person to see, in place of its `mark`; one that gives no value frames nothing", "since": "0.1.0"}, {"name": "text", "type": "expression", "required": false, "means": "text: what the item shows, in place of its content's text", "since": "0.1.0"}]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type, or an expression that gives one, computed from the values as they stand after the actions before it; an action has exactly one of `set`, `toggle`, `step`, `send` and `clock`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view or a drawing; a button with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that names one of its item's `links` runs that link's actions in its place", "since": "0.1.0"}], "key_names": ["ArrowDown"], "operators": [{"name": "value", "type": "id", "required": false, "means": "a value of the board's state, by its name, which the state declares: of its type", "since": "0.1.0"}], "tracks": [{"name": "clock", "type": "id", "required": true, "means": "the clock whose position the track follows, as its loop wraps it, which the document declares", "since": "0.1.0"}], "transitions": [{"name": "item", "type": "id", "required": false, "means": "the item whose `shown` it fades; a transition names `item` or `node`", "since": "0.1.0"}], "targets": [{"name": "item:text", "type": "object", "required": false, "means": "an item of the kind `text`, by `item`: `shown`, true or false; `title`, a string of at most 4,096 bytes; `caption`, a string of at most 4,096 bytes; `mark`, true or false; `text`, a string of at most 65,536 bytes", "since": "0.1.0"}], "eases": [{"name": "step", "type": "string", "required": false, "means": "the key's value holds until the next key; a track's only, and always for true or false and strings", "since": "0.1.0"}], "moments": [{"name": "clocks", "type": "object", "required": false, "means": "positions in beats by the name of a clock the board's document declares, each within 1,000,000 either side of 0, taken as a seek takes one: a loop wraps it, and one below 0 is a count-in; a clock left out stands where it stands now, playing or not", "since": "0.1.0"}], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "beats": 1000000, "board_expression_nodes": 4096, "board_items": 1000, "board_marks": 1000, "board_track_keys": 10000, "chat_line_bytes": 4096, "clocks": 16, "code_lines": 20000, "content_bytes": 16777216, "cues": 256, "cues_a_frame": 32, "draw_points": 100000, "draw_shapes": 10000, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "expression_depth": 16, "expression_nodes": 256, "feed_entries": 1000, "feeds_bytes": 2097152, "group_depth": 16, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "links": 100, "marks": 100, "note_bytes": 4096, "notes": 200, "patch_changes": 1000, "say_bytes": 16384, "say_spans": 1000, "shape_points": 4096, "small_line_bytes": 1048576, "snapshot_moments": 16, "spans": 250000, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "tempo": 1000, "track_keys": 1000, "tracks": 256, "transition_secs": 10, "transitions": 256, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
 ```
 
 ### board_new
@@ -1036,7 +1208,8 @@ new title is a change, and makes a revision; the title the board has already cha
 
 A whole board in one call: makes the board, or makes the session's board of that id what the call says, its
 `title`, its `items` in their order, its `layout`, its `state`, the names of its [state](#state) with their
-starting values, and its `keys` and `when` ([Actions](#actions)), as one revision. An item the board has that the call leaves out is taken off it. Without a `title`
+starting values, its `keys` and `when` ([Actions](#actions)), and since 0.1.0 its `clocks` ([Clocks](#clocks)), and
+its `tracks` and `transitions` ([Tracks and transitions](#tracks-and-transitions)), as one revision. An item the board has that the call leaves out is taken off it. Without a `title`
 the board takes its id as its title; without a `layout` it shows its items in one column; without a `state` it
 declares no names. Each content comes in the call or is named by its hash ([Items](#items)), and the call is read
 past the small line cap, as [item_put](#item_put) is; the tables it carries hold 250,000 cells together, and its
@@ -1071,16 +1244,17 @@ problems may stay there, as a content a client put does.
 `canvas board apply <board> --file <document>` reads a document, the request without its `command` and `board`, in
 which a content may give `file`, a path read as `canvas item put --file` reads it, in place of its own field, such as
 `{"kind": "image", "file": "before.png"}`. It sends with [content_put](#content_put) only the files the store lacks,
-as [content_has](#content_has) says, and then the board in one call: the same document again sends no file and
-makes no revision. It checks the document as the canvas does, with the crate's `document_problems`,
-`state_problems`, `doing_problems` and `action_problems`, and answers `bad_document` before anything goes out, so that the canvas has left to find only what
-it alone can see: whether an image decodes, and what a hash names in its store. `--show` asks for `show`, and
-`--reset-state` for `reset_state`. `--snapshot <path>` sends a
-[snapshot](#snapshot) of the board once the board is applied, and adds to the result `snapshot`: what
-`canvas snapshot` prints for it, `{"ok": true, "result": {"path": ...}}`, or `{"ok": false, "error": {...}}` when
-there is no picture, which leaves the board applied. A refused document takes no picture. `canvas help board apply`
-tells the rest. `canvas show <file>...` writes such a document from files, one item each, and applies it so, with
-`show`; it takes `--snapshot` too.
+as [content_has](#content_has) says, and then the board in one call: the same document again sends no file and makes
+no revision. It checks the document as the canvas does, with the crate's `document_problems`, `state_problems`,
+`doing_problems`, `action_problems`, `clock_problems`, `clock_use_problems` and, since 0.1.0, `track_problems`, and
+answers `bad_document` before
+anything goes out, so that the canvas has left to find only what it alone can see: whether an image decodes, and what
+a hash names in its store. `--show` asks for `show`, and `--reset-state` for `reset_state`. `--snapshot <path>` sends
+a [snapshot](#snapshot) of the board once the board is applied, and adds to the result `snapshot`: what
+`canvas snapshot` prints for it, `{"ok": true, "result": {"path": ..., "drawn_at": ...}}`, or
+`{"ok": false, "error": {...}}` when there is no picture, which leaves the board applied. A refused document takes no
+picture. `canvas help board apply` tells the rest. `canvas show <file>...` writes such a document from files, one
+item each, and applies it so, with `show`; it takes `--snapshot` too.
 
 ### board_patch
 
@@ -1159,7 +1333,8 @@ With `all`, every board with its session. It needs no session then:
 ### board_get
 
 A board at its latest revision, or at `revision`. The canvas keeps every revision on disk, and an earlier one reads
-back from there as it was; a revision past the latest is `no_such_revision`. A board whose document declares a
+back from there as it was; a revision past the latest is `no_such_revision`. Since 0.1.0 it answers the board's
+`clocks`, `tracks` and `transitions` as its document gives them, each left out when it has none. A board whose document declares a
 [state](#state) gives it in `state`, each name with its starting value; its values now are
 [state_get](#state_get)'s, as they are no revision:
 
@@ -1247,7 +1422,9 @@ was.
 The values of the session's board's [state](#state) now: every one, or with `names` those it names, sorted by name.
 A name the board's document does not declare is `no_such_state`, which names every such name asked for. `names`
 holds at most 1,000 names, as many as a board declares; more are `too_large`. A board that declares no state
-answers `{}`.
+answers `{}`. Since 0.1.0, a call without `names` answers as well, in `clocks`, where each clock the board's document
+declares stands: `playing`, `position` in beats and `tempo`, left out while the clock is held ([Clocks](#clocks));
+a board that declares none answers no `clocks`.
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "state_get", "board": "song"}}
@@ -1282,6 +1459,25 @@ the word after its first `=`, as written. A word that does not read as its name'
 are sent. `--file <path>` or `--stdin` reads the values as JSON in place of words, such as
 `{"bpm": 120, "key": "A minor"}`, and sends each as it is typed there.
 
+### clock
+
+Since 0.1.0. Seeks a clock of the session's board, or plays, pauses or flips it, or both, the seek first, as a
+`clock` action does ([Clocks](#clocks)), and answers the clock as it stands once the call is done: `playing`,
+`position` in beats, and `tempo`, left out while the clock is held. `seek` is a position in beats, a number within
+1,000,000 either side of 0, and `transport` is `play`, `pause` or `toggle`, which plays a clock that stands and pauses
+one that runs. A call with neither, or with a seek out of range, is `bad_request`, and a clock the board's document
+does not declare `no_such_clock`. A clock's run is the board's state: the call makes no revision, marks no tab and
+records no event; the canvas keeps where the clock stands on its disk as [Clocks](#clocks) says.
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "clock", "board": "song", "clock": "song", "seek": 12, "transport": "pause"}}
+{"ok": true, "result": {"board": "song", "clock": "song", "playing": false, "position": 12, "tempo": 90}}
+```
+
+`canvas clock <board> <clock> play`, `pause` or `toggle` sends a transport, and `canvas clock <board> <clock> seek
+<beats>` a seek; a position below 0 cannot be given on the command line, where a word that begins with `-` is an
+option.
+
 ### content_put
 
 Keeps a content in the canvas's store and answers its `hash` and `size`, so that items name it by its hash from then
@@ -1312,14 +1508,15 @@ sends it again. It needs no session.
 
 ### snapshot
 
-Renders a board, or with `item` one item of it, off screen to a PNG, when it is asked and at no other time. The
-board is drawn as the window draws the board in front, without the tabs: its heading, the line that says where it
-comes from, and its items as its layout places them, from the top, with the page of each `pages` node that the
-board's values say, and each scrolling region from its top. One item is drawn alone, with its title and caption. The picture is drawn at the window's scale, so that its text is as large as the person sees it, and in the
-window's theme, at `size` (16 to 4096 pixels a side) or, when none is given, at the window's size, each side at
-most 4096: 1280x800 when the window reports none, as a minimized one may. It shows the board as it was when the call
-came, and it works while the window is covered or minimized. It draws none of what the window shows of how the board
-stands with its agent: no word on listening under the title, no ring or check, and no "sent" or "read"
+Renders a board, or with `item` one item of it, off screen to a PNG, when it is asked and at no other time. The board is
+drawn as the window draws the board in front, without the tabs: its heading, the line that says where it comes from, and
+its items as its layout places them, from the top, with the page of each `pages` node that the board's values say, and
+each scrolling region from its top. One item is drawn alone, with its title and caption, in the picture's height: a feed
+fits it, its field whole at its foot. The picture is drawn at the window's scale, so that its text is as large as the
+person sees it, and in the window's theme, at `size` (16 to 4096 pixels a side) or, when none is given, at the window's
+size, each side at most 4096: 1280x800 when the window reports none, as a minimized one may. It shows the board as it
+was when the call came, and it works while the window is covered or minimized. It draws none of what the window shows of
+how the board stands with its agent: no word on listening under the title, no ring or check, and no "sent" or "read"
 ([Sent and read](#sent-and-read)).
 
 Pictures are taken one at a time, in the order they came. One that cannot be drawn within 20 s of its call is
@@ -1327,19 +1524,78 @@ refused with `internal`, and one whose PNG would pass the content cap with `too_
 or a renderer (`CANVAS_HEADLESS=1`, which is for tests) draws nothing and refuses every snapshot with `internal`,
 saying so. One started with `CANVAS_HEADLESS=render`, for tests that look at pixels, renders without a window: its
 pictures are what a window of their size would show, at 1 pixel per point and in the dark theme, and 1280x800 when
-the call names no size. The canvas keeps no copy. The answer carries the PNG, shortened here, and the revision it
-shows:
+the call names no size, or the size that `CANVAS_RENDER_SIZE` gave it, such as `320x200`. The canvas keeps no copy.
+The answer carries the PNG, shortened here, the revision it shows, and, since 0.1.0, `drawn_at`: when the picture's
+pixels came back from the GPU, before the PNG was written, in microseconds since the Unix epoch by the system's
+real-time clock. It is when the frame that shows the board was drawn, which a client on the same machine can hold
+against its own clock to tell how long a change took to be seen (canvas #47); a canvas from before it leaves it
+out.
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "snapshot", "board": "plan", "size": {"width": 1280, "height": 800}}}
-{"ok": true, "result": {"png": "iVBORw0KGgoAAAANSUhEUg==", "width": 1280, "height": 800, "revision": 6}}
+{"ok": true, "result": {"png": "iVBORw0KGgoAAAANSUhEUg==", "width": 1280, "height": 800, "revision": 6, "drawn_at": 1765400000125000}}
 ```
 
 The command line writes the PNG to the file it was given and prints, in place of that answer, the file's absolute
-`path` with the rest, so that the picture's bytes never reach the agent's context:
+`path` with the rest, `drawn_at` too when the canvas gave it, so that the picture's bytes never reach the agent's
+context:
 
 ```json printed
-{"ok": true, "result": {"path": "/home/me/work/plan.png", "width": 1280, "height": 800, "revision": 6}}
+{"ok": true, "result": {"path": "/home/me/work/plan.png", "width": 1280, "height": 800, "revision": 6, "drawn_at": 1765400000125000}}
+```
+
+Since 0.1.0 (canvas #51), `moments` draws the board as it would stand at moments of its clocks and with values of its
+state, without moving the board the person sees: an agent cannot watch a board move, and reads a movement from
+pictures. It holds 1 to 16 moments, each an object of:
+
+| Field | What |
+| --- | --- |
+| `clocks`, optional | Positions in beats, by the name of a clock the board's document declares, each within 1,000,000 either side of 0, taken as a seek takes one: a loop wraps it, and one below 0 is a count-in ([Clocks](#clocks)). A clock left out stands where it stands as the call comes. |
+| `state`, optional | Values of the board's [state](#state), by name, each of its name's type, as [state_set](#state_set) gives them. A name left out has the value it has as the call comes. |
+
+A moment is the board as it would stand then: its values with the moment's in place, and its clocks at the moment's
+positions, each playing or not as it is; its tracks follow those positions, its live properties those values, and its
+transitions are drawn as they end ([Tracks and transitions](#tracks-and-transitions)). No cue runs: a value a cue would
+have set is the one the state holds, so what should follow a clock is a track, not a cue that sets a value. Nothing of
+it reaches the board: no value changes, no clock moves, and the call makes no event and no revision. A clock's tempo
+that follows the state follows the moment's values.
+
+One moment gives one picture, of the call's size, as a call without `moments` does. Two or more give one picture with a
+frame for each, in their order, left to right in rows: as many a row as fit in 4,096 pixels, each frame of the call's
+size under a band of one line, 22 points high at the window's scale, that names its moment in the theme's text colour,
+such as `song 8, bar=2`: each clock with its position as the call gave it, then each name with its value, or `now` for a
+moment that gives neither. Its words are one line: a line end or another control character in them is a space, and past
+120 characters they are cut to their first 117 and `...`. What of the last row no frame takes has the band's colour. A
+strip whose picture would pass 4,096 pixels a side is `too_large`, before anything is drawn. Each frame is drawn and
+read back on its own, one after another, by the same off-screen camera, so that a strip of 16 costs 16 frames' drawing,
+all within the 20 s of one picture. The answer adds `moments`, their count, and for two or more `frames`: where each
+frame's picture of the board is, its `x` and `y` in the picture's pixels from its top left, its `width` and `height`,
+the `band` pixels above it, and the band's `words`, in the order of the moments.
+
+The moments are checked as the call comes, each problem at its place, which leads the failure's message, the first found
+failing: none, `bad_request` at `moments`; past 16, `too_large` at `moments[16]`, whatever it holds; a position out of
+range, `bad_request` at `moments[2].clocks.song`; a clock the board's document does not declare, `no_such_clock`; a name
+its state does not declare, `no_such_state` at `moments[0].state.bar`, and a value of another type, `bad_request`; a
+text past its cap, and the board's values with a moment's in place past 1,048,576 bytes of text together, `too_large`.
+The moments travel in the call, and their values share the 1,048,576 bytes of its line ([limits](#content-and-limits)):
+`canvas snapshot` puts each `--state` value in every moment, so that 16 moments hold it 16 times.
+
+A playhead's progression at three moments, each frame 320x200:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "snapshot", "board": "song", "size": {"width": 320, "height": 200}, "moments": [{"clocks": {"song": 0}}, {"clocks": {"song": 8}, "state": {"part": 1}}, {"clocks": {"song": -4}}]}}
+{"ok": true, "result": {"png": "iVBORw0KGgoAAAANSUhEUg==", "width": 960, "height": 222, "revision": 1, "drawn_at": 1765400000125000, "moments": 3, "frames": [{"x": 0, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song 0"}, {"x": 320, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song 8, part=1"}, {"x": 640, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song -4"}]}}
+```
+
+`canvas snapshot <board> --out <path> --at <clock>=<beats> --at ... --state <name>=<value> ...` asks for one moment for
+each `--at`, the clock at that position, and a bare `--at <beats>` names the board's one clock, which the command line
+asks the canvas for with a [state_get](#state_get) first: on a board of no clock or of several it is `bad_arguments`.
+Each `--state` puts a value in place in every moment, read as its name's type as `canvas state set` reads it, and
+with no `--at` it gives the one picture its values. `--snapshot` of `canvas board apply`, `canvas board patch` and the
+kit's commands draws the board as it stands. The command line prints, with the file, what the canvas added:
+
+```json printed
+{"ok": true, "result": {"path": "/home/me/work/song.png", "width": 960, "height": 222, "revision": 1, "drawn_at": 1765400000125000, "moments": 3, "frames": [{"x": 0, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song 0"}, {"x": 320, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song 8, part=1"}, {"x": 640, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song -4"}]}}
 ```
 
 ### events

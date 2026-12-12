@@ -82,6 +82,19 @@ impl Drawing {
         points
     }
 
+    /// The id of each of its shapes that gives one, its groups' among them, with whether it is a group (canvas #50:
+    /// what a track names by `shape`). An id that is not one, which a check refuses, is passed over.
+    pub fn shape_ids(&self) -> std::collections::HashMap<Id, bool> {
+        let mut ids = std::collections::HashMap::new();
+        walk(&self.shapes, &mut |shape| {
+            if let Some(id) = shape.id.as_deref().and_then(|id| Id::new(id).ok()) {
+                ids.entry(id)
+                    .or_insert(matches!(shape.geometry, Geometry::Group(_)));
+            }
+        });
+        ids
+    }
+
     /// Whether it keeps its rules: a view of finite numbers whose width and height are at least [`MIN_VIEW_SIDE`], a
     /// size above 0 when it has one, at most [`MAX_DRAW_SHAPES`] shapes and [`MAX_DRAW_POINTS`] points, [`Code::TooLarge`] past them, and
     /// each shape as its rules say ([`Shape`]), each id given once. Each fault but the caps is [`Code::BadContent`] at

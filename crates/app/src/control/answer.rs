@@ -184,6 +184,9 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             state,
             keys,
             when,
+            clocks,
+            tracks,
+            transitions,
             show,
             reset_state,
             ..
@@ -199,6 +202,9 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
                 state: state.clone(),
                 keys: keys.clone(),
                 when: when.clone(),
+                clocks: clocks.clone(),
+                tracks: tracks.clone(),
+                transitions: transitions.clone(),
             };
             let applied =
                 world
@@ -286,6 +292,23 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
                 });
             }
             Answer::done(written)
+        }
+        // Where a clock stands is no revision either; the agent's move of it is no event.
+        Request::Clock {
+            board,
+            clock,
+            transport,
+            seek,
+        } => {
+            let session = call.require_session()?;
+            Answer::done(world.resource_mut::<Boards>().move_clock(
+                session,
+                board,
+                clock,
+                *seek,
+                *transport,
+                Instant::now(),
+            )?)
         }
         Request::BoardList { all } => {
             let session = if *all {
@@ -947,6 +970,7 @@ mod tests {
                 board: id("plan"),
                 item: None,
                 size: None,
+                moments: None,
             },
         );
         answer_calls(&mut world);
@@ -968,6 +992,7 @@ mod tests {
                 board: id("plan"),
                 item: None,
                 size: None,
+                moments: None,
             },
         );
         answer_calls(&mut world);
@@ -1002,6 +1027,9 @@ mod tests {
                 state: Default::default(),
                 show: false,
                 reset_state: false,
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
             },
             Request::BoardPatch {
                 board: id("plan"),
@@ -1035,6 +1063,12 @@ mod tests {
                 board: id("plan"),
                 values: Default::default(),
             },
+            Request::Clock {
+                board: id("plan"),
+                clock: id("song"),
+                transport: Some(symbios_canvas_protocol::Transport::Play),
+                seek: None,
+            },
             Request::ContentPut {
                 bytes: symbios_canvas_protocol::Bytes(b"n".to_vec()),
             },
@@ -1043,6 +1077,7 @@ mod tests {
                 board: id("plan"),
                 item: None,
                 size: None,
+                moments: None,
             },
             Request::Events {
                 since: 0,
@@ -1136,6 +1171,9 @@ mod tests {
             state: Default::default(),
             keys: Default::default(),
             when: Vec::new(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
         };
         world
             .resource_mut::<Boards>()
@@ -1415,7 +1453,8 @@ mod tests {
                 &items,
                 None,
                 &Default::default(),
-                (&Default::default(), &[]),
+                (&Default::default(), &[], &Default::default()),
+                (&[], &[]),
             )
             .unwrap();
             let request = Request::BoardApply {
@@ -1428,6 +1467,9 @@ mod tests {
                 state: Default::default(),
                 show: false,
                 reset_state: false,
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
             };
             answer(
                 world,
@@ -1455,6 +1497,9 @@ mod tests {
                 state: Default::default(),
                 show: false,
                 reset_state: false,
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
             },
         ));
 
@@ -1693,7 +1738,8 @@ mod tests {
                 &[],
                 None,
                 &Default::default(),
-                (&Default::default(), &[]),
+                (&Default::default(), &[], &Default::default()),
+                (&[], &[]),
             )
             .unwrap();
             let request = Request::BoardApply {
@@ -1706,6 +1752,9 @@ mod tests {
                 state: Default::default(),
                 show,
                 reset_state: false,
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
             };
             answer(
                 world,
@@ -1777,6 +1826,9 @@ mod tests {
             state: serde_json::from_value(serde_json::json!({"bpm": 90, "key": "Am"})).unwrap(),
             show: false,
             reset_state: false,
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
         };
         done(answer(
             &mut world,
@@ -1936,6 +1988,9 @@ mod tests {
             state: serde_json::from_value(serde_json::json!({"plays": 0})).unwrap(),
             show: false,
             reset_state: false,
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
         };
         done(answer(
             &mut world,

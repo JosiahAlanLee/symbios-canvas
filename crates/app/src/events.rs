@@ -154,6 +154,8 @@ impl Record {
                     link,
                     key,
                     when,
+                    clock,
+                    at,
                 } => EventKind::Send {
                     what: what.clone(),
                     values: values.clone(),
@@ -164,6 +166,8 @@ impl Record {
                     link: link.clone(),
                     key: key.clone(),
                     when: when.clone(),
+                    clock: clock.clone(),
+                    at: *at,
                 },
                 Happened::Note {
                     note,
@@ -237,6 +241,12 @@ pub enum Happened {
         /// The value whose `when` ran it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         when: Option<Id>,
+        /// The clock whose cue ran it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clock: Option<Id>,
+        /// The beat of that cue.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<f64>,
     },
     /// A note was written, and kept on disk beside its board.
     Note {
@@ -3052,6 +3062,8 @@ mod tests {
                 link: None,
                 key: Some("Space".into()),
                 when: None,
+                clock: None,
+                at: None,
             },
         );
         press_by(&mut log, "other", "play", Source::Person);

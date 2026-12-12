@@ -386,6 +386,9 @@ fn prepare(call: &Call, store: &Store) -> Result<Option<Kept>, Failure> {
             state,
             keys,
             when,
+            clocks,
+            tracks,
+            transitions,
             ..
         } => {
             call.require_session()?;
@@ -395,7 +398,8 @@ fn prepare(call: &Call, store: &Store) -> Result<Option<Kept>, Failure> {
                 document,
                 layout.as_ref(),
                 state,
-                (keys, when),
+                (keys, when, clocks),
+                (tracks, transitions),
             )
             .map(|held| Some(Kept::Items(held)))
         }
@@ -845,6 +849,9 @@ mod tests {
                 state: Default::default(),
                 show: false,
                 reset_state: false,
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
             };
             let call = Call::new(session.map(|name| Id::new(name).unwrap()), request);
             format!("{}\n", serde_json::to_string(&call).unwrap())

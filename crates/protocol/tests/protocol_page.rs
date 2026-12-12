@@ -15,26 +15,30 @@ use std::fmt::Display;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use symbios_canvas_protocol::clock::{MAX_BEATS, MAX_TEMPO, MIN_TEMPO};
 use symbios_canvas_protocol::draw::{GEOMETRIES, MAX_GROUP_DEPTH, SHAPE_FIELDS, TEXT_SIZE};
 use symbios_canvas_protocol::span::{
     ColorName, MAX_LINE_NUMBER, MAX_SPAN_SIZE, MIN_SPAN_SIZE, Span,
 };
+use symbios_canvas_protocol::track::{
+    MAX_BOARD_TRACK_KEYS, MAX_TRACK_KEYS, MAX_TRACKS, MAX_TRANSITION_SECS, MAX_TRANSITIONS,
+};
 use symbios_canvas_protocol::{
     Answer, Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
-    By, Code, Content, ContentKept, ContentLacking, Event, EventKind, EventPage, Id, ItemRemoved,
-    ItemWritten, LayoutWritten, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS,
-    MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CHAT_LINE_BYTES,
-    MAX_CODE_LINES, MAX_CONTENT_BYTES, MAX_DRAW_POINTS, MAX_DRAW_SHAPES, MAX_EVENTS_KEPT,
-    MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH,
-    MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES, MAX_FEEDS_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
-    MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS,
-    MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES, MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS,
-    MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES, MAX_SPANS, MAX_STATE_BYTES,
-    MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
-    MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE,
-    MAX_WATCHES, MAX_WHENS, Node, Note, NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION,
-    Request, Said, Size, SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching,
-    describe, read_call,
+    By, ClockRead, Code, Content, ContentKept, ContentLacking, Event, EventKind, EventPage, Id,
+    ItemRemoved, ItemWritten, LayoutWritten, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS,
+    MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CHAT_LINE_BYTES, MAX_CLOCKS,
+    MAX_CODE_LINES, MAX_CONTENT_BYTES, MAX_CUES, MAX_CUES_A_FRAME, MAX_DRAW_POINTS,
+    MAX_DRAW_SHAPES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
+    MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES,
+    MAX_FEEDS_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
+    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_MOMENTS, MAX_NOTE_BYTES, MAX_NOTES,
+    MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS, MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES,
+    MAX_SOCKET_PATH_BYTES, MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES,
+    MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
+    MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES,
+    MAX_WHENS, Node, Note, NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION, Request, Said, Size,
+    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching, describe, read_call,
 };
 
 const PAGE: &str = include_str!("../../../docs/protocol.md");
@@ -111,6 +115,7 @@ fn check_result(command: &str, result: &Value) {
         "layout_set" => fits::<LayoutWritten>(result),
         "state_get" => fits::<StateRead>(result),
         "state_set" => fits::<StateWritten>(result),
+        "clock" => fits::<ClockRead>(result),
         "content_put" => fits::<ContentKept>(result),
         "content_has" => fits::<ContentLacking>(result),
         "snapshot" => fits::<SnapshotTaken>(result),
@@ -180,6 +185,7 @@ fn check_description(result: &Value) {
     let steps = describe::step_fields();
     let (actions, triggers) = (describe::action_fields(), describe::trigger_fields());
     let operators = describe::operator_fields();
+    let moments = describe::moment_fields();
     for (field, of) in shown
         .item
         .iter()
@@ -193,6 +199,7 @@ fn check_description(result: &Value) {
         .chain(shown.actions.iter().map(|field| (field, &actions)))
         .chain(shown.triggers.iter().map(|field| (field, &triggers)))
         .chain(shown.operators.iter().map(|field| (field, &operators)))
+        .chain(shown.moments.iter().map(|field| (field, &moments)))
     {
         assert!(
             of.contains(field),
@@ -283,6 +290,11 @@ fn rebuild_event(event: &Value) -> Event {
             shape: payload.get("shape").map(id),
             key: payload.get("key").map(text),
             when: payload.get("when").map(id),
+            clock: payload.get("clock").map(id),
+            at: payload.get("at").map(|at| {
+                at.as_f64()
+                    .unwrap_or_else(|| panic!("{event}: `at` is no number"))
+            }),
         },
         _ => panic!("an event of no kind the crate has: {event}"),
     };
@@ -382,6 +394,8 @@ fn event_kinds() -> Vec<String> {
             shape: None,
             key: None,
             when: None,
+            clock: None,
+            at: None,
         },
     ];
     for kind in &every {
@@ -685,7 +699,9 @@ fn the_page_says_what_a_drawing_takes_as_the_crate_reads_it() {
         .unwrap()
         .1
         .lines()
-        .filter(|line| line.contains(r#""kind": "draw""#))
+        .filter(|line| {
+            line.contains(r#""command": "item_put""#) && line.contains(r#""kind": "draw""#)
+        })
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     let ids = |example: &Value| -> Vec<String> {
@@ -778,6 +794,34 @@ fn the_limits_on_the_page_are_the_crates() {
             "The text of a board's state",
             format!("{} bytes", thousands(MAX_STATE_BYTES)),
         ),
+        ("A board's clocks", thousands(MAX_CLOCKS)),
+        ("A clock's cues", thousands(MAX_CUES)),
+        (
+            "The cues one clock runs in a frame",
+            thousands(MAX_CUES_A_FRAME),
+        ),
+        (
+            "A clock's tempo",
+            format!("{MIN_TEMPO} to {}", thousands(MAX_TEMPO)),
+        ),
+        (
+            "A position in beats",
+            format!("{} either side of 0", thousands(MAX_BEATS)),
+        ),
+        ("A board's tracks", thousands(MAX_TRACKS)),
+        (
+            "A track's keys",
+            format!(
+                "{} a track, and {} a board",
+                thousands(MAX_TRACK_KEYS),
+                thousands(MAX_BOARD_TRACK_KEYS)
+            ),
+        ),
+        ("A board's transitions", thousands(MAX_TRANSITIONS)),
+        (
+            "A transition's time",
+            format!("{MAX_TRANSITION_SECS} seconds"),
+        ),
         (
             "An `item_put`, `content_put`, `board_apply`, `board_patch` or `state_set` line",
             format!("{} bytes", thousands(MAX_LINE_BYTES)),
@@ -792,6 +836,10 @@ fn the_limits_on_the_page_are_the_crates() {
             format!("{} to {} pixels", Size::MIN, thousands(Size::MAX)),
         ),
         ("A snapshot's PNG", mib(MAX_CONTENT_BYTES)),
+        (
+            "A snapshot's moments",
+            format!("{MAX_MOMENTS}, and {} pixels a side", thousands(Size::MAX)),
+        ),
         (
             "Everything the canvas's store keeps",
             format!("{} GiB", MAX_STORE_BYTES / (1024 * 1024 * 1024)),

@@ -39,8 +39,9 @@ impl Words {
     /// Reads `words` by what `takes` says. An option or flag the command does not take, an option without its value, a
     /// flag or an option it does not take more than once ([`Takes::repeats`]) given twice, and an argument too many or
     /// too few are each refused with [`Code::BadArguments`]. `-h` or `--help` where an option may stand asks for the
-    /// command's help, whatever else the line holds ([`Words::asks_help`]). No argument begins with `-`: a word that
-    /// does is an option. No id does, and a file whose name does is named `./-name`.
+    /// command's help, whatever else the line holds ([`Words::asks_help`]). A word that begins with `-` is an option,
+    /// unless it reads as a number, such as `-4`, a position before 0: then it is an argument. No id begins with `-`,
+    /// and a file whose name does is named `./-name`.
     pub fn read(takes: &Takes, words: &[String]) -> Result<Self, Failure> {
         let mut read = Self::default();
         let mut words = words.iter();
@@ -51,7 +52,7 @@ impl Words {
                     ..Self::default()
                 });
             }
-            if !word.starts_with('-') {
+            if !word.starts_with('-') || word.parse::<f64>().is_ok() {
                 read.arguments.push(word.clone());
                 continue;
             }
@@ -238,6 +239,28 @@ mod tests {
             );
             assert!(failure.hint.contains(GET.usage), "{}", failure.hint);
         }
+    }
+
+    #[test]
+    fn a_word_that_reads_as_a_number_below_0_is_an_argument_and_any_other_dash_word_an_option() {
+        const SEEK: Takes = Takes {
+            name: "clock",
+            usage: "canvas clock <board> <clock> <what> [<beats>]",
+            arguments: &["<board>", "<clock>", "<what>", "[<beats>]"],
+            values: &["session"],
+            flags: &[],
+            repeats: &[],
+        };
+        for beats in ["-4", "-0.5", "-1e3", "-inf"] {
+            let read = Words::read(&SEEK, &words(&["song", "beat", "seek", beats])).unwrap();
+            assert_eq!(read.argument(3), beats);
+        }
+        let failure = Words::read(&SEEK, &words(&["song", "beat", "seek", "-four"])).unwrap_err();
+        assert!(
+            failure.message.contains("has no option `-four`"),
+            "{}",
+            failure.message
+        );
     }
 
     #[test]

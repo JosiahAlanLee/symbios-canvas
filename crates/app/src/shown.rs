@@ -38,6 +38,15 @@
 //! mark's words are drawn on one line beside it, cut short, and only those of an image in sight are laid out
 //! ([`draw_words`]); the pointer over a mark shows them whole.
 //!
+//! A board's tracks (canvas #50) are read through the page's controls, at their clocks' positions: an item's or a
+//! node's `shown`, a pages node's `page`, an item's live properties, and a drawing's shapes, which are made ready for
+//! the tracks that move them, once, and moved in each pass ([`Motion`]). Its transitions are drawn on the window's
+//! page by the time of the pass ([`eased`]): a pages node's page slides, the new page in from the right as the old
+//! leaves to the left on a turn to a higher page, the other way to a lower one; and an item or a node fades in as it
+//! is shown, taking its room at once, and out as it is hidden, keeping its room until it has faded. What leaves is
+//! drawn with controls that take nothing, under a cover that takes the pointer ([`Shown::draw_leaving`]). While one
+//! is under way the page asks egui for the next frame. A snapshot's and the stand-in's pages draw each as it ends.
+//!
 //! A board's notes (canvas #19) show on their items the same way, in nothing's room: a note at a pixel of an image is
 //! a numbered pin over its picture, over its marks ([`draw_pins`]), and an item's other notes are a badge with their
 //! count at its top right ([`draw_badge`]). The pointer over one shows its notes' words, and in the window a click on
@@ -52,6 +61,7 @@ use std::time::{Duration, Instant};
 use bevy::log::warn;
 use bevy::prelude::Resource;
 use bevy_egui::egui;
+use symbios_canvas_protocol::track::{Ease, Transition};
 use symbios_canvas_protocol::{
     Cell, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable, read_code, read_draw,
     read_styled,
@@ -59,7 +69,7 @@ use symbios_canvas_protocol::{
 
 use crate::control::Waker;
 use crate::controls::{Controls, Guard, Surface};
-use crate::draw::{self, Placed, ShownDrawing};
+use crate::draw::{self, Motion, Placed, ShownDrawing};
 use crate::feeds;
 use crate::items;
 use crate::markdown::{self, Block};
@@ -243,8 +253,11 @@ impl Kind {
     }
 }
 
-/// A content as the window keeps it: its hash and its kind.
-type Key = (String, Kind);
+/// A content as the window keeps it: its hash and its kind, and for a drawing that tracks move, the motion it is made
+/// ready for ([`Motion`]): one drawing is kept ready for each motion it is drawn with, so a pass never makes one
+/// ready again. A document applied with other tracks for a drawing gives it another motion, which it is made ready
+/// for once more, and it shows as loading until it is, as a drawing whose content changed does.
+type Key = (String, Kind, Option<Arc<Motion>>);
 
 /// The loaders: threads that read contents from the store and make them ready to draw, and wake the app's loop as
 /// each is ready.
@@ -273,11 +286,11 @@ impl Loader {
                     loop {
                         // The lock is held while waiting for an ask, and let go before the content is made ready.
                         let next = asked.lock().unwrap_or_else(PoisonError::into_inner).recv();
-                        let Ok((hash, kind)) = next else {
+                        let Ok((hash, kind, motion)) = next else {
                             return;
                         };
-                        let made = make_ready(&store, &hash, kind);
-                        if done.send(((hash, kind), made)).is_err() {
+                        let made = make_ready(&store, &hash, kind, motion.as_deref());
+                        if done.send(((hash, kind, motion), made)).is_err() {
                             return;
                         }
                         waker.wake();
@@ -291,15 +304,21 @@ impl Loader {
         })
     }
 
-    /// Asks for a content.
-    fn ask(&self, hash: &str, kind: Kind) {
+    /// Asks for a content, a drawing made ready for `motion`.
+    fn ask(&self, hash: &str, kind: Kind, motion: Option<&Arc<Motion>>) {
         // INTENTIONAL: loaders that have stopped leave the item saying "loading"; the log says why.
-        let _ = self.asks.send((hash.to_owned(), kind));
+        let _ = self.asks.send((hash.to_owned(), kind, motion.cloned()));
     }
 }
 
-/// Reads a content from the store and makes it ready to draw, within the caps of what an item shows.
-pub fn make_ready(store: &Store, hash: &str, kind: Kind) -> Result<Ready, String> {
+/// Reads a content from the store and makes it ready to draw, within the caps of what an item shows; a drawing for
+/// the tracks that move it, `motion` ([`ShownDrawing::moved_by`]).
+pub fn make_ready(
+    store: &Store,
+    hash: &str,
+    kind: Kind,
+    motion: Option<&Motion>,
+) -> Result<Ready, String> {
     let bytes = store
         .get(hash)
         .map_err(|error| format!("the canvas's copy could not be read: {error}"))?;
@@ -346,7 +365,10 @@ pub fn make_ready(store: &Store, hash: &str, kind: Kind) -> Result<Ready, String
         }
         Kind::Draw => {
             let drawing = read_draw(&bytes).map_err(|failure| failure.message)?;
-            Ready::Draw(ShownDrawing::of(&drawing))
+            Ready::Draw(match motion {
+                Some(motion) => ShownDrawing::moved_by(&drawing, motion),
+                None => ShownDrawing::of(&drawing),
+            })
         }
     })
 }
@@ -416,7 +438,7 @@ impl Shown {
             .unwrap_or_else(PoisonError::into_inner)
             .try_iter()
             .collect();
-        for ((hash, kind), made) in ready {
+        for ((hash, kind, motion), made) in ready {
             let entry = match made {
                 Ok(Ready::Text { shown, more }) => Entry::Text { shown, more },
                 Ok(Ready::Markdown { blocks, more }) => Entry::Markdown { blocks, more },
@@ -439,7 +461,7 @@ impl Shown {
             };
             let bytes = entry.bytes();
             self.entries.insert(
-                (hash, kind),
+                (hash, kind, motion),
                 Kept {
                     entry,
                     bytes,
@@ -489,6 +511,22 @@ impl Shown {
         self.draw_in(ui, items, Some(layout), Some(room), loader, controls);
     }
 
+    /// Draws one item alone, as [`Shown::draw`] draws a board of that one item and no layout, but given `room` points
+    /// of height, when given, in place of the screen's: a feed takes the height its room leaves it. A snapshot's frame
+    /// under a band is so drawn as a picture of the frame's size would be (canvas #51).
+    pub fn draw_alone(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        room: Option<f32>,
+        loader: &Loader,
+        controls: &mut Controls<'_>,
+    ) {
+        self.frame += 1;
+        self.draw_placed(ui, item, room, loader, controls);
+        self.trim();
+    }
+
     fn draw_in(
         &mut self,
         ui: &mut egui::Ui,
@@ -510,6 +548,9 @@ impl Shown {
                     window: room.unwrap_or_else(|| ui.ctx().content_rect().height()),
                     controls,
                     shown: HashMap::new(),
+                    fades: HashMap::new(),
+                    slides: HashMap::new(),
+                    ctx: ui.ctx().clone(),
                 };
                 self.draw_node(ui, layout, room, path, &mut laying);
                 let named: HashSet<&Id> = layout.items().into_iter().collect();
@@ -550,6 +591,45 @@ impl Shown {
             }
             return;
         }
+        match laying.fades.get(&std::ptr::from_ref(node)).copied() {
+            None => self.draw_node_shown(ui, node, room, path, laying),
+            // Fading in: drawn as it is, fainter.
+            Some((opacity, false)) => {
+                ui.scope(|ui| {
+                    ui.multiply_opacity(opacity);
+                    self.draw_node_shown(ui, node, room, path, laying);
+                });
+            }
+            // Fading out: in its room, fainter, taking nothing; it is not there for the stand-in.
+            Some((opacity, true)) => {
+                for id in node.items() {
+                    laying.controls.hide(id, Guard::False);
+                }
+                self.draw_leaving(
+                    ui,
+                    opacity,
+                    path.with("leaving"),
+                    laying,
+                    |shown, ui, laying| {
+                        // The laying it leaves with works its `shown` out afresh, which hides it: it keeps the room
+                        // the column gave it until it has faded.
+                        laying.shown.insert(std::ptr::from_ref(node), Guard::Holds);
+                        shown.draw_node_shown(ui, node, room, path, laying);
+                    },
+                );
+            }
+        }
+    }
+
+    /// Draws `node`, which is shown, as [`Shown::draw_node`] says.
+    fn draw_node_shown(
+        &mut self,
+        ui: &mut egui::Ui,
+        node: &Node,
+        room: Option<f32>,
+        path: egui::Id,
+        laying: &mut Laying<'_, '_, '_>,
+    ) {
         let room = room.filter(|_| takes_room(node, laying));
         match &node.part {
             // The board checks a layout as it is set, and removing an item takes it out of the layout; a layout read
@@ -569,13 +649,105 @@ impl Shown {
             },
             Part::Row(children) => self.draw_row(ui, children, room, path, laying),
             Part::Pages { pages, page } => {
-                let shown = Part::shown_page(laying.controls.page_number(page), pages.len());
-                if let Some(child) = pages.get(shown) {
-                    self.draw_node(ui, child, room, path.with(shown), laying);
+                let shown = laying.page_of(node, page, pages.len());
+                match laying.slides.get(&std::ptr::from_ref(node)).copied() {
+                    Some((from, t)) if from != shown && from < pages.len() => {
+                        self.draw_slide(ui, pages, (from, shown), t, room, path, laying);
+                    }
+                    _ => {
+                        if let Some(child) = pages.get(shown) {
+                            self.draw_node(ui, child, room, path.with(shown), laying);
+                        }
+                    }
                 }
             }
             Part::Scroll(child) => self.draw_scroll(ui, child, room, path, laying),
             Part::Layers(children) => self.draw_layers(ui, children, room, path, laying),
+        }
+    }
+
+    /// Draws a pages node's slide from the page `from` to the page `to`, `t` of the way, eased: side by side across
+    /// the node's width, the new page coming in from the right on a turn to a higher page as the old one leaves to the
+    /// left, the other way to a lower one, each cut at the node's sides. The old page takes nothing
+    /// ([`Shown::draw_leaving`]), and the node is as tall as the taller of the two.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slide(
+        &mut self,
+        ui: &mut egui::Ui,
+        pages: &[Node],
+        (from, to): (usize, usize),
+        t: f32,
+        room: Option<f32>,
+        path: egui::Id,
+        laying: &mut Laying<'_, '_, '_>,
+    ) {
+        let top_left = ui.cursor().min;
+        let width = ui.available_width().max(0.0);
+        let bottom = ui.max_rect().bottom().max(top_left.y);
+        let clip = ui.clip_rect();
+        let side = egui::Rect::from_x_y_ranges(top_left.x..=top_left.x + width, clip.y_range());
+        let way = if to > from { 1.0 } else { -1.0 };
+        let mut lowest = top_left.y;
+        let place = |ui: &mut egui::Ui, offset: f32| {
+            let start = top_left + egui::vec2(offset, 0.0);
+            let mut page_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_max(
+                        start,
+                        egui::pos2(start.x + width, bottom),
+                    ))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            page_ui.set_clip_rect(side.intersect(clip));
+            page_ui.set_width(width);
+            page_ui
+        };
+        let mut leaving_ui = place(ui, -way * t * width);
+        self.draw_leaving(
+            &mut leaving_ui,
+            1.0,
+            path.with(("slide", from)),
+            laying,
+            |shown, ui, laying| shown.draw_node(ui, &pages[from], room, path.with(from), laying),
+        );
+        lowest = lowest.max(leaving_ui.min_rect().bottom());
+        let mut coming_ui = place(ui, way * (1.0 - t) * width);
+        self.draw_node(&mut coming_ui, &pages[to], room, path.with(to), laying);
+        lowest = lowest.max(coming_ui.min_rect().bottom());
+        ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+            top_left,
+            egui::pos2(top_left.x + width, lowest),
+        ));
+    }
+
+    /// Draws what leaves the page in a transition, by `draw`, at `opacity`: with controls that take nothing
+    /// ([`Controls::leaving`]), under a cover that takes the pointer, so that a press on it reaches nothing beneath.
+    fn draw_leaving(
+        &mut self,
+        ui: &mut egui::Ui,
+        opacity: f32,
+        id: egui::Id,
+        laying: &mut Laying<'_, '_, '_>,
+        draw: impl FnOnce(&mut Self, &mut egui::Ui, &mut Laying<'_, '_, '_>),
+    ) {
+        let mut controls = laying.controls.leaving();
+        let mut leaving = Laying {
+            items: laying.items,
+            loader: laying.loader,
+            controls: &mut controls,
+            window: laying.window,
+            shown: HashMap::new(),
+            fades: HashMap::new(),
+            slides: HashMap::new(),
+            ctx: laying.ctx.clone(),
+        };
+        let drawn = ui.scope(|ui| {
+            ui.multiply_opacity(opacity);
+            draw(self, ui, &mut leaving);
+        });
+        let cover = drawn.response.rect.intersect(ui.clip_rect());
+        if cover.is_positive() {
+            ui.interact(cover, id.with("cover"), egui::Sense::click_and_drag());
         }
     }
 
@@ -811,12 +983,49 @@ impl Shown {
         loader: &Loader,
         controls: &mut Controls<'_>,
     ) {
-        let guard = controls.shows(&item.live);
-        if !guard.holds() {
-            // An item its `shown` hides draws nothing and takes no room; it is noted as not drawn.
-            controls.hide(&item.id, guard);
-            return;
+        let guard = controls.shows_item(item);
+        match item_fade(ui.ctx(), controls, item, guard) {
+            None if !guard.holds() => {
+                // An item its `shown` hides draws nothing and takes no room; it is noted as not drawn.
+                controls.hide(&item.id, guard);
+            }
+            None => self.draw_shown(ui, item, room, loader, controls),
+            // Fading in: drawn as it is, fainter, and taking its room at once.
+            Some((_, t)) if guard.holds() => {
+                ui.scope(|ui| {
+                    ui.multiply_opacity(t);
+                    self.draw_shown(ui, item, room, loader, controls);
+                });
+            }
+            // Fading out: in its room until it has faded, taking nothing; it is not there for the stand-in.
+            Some((_, t)) => {
+                controls.hide(&item.id, guard);
+                let mut leaving = controls.leaving();
+                let drawn = ui.scope(|ui| {
+                    ui.multiply_opacity(1.0 - t);
+                    self.draw_shown(ui, item, room, loader, &mut leaving);
+                });
+                let cover = drawn.response.rect.intersect(ui.clip_rect());
+                if cover.is_positive() {
+                    ui.interact(
+                        cover,
+                        controls.salt().with(("leaving", item.id.as_str())),
+                        egui::Sense::click_and_drag(),
+                    );
+                }
+            }
         }
+    }
+
+    /// Draws `item`, which is shown, as [`Shown::draw_placed`] says.
+    fn draw_shown(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        room: Option<f32>,
+        loader: &Loader,
+        controls: &mut Controls<'_>,
+    ) {
         let top_left = ui.cursor().min;
         let width = ui.available_width().max(0.0);
         let (image, over, title_line) = self.draw_item(ui, item, room, loader, controls);
@@ -958,7 +1167,7 @@ impl Shown {
                 let (mut ready, mut over_click, mut pins, mut marked) =
                     (false, None, Vec::new(), None);
                 if ui.is_visible() && seen.width() >= 1.0 && seen.height() >= 1.0 {
-                    let entry = self.kept(&item.content, loader);
+                    let entry = self.kept(&item.content, None, loader);
                     // The marks, the notes' pins and a click's pixel, only over the picture: not over the patch of one
                     // still loading, or one that failed.
                     ready = matches!(entry, Entry::Image(_));
@@ -1004,10 +1213,12 @@ impl Shown {
                 let seen = place.intersect(ui.clip_rect());
                 let mut ready = None;
                 if ui.is_visible() && seen.width() >= 1.0 && seen.height() >= 1.0 {
-                    match self.kept(&item.content, loader) {
+                    let motion = controls.motion_of(&item.id);
+                    match self.kept(&item.content, motion.as_ref(), loader) {
                         Entry::Draw(drawing) => {
-                            let texts = draw::paint(ui, drawing, place);
-                            ready = Some((Arc::clone(drawing), texts));
+                            let values = controls.moved(&item.id, drawing.motion());
+                            let frame = draw::paint(ui, drawing, place, &values);
+                            ready = Some((Arc::clone(drawing), frame));
                         }
                         other => draw_image(ui, other, place),
                     }
@@ -1026,7 +1237,7 @@ impl Shown {
             }
             _ => {
                 if !self.draw_live(ui, item, controls) {
-                    over = draw_entry(ui, self.kept(&item.content, loader), item);
+                    over = draw_entry(ui, self.kept(&item.content, None, loader), item);
                 }
             }
         }
@@ -1047,7 +1258,7 @@ impl Shown {
     fn draw_live(&mut self, ui: &mut egui::Ui, item: &HeldItem, controls: &Controls<'_>) -> bool {
         match &item.content {
             HeldContent::Text { .. } => {
-                let Some(text) = controls.live_text(item.live.text.as_ref()) else {
+                let Some(text) = controls.content_text(item, "text") else {
                     return false;
                 };
                 let (shown, more) = first_chars(text.into_owned(), SHOWN_CHARS);
@@ -1055,7 +1266,7 @@ impl Shown {
                 let _ = draw_entry(ui, &Entry::Text { shown, more }, item);
             }
             HeldContent::Markdown { .. } => {
-                let Some(text) = controls.live_text(item.live.markdown.as_ref()) else {
+                let Some(text) = controls.content_text(item, "markdown") else {
                     return false;
                 };
                 let frame = self.frame;
@@ -1083,16 +1294,21 @@ impl Shown {
 
     /// A content as the window has it, now drawn: asked for when it was not yet, or when it failed [`RETRY_AFTER`]
     /// ago or more. A control has none, and is never asked for: [`Shown::draw_item`] draws it with its values.
-    fn kept(&mut self, content: &HeldContent, loader: &Loader) -> &Entry {
+    fn kept(
+        &mut self,
+        content: &HeldContent,
+        motion: Option<&Arc<Motion>>,
+        loader: &Loader,
+    ) -> &Entry {
         let Some((hash, kind)) = Kind::of(content) else {
             return &Entry::Loading;
         };
         let frame = self.frame;
         let kept = self
             .entries
-            .entry((hash.to_owned(), kind))
+            .entry((hash.to_owned(), kind, motion.cloned()))
             .or_insert_with(|| {
-                loader.ask(hash, kind);
+                loader.ask(hash, kind, motion);
                 Kept {
                     entry: Entry::Loading,
                     bytes: 0,
@@ -1100,7 +1316,7 @@ impl Shown {
                 }
             });
         if matches!(kept.entry, Entry::Failed { at, .. } if at.elapsed() >= RETRY_AFTER) {
-            loader.ask(hash, kind);
+            loader.ask(hash, kind, motion);
             kept.entry = Entry::Loading;
             kept.bytes = 0;
         }
@@ -1152,29 +1368,140 @@ struct Laying<'a, 'c, 'v> {
     /// What each node's `shown` gave in the pass, by the node's address in the layout, which stays as it is through
     /// the pass ([`Laying::shows`]).
     shown: HashMap<*const Node, Guard>,
+    /// The nodes fading in the pass, as [`Laying::shows`] found them: each one's opacity, and whether it fades out.
+    fades: HashMap<*const Node, (f32, bool)>,
+    /// The pages nodes sliding in the pass, as [`Laying::page_of`] found them: the page each slides from, and how
+    /// far, eased.
+    slides: HashMap<*const Node, (usize, f32)>,
+    /// The page's egui context, which keeps where each transition stands from one pass to the next ([`eased`]).
+    ctx: egui::Context,
 }
 
 impl Laying<'_, '_, '_> {
-    /// Whether `node` is drawn in the pass, as its `shown` gives it ([`Controls::shows`]): worked out the first time
-    /// the pass asks, and that answer given every time after, so that `takes_room`, a row's cells, layers and
-    /// [`Shown::draw_node`] lay the node out alike, and the expression costs its work once a pass.
+    /// Whether `node` is drawn in the pass, as a track of its `shown` or its live `shown` gives it
+    /// ([`Controls::shows_node`]): worked out the first time the pass asks, and that answer given every time after, so
+    /// that `takes_room`, a row's cells, layers and [`Shown::draw_node`] lay the node out alike, and the expression
+    /// costs its work once a pass. A node fading out holds its room, and is drawn fading ([`Laying::fades`]).
     fn shows(&mut self, node: &Node) -> Guard {
-        if node.live.shown.is_none() {
+        let key = std::ptr::from_ref(node);
+        if let Some(guard) = self.shown.get(&key) {
+            return *guard;
+        }
+        let eases = self.controls.node_transition(node, "shown");
+        if node.live.shown.is_none() && eases.is_none() && !self.controls.tracks_node(node) {
             return Guard::Holds;
         }
-        let controls = &*self.controls;
-        *self
-            .shown
-            .entry(std::ptr::from_ref(node))
-            .or_insert_with(|| controls.shows(&node.live))
+        let guard = self.controls.shows_node(node);
+        let path = self
+            .controls
+            .salt()
+            .with(("node-shown", node.id.as_ref().map(Id::as_str)));
+        let guard = match eased(&self.ctx, path, usize::from(guard.holds()), eases) {
+            Some((_, t)) if guard.holds() => {
+                self.fades.insert(key, (t, false));
+                guard
+            }
+            Some((_, t)) => {
+                self.fades.insert(key, (1.0 - t, true));
+                Guard::Holds
+            }
+            None => guard,
+        };
+        self.shown.insert(key, guard);
+        guard
     }
+
+    /// The page `node`, a pages node of `count` pages turning on the value `name`, shows in the pass
+    /// ([`Controls::page_number`]): worked out the first time the pass asks, as [`Laying::shows`] is, with the slide
+    /// under way to it, if any ([`Laying::slides`]).
+    fn page_of(&mut self, node: &Node, name: &Id, count: usize) -> usize {
+        let shown = Part::shown_page(self.controls.page_number(node, name), count);
+        let eases = self.controls.node_transition(node, "page");
+        if let (Some(id), Some(_)) = (&node.id, eases) {
+            let path = self.controls.salt().with(("page", id.as_str()));
+            if let Some(slide) = eased(&self.ctx, path, shown, eases) {
+                self.slides.insert(std::ptr::from_ref(node), slide);
+            }
+        }
+        shown
+    }
+}
+
+/// Where a transition stands, as the page's egui context keeps it from one pass to the next ([`eased`]): the value
+/// its target gave last, and the one under way, if any: the value it eases from, when it started, and how.
+#[derive(Clone, Copy)]
+struct Eased {
+    value: usize,
+    from: Option<(usize, f64, f64, Ease)>,
+    pass: u64,
+}
+
+/// Where `transition` stands at the time that comes with it, in seconds, for the target kept in `ctx` as `key`,
+/// which gives `value` in this pass, a page, or 1 for shown and 0 for hidden: the value it eases from, and how far it
+/// is, eased, from 0 to 1; none when none is under way, or with no transition. A change of the value starts one, when the target
+/// was drawn in the pass before: whatever changed it, the person, an action, a cue or a track. One under way when the
+/// value changes again ends at once, and the new one starts from the value the old one went to. While one is under
+/// way, the page asks egui for the next frame ([`egui::Context::request_repaint`]).
+fn eased(
+    ctx: &egui::Context,
+    key: egui::Id,
+    value: usize,
+    transition: Option<(&Transition, f64)>,
+) -> Option<(usize, f32)> {
+    let (transition, now) = transition?;
+    let pass = ctx.cumulative_pass_nr();
+    let mut kept = ctx
+        .data(|data| data.get_temp::<Eased>(key))
+        .unwrap_or(Eased {
+            value,
+            from: None,
+            pass,
+        });
+    if kept.value != value {
+        kept.from = (kept.pass + 1 >= pass).then_some((
+            kept.value,
+            now,
+            transition.secs,
+            transition.ease(),
+        ));
+        kept.value = value;
+    }
+    kept.pass = pass;
+    let under_way = kept.from.and_then(|(from, started, secs, ease)| {
+        let t = (now - started).max(0.0) / secs;
+        (t < 1.0).then(|| (from, ease.apply(t) as f32))
+    });
+    if under_way.is_none() {
+        kept.from = None;
+    }
+    ctx.data_mut(|data| data.insert_temp(key, kept));
+    if under_way.is_some() {
+        ctx.request_repaint();
+    }
+    under_way
+}
+
+/// Where the transition of `item`'s `shown` stands in the pass, as [`eased`] gives it, `guard` being what its `shown`
+/// gives now: the same in one pass whoever asks, as an item is laid out and as it is drawn.
+fn item_fade(
+    ctx: &egui::Context,
+    controls: &Controls<'_>,
+    item: &HeldItem,
+    guard: Guard,
+) -> Option<(usize, f32)> {
+    eased(
+        ctx,
+        controls.salt().with(("shown", item.id.as_str())),
+        usize::from(guard.holds()),
+        controls.item_transition(&item.id, "shown"),
+    )
 }
 
 /// Whether `node` takes the height it is given in a column that has one ([`Shown::draw_shared_column`]): a `scroll`
 /// node does, and a column, row, layers or pages that hold one where it takes the height given to them: anywhere in
 /// a column or a row, in a node of layers that fills their place, and in the page that shows, with the values
 /// `laying`'s controls show. An item takes the height its content needs, but a feed, which takes it as a scrolling
-/// region does.
+/// region does, and keeps it while it fades out ([`item_fade`]); so does a node fading out ([`Laying::fades`]).
 fn takes_room(node: &Node, laying: &mut Laying<'_, '_, '_>) -> bool {
     if !laying.shows(node).holds() {
         // A node its `shown` hides draws nothing, and takes no room.
@@ -1188,16 +1515,18 @@ fn takes_room(node: &Node, laying: &mut Laying<'_, '_, '_>) -> bool {
         Part::Layers(children) => children
             .iter()
             .any(|child| child.at.is_none() && child.size.is_none() && takes_room(child, laying)),
-        Part::Pages { pages, page } => pages
-            .get(Part::shown_page(
-                laying.controls.page_number(page),
-                pages.len(),
-            ))
-            .is_some_and(|child| takes_room(child, laying)),
-        // A feed takes it, as a scrolling region does (canvas #45).
+        Part::Pages { pages, page } => {
+            let shown = laying.page_of(node, page, pages.len());
+            pages
+                .get(shown)
+                .is_some_and(|child| takes_room(child, laying))
+        }
+        // A feed takes it, as a scrolling region does (canvas #45), and keeps it while it fades out.
         Part::Item(id) => laying.items.get(id).is_some_and(|item| {
-            matches!(item.content, HeldContent::Feed { .. })
-                && laying.controls.shows(&item.live).holds()
+            matches!(item.content, HeldContent::Feed { .. }) && {
+                let guard = laying.controls.shows_item(item);
+                guard.holds() || item_fade(&laying.ctx, laying.controls, item, guard).is_some()
+            }
         }),
     }
 }
@@ -1891,17 +2220,18 @@ mod tests {
         let Ok(Ready::Text {
             shown: read,
             more: 0,
-        }) = make_ready(&store, &text, Kind::Text)
+        }) = make_ready(&store, &text, Kind::Text, None)
         else {
             panic!("the text was not made ready");
         };
-        let Ok(Ready::Image(image)) = make_ready(&store, &big, Kind::Image) else {
+        let Ok(Ready::Image(image)) = make_ready(&store, &big, Kind::Image, None) else {
             panic!("the image was not made ready");
         };
-        let Ok(Ready::Table(read_table)) = make_ready(&store, &table, Kind::Table) else {
+        let Ok(Ready::Table(read_table)) = make_ready(&store, &table, Kind::Table, None) else {
             panic!("the table was not made ready");
         };
-        let Ok(Ready::Markdown { blocks, more: 0 }) = make_ready(&store, &markdown, Kind::Markdown)
+        let Ok(Ready::Markdown { blocks, more: 0 }) =
+            make_ready(&store, &markdown, Kind::Markdown, None)
         else {
             panic!("the markdown was not made ready");
         };
@@ -1911,10 +2241,10 @@ mod tests {
         assert_eq!(read_table.rows, [vec!["1".to_owned()], vec![String::new()]]);
         assert_eq!(blocks.len(), 1);
         assert!(
-            make_ready(&store, &text, Kind::Image).is_err(),
+            make_ready(&store, &text, Kind::Image, None).is_err(),
             "a text is no image"
         );
-        assert!(make_ready(&store, "0123456789abcdef0123456789abcdef", Kind::Text).is_err());
+        assert!(make_ready(&store, "0123456789abcdef0123456789abcdef", Kind::Text, None).is_err());
     }
 
     #[test]
@@ -1939,17 +2269,17 @@ mod tests {
             .unwrap()
             .to_string();
 
-        let Ok(Ready::Text { shown, more }) = make_ready(&store, &text, Kind::Text) else {
+        let Ok(Ready::Text { shown, more }) = make_ready(&store, &text, Kind::Text, None) else {
             panic!("the text was not made ready");
         };
         let Ok(Ready::Markdown {
             blocks,
             more: more_bytes,
-        }) = make_ready(&store, &document, Kind::Markdown)
+        }) = make_ready(&store, &document, Kind::Markdown, None)
         else {
             panic!("the document was not made ready");
         };
-        let Ok(Ready::Table(table)) = make_ready(&store, &table, Kind::Table) else {
+        let Ok(Ready::Table(table)) = make_ready(&store, &table, Kind::Table, None) else {
             panic!("the table was not made ready");
         };
 
@@ -2138,7 +2468,7 @@ mod tests {
         let asked: Vec<usize> = (0..items.len())
             .filter(|&number| {
                 let (hash, kind) = Kind::of(&items[number].content).unwrap();
-                shown.entries.contains_key(&(hash.to_owned(), kind))
+                shown.entries.contains_key(&(hash.to_owned(), kind, None))
             })
             .collect();
         assert!(!asked.is_empty() && asked.len() < 5, "{asked:?}");
@@ -2438,6 +2768,7 @@ mod tests {
         let key = (
             Kind::of(&items[0].content).unwrap().0.to_owned(),
             Kind::Text,
+            None,
         );
         let failed = |at: Instant| Kept {
             entry: Entry::Failed {
@@ -3836,5 +4167,96 @@ mod tests {
         // The place is as tall as its tallest node, the pin's size, and what follows comes below it.
         assert!(place("map").bottom() < 80.0, "{:?}", place("map"));
         assert!(place("after").top() >= 80.0, "{:?}", place("after"));
+    }
+
+    #[test]
+    fn a_drawing_a_track_moves_is_made_ready_once_and_never_again_as_its_clock_moves() {
+        let dir = TestDir::new("shown-tracked");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let content = symbios_canvas_protocol::Content::Draw(
+            serde_json::from_value(serde_json::json!({"view": [0, 0, 640, 100], "shapes": [
+                {"id": "playhead", "group": [{"rect": [-2, 0, 4, 100], "fill": "red"}]}
+            ]}))
+            .unwrap(),
+        );
+        let bytes = content.stored().unwrap();
+        let item = held(
+            &store,
+            "bars",
+            |hash, size| HeldContent::Draw {
+                hash,
+                size,
+                shapes: 2,
+                view: [0.0, 0.0, 640.0, 100.0],
+                drawn: None,
+            },
+            &bytes,
+        );
+        let tracks: Vec<symbios_canvas_protocol::Track> =
+            serde_json::from_value(serde_json::json!([
+                {"clock": "song", "item": "bars", "shape": "playhead", "property": "move",
+                 "keys": [[0, [0, 0]], [16, [640, 0]]]}
+            ]))
+            .unwrap();
+        let (wake, wakes) = mpsc::channel();
+        let loader = Loader::start(store, Waker::Headless(wake)).unwrap();
+        let mut shown = Shown::default();
+        let ctx = egui::Context::default();
+        let values = State::new();
+        let draw = |shown: &mut Shown, position: f64| {
+            let clocks = std::collections::BTreeMap::from([(
+                Id::new("song").unwrap(),
+                crate::controls::ClockShown {
+                    now: symbios_canvas_protocol::clock::ClockNow {
+                        playing: true,
+                        position,
+                        tempo: Some(120.0),
+                    },
+                    looped: None,
+                },
+            )]);
+            let mut controls = Controls::still(&values)
+                .with_clocks(clocks)
+                .with_tracks(&tracks);
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                shown.take_ready(&loader, ui.ctx());
+                shown.draw(
+                    ui,
+                    std::slice::from_ref(&item),
+                    None,
+                    &loader,
+                    &mut controls,
+                );
+            })
+            .textures_delta
+            .clear();
+        };
+        let drawings = |shown: &Shown| -> Vec<*const draw::ShownDrawing> {
+            shown
+                .entries
+                .values()
+                .filter_map(|kept| match &kept.entry {
+                    Entry::Draw(drawing) => Some(Arc::as_ptr(drawing)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        draw(&mut shown, 0.0);
+        wakes
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the loaders make it ready");
+        draw(&mut shown, 0.0);
+        let made = drawings(&shown);
+        assert_eq!(made.len(), 1, "made ready for its tracks");
+        for position in [0.5, 1.0, 7.25, 16.0, 3.0] {
+            draw(&mut shown, position);
+            assert_eq!(drawings(&shown), made, "the same, at beat {position}");
+        }
+        assert!(
+            wakes.try_recv().is_err(),
+            "nothing more was asked of the loaders"
+        );
+        assert_eq!(shown.entries.len(), 1);
     }
 }

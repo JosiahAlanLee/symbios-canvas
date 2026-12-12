@@ -10,9 +10,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
-    Bytes, Change, Code, ContentHash, Failure, Id, Item, ItemSet, Keys, MAX_ANSWER_SECS,
+    Bytes, Change, Clocks, Code, ContentHash, Failure, Id, Item, ItemSet, Keys, MAX_ANSWER_SECS,
     MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Node, PROTOCOL_VERSION,
-    State, StateValue, Step, When,
+    State, StateValue, Step, Track, Transition, Transport, When,
 };
 
 /// One request with what surrounds it: the line a client writes to the socket.
@@ -117,6 +117,19 @@ pub enum Request {
         /// [`MAX_WHENS`](crate::MAX_WHENS). None when not given.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         when: Vec<When>,
+        /// Since 0.1.0 (canvas #49): the board's clocks, each by its name with its tempo, its loop and its cues
+        /// ([`Clocks`]): at most [`MAX_CLOCKS`](crate::MAX_CLOCKS). A clock the board has keeps whether it runs and
+        /// where it stands while the document declares it; one it no longer declares goes. None when not given.
+        #[serde(default, skip_serializing_if = "Clocks::is_empty")]
+        clocks: Clocks,
+        /// Since 0.1.0 (canvas #50): the board's tracks, each the keys of one property against one of its clocks
+        /// ([`Track`]): at most [`MAX_TRACKS`](crate::track::MAX_TRACKS). None when not given.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tracks: Vec<Track>,
+        /// Since 0.1.0 (canvas #50): the board's transitions, each easing a property to its new value as it changes
+        /// ([`Transition`]): at most [`MAX_TRANSITIONS`](crate::track::MAX_TRANSITIONS). None when not given.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        transitions: Vec<Transition>,
         /// Whether the board's tab comes to the front inside the canvas once the call is done, as `board_show`
         /// brings it.
         #[serde(default, skip_serializing_if = "is_false")]
@@ -221,6 +234,27 @@ pub enum Request {
         #[serde(deserialize_with = "crate::state::names")]
         values: State,
     },
+    /// Since 0.1.0 (canvas #49): seek a clock of a board, play it, pause it or flip between the two, or seek it and
+    /// then play, pause or flip it, as a `clock` action does, and answer it as it stands then:
+    /// [`ClockRead`](crate::ClockRead). It needs `transport`, `seek` or both. A clock the board's document does not
+    /// declare is [`Code::NoSuchClock`]. Whether it runs and where it stands are the board's state, not a revision.
+    Clock {
+        /// The board.
+        board: Id,
+        /// The clock.
+        clock: Id,
+        /// Whether it plays, pauses or flips, after the seek; none when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport: Option<Transport>,
+        /// The position it goes to first, in beats, within
+        /// [`MAX_BEATS`](crate::clock::MAX_BEATS) either side of 0; none when not given.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "crate::control::write_some_number"
+        )]
+        seek: Option<f64>,
+    },
     /// Keep a content in the canvas's store, and answer its hash: [`ContentKept`](crate::ContentKept). An item names
     /// it by that hash from then on, in place of its bytes ([`Content::Stored`](crate::Content::Stored)). The store is
     /// the canvas's, not a session's, so it needs no session. A content the store holds already is not written
@@ -243,9 +277,20 @@ pub enum Request {
         /// The one item to render; the whole board when not given.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         item: Option<Id>,
-        /// The picture's size; the canvas's own when not given.
+        /// The picture's size; the canvas's own when not given. With two moments or more, the size of each frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<Size>,
+        /// Since 0.1.0 (canvas #51): the moments to draw the board at, 1 to [`MAX_MOMENTS`](crate::MAX_MOMENTS),
+        /// each its clocks at positions and its state with values in place ([`Moment`](crate::Moment)), without
+        /// moving the board the person sees. One gives one picture; two or more one picture of a frame for each, in
+        /// their order, left to right in rows, each under a band that names its moment. The board as it stands now
+        /// when not given; an empty list is [`Code::BadRequest`].
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::moment::capped"
+        )]
+        moments: Option<Vec<crate::Moment>>,
     },
     /// The session's events after `since`, waiting up to `wait_secs` for one when there are none:
     /// [`EventPage`](crate::EventPage).
@@ -385,6 +430,7 @@ impl Request {
         "layout_set",
         "state_get",
         "state_set",
+        "clock",
         "content_put",
         "content_has",
         "snapshot",
@@ -415,6 +461,7 @@ impl Request {
             Self::LayoutSet { .. } => "layout_set",
             Self::StateGet { .. } => "state_get",
             Self::StateSet { .. } => "state_set",
+            Self::Clock { .. } => "clock",
             Self::ContentPut { .. } => "content_put",
             Self::ContentHas { .. } => "content_has",
             Self::Snapshot { .. } => "snapshot",
@@ -633,6 +680,9 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                 state,
                 keys,
                 when,
+                clocks,
+                tracks,
+                transitions,
                 show,
                 reset_state,
                 ..
@@ -658,6 +708,9 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                     state,
                     keys,
                     when,
+                    clocks,
+                    tracks,
+                    transitions,
                     show,
                     reset_state,
                 },
@@ -718,7 +771,9 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
         ));
     }
     serde_json::from_str(line).map_err(|error| {
-        crate::state::names_cap_failure(&error).unwrap_or_else(|| bad_request(error.to_string()))
+        crate::state::names_cap_failure(&error)
+            .or_else(|| crate::moment::moments_cap_failure(&error))
+            .unwrap_or_else(|| bad_request(error.to_string()))
     })
 }
 
@@ -931,6 +986,12 @@ struct BoardApplyRequest<'a> {
     #[serde(default)]
     when: Vec<When>,
     #[serde(default)]
+    clocks: Clocks,
+    #[serde(default)]
+    tracks: Vec<Track>,
+    #[serde(default)]
+    transitions: Vec<Transition>,
+    #[serde(default)]
     show: bool,
     #[serde(default)]
     reset_state: bool,
@@ -1120,6 +1181,9 @@ mod tests {
             Request::BoardApply {
                 keys: Default::default(),
                 when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 board: id("plan"),
                 title: None,
                 items: vec![],
@@ -1134,6 +1198,9 @@ mod tests {
             Request::BoardApply {
                 keys: Default::default(),
                 when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 board: id("plan"),
                 title: Some("The plan".into()),
                 items: vec![Item {
@@ -1248,12 +1315,36 @@ mod tests {
                     width: 1280,
                     height: 800,
                 }),
+                moments: None,
             },
             json!({
                 "command": "snapshot",
                 "board": "plan",
                 "item": "intro",
                 "size": { "width": 1280, "height": 800 }
+            }),
+        );
+        round_trip(
+            Request::Snapshot {
+                board: id("song"),
+                item: None,
+                size: None,
+                moments: Some(vec![
+                    crate::Moment {
+                        clocks: [(id("song"), 8.0)].into(),
+                        state: [(id("bar"), StateValue::Number(2.0))].into(),
+                    },
+                    crate::Moment {
+                        clocks: [(id("song"), -4.5)].into(),
+                        state: State::new(),
+                    },
+                    crate::Moment::default(),
+                ]),
+            },
+            json!({
+                "command": "snapshot",
+                "board": "song",
+                "moments": [{"clocks": {"song": 8}, "state": {"bar": 2}}, {"clocks": {"song": -4.5}}, {}]
             }),
         );
         round_trip(
@@ -1317,6 +1408,9 @@ mod tests {
             Request::BoardApply {
                 keys: Default::default(),
                 when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 board: id("song"),
                 title: None,
                 items: vec![],
@@ -1604,6 +1698,79 @@ mod tests {
             panic!("not an apply")
         };
         assert_eq!(state.len(), 1);
+    }
+
+    #[test]
+    fn a_snapshots_moments_read_back_the_same_and_past_their_cap_reading_stops_as_too_large() {
+        let line = |moments: &str| {
+            format!(
+                r#"{{"protocol": {PROTOCOL_VERSION}, "session": "s1", "request": {{"command": "snapshot", "board": "song", "moments": {moments}}}}}"#
+            )
+        };
+        let moments = |count: usize| {
+            let one = r#"{"clocks": {"song": 4}}"#;
+            format!("[{}]", vec![one; count].join(", "))
+        };
+        let Request::Snapshot {
+            moments: Some(most),
+            ..
+        } = read_call(&line(&moments(crate::MAX_MOMENTS)))
+            .unwrap()
+            .request
+        else {
+            panic!("a snapshot with its moments");
+        };
+        assert_eq!(most.len(), crate::MAX_MOMENTS);
+        assert_eq!(most[15].clocks[&id("song")], 4.0);
+
+        let past = read_call(&line(&moments(crate::MAX_MOMENTS + 1))).unwrap_err();
+        assert_eq!(past.code, Code::TooLarge);
+        assert!(
+            past.message
+                .starts_with("moments[16]: a snapshot draws at most 16 moments"),
+            "{}",
+            past.message
+        );
+        // The first past the cap is one too many, whatever it holds: it is not read as a moment.
+        for seventeenth in [r#"{"at": 8}"#, r#""now""#, "[]"] {
+            let most = moments(crate::MAX_MOMENTS);
+            let past = read_call(&line(&format!(
+                "{}, {seventeenth}]",
+                most.trim_end_matches(']')
+            )))
+            .unwrap_err();
+            assert_eq!(past.code, Code::TooLarge, "{seventeenth}: {}", past.message);
+            assert!(
+                past.message.starts_with("moments[16]: "),
+                "{seventeenth}: {}",
+                past.message
+            );
+        }
+
+        // An empty list reads, to be refused where the moments are checked; a list that is not one does not read.
+        let empty = read_call(&line("[]")).unwrap();
+        assert!(matches!(
+            empty.request,
+            Request::Snapshot { moments: Some(ref moments), .. } if moments.is_empty()
+        ));
+        for wrong in [
+            "null",
+            "{}",
+            r#"[{"clocks": {"song": "8"}}]"#,
+            r#"[{"when": 8}]"#,
+        ] {
+            assert_eq!(
+                read_call(&line(wrong)).unwrap_err().code,
+                Code::BadRequest,
+                "{wrong}"
+            );
+        }
+        // A moment's state past the names a board holds is too large, as any state is.
+        let names: Vec<String> = (0..=crate::MAX_STATE_NAMES)
+            .map(|index| format!(r#""n{index}": 1"#))
+            .collect();
+        let state = format!(r#"[{{"state": {{{}}}}}]"#, names.join(", "));
+        assert_eq!(read_call(&line(&state)).unwrap_err().code, Code::TooLarge);
     }
 
     #[test]
@@ -2138,6 +2305,9 @@ mod tests {
             Request::BoardApply {
                 keys: Default::default(),
                 when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 board: id("plan"),
                 title: Some("The plan".into()),
                 items: vec![Item {
@@ -2167,6 +2337,9 @@ mod tests {
             Request::BoardApply {
                 keys: Default::default(),
                 when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 board: id("plan"),
                 title: None,
                 items: vec![],
@@ -2495,6 +2668,9 @@ mod tests {
             Request::BoardApply {
                 keys: Default::default(),
                 when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 board: id("b"),
                 title: None,
                 items: vec![],
@@ -2560,6 +2736,9 @@ mod tests {
             Request::BoardApply {
                 keys: Default::default(),
                 when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 board: id("plan"),
                 title: None,
                 items: vec![],

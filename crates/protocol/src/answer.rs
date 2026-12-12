@@ -194,6 +194,8 @@ pub enum Code {
     NoSuchRevision,
     /// The board's document declares no value of that name in its `state`.
     NoSuchState,
+    /// Since 0.1.0 (canvas #49): the board's document declares no clock of that name in its `clocks`.
+    NoSuchClock,
     /// The canvas's store has no content of that hash, or only a copy the disk spoiled: put it with `content_put`,
     /// which mends a spoiled copy too.
     NoSuchContent,
@@ -231,7 +233,7 @@ pub enum Code {
 
 impl Code {
     /// Every code a failure carries, from the canvas or from the command line: all but [`Code::Unknown`].
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::UnknownCommand,
         Self::BadArguments,
         Self::BadRequest,
@@ -245,6 +247,7 @@ impl Code {
         Self::NoSuchNote,
         Self::NoSuchRevision,
         Self::NoSuchState,
+        Self::NoSuchClock,
         Self::NoSuchContent,
         Self::BadContent,
         Self::BadLayout,
@@ -272,6 +275,7 @@ impl Code {
             Self::NoSuchNote => "no_such_note",
             Self::NoSuchRevision => "no_such_revision",
             Self::NoSuchState => "no_such_state",
+            Self::NoSuchClock => "no_such_clock",
             Self::NoSuchContent => "no_such_content",
             Self::BadContent => "bad_content",
             Self::BadLayout => "bad_layout",
@@ -455,6 +459,7 @@ mod tests {
             (Code::NoSuchNote, "no_such_note"),
             (Code::NoSuchRevision, "no_such_revision"),
             (Code::NoSuchState, "no_such_state"),
+            (Code::NoSuchClock, "no_such_clock"),
             (Code::NoSuchContent, "no_such_content"),
             (Code::BadContent, "bad_content"),
             (Code::BadLayout, "bad_layout"),

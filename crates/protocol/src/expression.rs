@@ -27,10 +27,11 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::clock::{Clock, ClockNow, Clocks};
 use crate::control::shown;
 use crate::{
-    Action, Code, Failure, Id, Keys, Links, MAX_ACTIONS, MAX_BOARD_EXPRESSION_NODES,
-    MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_KEYS, MAX_LAYOUT_NODES, MAX_LINKS,
+    Action, Code, Failure, Id, Keys, Links, MAX_ACTIONS, MAX_BOARD_EXPRESSION_NODES, MAX_CLOCKS,
+    MAX_CUES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_KEYS, MAX_LAYOUT_NODES, MAX_LINKS,
     MAX_STATE_TEXT_BYTES, MAX_WHENS, Node, Problem, StateType, StateValue, When,
 };
 
@@ -177,6 +178,12 @@ pub enum Expression {
     Choose(Box<[Expression; 3]>),
     /// The template, and the values each of its `{}` takes, in their order.
     Format(Template, Vec<Expression>),
+    /// Since 0.1.0 (canvas #49): the position of the board's clock of this name, in beats, as it stands as the
+    /// expression is worked out ([`crate::clock`]).
+    Clock(Id),
+    /// Since 0.1.0 (canvas #49): whether the board's clock of this name runs: true while it plays, false while it
+    /// stands.
+    Playing(Id),
 }
 
 /// A format's template ([`Expression::Format`]): as it was written, which it writes back, and read into its parts once,
@@ -222,16 +229,16 @@ impl PartialEq for Template {
 impl Expression {
     /// Every operator's key, as the protocol page lists them: `value`, the comparisons, `and`, `or`, `not`, the
     /// arithmetic, `choose` and `format`.
-    pub const OPERATORS: [&'static str; 17] = [
+    pub const OPERATORS: [&'static str; 19] = [
         "value", "eq", "ne", "lt", "le", "gt", "ge", "and", "or", "not", "add", "sub", "mul",
-        "div", "mod", "choose", "format",
+        "div", "mod", "choose", "format", "clock", "playing",
     ];
 
     /// The expressions in it, in their order: an operator's, `not`'s one, `choose`'s three and the values of a
     /// `format`; none for a literal or a value.
     pub fn children(&self) -> &[Expression] {
         match self {
-            Self::Literal(_) | Self::Value(_) => &[],
+            Self::Literal(_) | Self::Value(_) | Self::Clock(_) | Self::Playing(_) => &[],
             Self::Apply(_, children) | Self::Format(_, children) => children,
             Self::Not(child) => std::slice::from_ref(&**child),
             Self::Choose(three) => &three[..],
@@ -247,6 +254,8 @@ impl Expression {
             Self::Not(_) => Some("not"),
             Self::Choose(_) => Some("choose"),
             Self::Format(..) => Some("format"),
+            Self::Clock(_) => Some("clock"),
+            Self::Playing(_) => Some("playing"),
         }
     }
 
@@ -273,6 +282,23 @@ impl Expression {
         }
         for child in self.children() {
             child.collect_names(found);
+        }
+    }
+
+    /// The names of the board's clocks it reads, by `clock` and `playing`, depth first, a name once for each place
+    /// that names it. Its board must declare each ([`crate::clock::clock_use_problems`]).
+    pub fn clocks(&self) -> Vec<&Id> {
+        let mut found = Vec::new();
+        self.collect_clocks(&mut found);
+        found
+    }
+
+    fn collect_clocks<'a>(&'a self, found: &mut Vec<&'a Id>) {
+        if let Self::Clock(name) | Self::Playing(name) = self {
+            found.push(name);
+        }
+        for child in self.children() {
+            child.collect_clocks(found);
         }
     }
 
@@ -491,6 +517,9 @@ impl Expression {
                 Ok(then.or(*otherwise))
             }
             Self::Format(..) => Ok(Some(StateType::Text)),
+            // The clock it names is checked against the board's clocks on its own ([`crate::clock`]).
+            Self::Clock(_) => Ok(Some(StateType::Number)),
+            Self::Playing(_) => Ok(Some(StateType::Bool)),
         }
     }
 
@@ -503,6 +532,17 @@ impl Expression {
         self.evaluate(value).map(Cow::into_owned)
     }
 
+    /// Its value as [`Expression::eval`] gives it, with the board's clocks as `clock` gives them, by name: a clock's
+    /// position in beats and whether it runs, as they stand as it is worked out; none for a clock the board does not
+    /// have, which the checks keep a board from.
+    pub fn eval_with<'v>(
+        &self,
+        value: &dyn Fn(&Id) -> Option<&'v StateValue>,
+        clock: &dyn Fn(&Id) -> Option<ClockNow>,
+    ) -> Option<StateValue> {
+        self.evaluate_with(value, clock).map(Cow::into_owned)
+    }
+
     /// Its value as [`Expression::eval`] gives it, borrowed where it can be: a literal, a value of the board's and
     /// what a `choose` chooses are not copied, so only a `format` makes a new text, and evaluating it as a board is
     /// drawn copies none of the values it reads.
@@ -510,16 +550,27 @@ impl Expression {
         &'a self,
         value: &dyn Fn(&Id) -> Option<&'v StateValue>,
     ) -> Option<Cow<'a, StateValue>> {
-        self.eval_within(value, MAX_EXPRESSION_DEPTH)
+        self.eval_within(value, &|_| None, MAX_EXPRESSION_DEPTH)
+    }
+
+    /// Its value as [`Expression::evaluate`] gives it, with the board's clocks as `clock` gives them
+    /// ([`Expression::eval_with`]).
+    pub fn evaluate_with<'a, 'v: 'a>(
+        &'a self,
+        value: &dyn Fn(&Id) -> Option<&'v StateValue>,
+        clock: &dyn Fn(&Id) -> Option<ClockNow>,
+    ) -> Option<Cow<'a, StateValue>> {
+        self.eval_within(value, clock, MAX_EXPRESSION_DEPTH)
     }
 
     fn eval_within<'a, 'v: 'a>(
         &'a self,
         value: &dyn Fn(&Id) -> Option<&'v StateValue>,
+        clock: &dyn Fn(&Id) -> Option<ClockNow>,
         depth: usize,
     ) -> Option<Cow<'a, StateValue>> {
         let depth = depth.checked_sub(1)?;
-        let of = |child: &'a Expression| child.eval_within(value, depth);
+        let of = |child: &'a Expression| child.eval_within(value, clock, depth);
         let number = |child: &'a Expression| match *of(child)? {
             StateValue::Number(number) => Some(number),
             _ => None,
@@ -532,6 +583,8 @@ impl Expression {
         match self {
             Self::Literal(literal) => Some(Cow::Borrowed(literal)),
             Self::Value(name) => value(name).map(Cow::Borrowed),
+            Self::Clock(name) => made(StateValue::Number(clock(name)?.position)),
+            Self::Playing(name) => made(StateValue::Bool(clock(name)?.playing)),
             Self::Not(child) => made(StateValue::Bool(!truth(child)?)),
             Self::Choose(three) => {
                 let [condition, then, otherwise] = &**three;
@@ -726,7 +779,9 @@ impl Serialize for Expression {
         let mut map = serializer.serialize_map(Some(1))?;
         match self {
             Self::Literal(_) => {}
-            Self::Value(name) => map.serialize_entry(key, name)?,
+            Self::Value(name) | Self::Clock(name) | Self::Playing(name) => {
+                map.serialize_entry(key, name)?;
+            }
             Self::Apply(_, children) => map.serialize_entry(key, children)?,
             Self::Not(child) => map.serialize_entry(key, child)?,
             Self::Choose(three) => map.serialize_entry(key, &three[..])?,
@@ -819,6 +874,8 @@ impl<'de> Visitor<'de> for ExpressionVisitor {
         };
         let expression = match key.as_str() {
             "value" => Expression::Value(map.next_value()?),
+            "clock" => Expression::Clock(map.next_value()?),
+            "playing" => Expression::Playing(map.next_value()?),
             "not" => Expression::Not(Box::new(map.next_value()?)),
             "choose" => {
                 let three = list(map.next_value()?, "three")?;
@@ -1041,6 +1098,26 @@ pub fn set_failure(
     }
 }
 
+/// The failure of the expression a `clock` action seeks to, which gives a number of beats, with the board's state as
+/// `types` gives it ([`Expression::type_in`]); none when it fits.
+pub fn seek_failure(
+    expression: &Expression,
+    types: &dyn Fn(&Id) -> Option<Option<StateType>>,
+) -> Option<Failure> {
+    match expression.type_in(types) {
+        Err(failure) => Some(failure),
+        Ok(Some(gives)) if gives != StateType::Number => Some(Failure::new(
+            Code::BadDocument,
+            format!(
+                "a `clock` action seeks to a number of beats, and its expression gives {}",
+                gives.a_value()
+            ),
+            "seek to an expression of numbers, such as {\"add\": [{\"clock\": \"song\"}, 4]}",
+        )),
+        Ok(_) => None,
+    }
+}
+
 /// The problems of a document's live properties with its state, each at its place: each expression of an item's
 /// `live` must name values the document's `state` declares, of the types its operators take, and give its property's
 /// type ([`live_failure`]), at `items[<index>].live.<property>`; and so must each layout node's `shown`, told at
@@ -1101,6 +1178,8 @@ pub enum Holder<'a> {
     Layout(&'a Node),
     /// The actions of a key or of a `when`.
     Actions(&'a [Action]),
+    /// A clock's tempo, and its cues' actions (canvas #49).
+    Clock(&'a Clock),
 }
 
 impl<'a> Holder<'a> {
@@ -1120,6 +1199,11 @@ impl<'a> Holder<'a> {
                     if expression.check().is_ok() {
                         found(&|| format!("{at}[{index}].set.{name}"), expression);
                     }
+                }
+                if let Some(seek) = action.seek()
+                    && seek.check().is_ok()
+                {
+                    found(&|| format!("{at}[{index}].seek"), seek);
                 }
             }
         }
@@ -1149,6 +1233,19 @@ impl<'a> Holder<'a> {
                 }
             }
             Self::Actions(actions) => sets("", actions, found),
+            Self::Clock(clock) => {
+                if let Some(tempo) = &clock.tempo
+                    && !matches!(tempo, Expression::Literal(_))
+                    && tempo.check().is_ok()
+                {
+                    found(&|| "tempo".to_owned(), tempo);
+                }
+                if clock.cues.len() <= MAX_CUES {
+                    for (index, cue) in clock.cues.iter().enumerate() {
+                        sets(&format!("cues[{index}].do"), &cue.actions, found);
+                    }
+                }
+            }
         }
     }
 
@@ -1223,8 +1320,9 @@ pub fn past_board_cap(before: usize, holders: &[Holder<'_>]) -> Option<PastCap> 
 
 /// The problem of a document whose expressions pass [`MAX_BOARD_EXPRESSION_NODES`] together ([`past_board_cap`]),
 /// counted in the document's order: each item's `do`, `links` and `live`, the layout's nodes, each key's actions and
-/// each `when`'s. It is told at the place of the expression that takes them past it, such as `items[3].live.title`,
-/// `keys.Enter[0].set.total` or `when[1].do[0].set.sum`, and at `layout` for a node's, whose place its message says.
+/// each `when`'s, then each clock's tempo and its cues' actions. It is told at the place of the expression that takes
+/// them past it, such as `items[3].live.title`, `keys.Enter[0].set.total`, `when[1].do[0].set.sum` or
+/// `clocks.song.cues[0].do[0].seek`, and at `layout` for a node's, whose place its message says.
 /// `items` are the document's items that have no problem of their own, each with its place among the document's items,
 /// its id, its `do`, its `links` and its `live`; keys and whens past their caps are problems of their own
 /// ([`doing_problems`](crate::doing_problems)), and are not counted. The canvas and the command line check a document
@@ -1234,6 +1332,7 @@ pub fn board_expression_problem<'a>(
     layout: Option<&'a Node>,
     keys: &'a Keys,
     when: &'a [When],
+    clocks: &'a Clocks,
 ) -> Option<Problem> {
     /// Where a holder is in the document.
     enum Whose<'a> {
@@ -1241,6 +1340,7 @@ pub fn board_expression_problem<'a>(
         Layout,
         Key(&'a str),
         When(usize),
+        Clock(&'a Id),
     }
     let mut holders = Vec::new();
     let mut whose = Vec::new();
@@ -1264,6 +1364,12 @@ pub fn board_expression_problem<'a>(
             whose.push(Whose::When(index));
         }
     }
+    if clocks.0.len() <= MAX_CLOCKS {
+        for (name, clock) in &clocks.0 {
+            holders.push(Holder::Clock(clock));
+            whose.push(Whose::Clock(name));
+        }
+    }
     let PastCap {
         holder,
         at,
@@ -1274,6 +1380,7 @@ pub fn board_expression_problem<'a>(
         Whose::Layout => Problem::new("layout", None, failure),
         Whose::Key(key) => Problem::new(format!("keys.{key}{at}"), None, failure),
         Whose::When(index) => Problem::new(format!("when[{index}].do{at}"), None, failure),
+        Whose::Clock(name) => Problem::new(format!("clocks.{name}.{at}"), None, failure),
     })
 }
 
@@ -1352,6 +1459,8 @@ mod tests {
             json!({"mod": [5, 2]}),
             json!({"choose": [true, "yes", "no"]}),
             json!({"format": ["{} of {}", 1, 2]}),
+            json!({"clock": "song"}),
+            json!({"playing": "song"}),
         ];
         let mut keys = vec![];
         for sample in samples {
@@ -1690,6 +1799,7 @@ mod tests {
 
     #[test]
     fn a_boards_expressions_keep_to_their_cap_together_and_the_one_past_it_is_told_at_its_place() {
+        let no_clocks = Clocks::default();
         // 16 items, each with a `shown` of 256 nodes: 4,096, the cap.
         let big = read(json!({"and": vec![json!(true); MAX_EXPRESSION_NODES - 1]})).unwrap();
         assert_eq!(big.nodes(), MAX_EXPRESSION_NODES);
@@ -1729,7 +1839,7 @@ mod tests {
         };
         let (keys, when) = (Keys::default(), Vec::new());
         assert_eq!(
-            board_expression_problem(items(""), None, &keys, &when),
+            board_expression_problem(items(""), None, &keys, &when, &no_clocks),
             None,
             "at the cap"
         );
@@ -1746,7 +1856,13 @@ mod tests {
             )
         };
         assert_eq!(
-            told(board_expression_problem(items("do"), None, &keys, &when)),
+            told(board_expression_problem(
+                items("do"),
+                None,
+                &keys,
+                &when,
+                &no_clocks
+            )),
             (
                 "items[16].do[0].set.on".to_owned(),
                 Some("i16".to_owned()),
@@ -1755,7 +1871,14 @@ mod tests {
         );
         // A link's `set`s count as those of a `do`, told at the link's place.
         assert_eq!(
-            told(board_expression_problem(items("links"), None, &keys, &when)).0,
+            told(board_expression_problem(
+                items("links"),
+                None,
+                &keys,
+                &when,
+                &no_clocks
+            ))
+            .0,
             "items[16].links.open[0].set.on"
         );
         let layout: Node = serde_json::from_value(json!({"column": [
@@ -1768,7 +1891,8 @@ mod tests {
                 items(""),
                 Some(&layout),
                 &keys,
-                &when
+                &when,
+                &no_clocks
             )),
             (
                 "layout".to_owned(),
@@ -1781,7 +1905,14 @@ mod tests {
         );
         let bound = Keys(vec![("Enter".to_owned(), sets.to_vec())]);
         assert_eq!(
-            told(board_expression_problem(items(""), None, &bound, &when)).0,
+            told(board_expression_problem(
+                items(""),
+                None,
+                &bound,
+                &when,
+                &no_clocks
+            ))
+            .0,
             "keys.Enter[0].set.on"
         );
         let follows = [When {
@@ -1789,8 +1920,36 @@ mod tests {
             actions: sets.to_vec(),
         }];
         assert_eq!(
-            told(board_expression_problem(items(""), None, &keys, &follows)).0,
+            told(board_expression_problem(
+                items(""),
+                None,
+                &keys,
+                &follows,
+                &no_clocks
+            ))
+            .0,
             "when[0].do[0].set.on"
+        );
+        let timed = Clocks(vec![(
+            id("song"),
+            Clock {
+                cues: vec![crate::Cue {
+                    when: crate::CueAt::At(0.0),
+                    actions: sets.to_vec(),
+                }],
+                ..Clock::default()
+            },
+        )]);
+        assert_eq!(
+            told(board_expression_problem(
+                items(""),
+                None,
+                &keys,
+                &when,
+                &timed
+            ))
+            .0,
+            "clocks.song.cues[0].do[0].set.on"
         );
         // What is counted before the holders given takes none of their place: the first of theirs past the cap is
         // told, and none when they hold none.

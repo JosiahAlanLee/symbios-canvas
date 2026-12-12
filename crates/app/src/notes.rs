@@ -80,6 +80,7 @@ impl Note {
             Source::Person => "You",
             Source::StandIn => "Stand-in",
             Source::Agent => "Agent",
+            Source::Clock => "Clock",
         }
     }
 
@@ -295,7 +296,9 @@ impl Panel {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(format!("{}. {}", note.note, note.who()));
                         if let Some(heard) = heard
-                            && let Some(event) = note.event.filter(|_| note.by != Source::Agent)
+                            && let Some(event) = note
+                                .event
+                                .filter(|_| matches!(note.by, Source::Person | Source::StandIn))
                             && let Some(receipt) =
                                 heard.receipt(event, &crate::heard::Owned::Note(note.note))
                         {

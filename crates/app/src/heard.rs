@@ -192,7 +192,7 @@ pub enum Owned {
 /// The person's and the stand-in's chat entries and notes on `board` that keep the number of their event, each with
 /// that number: those the window and the stand-in's page say "sent" or "read" of, as far as the log agrees.
 pub fn owned(board: &Board) -> Vec<(u64, Owned)> {
-    let persons = |by: Source| by != Source::Agent;
+    let persons = |by: Source| matches!(by, Source::Person | Source::StandIn);
     let entries = board.feeds.iter().flat_map(|(item, feed)| {
         feed.entries
             .iter()

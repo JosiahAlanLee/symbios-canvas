@@ -15,19 +15,33 @@
 //! minimized: the app still runs its frames when woken (canvas #8), and a picture keeps it woken until it is done.
 //!
 //! What a picture draws follows from the [`Page`] it is given, not from the live board: the values its controls show
-//! as they stood, and later clock positions too (canvas #51). A picture takes no input. Pictures are taken one at a
-//! time, in the order they were asked for; one that cannot be read back within [`SNAPSHOT_WITHIN`] of being asked
-//! for is refused, as its call stops waiting soon after.
+//! as they stood, and the clocks as they stood, which its tracks follow. A picture takes no input.
+//!
+//! A call may ask for moments (canvas #51): the board as it would stand with its clocks at given positions and its
+//! state with given values in place, each a [`Then`] of its page, made when the call's turn comes. Nothing of a moment
+//! reaches the board the person sees: no value changes, no clock moves, no event and no revision, and no cue runs. One
+//! moment gives one picture. Two or more give a strip ([`Strip`]): their frames drawn one after another by the same
+//! camera and context, each settled and read back once, the contents made ready once for them all, and composed into
+//! one picture, left to right in rows, each frame under a band that names its moment. Between two frames the context
+//! forgets its animations and what its widgets kept, as a new one would have nothing of them.
+//!
+//! Pictures are taken one at a time, in the order they were asked for; one that cannot be read back within
+//! [`SNAPSHOT_WITHIN`] of being asked for is refused, as its call stops waiting soon after.
 //!
 //! A canvas without a renderer (`CANVAS_HEADLESS=1`, for tests) draws nothing, and refuses every snapshot ([`ask`]).
 //! One rendering without a window (`CANVAS_HEADLESS=render`, for tests that look at pixels) takes them as the canvas
-//! with a window does, at [`FALLBACK_SIZE`] when the call names no size, at 1 pixel per point and in the dark theme:
-//! what a window of that size and scale would show, pixel for pixel.
+//! with a window does, at [`FALLBACK_SIZE`] when the call names no size, or at the size `CANVAS_RENDER_SIZE` gives
+//! ([`WindowlessSize`]), at 1 pixel per point and in the dark theme: what a window of that size and scale would show,
+//! pixel for pixel.
+//!
+//! An answer says when its picture's pixels came back from the GPU, before its PNG is written (`drawn_at`, canvas
+//! #47), so that a test can tell how long a change took from its call to the frame that shows it.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsString;
 use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::{ImageRenderTarget, RenderTarget};
@@ -41,13 +55,13 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContext, EguiManagedTextures, EguiSchedule, PrimaryEguiContext, egui};
 use image::{ExtendedColorType, ImageEncoder};
 use symbios_canvas_protocol::{
-    Answer, Bytes, Call, Code, Failure, HeldItem, Id, MAX_CONTENT_BYTES, Node, Request, Size,
-    SnapshotTaken, State,
+    Answer, Bytes, Call, Clocks, Code, Failure, HeldItem, Id, MAX_CONTENT_BYTES, Moment, Node,
+    Request, Size, SnapshotFrame, SnapshotTaken, State, Track, check_moments, check_moments_on,
 };
 
 use crate::boards::{Boards, no_such_board};
 use crate::control::Waker;
-use crate::controls::Controls;
+use crate::controls::{ClockShown, Controls};
 use crate::feeds::Feeds;
 use crate::notes::Note;
 use crate::shown::{Loader, Shown};
@@ -75,6 +89,39 @@ const FALLBACK_SIZE: Size = Size {
     width: 1280,
     height: 800,
 };
+
+/// The size a canvas that renders without a window takes for its window's (canvas #47): what `CANVAS_RENDER_SIZE`
+/// gives, such as `320x200`, so that a test can have small pictures from a call that names no size, as
+/// `board apply --snapshot` names none; [`FALLBACK_SIZE`] when it is not set. A canvas with a window reads no such
+/// variable, as its window has a size.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowlessSize(Size);
+
+impl WindowlessSize {
+    /// The size `CANVAS_RENDER_SIZE` gives, or [`FALLBACK_SIZE`] without it; why not, for a value that is no size
+    /// within [`Size::MIN`] and [`Size::MAX`].
+    pub fn of_env(env: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
+        let Some(value) = env("CANVAS_RENDER_SIZE") else {
+            return Ok(Self(FALLBACK_SIZE));
+        };
+        let size = value
+            .to_str()
+            .ok_or_else(|| Failure::new(Code::BadArguments, "it is not UTF-8", ""))
+            .and_then(str::parse::<Size>)
+            .and_then(|size| size.check().map(|()| size))
+            .map_err(|failure| format!("CANVAS_RENDER_SIZE: {}", failure.message))?;
+        Ok(Self(size))
+    }
+}
+
+/// The height of a strip's band, which names a frame's moment above it, in points: one line of [`BAND_TEXT_POINTS`].
+const BAND_POINTS: f32 = 22.0;
+
+/// The size of a band's words, in points.
+const BAND_TEXT_POINTS: f32 = 14.0;
+
+/// How far a band's words start from the frame's left edge, in points.
+const BAND_MARGIN_POINTS: f32 = 6.0;
 
 /// The hint of a failure that only a bug in the canvas could cause.
 const BUG: &str = "this is a bug in the canvas: report it with the command";
@@ -106,6 +153,11 @@ pub struct Page {
     pub revision: u64,
     /// The values of the board's state, which its controls show as they stood.
     pub values: State,
+    /// The board's clocks as they stood, which its transports and its expressions show (canvas #49).
+    pub clocks: BTreeMap<Id, ClockShown>,
+    /// The board's tracks, drawn at the positions of its clocks as they stood (canvas #50). Its transitions are
+    /// drawn as they end: a snapshot's page keeps none.
+    pub tracks: Vec<Track>,
     /// The board's notes, which its items show as pins and badges, as the window does ([`crate::notes`]).
     pub notes: Vec<Note>,
     /// The entries of the board's feeds, which its feeds show as the window does, with the field empty
@@ -113,6 +165,174 @@ pub struct Page {
     pub feeds: Feeds,
     /// The whole board, or one item of it.
     pub shows: Shows,
+    /// The moments the call asked for, in their order, each the values and the clocks its frame is drawn with in
+    /// place of `values` and `clocks` (canvas #51); none for a picture of the board as it stood.
+    pub moments: Vec<Then>,
+}
+
+impl Page {
+    /// The values and the clocks the frame of the moment `index` is drawn with: the moment's, or with no moments the
+    /// page's own.
+    fn at(&self, index: usize) -> (&State, &BTreeMap<Id, ClockShown>) {
+        match self.moments.get(index) {
+            Some(then) => (&then.values, &then.clocks),
+            None => (&self.values, &self.clocks),
+        }
+    }
+}
+
+/// A board at one moment of a snapshot (canvas #51): its values with the moment's in place, its clocks with the
+/// moment's at their positions, and the words of the band that names it in a strip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Then {
+    /// The words of its band ([`Moment::words`]).
+    pub words: String,
+    /// The board's values with the moment's in place.
+    pub values: State,
+    /// The board's clocks with the moment's at their positions.
+    pub clocks: BTreeMap<Id, ClockShown>,
+}
+
+impl Then {
+    /// The board whose values are `values` and whose clocks stand as `clocks` show them, as its document declares them
+    /// in `declared`, at `moment`, checked against it already ([`check_moments_on`]): each value the moment gives in
+    /// place, and each clock it names at its position as a seek takes one, wrapped by its loop, one below 0 a
+    /// count-in. A clock the moment leaves out stands where it stands, and whether each plays is as it is. With values
+    /// of its own, each clock's tempo is the one its document gives with them, as a clock follows its tempo.
+    pub fn of(
+        values: &State,
+        clocks: &BTreeMap<Id, ClockShown>,
+        declared: &Clocks,
+        moment: &Moment,
+    ) -> Self {
+        let mut values = values.clone();
+        values.extend(
+            moment
+                .state
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        let mut clocks = clocks.clone();
+        for (name, shown) in &mut clocks {
+            if let Some(beats) = moment.clocks.get(name) {
+                shown.now.position = crate::clocks::place(*beats, 0.0, shown.looped);
+            }
+            if !moment.state.is_empty()
+                && let Some(clock) = declared.get(name)
+            {
+                shown.now.tempo = clock.tempo_with(&|name| values.get(name));
+            }
+        }
+        Self {
+            words: moment.words(),
+            values,
+            clocks,
+        }
+    }
+}
+
+/// How a snapshot's frames lie in its picture (canvas #51): one frame of the snapshot's size for a picture of now or
+/// of one moment; for two moments or more, a frame for each, in their order, left to right in rows, as many a row as
+/// fit in the widest picture a snapshot makes, [`Size::MAX`], each under a band that names its moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Strip {
+    /// The size of each frame's picture of the board, the snapshot's.
+    frame: Size,
+    /// The height of the band above each frame, in pixels; 0 for a picture of one frame.
+    band: u32,
+    /// How many frames.
+    count: u32,
+    /// How many frames a row.
+    across: u32,
+}
+
+impl Strip {
+    /// The strip of `count` frames of `frame`, each under a band `band` pixels high when there are two or more; too
+    /// large when it would pass [`Size::MAX`] pixels a side, before anything is drawn.
+    fn of(frame: Size, band: u32, count: usize) -> Result<Self, Failure> {
+        let count = u32::try_from(count.max(1)).unwrap_or(u32::MAX);
+        let band = if count > 1 { band } else { 0 };
+        let across = (Size::MAX / frame.width.max(1)).clamp(1, count);
+        let strip = Self {
+            frame,
+            band,
+            count,
+            across,
+        };
+        let size = strip.size();
+        if size.width > Size::MAX || size.height > Size::MAX {
+            return Err(Failure::new(
+                Code::TooLarge,
+                format!(
+                    "a strip of {count} moments of {frame}, {across} a row under a band of {band} pixels, would be \
+                     {size}, past the {} pixels a side of the largest picture",
+                    Size::MAX
+                ),
+                "ask for fewer moments at once, or for a smaller size",
+            ));
+        }
+        Ok(strip)
+    }
+
+    /// The size a frame is drawn at: its picture with its band above it.
+    fn target(&self) -> Size {
+        Size {
+            width: self.frame.width,
+            height: self.frame.height.saturating_add(self.band),
+        }
+    }
+
+    /// How many rows of frames.
+    fn rows(&self) -> u32 {
+        self.count.div_ceil(self.across)
+    }
+
+    /// The size of the whole picture.
+    fn size(&self) -> Size {
+        let target = self.target();
+        Size {
+            width: target.width.saturating_mul(self.across),
+            height: target.height.saturating_mul(self.rows()),
+        }
+    }
+
+    /// Where the frame `index` is drawn in the picture, its band's top left, in pixels.
+    fn corner(&self, index: u32) -> (u32, u32) {
+        let target = self.target();
+        (
+            (index % self.across) * target.width,
+            (index / self.across) * target.height,
+        )
+    }
+
+    /// Where each frame is in the picture, as the answer says it, each with the words of its band; none for a picture
+    /// of one frame.
+    fn frames(&self, page: &Page) -> Vec<SnapshotFrame> {
+        if self.count < 2 {
+            return Vec::new();
+        }
+        page.moments
+            .iter()
+            .zip(0..)
+            .map(|(then, index)| {
+                let (x, y) = self.corner(index);
+                SnapshotFrame {
+                    x,
+                    y: y + self.band,
+                    width: self.frame.width,
+                    height: self.frame.height,
+                    band: self.band,
+                    words: then.words.clone(),
+                }
+            })
+            .collect()
+    }
+}
+
+/// The height of a band in pixels at `pixels_per_point`.
+fn band_pixels(pixels_per_point: f32) -> u32 {
+    // At most 22 points at 8 pixels a point, far within a u32.
+    (BAND_POINTS * pixels_per_point).ceil().clamp(1.0, 1024.0) as u32
 }
 
 /// The whole board, or one item of it.
@@ -142,14 +362,17 @@ struct Look {
 impl Look {
     /// The window's look as it is now. A window that reports no size, as a minimized one may, is taken as
     /// [`FALLBACK_SIZE`]; one of a side past [`Size::MAX`] as that side's most. A canvas without a window, which
-    /// renders for tests, has no primary egui context either: its look is [`FALLBACK_SIZE`] at 1 pixel per point, in
-    /// the dark theme.
+    /// renders for tests, has no primary egui context either: its look is its [`WindowlessSize`], [`FALLBACK_SIZE`]
+    /// unless a test set one, at 1 pixel per point, in the dark theme.
     fn of_window(world: &mut World) -> Self {
+        let windowless = world
+            .get_resource::<WindowlessSize>()
+            .map_or(FALLBACK_SIZE, |windowless| windowless.0);
         let size = world
             .query_filtered::<&Window, With<PrimaryWindow>>()
             .iter(world)
             .next()
-            .map_or(FALLBACK_SIZE, |window| {
+            .map_or(windowless, |window| {
                 fitted(window.physical_width(), window.physical_height())
             });
         let (pixels_per_point, theme) = world
@@ -184,12 +407,15 @@ fn fitted(width: u32, height: u32) -> Size {
     }
 }
 
-/// A picture asked for: what it shows, at which size and in which look, where its answer goes, and when it was asked
-/// for.
+/// A picture asked for: what it shows, in which look, how its frames lie in it and at which size, where its answer
+/// goes, and when it was asked for.
 struct Asked {
     page: Page,
-    size: Size,
     look: Look,
+    /// How its frames lie in its picture.
+    strip: Strip,
+    /// Whether the call asked for moments, so that the answer says how many.
+    with_moments: bool,
     reply: mpsc::Sender<Answer>,
     at: Instant,
 }
@@ -203,6 +429,14 @@ struct Taking {
     shown: Shown,
     loader: Loader,
     stage: Stage,
+    /// The frame being drawn, the moment's place among the page's moments; 0 for a picture of one.
+    frame: usize,
+    /// The pixels of the frames drawn before it, as they came back from the GPU.
+    drawn: Vec<Vec<u8>>,
+    /// Whether the frame was just begun, after another, so that the context forgets what the frame before left in it.
+    fresh: bool,
+    /// The colour the frames' bands are drawn in, which fills what of the picture no frame takes.
+    ground: [u8; 3],
 }
 
 /// How far a picture has come.
@@ -212,8 +446,15 @@ enum Stage {
     /// Read back: the readback, and its bytes once they land.
     Reading {
         readback: Entity,
-        data: Option<Vec<u8>>,
+        data: Option<Landed>,
     },
+}
+
+/// A picture's pixels as they came back from the GPU, and when they came (canvas #47).
+struct Landed {
+    data: Vec<u8>,
+    /// When they came, in microseconds since the Unix epoch: the answer's `drawn_at`.
+    drawn_at: u64,
 }
 
 /// The pictures asked for: the one being taken, and those waiting their turn, oldest first.
@@ -229,11 +470,17 @@ pub struct Snapshots {
 /// `reply` gets its picture, or why there is none, once it has been taken.
 pub fn ask(world: &mut World, call: &Call, reply: mpsc::Sender<Answer>) {
     match asked(world, call) {
-        Ok((page, size, look)) => {
+        Ok(Wanted {
+            page,
+            look,
+            strip,
+            with_moments,
+        }) => {
             world.resource_mut::<Snapshots>().waiting.push_back(Asked {
                 page,
-                size,
                 look,
+                strip,
+                with_moments,
                 reply,
                 at: Instant::now(),
             });
@@ -242,10 +489,26 @@ pub fn ask(world: &mut World, call: &Call, reply: mpsc::Sender<Answer>) {
     }
 }
 
-/// What a `snapshot` call asks for: its page, its size, and the window's look; or why it cannot be taken. The session
-/// is checked first, as for every request.
-fn asked(world: &mut World, call: &Call) -> Result<(Page, Size, Look), Failure> {
-    let Request::Snapshot { board, item, size } = &call.request else {
+/// What a `snapshot` call asks for, before it is answered.
+struct Wanted {
+    page: Page,
+    look: Look,
+    strip: Strip,
+    with_moments: bool,
+}
+
+/// What a `snapshot` call asks for: its page, its size, the window's look and how its frames lie in its picture; or
+/// why it cannot be taken. The session is checked first, as for every request; then the size, the moments' own shape
+/// ([`check_moments`]), the board and the item, the moments against the board ([`check_moments_on`]), and last
+/// whether a strip of them fits the largest picture ([`Strip::of`]): all before anything is drawn.
+fn asked(world: &mut World, call: &Call) -> Result<Wanted, Failure> {
+    let Request::Snapshot {
+        board,
+        item,
+        size,
+        moments,
+    } = &call.request
+    else {
         return Err(Failure::new(
             Code::Internal,
             format!("`{}` was taken for a snapshot", call.request.command()),
@@ -264,6 +527,10 @@ fn asked(world: &mut World, call: &Call) -> Result<(Page, Size, Look), Failure> 
     }
     if let Some(size) = size {
         size.check()?;
+    }
+    let moments = moments.as_deref();
+    if let Some(moments) = moments {
+        check_moments(moments)?;
     }
     let found = world
         .resource::<Boards>()
@@ -284,17 +551,35 @@ fn asked(world: &mut World, call: &Call) -> Result<(Page, Size, Look), Failure> 
             items: found.items.clone(),
         },
     };
+    if let Some(moments) = moments {
+        check_moments_on(moments, board, &found.clocks, &found.state, &found.values)?;
+    }
+    let clocks = found.clocks_shown(Instant::now());
     let page = Page {
         session: session.clone(),
         board: board.clone(),
         revision: found.revision,
+        moments: moments
+            .unwrap_or_default()
+            .iter()
+            .map(|moment| Then::of(&found.values, &clocks, &found.clocks, moment))
+            .collect(),
         values: found.values.clone(),
+        clocks,
+        tracks: found.tracks.clone(),
         notes: found.notes.list.clone(),
         feeds: found.feeds.clone(),
         shows,
     };
     let look = Look::of_window(world);
-    Ok((page, size.unwrap_or(look.size), look))
+    let size = size.unwrap_or(look.size);
+    let strip = Strip::of(size, band_pixels(look.pixels_per_point), page.moments.len())?;
+    Ok(Wanted {
+        page,
+        look,
+        strip,
+        with_moments: moments.is_some(),
+    })
 }
 
 /// The failure for an item the board does not have.
@@ -328,7 +613,7 @@ fn too_late() -> Failure {
 enum Next {
     Wait,
     Read(Handle<Image>),
-    Finish(Vec<u8>),
+    Finish(Landed),
 }
 
 /// Every frame: takes the picture under way a step further, or starts the next one, and keeps the loop woken while
@@ -371,10 +656,20 @@ fn advance(world: &mut World) {
                 };
             }
         }
-        Some(Next::Finish(data)) => {
-            if let Some(taking) = world.resource_mut::<Snapshots>().taking.take() {
+        Some(Next::Finish(landed)) => {
+            if let Some(landed) = next_frame(world, landed)
+                && let Some(taking) = world.resource_mut::<Snapshots>().taking.take()
+            {
                 clear_away(world, &taking);
-                finish(taking.asked, data);
+                let Taking {
+                    asked,
+                    mut drawn,
+                    ground,
+                    ..
+                } = taking;
+                let drawn_at = landed.drawn_at;
+                drawn.push(landed.data);
+                finish(asked, drawn, drawn_at, ground);
             }
         }
     }
@@ -390,6 +685,29 @@ fn advance(world: &mut World) {
     if wake {
         world.resource::<Waker>().wake();
     }
+}
+
+/// Takes a frame's pixels and begins the next frame, when the picture under way has a moment more to draw: its
+/// readback goes, and the next frame is drawn and read back as the first was, by the same camera into the same image.
+/// The pixels are given back when it did not, as they are then the last frame's.
+fn next_frame(world: &mut World, landed: Landed) -> Option<Landed> {
+    let mut snapshots = world.resource_mut::<Snapshots>();
+    let Some(taking) = snapshots.taking.as_mut() else {
+        return Some(landed);
+    };
+    let more = u32::try_from(taking.frame + 1).is_ok_and(|next| next < taking.asked.strip.count);
+    let Stage::Reading { readback, .. } = taking.stage else {
+        return Some(landed);
+    };
+    if !more {
+        return Some(landed);
+    }
+    taking.drawn.push(landed.data);
+    taking.frame += 1;
+    taking.fresh = true;
+    taking.stage = Stage::Drawing { settled: 0 };
+    world.despawn(readback);
+    None
 }
 
 /// Starts the next picture waiting, passing over and refusing those that waited too long already.
@@ -421,7 +739,7 @@ fn start(world: &mut World, asked: Asked) -> Option<Taking> {
     };
     let target = world
         .resource_mut::<Assets<Image>>()
-        .add(target_image(asked.size));
+        .add(target_image(asked.strip.target()));
     let camera = world
         .spawn((
             Camera2d,
@@ -442,6 +760,10 @@ fn start(world: &mut World, asked: Asked) -> Option<Taking> {
         shown: Shown::default(),
         loader,
         stage: Stage::Drawing { settled: 0 },
+        frame: 0,
+        drawn: Vec::new(),
+        fresh: false,
+        ground: [0; 3],
     })
 }
 
@@ -467,6 +789,10 @@ fn target_image(size: Size) -> Image {
 /// size with every content it shows ready. The first passes of a new context come before it has the picture's size,
 /// and the picture's first scale: drawn in them, a board would ask for contents the picture never shows, and the
 /// picture would wait for them. Nothing is drawn until the size is right.
+///
+/// A frame of a strip draws its moment's values and clocks, under a band that names the moment; the first pass of
+/// a frame after another has the context forget its animations, what its widgets kept and where its areas were, so
+/// that the frame is drawn as a new context would draw it.
 fn draw(
     mut context: Single<&mut EguiContext, With<SnapshotCamera>>,
     mut snapshots: ResMut<Snapshots>,
@@ -475,26 +801,57 @@ fn draw(
         return;
     };
     let ctx = context.get_mut();
+    if std::mem::take(&mut taking.fresh) {
+        ctx.clear_animations();
+        ctx.memory_mut(|memory| {
+            memory.data.clear();
+            memory.reset_areas();
+        });
+    }
     ctx.set_theme(taking.asked.look.theme);
     taking.shown.take_ready(&taking.loader, ctx);
     let viewport = ctx.viewport_rect();
-    let size = taking.asked.size;
-    let points =
-        egui::vec2(size.width as f32, size.height as f32) / taking.asked.look.pixels_per_point;
+    let size = taking.asked.strip.target();
+    let pixels_per_point = taking.asked.look.pixels_per_point;
+    let points = egui::vec2(size.width as f32, size.height as f32) / pixels_per_point;
     if (viewport.size() - points).abs().max_elem() >= 1.0 {
         if let Stage::Drawing { settled } = &mut taking.stage {
             *settled = 0;
         }
         return;
     }
+    let page = &taking.asked.page;
+    let mut room = viewport;
+    if taking.asked.strip.band > 0 {
+        room.min.y += taking.asked.strip.band as f32 / pixels_per_point;
+        let band = egui::Rect::from_min_max(viewport.min, egui::pos2(viewport.max.x, room.min.y));
+        let visuals = ctx.global_style().visuals.clone();
+        let words = page
+            .moments
+            .get(taking.frame)
+            .map_or("", |then| then.words.as_str());
+        let painter = ctx
+            .layer_painter(egui::LayerId::background())
+            .with_clip_rect(band);
+        painter.rect_filled(band, 0.0, visuals.extreme_bg_color);
+        painter.text(
+            band.left_center() + egui::vec2(BAND_MARGIN_POINTS, 0.0),
+            egui::Align2::LEFT_CENTER,
+            words,
+            egui::FontId::proportional(BAND_TEXT_POINTS),
+            visuals.text_color(),
+        );
+        let [red, green, blue, _] = visuals.extreme_bg_color.to_array();
+        taking.ground = [red, green, blue];
+    }
     let mut root = egui::Ui::new(
         ctx.clone(),
         egui::Id::new("snapshot"),
         egui::UiBuilder::new()
             .layer_id(egui::LayerId::background())
-            .max_rect(viewport),
+            .max_rect(room),
     );
-    let page = &taking.asked.page;
+    let (values, clocks) = page.at(taking.frame);
     egui::CentralPanel::default().show(&mut root, |ui| match &page.shows {
         Shows::Board {
             title,
@@ -514,17 +871,24 @@ fn draw(
             },
             &mut taking.shown,
             &taking.loader,
-            &mut Controls::still(&page.values)
+            &mut Controls::still(values)
+                .with_clocks(clocks.clone())
+                .with_tracks(&page.tracks)
                 .with_notes(&page.notes)
                 .with_feeds(&page.session, &page.feeds),
         ),
+        // An item alone takes the room the picture leaves it below its band, not the screen's height, which holds the
+        // band too: a feed so fits its picture, and a frame of a strip draws it as a picture of its size does.
         Shows::Item(item) => {
-            taking.shown.draw(
+            let room = ui.available_height();
+            taking.shown.draw_alone(
                 ui,
-                std::slice::from_ref(item),
-                None,
+                item,
+                Some(room),
                 &taking.loader,
-                &mut Controls::still(&page.values)
+                &mut Controls::still(values)
+                    .with_clocks(clocks.clone())
+                    .with_tracks(&page.tracks)
                     .with_notes(&page.notes)
                     .with_feeds(&page.session, &page.feeds),
             );
@@ -536,8 +900,11 @@ fn draw(
     }
 }
 
-/// The readback landed: its bytes are the picture, taken over rather than copied, as they can be 64 MiB.
+/// The readback landed: its bytes are the picture, taken over rather than copied, as they can be 64 MiB. This is the
+/// moment its pixels came back from the GPU, the frame that shows the board drawn, which the answer's `drawn_at`
+/// says (canvas #47): the first the app hears of them, before anything is done with them.
 fn on_picture(mut landed: On<ReadbackComplete>, mut snapshots: ResMut<Snapshots>) {
+    let drawn_at = unix_micros(SystemTime::now());
     let landed = landed.event_mut();
     if let Some(Taking {
         stage: Stage::Reading { readback, data },
@@ -546,8 +913,18 @@ fn on_picture(mut landed: On<ReadbackComplete>, mut snapshots: ResMut<Snapshots>
         && *readback == landed.entity
         && data.is_none()
     {
-        *data = Some(std::mem::take(&mut landed.data));
+        *data = Some(Landed {
+            data: std::mem::take(&mut landed.data),
+            drawn_at,
+        });
     }
+}
+
+/// `time` in microseconds since the Unix epoch; 0 for a time before it, which a system clock set right never gives.
+fn unix_micros(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH).map_or(0, |since| {
+        u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
+    })
 }
 
 /// The picture's camera, its image and its readback go, and the textures of its context ([`free_textures`]): nothing
@@ -582,11 +959,14 @@ fn free_textures(world: &mut World, camera: Entity) {
     }
 }
 
-/// The picture is read back: it is written as a PNG and answered off the frame, as a large one takes a while.
-fn finish(asked: Asked, data: Vec<u8>) {
+/// The picture is read back, each of its frames, `drawn` in their order, the last at `drawn_at`: it is put together,
+/// written as a PNG and answered off the frame, as a large one takes a while. What of a strip no frame takes is filled
+/// with `ground`.
+fn finish(asked: Asked, drawn: Vec<Vec<u8>>, drawn_at: u64, ground: [u8; 3]) {
     let Asked {
         page,
-        size,
+        strip,
+        with_moments,
         reply,
         at,
         ..
@@ -594,11 +974,17 @@ fn finish(asked: Asked, data: Vec<u8>) {
     let spawned = thread::Builder::new()
         .name("canvas-snapshot".into())
         .spawn(move || {
-            let answer = match encode(&data, size) {
+            let size = strip.size();
+            let picture = match drawn.as_slice() {
+                [one] if strip.count == 1 => rgb_rows(one, size),
+                frames => compose(frames, &strip, ground),
+            };
+            let answer = match picture.and_then(|rgb| png(&rgb, size)) {
                 Ok(png) => {
                     info!(
-                        "a snapshot of {size} of board `{}` taken in {} ms",
+                        "a snapshot of {size} of board `{}`, {} frame(s), taken in {} ms",
                         page.board,
+                        strip.count,
                         at.elapsed().as_millis()
                     );
                     Answer::done(SnapshotTaken {
@@ -606,6 +992,10 @@ fn finish(asked: Asked, data: Vec<u8>) {
                         width: size.width,
                         height: size.height,
                         revision: page.revision,
+                        drawn_at: Some(drawn_at),
+                        moments: with_moments
+                            .then(|| u32::try_from(page.moments.len()).unwrap_or(u32::MAX)),
+                        frames: strip.frames(&page),
                     })
                 }
                 Err(failure) => failure.into(),
@@ -620,13 +1010,54 @@ fn finish(asked: Asked, data: Vec<u8>) {
     }
 }
 
+/// The frames of a strip, each as it was read back, put together as one picture's pixels as RGB, row by row: each
+/// frame at its place ([`Strip::corner`]), and `ground` where none is.
+fn compose(frames: &[Vec<u8>], strip: &Strip, ground: [u8; 3]) -> Result<Vec<u8>, Failure> {
+    if frames.len() != strip.count as usize {
+        return Err(Failure::new(
+            Code::Internal,
+            format!(
+                "a strip of {} frames was read back as {}",
+                strip.count,
+                frames.len()
+            ),
+            BUG,
+        ));
+    }
+    let size = strip.size();
+    let target = strip.target();
+    let line = size.width as usize * 3;
+    let mut picture: Vec<u8> = ground
+        .iter()
+        .copied()
+        .cycle()
+        .take(line * size.height as usize)
+        .collect();
+    let row = target.width as usize * 3;
+    for (data, index) in frames.iter().zip(0..) {
+        let rgb = rgb_rows(data, target)?;
+        let (x, y) = strip.corner(index);
+        for (from, at) in rgb.chunks_exact(row).zip(y as usize..) {
+            let start = at * line + x as usize * 3;
+            picture[start..start + row].copy_from_slice(from);
+        }
+    }
+    Ok(picture)
+}
+
 /// The PNG of a picture read back at `size`. One whose file would pass [`MAX_CONTENT_BYTES`] is refused, as its
 /// answer could not carry it.
+#[cfg(test)]
 fn encode(data: &[u8], size: Size) -> Result<Vec<u8>, Failure> {
-    let rgb = rgb_rows(data, size)?;
+    png(&rgb_rows(data, size)?, size)
+}
+
+/// The PNG of a picture of `size` whose pixels are `rgb`, row by row. One whose file would pass [`MAX_CONTENT_BYTES`]
+/// is refused, as its answer could not carry it.
+fn png(rgb: &[u8], size: Size) -> Result<Vec<u8>, Failure> {
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(&rgb, size.width, size.height, ExtendedColorType::Rgb8)
+        .write_image(rgb, size.width, size.height, ExtendedColorType::Rgb8)
         .map_err(|error| {
             Failure::new(
                 Code::Internal,
@@ -714,6 +1145,53 @@ mod tests {
                 height: Size::MAX
             }
         );
+    }
+
+    #[test]
+    fn a_canvas_rendering_without_a_window_takes_the_size_canvas_render_size_gives_and_refuses_one_that_is_none()
+     {
+        let with = |value: &'static str| {
+            move |name: &str| (name == "CANVAS_RENDER_SIZE").then(|| OsString::from(value))
+        };
+        assert_eq!(
+            WindowlessSize::of_env(|_| None),
+            Ok(WindowlessSize(FALLBACK_SIZE))
+        );
+        assert_eq!(
+            WindowlessSize::of_env(with("320x200")),
+            Ok(WindowlessSize(Size {
+                width: 320,
+                height: 200
+            }))
+        );
+        for wrong in ["320", "320x", "+320x200", "15x200", "320x4097", ""] {
+            let refused = WindowlessSize::of_env(with(wrong)).unwrap_err();
+            assert!(refused.starts_with("CANVAS_RENDER_SIZE: "), "{refused}");
+        }
+        // Without a window, a picture that names no size takes it.
+        let mut world = World::new();
+        world.insert_resource(WindowlessSize(Size {
+            width: 320,
+            height: 200,
+        }));
+        assert_eq!(
+            Look::of_window(&mut world).size,
+            Size {
+                width: 320,
+                height: 200
+            }
+        );
+        assert_eq!(Look::of_window(&mut World::new()).size, FALLBACK_SIZE);
+    }
+
+    #[test]
+    fn the_readback_lands_with_the_time_it_came_in_microseconds_since_the_epoch() {
+        assert_eq!(unix_micros(UNIX_EPOCH), 0);
+        assert_eq!(
+            unix_micros(UNIX_EPOCH + Duration::from_micros(1_765_400_000_125_000)),
+            1_765_400_000_125_000
+        );
+        assert_eq!(unix_micros(UNIX_EPOCH - Duration::from_secs(1)), 0);
     }
 
     #[test]
@@ -874,8 +1352,63 @@ mod tests {
                 board: id(board),
                 item: item.map(id),
                 size,
+                moments: None,
             },
         )
+    }
+
+    /// A call for a snapshot of session `s1`'s board `board` at `moments`, at `size`.
+    fn at_moments(board: &str, size: Option<Size>, moments: serde_json::Value) -> Call {
+        Call::new(
+            Some(id("s1")),
+            Request::Snapshot {
+                board: id(board),
+                item: None,
+                size,
+                moments: Some(serde_json::from_value(moments).unwrap()),
+            },
+        )
+    }
+
+    /// Gives session `s1`'s board `plan` of [`world_with_board`] a clock `song` at 60 beats a minute that loops over
+    /// 16 beats, or at the tempo its `bpm` gives, a track on it, and the values `bar` and `bpm`; the clock stands at
+    /// beat 6, playing.
+    fn with_song(world: &mut World, tempo: serde_json::Value) {
+        let (s1, plan, song) = (id("s1"), id("plan"), id("song"));
+        let items = world
+            .resource::<Boards>()
+            .find(&s1, &plan)
+            .unwrap()
+            .items
+            .clone();
+        let mut document = crate::boards::document("The plan", items, None);
+        document.clocks =
+            serde_json::from_value(serde_json::json!({"song": {"tempo": tempo, "loop": [0, 16]}}))
+                .unwrap();
+        document.tracks = serde_json::from_value(serde_json::json!([
+            {"clock": "song", "item": "note", "property": "title", "keys": [[0, "Before"], [4, "After"]]}
+        ]))
+        .unwrap();
+        document.state = serde_json::from_value(serde_json::json!({"bar": 0, "bpm": 90})).unwrap();
+        let mut boards = world.resource_mut::<Boards>();
+        boards.apply(&s1, &plan, document, false).unwrap();
+        boards
+            .move_clock(
+                &s1,
+                &plan,
+                &song,
+                Some(6.0),
+                Some(symbios_canvas_protocol::Transport::Play),
+                Instant::now(),
+            )
+            .unwrap();
+        boards
+            .set_state(
+                &s1,
+                &plan,
+                &serde_json::from_value(serde_json::json!({"bar": 3})).unwrap(),
+            )
+            .unwrap();
     }
 
     /// The answer `ask` sent at once, if it sent one.
@@ -976,7 +1509,7 @@ mod tests {
         assert!(board.is_none() && item.is_none(), "answered once taken");
         let snapshots = world.resource::<Snapshots>();
         let [first, second] = [&snapshots.waiting[0], &snapshots.waiting[1]];
-        assert_eq!(first.size, size);
+        assert_eq!(first.strip.frame, size);
         assert_eq!(first.page.revision, 1);
         let Shows::Board { title, items, .. } = &first.page.shows else {
             panic!("the whole board was asked for");
@@ -985,12 +1518,384 @@ mod tests {
         let ids: Vec<&str> = items.iter().map(|held| held.id.as_str()).collect();
         assert_eq!(ids, ["text", "note"]);
         // No window here: the fallback size, at one pixel per point.
-        assert_eq!(second.size, FALLBACK_SIZE);
+        assert_eq!(second.strip.frame, FALLBACK_SIZE);
         assert_eq!(second.look.pixels_per_point, 1.0);
         let Shows::Item(note) = &second.page.shows else {
             panic!("one item was asked for");
         };
         assert_eq!(note.id, id("note"));
         assert!(matches!(note.content, HeldContent::Text { .. }));
+    }
+
+    #[test]
+    fn a_snapshot_draws_the_boards_tracks_where_its_clocks_stood_as_it_was_asked_for() {
+        let dir = TestDir::new("snap-tracks");
+        let mut world = world_with_board(&dir, true);
+        let (s1, plan, song) = (id("s1"), id("plan"), id("song"));
+        let items = world
+            .resource::<Boards>()
+            .find(&s1, &plan)
+            .unwrap()
+            .items
+            .clone();
+        let mut document = crate::boards::document("The plan", items, None);
+        document.clocks =
+            serde_json::from_value(serde_json::json!({"song": {"tempo": 60}})).unwrap();
+        document.tracks = serde_json::from_value(serde_json::json!([
+            {"clock": "song", "item": "note", "property": "title", "keys": [[0, "Before"], [4, "After"]]}
+        ]))
+        .unwrap();
+        let mut boards = world.resource_mut::<Boards>();
+        boards.apply(&s1, &plan, document.clone(), false).unwrap();
+        boards
+            .move_clock(&s1, &plan, &song, Some(6.0), None, Instant::now())
+            .unwrap();
+
+        assert!(asked_at_once(&mut world, &call(Some("s1"), "plan", None, None)).is_none());
+        // The clock moves on after the picture was asked for; the picture shows it as it stood.
+        world
+            .resource_mut::<Boards>()
+            .move_clock(&s1, &plan, &song, Some(1.0), None, Instant::now())
+            .unwrap();
+        let page = &world.resource::<Snapshots>().waiting[0].page;
+        assert_eq!(page.tracks, document.tracks);
+        assert_eq!(page.clocks[&song].now.position, 6.0);
+        let Shows::Board { items, .. } = &page.shows else {
+            panic!("the whole board");
+        };
+        let note = items.iter().find(|item| item.id == id("note")).unwrap();
+        let controls = Controls::still(&page.values)
+            .with_clocks(page.clocks.clone())
+            .with_tracks(&page.tracks);
+        assert_eq!(controls.title_of(note).as_deref(), Some("After"));
+    }
+
+    #[test]
+    fn a_moments_page_has_the_moments_values_and_positions_and_the_rest_as_it_stands_now() {
+        let dir = TestDir::new("snap-moments");
+        let mut world = world_with_board(&dir, true);
+        with_song(&mut world, serde_json::json!({"value": "bpm"}));
+        let (s1, plan, song) = (id("s1"), id("plan"), id("song"));
+        let revision = world
+            .resource::<Boards>()
+            .find(&s1, &plan)
+            .unwrap()
+            .revision;
+        let moves = world.resource::<Boards>().clock_moves(&s1, &plan, &song);
+
+        let call = at_moments(
+            "plan",
+            None,
+            serde_json::json!([{"clocks": {"song": 2}}, {"clocks": {"song": 20}, "state": {"bpm": 120}}, {"clocks": {"song": -4}}, {}]),
+        );
+        assert!(asked_at_once(&mut world, &call).is_none());
+
+        let found = world.resource::<Boards>().find(&s1, &plan).unwrap();
+        let page = &world.resource::<Snapshots>().waiting[0].page;
+        assert_eq!(page.moments.len(), 4);
+        let [two, twenty, count_in, now] = [0, 1, 2, 3].map(|index| &page.moments[index]);
+        // A position as a seek takes it: as given, wrapped by the loop, or below 0 as a count-in.
+        assert_eq!(two.clocks[&song].now.position, 2.0);
+        assert_eq!(twenty.clocks[&song].now.position, 4.0);
+        assert_eq!(count_in.clocks[&song].now.position, -4.0);
+        // Whether it plays is as it is; its tempo follows the moment's values.
+        assert!(two.clocks[&song].now.playing && twenty.clocks[&song].now.playing);
+        assert_eq!(two.clocks[&song].now.tempo, Some(90.0));
+        assert_eq!(twenty.clocks[&song].now.tempo, Some(120.0));
+        assert_eq!(twenty.clocks[&song].looped, Some((0.0, 16.0)));
+        // The values with the moment's in place, and the rest as they are now.
+        assert_eq!(two.values, found.values);
+        assert_eq!(
+            twenty.values[&id("bpm")],
+            symbios_canvas_protocol::StateValue::Number(120.0)
+        );
+        assert_eq!(
+            twenty.values[&id("bar")],
+            symbios_canvas_protocol::StateValue::Number(3.0)
+        );
+        // A moment that gives neither is the board as it stands, its clock where it stood as the call came.
+        assert_eq!(now.values, page.values);
+        assert_eq!(now.clocks[&song].looped, page.clocks[&song].looped);
+        assert!((now.clocks[&song].now.position - page.clocks[&song].now.position).abs() < 1e-9);
+        assert_eq!(
+            [two, twenty, count_in, now].map(|then| then.words.as_str()),
+            ["song 2", "song 20, bpm=120", "song -4", "now"]
+        );
+        // The tracks follow each moment's position; the board itself is as it was.
+        let note = match &page.shows {
+            Shows::Board { items, .. } => items.iter().find(|item| item.id == id("note")).unwrap(),
+            Shows::Item(_) => panic!("the whole board"),
+        };
+        let title = |index: usize| {
+            let (values, clocks) = page.at(index);
+            Controls::still(values)
+                .with_clocks(clocks.clone())
+                .with_tracks(&page.tracks)
+                .title_of(note)
+        };
+        assert_eq!(title(0).as_deref(), Some("Before"));
+        assert_eq!(title(1).as_deref(), Some("After"));
+        assert_eq!(title(2).as_deref(), Some("Before"));
+        assert_eq!(found.revision, revision);
+        assert_eq!(
+            found.values[&id("bpm")],
+            symbios_canvas_protocol::StateValue::Number(90.0)
+        );
+        let stands = world
+            .resource::<Boards>()
+            .clock_now(&s1, &plan, &song, Instant::now())
+            .unwrap();
+        assert!(stands.playing && stands.position >= 6.0 && stands.tempo == Some(90.0));
+        assert_eq!(
+            world.resource::<Boards>().clock_moves(&s1, &plan, &song),
+            moves
+        );
+    }
+
+    #[test]
+    fn a_strip_lies_in_rows_of_as_many_frames_as_fit_the_widest_picture_each_under_its_band() {
+        let size = |width, height| Size { width, height };
+        let one = Strip::of(size(640, 400), 22, 1).unwrap();
+        assert_eq!(
+            (one.band, one.across, one.target(), one.size()),
+            (0, 1, size(640, 400), size(640, 400))
+        );
+        let none = Strip::of(size(640, 400), 22, 0).unwrap();
+        assert_eq!(none, one);
+
+        let five = Strip::of(size(800, 200), 22, 5).unwrap();
+        assert_eq!((five.across, five.rows()), (5, 1));
+        assert_eq!(five.target(), size(800, 222));
+        assert_eq!(five.size(), size(4000, 222));
+        assert_eq!(five.corner(3), (2400, 0));
+
+        // Three a row at 1280 wide, so sixteen moments take six rows.
+        let sixteen = Strip::of(size(1280, 300), 22, 16).unwrap();
+        assert_eq!((sixteen.across, sixteen.rows()), (3, 6));
+        assert_eq!(sixteen.size(), size(3840, 6 * 322));
+        assert_eq!(sixteen.corner(4), (1280, 322));
+        assert_eq!(sixteen.corner(15), (0, 5 * 322));
+
+        // One a row at the widest; past the tallest picture, too large.
+        let wide = Strip::of(size(4096, 1000), 22, 4).unwrap();
+        assert_eq!((wide.across, wide.size()), (1, size(4096, 4088)));
+        let tall = Strip::of(size(4096, 1000), 22, 5).unwrap_err();
+        assert_eq!(tall.code, Code::TooLarge);
+        assert!(tall.message.contains("4096x5110"), "{}", tall.message);
+        assert_eq!(
+            Strip::of(size(800, 4096), 22, 2).unwrap_err().code,
+            Code::TooLarge
+        );
+        assert_eq!(
+            Strip::of(size(800, 4096), 22, 1).unwrap().size(),
+            size(800, 4096)
+        );
+
+        assert_eq!(band_pixels(1.0), 22);
+        assert_eq!(band_pixels(1.5), 33);
+        assert_eq!(band_pixels(1.25), 28);
+    }
+
+    #[test]
+    fn a_strip_is_put_together_frame_by_frame_each_at_its_place_and_says_where_each_is() {
+        let strip = Strip::of(
+            Size {
+                width: 64,
+                height: 2,
+            },
+            1,
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            (strip.across, strip.size()),
+            (
+                3,
+                Size {
+                    width: 192,
+                    height: 3
+                }
+            )
+        );
+        // Each frame read back as the GPU copies it: rows of 256 bytes, every pixel the frame's number.
+        let frame = |shade: u8| -> Vec<u8> {
+            (0..64 * 3)
+                .flat_map(|_| [shade, shade, shade, 255])
+                .collect()
+        };
+        let picture = compose(&[frame(10), frame(20), frame(30)], &strip, [1, 2, 3]).unwrap();
+        assert_eq!(picture.len(), 192 * 3 * 3);
+        let pixel = |x: usize, y: usize| &picture[(y * 192 + x) * 3..(y * 192 + x) * 3 + 3];
+        assert_eq!(pixel(0, 0), [10, 10, 10]);
+        assert_eq!(pixel(63, 2), [10, 10, 10]);
+        assert_eq!(pixel(64, 0), [20, 20, 20]);
+        assert_eq!(pixel(191, 2), [30, 30, 30]);
+        assert_eq!(
+            compose(&[frame(10)], &strip, [1, 2, 3]).unwrap_err().code,
+            Code::Internal
+        );
+
+        // Five in rows of four leave the second row's rest to the ground.
+        let four = Strip::of(
+            Size {
+                width: 1024,
+                height: 1,
+            },
+            1,
+            5,
+        )
+        .unwrap();
+        assert_eq!((four.across, four.rows()), (4, 2));
+        let wide = |shade: u8| -> Vec<u8> {
+            (0..1024 * 2)
+                .flat_map(|_| [shade, shade, shade, 255])
+                .collect()
+        };
+        let picture = compose(
+            &[wide(1), wide(2), wide(3), wide(4), wide(5)],
+            &four,
+            [9, 8, 7],
+        )
+        .unwrap();
+        let at = |x: usize, y: usize| &picture[(y * 4096 + x) * 3..(y * 4096 + x) * 3 + 3];
+        assert_eq!(at(5, 3), [5, 5, 5]);
+        assert_eq!(at(1024 + 5, 3), [9, 8, 7]);
+        assert_eq!(at(4095, 1), [4, 4, 4]);
+
+        let moments = ["song 0", "song 4", "song 8"].map(|words| Then {
+            words: words.into(),
+            values: State::new(),
+            clocks: BTreeMap::new(),
+        });
+        let page = Page {
+            session: id("s1"),
+            board: id("plan"),
+            revision: 1,
+            values: State::new(),
+            clocks: BTreeMap::new(),
+            tracks: Vec::new(),
+            notes: Vec::new(),
+            feeds: Feeds::default(),
+            shows: Shows::Board {
+                title: "The plan".into(),
+                layout: None,
+                items: Vec::new(),
+            },
+            moments: moments.to_vec(),
+        };
+        let frames = strip.frames(&page);
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| (
+                    frame.x,
+                    frame.y,
+                    frame.width,
+                    frame.height,
+                    frame.band,
+                    frame.words.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (0, 1, 64, 2, 1, "song 0"),
+                (64, 1, 64, 2, 1, "song 4"),
+                (128, 1, 64, 2, 1, "song 8")
+            ]
+        );
+        assert!(
+            Strip::of(
+                Size {
+                    width: 64,
+                    height: 2
+                },
+                1,
+                1
+            )
+            .unwrap()
+            .frames(&page)
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn moments_that_do_not_fit_the_board_or_a_strip_too_large_are_refused_at_once_and_nothing_waits()
+     {
+        let dir = TestDir::new("snap-moments-refused");
+        let mut world = world_with_board(&dir, true);
+        with_song(&mut world, serde_json::json!(60));
+        // Two frames of 4096x2100, one a row, under their bands, pass 4096 pixels high.
+        let size = Some(Size {
+            width: 4096,
+            height: 2100,
+        });
+
+        let refused: Vec<(Code, String)> = [
+            at_moments("plan", None, serde_json::json!([])),
+            at_moments(
+                "plan",
+                None,
+                serde_json::json!([{}, {"clocks": {"talk": 4}}]),
+            ),
+            at_moments(
+                "plan",
+                None,
+                serde_json::json!([{"clocks": {"song": 2_000_000}}]),
+            ),
+            at_moments("plan", None, serde_json::json!([{"state": {"key": "Am"}}])),
+            at_moments("plan", None, serde_json::json!([{"state": {"bar": true}}])),
+            at_moments("plan", size, serde_json::json!([{}, {}])),
+            at_moments("gone", None, serde_json::json!([{"clocks": {"talk": 4}}])),
+        ]
+        .iter()
+        .map(|call| {
+            let failure = refusal(asked_at_once(&mut world, call));
+            (failure.code, failure.message)
+        })
+        .collect();
+
+        let codes: Vec<Code> = refused.iter().map(|(code, _)| *code).collect();
+        assert_eq!(
+            codes,
+            [
+                Code::BadRequest,
+                Code::NoSuchClock,
+                Code::BadRequest,
+                Code::NoSuchState,
+                Code::BadRequest,
+                Code::TooLarge,
+                Code::NoSuchBoard,
+            ]
+        );
+        for (place, (_, message)) in [
+            "moments: ",
+            "moments[1].clocks.talk: ",
+            "moments[0].clocks.song: ",
+            "moments[0].state.key: ",
+            "moments[0].state.bar: ",
+        ]
+        .iter()
+        .zip(&refused)
+        {
+            assert!(message.starts_with(place), "{message}");
+        }
+        assert!(world.resource::<Snapshots>().waiting.is_empty());
+        // One moment of the largest size is one picture of it, and waits its turn.
+        assert!(
+            asked_at_once(
+                &mut world,
+                &at_moments(
+                    "plan",
+                    Some(Size {
+                        width: 4096,
+                        height: 4096
+                    }),
+                    serde_json::json!([{}])
+                )
+            )
+            .is_none()
+        );
+        let waiting = &world.resource::<Snapshots>().waiting[0];
+        assert_eq!((waiting.strip.count, waiting.strip.band), (1, 0));
+        assert!(waiting.with_moments);
     }
 }

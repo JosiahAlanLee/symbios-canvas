@@ -137,9 +137,12 @@ pub fn kinds(described: &Described) -> Value {
                   fields, which `canvas events` prints; `actions` the keys of an action a board runs by itself, \
                   `triggers` what runs actions, an item's `do` and a document's `keys` and `when`, `key_names` \
                   the keys a document's `keys` may bind, and `operators` the operators of an expression, which an \
-                  item's `live` and each kind's `live` properties are worked out by; `limits` are its caps by name. `from` says what the command line reads a kind from, and `options` \
-                  what `canvas item put` takes for it; a control has no `options`, as only a document or a patch puts \
-                  one, and a kind with neither is one this command line cannot put. A kind or a field is in a canvas \
+                  item's `live` and each kind's `live` properties are worked out by; since 0.1.0, `tracks` the \
+                  fields of a document's track, `transitions` those of its transition, `targets` what each moves \
+                  with the properties it takes, and `eases` the eases; `limits` are its caps by name. `from` says \
+                  what the command line reads a kind from, and `options` what `canvas item put` takes for it; a \
+                  control has no `options`, as only a document or a patch puts one, and a kind with neither is one \
+                  this command line cannot put. A kind or a field is in a canvas \
                   from the build its `since` names on. `only_command_line_knows` lists what this command line has \
                   that the running canvas lacks: `canvas restart` starts the canvas that came with this command line, \
                   which has it, and while boards are in use, a restart is the person's call",
@@ -156,6 +159,10 @@ pub fn kinds(described: &Described) -> Value {
         "triggers": description.triggers,
         "key_names": description.key_names,
         "operators": description.operators,
+        "tracks": description.tracks,
+        "transitions": description.transitions,
+        "targets": description.targets,
+        "eases": description.eases,
         "limits": description.limits,
     });
     match note {
@@ -778,7 +785,7 @@ mod tests {
                 .all(|from| from.ends_with(NAMED) || from == CONTROL_FROM || from == FEED_FROM),
             "{own:?}"
         );
-        assert_eq!(own.iter().filter(|from| *from == CONTROL_FROM).count(), 6);
+        assert_eq!(own.iter().filter(|from| *from == CONTROL_FROM).count(), 7);
     }
 
     #[test]

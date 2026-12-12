@@ -44,18 +44,24 @@ use bevy::log::{debug, warn};
 use bevy::prelude::{MessageReader, Res, ResMut, Resource};
 use serde::{Deserialize, Serialize};
 use symbios_canvas_protocol::action::{Use, check_uses};
+use symbios_canvas_protocol::clock::{
+    ClockNow, Clocks, Transport, check_beats, item_clock_failure, no_such_clock,
+};
 use symbios_canvas_protocol::control::Shows;
 use symbios_canvas_protocol::expression::{Holder, PastCap, live_failure, past_board_cap};
+use symbios_canvas_protocol::track::Target;
 use symbios_canvas_protocol::{
     Board as BoardAnswer, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved,
-    BoardSummary, By, Change, Code, Failure, HeldContent, HeldItem, Id, ItemRemoved, ItemSet,
-    ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_KEYS, MAX_NOTES, MAX_STATE_NAMES,
-    MAX_WHENS, Node, NoteList, NoteRemoved, Problem, Span, State, StateRead, StateType, StateValue,
-    StateWritten, When, check_label, check_marks_kind, check_note, check_say, check_state_change,
-    check_state_len, past_board_marks,
+    BoardSummary, By, Change, ClockRead, Code, Failure, HeldContent, HeldItem, Id, ItemRemoved,
+    ItemSet, ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_CLOCKS, MAX_KEYS, MAX_NOTES,
+    MAX_STATE_NAMES, MAX_WHENS, Node, NoteList, NoteRemoved, Problem, Span, State, StateRead,
+    StateType, StateValue, StateWritten, Track, Transition, When, check_label, check_marks_kind,
+    check_note, check_say, check_state_change, check_state_len, past_board_marks,
 };
 
+use crate::clocks::{Due, Run};
 use crate::control::Waker;
+use crate::controls::ClockShown;
 use crate::feeds::Feeds;
 use crate::notes::{Note, Notes, Spot};
 use crate::persist::{Disk, LAST_NOTE, Saved};
@@ -83,8 +89,19 @@ pub struct Board {
     pub keys: Keys,
     /// The values its document follows, each with the actions it runs as the value changes.
     pub when: Vec<When>,
+    /// The clocks its document declares, by name (canvas #49).
+    pub clocks: Clocks,
+    /// The tracks its document moves its properties with, each by a clock (canvas #50).
+    pub tracks: Vec<Track>,
+    /// The properties its document eases to a new value as they change, over a while of the system clock.
+    pub transitions: Vec<Transition>,
     /// The values of its state now: one for each name `state` declares, of the type of its starting value.
     pub values: State,
+    /// Each clock `clocks` declares as it runs now, by name ([`crate::clocks`]): no revision, as its values are not.
+    pub runs: BTreeMap<Id, Run>,
+    /// Whether where its clocks stand waits to be kept on disk: after a pause or a seek, and as the canvas ends, but
+    /// never while a clock only runs ([`Boards::save_values`]).
+    pub clocks_unsaved: bool,
     /// Whether its values have changed since they were last kept on disk: those a call changes are kept before it
     /// answers, and those that could not be moved into place behind a kept revision ([`Boards::keep`]) are written
     /// again a moment later ([`Boards::save_values`]), and at the latest when the canvas ends ([`keep_values`]).
@@ -129,6 +146,43 @@ impl Board {
             state: self.state.clone(),
             keys: self.keys.clone(),
             when: self.when.clone(),
+            clocks: self.clocks.clone(),
+            tracks: self.tracks.clone(),
+            transitions: self.transitions.clone(),
+        }
+    }
+
+    /// Its clocks as a page shows them at `now`, by name: where each stands, and its loop.
+    pub fn clocks_shown(&self, now: Instant) -> BTreeMap<Id, ClockShown> {
+        self.clocks
+            .0
+            .iter()
+            .filter_map(|(name, clock)| {
+                let shown = ClockShown {
+                    now: self.runs.get(name)?.now(clock, now),
+                    looped: clock.loop_range(),
+                };
+                Some((name.clone(), shown))
+            })
+            .collect()
+    }
+
+    /// Where each of its clocks stands at `now`, by name.
+    pub fn clocks_now(&self, now: Instant) -> BTreeMap<Id, ClockNow> {
+        self.clocks
+            .0
+            .iter()
+            .filter_map(|(name, clock)| Some((name.clone(), self.runs.get(name)?.now(clock, now))))
+            .collect()
+    }
+
+    /// Has each clock follow its tempo with the board's values now, as of `now`: a tempo that changed keeps the beat
+    /// where it is, and one with no value, or out of range, holds the clock ([`Run::retempo`]).
+    fn follow_tempo(&mut self, now: Instant) {
+        for (name, clock) in &self.clocks.0 {
+            if let Some(run) = self.runs.get_mut(name) {
+                run.retempo(clock.tempo_with(&|name| self.values.get(name)), now);
+            }
         }
     }
 
@@ -145,11 +199,33 @@ impl Board {
             state: self.state.clone(),
             keys: self.keys.clone(),
             when: self.when.clone(),
+            clocks: self.clocks.clone(),
+            tracks: self.tracks.clone(),
+            transitions: self.transitions.clone(),
         }
     }
 }
 
-/// A board as its revision on disk holds it, its values its starting values.
+/// The clocks `clocks` declares, each standing at the position `kept` gives it, or at 0, paused, with the tempo
+/// `values` give it, as of `now`.
+fn standing(
+    clocks: &Clocks,
+    values: &State,
+    kept: &BTreeMap<Id, f64>,
+    now: Instant,
+) -> BTreeMap<Id, Run> {
+    clocks
+        .0
+        .iter()
+        .map(|(name, clock)| {
+            let position = kept.get(name).copied().unwrap_or(0.0);
+            let tempo = clock.tempo_with(&|name| values.get(name));
+            (name.clone(), Run::standing(position, tempo, now))
+        })
+        .collect()
+}
+
+/// A board as its revision on disk holds it, its values its starting values, its clocks standing at 0.
 impl From<Saved> for Board {
     fn from(saved: Saved) -> Self {
         Self {
@@ -160,10 +236,20 @@ impl From<Saved> for Board {
             revision: saved.revision,
             layout: saved.layout,
             items: saved.items,
+            runs: standing(
+                &saved.clocks,
+                &saved.state,
+                &BTreeMap::new(),
+                Instant::now(),
+            ),
             values: saved.state.clone(),
             state: saved.state,
             keys: saved.keys,
             when: saved.when,
+            clocks: saved.clocks,
+            tracks: saved.tracks,
+            transitions: saved.transitions,
+            clocks_unsaved: false,
             unsaved: false,
             written: None,
             notes: Notes::default(),
@@ -212,8 +298,9 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 pub const WRITE_EVERY: Duration = Duration::from_millis(250);
 
 /// Where a change of a board's values that no call makes comes from: the person, through a control in the window, or
-/// the stand-in, which a canvas started for tests takes in the person's place (`stand_in`); or, for the changes the
-/// actions of a `when` make, the agent, whose `state_set` changed the value the `when` follows ([`crate::actions`]).
+/// the stand-in, which a canvas started for tests takes in the person's place (`stand_in`); for the changes the
+/// actions of a `when` make, the agent, whose `state_set` changed the value the `when` follows ([`crate::actions`]);
+/// or a clock of the board, whose cue ran the actions ([`crate::clocks`]).
 /// An event says which in its `by` ([`crate::events`]), and the event log keeps it under the same names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -225,6 +312,8 @@ pub enum Source {
     /// An agent, whose `state_set` changed a value a `when` follows; or, for a note, the agent of the board's session,
     /// which wrote it with `note_add`.
     Agent,
+    /// A clock of the board, whose cue ran the actions, or set off the `when` that ran them (canvas #49).
+    Clock,
 }
 
 impl Source {
@@ -234,6 +323,7 @@ impl Source {
             Self::Person => "the person",
             Self::StandIn => "the stand-in",
             Self::Agent => "a `when` an agent's `state_set` set off",
+            Self::Clock => "a clock's cue",
         }
     }
 
@@ -243,6 +333,7 @@ impl Source {
             Self::Person => By::Person,
             Self::StandIn => By::StandIn,
             Self::Agent => By::Agent,
+            Self::Clock => By::Clock,
         }
     }
 }
@@ -257,6 +348,11 @@ impl Boards {
             if let Some(values) = disk.load_values(&board.session, &board.id)? {
                 board.values = keep_or_start(&board.state, &values, false);
             }
+            // Each clock stands still where it was kept, whether or not it ran as the canvas ended.
+            let kept = disk
+                .load_clocks(&board.session, &board.id)?
+                .unwrap_or_default();
+            board.runs = standing(&board.clocks, &board.values, &kept, Instant::now());
             if let Some(notes) = disk.load_notes(&board.session, &board.id)? {
                 board.notes = notes;
             }
@@ -307,6 +403,9 @@ impl Boards {
                 state: State::new(),
                 keys: Keys::default(),
                 when: Vec::new(),
+                clocks: Clocks::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
             },
         )?;
         Ok(BoardCreated {
@@ -490,6 +589,9 @@ impl Boards {
             state,
             keys,
             when,
+            clocks,
+            tracks,
+            transitions,
         } = document;
         let made = Board {
             session: session.clone(),
@@ -499,10 +601,15 @@ impl Boards {
             revision: 1,
             layout,
             items,
+            runs: standing(&clocks, &state, &BTreeMap::new(), Instant::now()),
             values: state.clone(),
             state,
             keys,
             when,
+            clocks,
+            tracks,
+            transitions,
+            clocks_unsaved: false,
             unsaved: false,
             written: None,
             notes: Notes::default(),
@@ -592,6 +699,9 @@ impl Boards {
                 state: saved.state,
                 keys: saved.keys,
                 when: saved.when,
+                clocks: saved.clocks,
+                tracks: saved.tracks,
+                transitions: saved.transitions,
             }),
             Ok(None) => Err(Failure::new(
                 Code::NoSuchRevision,
@@ -701,9 +811,9 @@ impl Boards {
         })
     }
 
-    /// The values of the session's board's state now: every one, or those `names` names. A name the board's
-    /// document does not declare fails, with every such name asked for, each once. The request that names them
-    /// names at most [`MAX_STATE_NAMES`], as it is read.
+    /// The values of the session's board's state now: every one, with where each of its clocks stands, or those
+    /// `names` names, without the clocks. A name the board's document does not declare fails, with every such name
+    /// asked for, each once. The request that names them names at most [`MAX_STATE_NAMES`], as it is read.
     pub fn state(&self, session: &Id, board: &Id, names: &[Id]) -> Result<StateRead, Failure> {
         let found = self
             .find(session, board)
@@ -712,6 +822,7 @@ impl Boards {
             return Ok(StateRead {
                 board: board.clone(),
                 state: found.values.clone(),
+                clocks: found.clocks_now(Instant::now()),
             });
         }
         let mut unknown: Vec<&Id> = Vec::new();
@@ -745,7 +856,141 @@ impl Boards {
                 .iter()
                 .filter_map(|name| Some((name.clone(), found.values.get(name)?.clone())))
                 .collect(),
+            clocks: BTreeMap::new(),
         })
+    }
+
+    /// Where the session's board's clock `clock` stands at `now`: none when the board or the clock is not there.
+    pub fn clock_now(
+        &self,
+        session: &Id,
+        board: &Id,
+        clock: &Id,
+        now: Instant,
+    ) -> Option<ClockNow> {
+        let found = self.find(session, board)?;
+        Some(found.runs.get(clock)?.now(found.clocks.get(clock)?, now))
+    }
+
+    /// Seeks the session's board's clock `clock` to `seek`, when given, and then plays, pauses or flips it as
+    /// `transport` says, when given, at `now`, as the request `clock` and a `clock` action do; and answers where it
+    /// stands then. A clock its document does not declare fails, [`Code::NoSuchClock`]; so does a seek that is not a
+    /// finite number within [`MAX_BEATS`](symbios_canvas_protocol::clock::MAX_BEATS) either side of 0, and a call with
+    /// neither, [`Code::BadRequest`]. Where it stands then is kept on disk at the end of the frame, when it changed
+    /// ([`keep_values`]); no revision is made, and no event.
+    pub fn move_clock(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        clock: &Id,
+        seek: Option<f64>,
+        transport: Option<Transport>,
+        now: Instant,
+    ) -> Result<ClockRead, Failure> {
+        let index = self
+            .position(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        if seek.is_none() && transport.is_none() {
+            return Err(Failure::new(
+                Code::BadRequest,
+                "the request `clock` gives neither `transport` nor `seek`",
+                format!(
+                    "give `transport`, play, pause or toggle, or `seek`, a position in beats, or both: such as \
+                         `canvas clock {board} {clock} play`"
+                ),
+            ));
+        }
+        if let Some(beats) = seek {
+            check_beats("seek", beats).map_err(|failure| Failure {
+                code: Code::BadRequest,
+                ..failure
+            })?;
+        }
+        let found = &mut self.boards[index];
+        let (Some(declared), Some(run)) = (found.clocks.get(clock), found.runs.get_mut(clock))
+        else {
+            return Err(no_such_clock(
+                &format!("the request on board `{board}`"),
+                clock,
+            ));
+        };
+        let mut moved = false;
+        if let Some(beats) = seek {
+            run.seek(beats, now);
+            moved = true;
+        }
+        if let Some(transport) = transport {
+            moved |= run.transport(transport, declared, now);
+        }
+        let stands = run.now(declared, now);
+        if moved {
+            debug!(
+                "board {session}/{board}: the clock `{clock}` {} at beat {}",
+                if stands.playing { "plays" } else { "stands" },
+                stands.position
+            );
+            found.clocks_unsaved = true;
+        }
+        Ok(ClockRead {
+            board: board.clone(),
+            clock: clock.clone(),
+            now: stands,
+        })
+    }
+
+    /// How often the session's board's clock `clock` was played, paused or sought: none when it is not there.
+    pub fn clock_moves(&self, session: &Id, board: &Id, clock: &Id) -> Option<u64> {
+        Some(self.find(session, board)?.runs.get(clock)?.moves())
+    }
+
+    /// Notes that the session's board's clock `clock` was just moved by its own cue `index`, the cue's place among
+    /// its cues, which then does not run where the move left the clock ([`Run::landed`]).
+    pub fn cue_moved_clock(&mut self, session: &Id, board: &Id, clock: &Id, index: usize) {
+        if let Some(run) = self
+            .position(session, board)
+            .and_then(|at| self.boards[at].runs.get_mut(clock))
+        {
+            run.landed(index);
+        }
+    }
+
+    /// The cues every playing clock of every board passed since they last ran, as of `now` ([`Run::due`]), each
+    /// clock's with its board's session, its board and its name, the boards in their order and each board's clocks
+    /// in the order of their names; clocks that passed none are left out.
+    pub fn due_cues(&mut self, now: Instant) -> Vec<(Id, Id, Id, Due)> {
+        let mut found = Vec::new();
+        for board in &mut self.boards {
+            for (name, clock) in &board.clocks.0 {
+                let Some(run) = board.runs.get_mut(name) else {
+                    continue;
+                };
+                let due = run.due(clock, now);
+                if !due.cues.is_empty() || due.passed_over > 0 {
+                    found.push((board.session.clone(), board.id.clone(), name.clone(), due));
+                }
+            }
+        }
+        found
+    }
+
+    /// When the first of the next cues of every playing clock of every board is due ([`Run::next_cue`]).
+    pub fn next_cue(&self) -> Option<Instant> {
+        self.boards
+            .iter()
+            .flat_map(|board| {
+                board
+                    .clocks
+                    .0
+                    .iter()
+                    .filter_map(|(name, clock)| board.runs.get(name)?.next_cue(clock))
+            })
+            .min()
+    }
+
+    /// Whether a clock of the session's board runs: it plays, with a tempo ([`Run::runs`]).
+    pub fn runs_a_clock(&self, session: &Id, board: &Id) -> bool {
+        self.find(session, board)
+            .is_some_and(|found| found.runs.values().any(Run::runs))
     }
 
     /// Sets values of the session's board's state, together or not at all, as [`Boards::with_values`] checks them.
@@ -800,6 +1045,7 @@ impl Boards {
         );
         found.values = next;
         found.unsaved = true;
+        found.follow_tempo(Instant::now());
         Ok(true)
     }
 
@@ -842,6 +1088,7 @@ impl Boards {
         );
         found.values = next;
         found.unsaved = true;
+        found.follow_tempo(Instant::now());
         true
     }
 
@@ -907,12 +1154,15 @@ impl Boards {
         let board = &mut self.boards[index];
         board.values = values;
         board.unsaved = false;
+        board.follow_tempo(Instant::now());
         Ok(())
     }
 
     /// Whether a board's values wait to be kept on disk ([`Boards::save_values`]).
     pub fn has_unsaved(&self) -> bool {
-        self.boards.iter().any(|board| board.unsaved)
+        self.boards
+            .iter()
+            .any(|board| board.unsaved || board.clocks_unsaved)
     }
 
     /// Keeps on disk the values of every board whose values have changed since they were last kept, each board's in
@@ -939,6 +1189,16 @@ impl Boards {
         self.write_unsaved(Instant::now(), true);
     }
 
+    /// Marks, as the canvas ends, where every clock that plays stands as waiting to be kept, so that it stands still
+    /// there when the canvas starts again: the only time a clock that runs is written.
+    pub fn stop_clocks(&mut self) {
+        for board in &mut self.boards {
+            if board.runs.values().any(|run| run.playing) {
+                board.clocks_unsaved = true;
+            }
+        }
+    }
+
     /// Writes the values of every board whose values wait to be kept and are due at `now`, each board's in one file,
     /// or every one at the canvas's `end`; and tells of those the disk cannot keep in the log, as tried again or, at
     /// the `end`, as lost. Whether every one written was kept.
@@ -946,6 +1206,7 @@ impl Boards {
         let Some(disk) = &self.disk else {
             for board in &mut self.boards {
                 board.unsaved = false;
+                board.clocks_unsaved = false;
             }
             return true;
         };
@@ -958,9 +1219,35 @@ impl Boards {
         for board in self
             .boards
             .iter_mut()
-            .filter(|board| board.unsaved && due(board))
+            .filter(|board| (board.unsaved || board.clocks_unsaved) && due(board))
         {
             board.written = Some(now);
+            if board.clocks_unsaved {
+                let positions: BTreeMap<Id, f64> = board
+                    .clocks_now(now)
+                    .into_iter()
+                    .map(|(name, clock)| (name, clock.position))
+                    .collect();
+                match disk.save_clocks(&board.session, &board.id, &positions) {
+                    Ok(()) => board.clocks_unsaved = false,
+                    Err(error) => {
+                        warn!(
+                            "where the clocks of board {}/{} stand could not be kept on disk, {}: {error}",
+                            board.session,
+                            board.id,
+                            if end {
+                                "and is lost as the canvas ends"
+                            } else {
+                                "and is tried again"
+                            }
+                        );
+                        kept = false;
+                    }
+                }
+            }
+            if !board.unsaved {
+                continue;
+            }
             match disk.save_values(&board.session, &board.id, &board.values) {
                 Ok(()) => board.unsaved = false,
                 Err(error) => {
@@ -986,7 +1273,7 @@ impl Boards {
         self.retry_at.or_else(|| {
             self.boards
                 .iter()
-                .filter(|board| board.unsaved)
+                .filter(|board| board.unsaved || board.clocks_unsaved)
                 .filter_map(|board| Some(board.written? + WRITE_EVERY))
                 .min()
         })
@@ -1346,6 +1633,9 @@ impl Boards {
                 state,
                 keys,
                 when,
+                clocks,
+                tracks,
+                transitions,
             },
             restarted,
         ) = draft.done();
@@ -1378,6 +1668,9 @@ impl Boards {
             && state == found.state
             && keys == found.keys
             && when == found.when
+            && clocks == found.clocks
+            && tracks == found.tracks
+            && transitions == found.transitions
         {
             let revision = found.revision;
             if values != found.values {
@@ -1386,6 +1679,11 @@ impl Boards {
             return Ok((revision, false));
         }
         let changes_values = values != found.values;
+        let now = Instant::now();
+        let runs = carried(&found.clocks, &found.runs, &clocks, &values, now);
+        let clocks_unsaved = found.clocks_unsaved
+            || runs.len() != found.runs.len()
+            || runs.keys().any(|name| !found.runs.contains_key(name));
         let mut next = Board {
             session: found.session.clone(),
             id: found.id.clone(),
@@ -1397,7 +1695,12 @@ impl Boards {
             state,
             keys,
             when,
+            clocks,
+            tracks,
+            transitions,
             values,
+            runs,
+            clocks_unsaved,
             unsaved: found.unsaved && !changes_values,
             written: found.written,
             // Its notes and feeds are carried over once the revision is kept, below: no revision holds them.
@@ -1452,13 +1755,16 @@ impl Boards {
 /// ([`Boards::save_values`]): a frame in which none did costs a look at each board, and changes nothing. Values that
 /// wait, for a disk that failed or for the person's changes to settle, wake the canvas, through `waker`, when they
 /// are due ([`Boards::wake_when_due`]). In the frame the app ends in, every value that waits is written, the wait
-/// passed over ([`Boards::save_at_exit`]), as the window's geometry is kept then.
+/// passed over ([`Boards::save_at_exit`]), as the window's geometry is kept then, and so is where every clock that
+/// plays stands ([`Boards::stop_clocks`]). Where a clock stands is kept the same way, at the end of the frame it was
+/// paused or sought in.
 pub fn keep_values(
     mut exits: MessageReader<AppExit>,
     mut boards: ResMut<Boards>,
     waker: Res<Waker>,
 ) {
     if exits.read().next().is_some() {
+        boards.stop_clocks();
         if boards.has_unsaved() {
             boards.save_at_exit();
         }
@@ -1471,6 +1777,38 @@ pub fn keep_values(
             boards.wake_when_due(now, &waker);
         }
     }
+}
+
+/// The clocks of a board's next revision, which declares `clocks`, as of `now`, from those of the revision before it,
+/// which declared `was` and ran as `runs`: a clock both declare keeps where it stands and whether it plays, the new
+/// loop wrapping it from there when the clock changed ([`Run::redeclare`]); a clock only `clocks` declares stands at
+/// 0, paused; and a clock it no longer declares goes. Each follows its tempo with the board's `values`.
+fn carried(
+    was: &Clocks,
+    runs: &BTreeMap<Id, Run>,
+    clocks: &Clocks,
+    values: &State,
+    now: Instant,
+) -> BTreeMap<Id, Run> {
+    clocks
+        .0
+        .iter()
+        .map(|(name, clock)| {
+            let tempo = clock.tempo_with(&|name| values.get(name));
+            let run = match (runs.get(name), was.get(name)) {
+                (Some(run), Some(before)) => {
+                    let mut run = run.clone();
+                    if before != clock {
+                        run.redeclare(before, now);
+                    }
+                    run.retempo(tempo, now);
+                    run
+                }
+                _ => Run::standing(0.0, tempo, now),
+            };
+            (name.clone(), run)
+        })
+        .collect()
 }
 
 /// A board's document as a board takes it, each part checked already: its title, its items, its layout, the names
@@ -1489,6 +1827,12 @@ pub struct Document {
     pub keys: Keys,
     /// The values it follows, each with its actions.
     pub when: Vec<When>,
+    /// The clocks it declares, by name.
+    pub clocks: Clocks,
+    /// The tracks it moves its properties with, each by a clock.
+    pub tracks: Vec<Track>,
+    /// The properties it eases to a new value as they change.
+    pub transitions: Vec<Transition>,
 }
 
 /// A document of `title`, `items` and `layout` that declares no state, as tests apply it.
@@ -1501,6 +1845,9 @@ pub fn document(title: &str, items: Vec<HeldItem>, layout: Option<Node>) -> Docu
         state: State::new(),
         keys: Keys::default(),
         when: Vec::new(),
+        clocks: Clocks::default(),
+        tracks: Vec::new(),
+        transitions: Vec::new(),
     }
 }
 
@@ -1519,6 +1866,12 @@ struct Draft<'b> {
     keys: Keys,
     /// The values the board follows, which no change of a patch changes.
     when: Vec<When>,
+    /// The clocks the board declares, which no change of a patch changes either.
+    clocks: Clocks,
+    /// The tracks and the transitions of the board, which no change of a patch changes: a track or a transition
+    /// whose target a patch takes away stays, and moves nothing until the target is back.
+    tracks: Vec<Track>,
+    transitions: Vec<Transition>,
     /// The items whose put in a patch had a problem, each with the kind it would have been: the changes after it are
     /// checked as if it had worked, so that its problem is not told again as theirs.
     stand_ins: Vec<(Id, &'static str)>,
@@ -1544,6 +1897,9 @@ impl<'b> Draft<'b> {
             state,
             keys,
             when,
+            clocks,
+            tracks,
+            transitions,
         } = document;
         let names = items.iter().map(|item| item.id.clone()).collect();
         Self {
@@ -1554,6 +1910,9 @@ impl<'b> Draft<'b> {
             state,
             keys,
             when,
+            clocks,
+            tracks,
+            transitions,
             stand_ins: Vec::new(),
             names,
             removed: HashSet::new(),
@@ -1572,6 +1931,9 @@ impl<'b> Draft<'b> {
                 state: found.state.clone(),
                 keys: found.keys.clone(),
                 when: found.when.clone(),
+                clocks: found.clocks.clone(),
+                tracks: found.tracks.clone(),
+                transitions: found.transitions.clone(),
             },
         )
     }
@@ -1593,6 +1955,9 @@ impl<'b> Draft<'b> {
                 state: self.state,
                 keys: self.keys,
                 when: self.when,
+                clocks: self.clocks,
+                tracks: self.tracks,
+                transitions: self.transitions,
             },
             self.restarted,
         )
@@ -1651,8 +2016,11 @@ impl<'b> Draft<'b> {
     /// Whether the board's state, as the draft has it, declares the value that `item` shows, when it is a control, of
     /// the control's type ([`Shows::check`]); every value its `do` names, of the type each action needs, and the type
     /// of each expression a `set` sets ([`check_uses`]); and every value its live properties' expressions read, of the
-    /// types they need, each giving its property's type ([`live_failure`]). The failure comes with its place in the
+    /// types they need, each giving its property's type ([`live_failure`]), and none of those properties one a track of
+    /// the board's document moves ([`Draft::tracked_live`]). The failure comes with its place in the
     /// item: `content.value`, `do`, `links.<name>` or `live.<property>`. A link's actions are checked as a `do`'s.
+    /// Every clock it names, by an action, an expression or a transport control, must be one the board declares
+    /// ([`item_clock_failure`]), with its place, such as `content.clock`.
     fn shows(&self, item: &HeldItem) -> Result<(), (String, Failure)> {
         let declared = |name: &Id| self.state.get(name).map(StateValue::type_of);
         if let HeldContent::Control(control) = &item.content
@@ -1673,7 +2041,62 @@ impl<'b> Draft<'b> {
                 return Err((format!("live.{property}"), failure));
             }
         }
+        if let Some(property) = self.tracked_live(item) {
+            return Err((
+                format!("live.{property}"),
+                Failure::new(
+                    Code::BadDocument,
+                    format!(
+                        "a track of the board's document moves the property `{property}`, and a property a track \
+                         moves has no live expression"
+                    ),
+                    "leave the property out of `live`, or apply the board's document again without that track",
+                ),
+            ));
+        }
+        let control = match &item.content {
+            HeldContent::Control(control) => Some(control),
+            _ => None,
+        };
+        if let Some(failure) =
+            item_clock_failure(&item.actions, &item.links, &item.live, control, |clock| {
+                self.clocks.has(clock)
+            })
+        {
+            return Err(failure);
+        }
         Ok(())
+    }
+
+    /// The first of `item`'s live properties that a track of the draft's document moves, if any: a property a track
+    /// moves has no live expression, and a put that gives one is refused, as a document that gives both is
+    /// ([`symbios_canvas_protocol::track_problems`]).
+    fn tracked_live(&self, item: &HeldItem) -> Option<&'static str> {
+        item.live
+            .given()
+            .into_iter()
+            .map(|(property, _)| property)
+            .find(|property| {
+                self.tracks.iter().any(|track| {
+                    track.property == *property
+                        && matches!(track.target(), Some(Target::Item(id)) if id == item.id)
+                })
+            })
+    }
+
+    /// A node of `layout` given a live `shown` whose `shown` a track of the draft's document moves, by its id, if
+    /// any: a layout that gives one is refused, as an item's put is ([`Draft::tracked_live`]).
+    fn tracked_shown<'l>(&self, layout: &'l Node) -> Option<&'l Id> {
+        self.tracks
+            .iter()
+            .filter(|track| track.property == "shown")
+            .find_map(|track| match track.target()? {
+                Target::Node(id) => layout
+                    .with_id(&id)
+                    .filter(|node| node.live.shown.is_some())
+                    .and_then(|node| node.id.as_ref()),
+                _ => None,
+            })
     }
 
     /// Every value the board's actions, whens and items' live properties name, as the draft has them, each with what
@@ -1687,6 +2110,14 @@ impl<'b> Draft<'b> {
                 .enumerate()
                 .flat_map(|(index, action)| {
                     let what = format!("{what}[{index}]");
+                    let seek = action.seek().into_iter().flat_map(|seek| {
+                        seek.names().into_iter().map(|name| Use {
+                            action: "clock",
+                            at: "seek".to_owned(),
+                            name,
+                            needs: None,
+                        })
+                    });
                     let read: Vec<Use<'_>> = action
                         .expressions()
                         .into_iter()
@@ -1698,6 +2129,7 @@ impl<'b> Draft<'b> {
                                 needs: None,
                             })
                         })
+                        .chain(seek)
                         .collect();
                     action
                         .uses()
@@ -1753,6 +2185,27 @@ impl<'b> Draft<'b> {
                 format!("the `when` at when[{index}].do"),
                 &follows.actions,
             ));
+        }
+        for (name, clock) in &self.clocks.0 {
+            if let Some(tempo) = &clock.tempo {
+                used.extend(tempo.names().into_iter().map(|read| {
+                    (
+                        format!("the tempo of the clock `{name}`, at clocks.{name}.tempo"),
+                        Use {
+                            action: "tempo",
+                            at: "tempo".to_owned(),
+                            name: read,
+                            needs: None,
+                        },
+                    )
+                }));
+            }
+            for (index, cue) in clock.cues.iter().enumerate() {
+                used.extend(of(
+                    format!("the cue at clocks.{name}.cues[{index}].do"),
+                    &cue.actions,
+                ));
+            }
         }
         used
     }
@@ -1833,7 +2286,7 @@ impl<'b> Draft<'b> {
     /// Sets the layout, or with none goes back to the default, one column. Its shape is checked ([`Node::check`]),
     /// every item it names must be on the board, each `pages` node must turn on a number the board's state declares
     /// ([`Node::check_pages`]), and each node's `shown` read values it declares, of the types it needs
-    /// ([`Node::check_shown`]).
+    /// ([`Node::check_shown`]); and no node a track's `shown` moves may give a live `shown` ([`Draft::tracked_shown`]).
     fn lay_out(&mut self, layout: Option<Node>) -> Result<(), Failure> {
         if let Some(layout) = &layout {
             layout.check()?;
@@ -1856,6 +2309,23 @@ impl<'b> Draft<'b> {
             }
             layout.check_pages(|name| self.state.get(name).map(StateValue::type_of))?;
             layout.check_shown(|name| self.state.get(name).map(StateValue::type_of))?;
+            if let Some((_, clock)) = layout
+                .shown_clocks()
+                .into_iter()
+                .find(|(_, clock)| !self.clocks.has(clock))
+            {
+                return Err(no_such_clock("the layout", clock));
+            }
+            if let Some(node) = self.tracked_shown(layout) {
+                return Err(Failure::new(
+                    Code::BadLayout,
+                    format!(
+                        "the layout gives the node `{node}` a live `shown`, and a track of the board's document \
+                         moves its `shown`: a property a track moves has no live expression"
+                    ),
+                    "leave `shown` out of the node's `live`, or apply the board's document again without that track",
+                ));
+            }
         }
         // The new layout names only items the draft has now, among them one a change before it removed and put
         // again, which stays in it.
@@ -2028,6 +2498,9 @@ impl Draft<'_> {
                     .iter()
                     .map(|follows| Holder::Actions(&follows.actions)),
             );
+        }
+        if self.clocks.0.len() <= MAX_CLOCKS {
+            kept.extend(self.clocks.0.iter().map(|(_, clock)| Holder::Clock(clock)));
         }
         let before = kept.iter().map(|holder| holder.nodes()).sum();
         let by_id: HashMap<&Id, &HeldItem> =
@@ -3996,7 +4469,8 @@ mod tests {
             every,
             StateRead {
                 board: song.clone(),
-                state: declared
+                state: declared,
+                clocks: Default::default(),
             }
         );
         assert_eq!(
@@ -4976,6 +5450,83 @@ mod tests {
     }
 
     #[test]
+    fn a_put_or_a_layout_that_gives_a_live_expression_to_a_property_a_track_moves_is_refused_and_no_other()
+     {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        let live = |item: &str, wire: serde_json::Value| HeldItem {
+            live: serde_json::from_value(wire).unwrap(),
+            ..held(item, "words")
+        };
+        let layout = |wire: serde_json::Value| -> Option<Node> {
+            Some(serde_json::from_value(wire).unwrap())
+        };
+        let part_shown = |node: &str| {
+            layout(json!({"column": [
+                {"id": node, "column": [{"item": "label"}], "live": {"shown": {"value": "on"}}}
+            ]}))
+        };
+        boards
+            .apply(
+                &s1,
+                &song,
+                Document {
+                    items: vec![held("label", "words")],
+                    layout: layout(json!({"column": [{"id": "part", "column": [{"item": "label"}]}]})),
+                    tracks: serde_json::from_value(json!([
+                        {"clock": "song", "item": "label", "property": "title", "keys": [[0, "one"], [4, "two"]]},
+                        {"clock": "song", "node": "part", "property": "shown", "keys": [[0, true], [4, false]]}
+                    ]))
+                    .unwrap(),
+                    ..clocked(
+                        state_of([("on", StateValue::Bool(true)), ("name", text("x"))]),
+                        json!({"song": {"tempo": 60}}),
+                    )
+                },
+                false,
+            )
+            .unwrap();
+        let titled = || live("label", json!({"title": {"value": "name"}}));
+
+        // A live `title` beside the track of the item's title: refused at the property, by a put and in a patch.
+        let refused = boards.put_item(&s1, &song, titled()).unwrap_err();
+        assert_eq!(places(&refused), [("item.live.title", Code::BadDocument)]);
+        assert!(
+            refused.problems[0]
+                .message
+                .contains("a track of the board's document moves the property `title`"),
+            "{}",
+            refused.problems[0].message
+        );
+        let patched = boards
+            .patch(&s1, &song, &[put("label")], vec![Ok(Some(titled()))])
+            .unwrap_err();
+        assert_eq!(places(&patched), [("changes[0]", Code::BadDocument)]);
+        // A live `shown` of the item, which no track moves, is taken.
+        boards
+            .put_item(&s1, &song, live("label", json!({"shown": {"value": "on"}})))
+            .unwrap();
+
+        // A live `shown` of the node `part`, whose `shown` a track moves: refused, by a layout and in a patch.
+        let laid = boards
+            .set_layout(&s1, &song, part_shown("part"))
+            .unwrap_err();
+        assert_eq!(laid.code, Code::BadLayout, "{laid:?}");
+        assert!(laid.message.contains("the node `part`"), "{}", laid.message);
+        let patched = boards
+            .patch(
+                &s1,
+                &song,
+                &[Change::Layout(part_shown("part"))],
+                vec![Ok(None)],
+            )
+            .unwrap_err();
+        assert_eq!(places(&patched), [("changes[0]", Code::BadLayout)]);
+        // The same on a node no track moves is taken.
+        boards.set_layout(&s1, &song, part_shown("other")).unwrap();
+    }
+
+    #[test]
     fn the_persons_changes_make_no_revision_and_are_written_at_most_four_times_a_second() {
         let dir = TestDir::new("boards-values-person");
         let path = dir.join("boards");
@@ -5828,5 +6379,331 @@ mod tests {
             kept,
             "read back as kept, the bytes counted again"
         );
+    }
+
+    /// A document `Song` that declares `state` and `clocks`.
+    fn clocked(state: State, clocks: serde_json::Value) -> Document {
+        Document {
+            clocks: serde_json::from_value(clocks).unwrap(),
+            ..stated("Song", state)
+        }
+    }
+
+    fn position(boards: &Boards, clock: &str, now: Instant) -> ClockNow {
+        boards
+            .clock_now(&id("s1"), &id("song"), &id(clock), now)
+            .unwrap()
+    }
+
+    #[test]
+    fn state_get_answers_every_clock_and_the_request_clock_plays_pauses_and_seeks_one() {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        boards
+            .apply(
+                &s1,
+                &song,
+                clocked(State::new(), json!({"song": {"tempo": 90}, "free": {}})),
+                false,
+            )
+            .unwrap();
+        let start = Instant::now();
+        let at = |secs: f64| start + Duration::from_secs_f64(secs);
+
+        let read = boards.state(&s1, &song, &[]).unwrap();
+        let played = boards
+            .move_clock(&s1, &song, &id("song"), None, Some(Transport::Play), start)
+            .unwrap();
+        let sought = boards
+            .move_clock(
+                &s1,
+                &song,
+                &id("song"),
+                Some(8.0),
+                Some(Transport::Toggle),
+                at(2.0),
+            )
+            .unwrap();
+        let neither = boards
+            .move_clock(&s1, &song, &id("song"), None, None, at(2.0))
+            .unwrap_err();
+        let far = boards
+            .move_clock(&s1, &song, &id("song"), Some(1e7), None, at(2.0))
+            .unwrap_err();
+        let ghost = boards
+            .move_clock(
+                &s1,
+                &song,
+                &id("ghost"),
+                None,
+                Some(Transport::Play),
+                at(2.0),
+            )
+            .unwrap_err();
+        let elsewhere = boards
+            .move_clock(
+                &id("s2"),
+                &song,
+                &id("song"),
+                None,
+                Some(Transport::Play),
+                at(2.0),
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            json!({"board": "song", "state": {}, "clocks": {
+                "free": {"playing": false, "position": 0, "tempo": 60},
+                "song": {"playing": false, "position": 0, "tempo": 90}
+            }})
+        );
+        assert_eq!(
+            serde_json::to_value(&played).unwrap(),
+            json!({"board": "song", "clock": "song", "playing": true, "position": 0, "tempo": 90})
+        );
+        // Sought first, then flipped to paused, where it stays.
+        assert_eq!((sought.now.playing, sought.now.position), (false, 8.0));
+        assert_eq!(position(&boards, "song", at(60.0)).position, 8.0);
+        assert_eq!(neither.code, Code::BadRequest);
+        assert_eq!(far.code, Code::BadRequest);
+        assert_eq!(ghost.code, Code::NoSuchClock);
+        assert_eq!(elsewhere.code, Code::NoSuchBoard);
+        assert_eq!(boards.state(&s1, &song, &[]).unwrap().clocks.len(), 2);
+        assert!(!boards.runs_a_clock(&s1, &song));
+    }
+
+    #[test]
+    fn a_tempo_bound_to_the_state_follows_each_change_of_it_and_holds_without_a_value_in_range() {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        boards
+            .apply(
+                &s1,
+                &song,
+                clocked(
+                    state_of([("bpm", number(120.0))]),
+                    json!({"song": {"tempo": {"value": "bpm"}}}),
+                ),
+                false,
+            )
+            .unwrap();
+        let start = Instant::now();
+        boards
+            .move_clock(&s1, &song, &id("song"), None, Some(Transport::Play), start)
+            .unwrap();
+        assert!(boards.runs_a_clock(&s1, &song));
+        assert_eq!(position(&boards, "song", start).tempo, Some(120.0));
+
+        boards
+            .set_state(&s1, &song, &state_of([("bpm", number(5000.0))]))
+            .unwrap();
+        let held = position(&boards, "song", Instant::now());
+        assert_eq!(held.tempo, None);
+        assert!(held.playing);
+        assert!(!boards.runs_a_clock(&s1, &song));
+        boards
+            .operate(
+                Source::Person,
+                &s1,
+                &song,
+                &state_of([("bpm", number(60.0))]),
+            )
+            .unwrap();
+        assert_eq!(position(&boards, "song", Instant::now()).tempo, Some(60.0));
+        assert!(boards.runs_a_clock(&s1, &song));
+    }
+
+    #[test]
+    fn an_apply_keeps_where_a_declared_clock_stands_and_drops_one_it_no_longer_declares() {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        let two = json!({"song": {"loop": [0, 100]}, "other": {}});
+        boards
+            .apply(&s1, &song, clocked(State::new(), two.clone()), false)
+            .unwrap();
+        boards
+            .move_clock(&s1, &song, &id("song"), Some(12.5), None, Instant::now())
+            .unwrap();
+        boards
+            .move_clock(
+                &s1,
+                &song,
+                &id("other"),
+                Some(3.0),
+                Some(Transport::Play),
+                Instant::now(),
+            )
+            .unwrap();
+
+        // The same clocks with another loop, and a title changed: a new revision.
+        let changed = json!({"song": {"loop": [0, 10]}});
+        let applied = boards
+            .apply(
+                &s1,
+                &song,
+                Document {
+                    title: "Song, v2".into(),
+                    ..clocked(State::new(), changed)
+                },
+                false,
+            )
+            .unwrap();
+        let found = boards.find(&s1, &song).unwrap();
+        assert!(applied.changed);
+        // Kept where it stood, which the new loop wraps: 12.5 is 2.5 in a loop from 0 to 10.
+        assert_eq!(position(&boards, "song", Instant::now()).position, 2.5);
+        assert!(!found.runs.contains_key(&id("other")));
+        assert_eq!(found.clocks_now(Instant::now()).len(), 1);
+        assert!(found.clocks_unsaved);
+        // Declared again, it starts at 0, paused.
+        boards
+            .apply(&s1, &song, clocked(State::new(), two), false)
+            .unwrap();
+        let other = position(&boards, "other", Instant::now());
+        assert_eq!((other.playing, other.position), (false, 0.0));
+        assert_eq!(position(&boards, "song", Instant::now()).position, 2.5);
+    }
+
+    #[test]
+    fn where_a_clock_stands_is_kept_on_pause_and_seek_never_while_it_runs_and_it_stands_still_after_a_restart()
+     {
+        let dir = TestDir::new("boards-clocks");
+        let path = dir.join("boards");
+        let (s1, song) = (id("s1"), id("song"));
+        let open = || Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let file = path.join("s1").join("song").join("clocks.json");
+        let mut boards = open();
+        boards
+            .apply(
+                &s1,
+                &song,
+                clocked(State::new(), json!({"song": {"tempo": 600}})),
+                false,
+            )
+            .unwrap();
+        let start = Instant::now();
+
+        boards
+            .move_clock(
+                &s1,
+                &song,
+                &id("song"),
+                Some(4.0),
+                Some(Transport::Play),
+                start,
+            )
+            .unwrap();
+        assert!(boards.has_unsaved());
+        boards.save_values(start);
+        let sought: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            sought,
+            json!({"session": "s1", "board": "song", "clocks": {"song": 4.0}})
+        );
+        // While it only runs, nothing waits to be written, and nothing is.
+        fs::remove_file(&file).unwrap();
+        assert!(!boards.has_unsaved());
+        boards.save_values(start + Duration::from_secs(5));
+        assert!(!file.exists());
+        // A pause is kept.
+        let paused_at = start + Duration::from_secs(1);
+        boards
+            .move_clock(
+                &s1,
+                &song,
+                &id("song"),
+                None,
+                Some(Transport::Pause),
+                paused_at,
+            )
+            .unwrap();
+        boards.save_values(paused_at + WRITE_EVERY);
+        let paused: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(paused["clocks"]["song"], json!(14.0));
+        // Played again, and the canvas ends while it plays: where it stands is kept, and it comes back paused there.
+        boards
+            .move_clock(
+                &s1,
+                &song,
+                &id("song"),
+                None,
+                Some(Transport::Play),
+                Instant::now(),
+            )
+            .unwrap();
+        boards.stop_clocks();
+        boards.save_at_exit();
+        let ended = position(&boards, "song", Instant::now()).position;
+        drop(boards);
+        let back = open();
+        let stands = position(&back, "song", Instant::now() + Duration::from_secs(10));
+        assert!(!stands.playing);
+        assert!(
+            stands.position >= 14.0 && stands.position <= ended,
+            "{} {ended}",
+            stands.position
+        );
+        drop(back);
+        // A file that does not read is set aside, and the clock stands at 0.
+        fs::write(&file, b"{\"clocks\": ").unwrap();
+        let unread = open();
+        assert_eq!(position(&unread, "song", Instant::now()).position, 0.0);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_change_that_names_a_clock_the_board_lacks_or_takes_away_what_a_clock_reads_is_refused() {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        boards
+            .apply(
+                &s1,
+                &song,
+                clocked(
+                    state_of([("bpm", number(90.0)), ("to", number(0.0))]),
+                    json!({"song": {"tempo": {"value": "bpm"}, "cues": [
+                        {"at": 0, "do": [{"clock": "song", "seek": {"value": "to"}}]}
+                    ]}}),
+                ),
+                false,
+            )
+            .unwrap();
+        let ghost = put_control("go", json!({"kind": "transport", "clock": "ghost"}));
+        let real = put_control("go", json!({"kind": "transport", "clock": "song"}));
+        let shown = Change::Layout(Some(layout(
+            json!({"column": [{"item": "go", "live": {"shown": {"playing": "ghost"}}}]}),
+        )));
+        let (bpm_gone, _) = declare([("bpm", None)]);
+        let (to_gone, _) = declare([("to", None)]);
+
+        let refused = boards
+            .patch(&s1, &song, &[ghost.0], vec![ghost.1])
+            .unwrap_err();
+        let tempo_gone = boards
+            .patch(&s1, &song, &[bpm_gone], vec![Ok(None)])
+            .unwrap_err();
+        let seek_gone = boards
+            .patch(&s1, &song, &[to_gone], vec![Ok(None)])
+            .unwrap_err();
+        let put = boards.patch(&s1, &song, &[real.0], vec![real.1]).unwrap();
+        let laid = boards
+            .patch(&s1, &song, &[shown], vec![Ok(None)])
+            .unwrap_err();
+
+        assert_eq!(refused.problems[0].code, Code::NoSuchClock);
+        assert!(refused.problems[0].message.contains("the clock `ghost`"));
+        assert!(
+            tempo_gone.problems[0]
+                .message
+                .contains("the tempo of the clock `song`")
+        );
+        assert!(
+            seek_gone.problems[0]
+                .message
+                .contains("clocks.song.cues[0].do")
+        );
+        assert!(put.changed);
+        assert_eq!(laid.problems[0].code, Code::NoSuchClock);
     }
 }

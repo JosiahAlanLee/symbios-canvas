@@ -5,6 +5,13 @@
 //! command line both build on this crate, so they cannot disagree about a message's shape. docs/protocol.md shows
 //! every request with its answer.
 //!
+//! - A board's tracks move its properties with a clock, and its transitions ease a property to its new value (canvas
+//!   #50, [`track`]): an item's live properties, a layout node's `shown` and a `pages` node's `page`, and a drawing's
+//!   shapes; [`track_problems`] checks them with their document.
+//! - A board can have clocks (canvas #49), its own time ([`clock`]): a position in beats, a tempo, which may follow
+//!   its state, a loop, and cues, actions run as a running clock passes a position. The canvas keeps the time from
+//!   the time passed, never from frames drawn; whether a clock runs, and where it stands, is the board's state, which
+//!   `state_get` reads ([`ClockNow`]), the request `clock`, a `clock` action and a `transport` control change.
 //! - A [`Call`] carries the protocol version, the session it comes from and a [`Request`]. The canvas reads a line
 //!   with [`read_line`] and the call in it with [`read_call`], which checks the version before anything else.
 //! - An [`Answer`] is `{"ok": true, "result": ...}` or `{"ok": false, "error": ...}`. Each request's result has a
@@ -72,12 +79,16 @@
 //!   serialize and never deserialize, so no request can carry one, and no client can make one up.
 //! - The socket is at [`socket_path`], and the canvas that listens there holds the lock at [`lock_path`] while it
 //!   runs, with its process id written in it ([`lock_holder`]).
+//! - A snapshot can draw a board at moments of its clocks and with values of its state, without moving the board the
+//!   person sees, several side by side in a strip (canvas #51, [`moment`]): each a [`Moment`], which
+//!   [`check_moments`] and [`check_moments_on`] check.
 //! - [`describe`] says what each kind of item shows, its fields and its limits, for a client to learn them from:
 //!   `canvas kinds` prints it.
 
 pub mod action;
 mod answer;
 mod bytes;
+pub mod clock;
 pub mod control;
 pub mod describe;
 mod document;
@@ -90,6 +101,7 @@ mod id;
 mod item;
 mod layout;
 mod line;
+pub mod moment;
 mod note;
 mod patch;
 mod place;
@@ -98,11 +110,15 @@ mod request;
 pub mod span;
 mod stand_in;
 mod state;
+pub mod track;
 
 pub use action::{Action, Keys, SetTo, When, action_problems, doing_problems};
 pub use answer::{Answer, Code, Failure, Problem};
 pub use bytes::Bytes;
-pub use control::{Control, Shows, control_problems};
+pub use clock::{
+    Clock, ClockNow, Clocks, Cue, CueAt, Transport, clock_problems, clock_use_problems,
+};
+pub use control::{Control, Shows, TransportControl, control_problems};
 pub use document::document_problems;
 pub use draw::{Drawing, Geometry, Shape, read_draw};
 pub use event::{By, Event, EventKind, Point};
@@ -117,14 +133,15 @@ pub use item::{
 };
 pub use layout::{Node, Part, page_failure, page_problems};
 pub use line::read_line;
+pub use moment::{MAX_BAND_CHARS, MAX_MOMENTS, Moment, check_moments, check_moments_on};
 pub use note::{Note, check_note};
 pub use patch::{Change, ItemSet, check_layouts_len};
 pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_path, state_dir};
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
-    BoardSummary, ContentKept, ContentLacking, EventPage, Front, ItemRemoved, ItemWritten,
-    LayoutWritten, Listening, NoteAdded, NoteList, NoteRemoved, Said, SnapshotSaved, SnapshotTaken,
-    StateRead, StateWritten, Status, Watching, WindowStatus,
+    BoardSummary, ClockRead, ContentKept, ContentLacking, EventPage, Front, ItemRemoved,
+    ItemWritten, LayoutWritten, Listening, NoteAdded, NoteList, NoteRemoved, Said, SnapshotFrame,
+    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching, WindowStatus,
 };
 pub use request::{Call, Request, Size, read_call};
 pub use span::{
@@ -135,6 +152,7 @@ pub use stand_in::Step;
 pub use state::{
     State, StateType, StateValue, check_state_change, check_state_len, state_problems,
 };
+pub use track::{Ease, Track, Transition, track_problems};
 
 /// The protocol version. The app compares it on every request and refuses a client that speaks another, with a
 /// hint; the command line compares it with what `status` reports. `status` and `stop` are answered whatever the
@@ -293,6 +311,19 @@ pub const MAX_EXPRESSION_DEPTH: usize = 16;
 /// as many as its layout's nodes, so that evaluating them all as a board is drawn costs little. Past it, the document
 /// or the patch is refused with [`Code::TooLarge`], at the expression that takes them past it.
 pub const MAX_BOARD_EXPRESSION_NODES: usize = 4_096;
+
+/// The most clocks one board's document declares ([`Clocks`]). Past it, the document is refused with
+/// [`Code::TooLarge`], at `clocks`.
+pub const MAX_CLOCKS: usize = 16;
+
+/// The most cues one clock has ([`Cue`]). Past it, the document is refused with [`Code::TooLarge`], at the clock's
+/// `cues`.
+pub const MAX_CUES: usize = 256;
+
+/// The most cues one running clock runs in one frame of the canvas, drawn or not: those it passed since the frame
+/// before, in their order, when frames came late or not at all. The rest are passed over, and the canvas's log says
+/// how many.
+pub const MAX_CUES_A_FRAME: usize = 32;
 
 /// The most bytes of a note's text ([`Note`]): a remark, as the person writes one in the one line of the window's
 /// panel of notes, which takes at most 1,000 characters, or as an agent writes one with `note_add`. Past it,

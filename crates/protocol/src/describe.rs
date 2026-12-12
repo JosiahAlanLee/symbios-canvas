@@ -23,12 +23,16 @@ use serde_json::Value;
 use crate::action::KEY_NAMES;
 use crate::draw::{MAX_GROUP_DEPTH, TEXT_SIZE};
 use crate::span::{ColorName, MAX_LINE_NUMBER, MAX_SPAN_SIZE, MIN_SPAN_SIZE};
+use crate::track::{
+    MAX_BOARD_TRACK_KEYS, MAX_TRACK_KEYS, MAX_TRACKS, MAX_TRANSITION_SECS, MAX_TRANSITIONS,
+};
 use crate::{
     By, Id, Live, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_EXPRESSION_NODES,
-    MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CHAT_LINE_BYTES, MAX_CODE_LINES, MAX_CONTENT_BYTES,
-    MAX_DRAW_POINTS, MAX_DRAW_SHAPES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
-    MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES,
-    MAX_FEEDS_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
+    MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CHAT_LINE_BYTES, MAX_CLOCKS, MAX_CODE_LINES,
+    MAX_CONTENT_BYTES, MAX_CUES, MAX_CUES_A_FRAME, MAX_DRAW_POINTS, MAX_DRAW_SHAPES,
+    MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES,
+    MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES, MAX_FEEDS_BYTES,
+    MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
     MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES,
     MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS, MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES,
     MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
@@ -100,6 +104,7 @@ pub struct FieldInfo {
     /// layout's nodes; `item[]`, an array of items; `option[]`, an array of a choice's options, each a number, a
     /// string or an object; `mark[]`, an array of marks, each an object, an image's regions or a code view's lines;
     /// `span[]`, an array of spans, each an object; `shape[]`, an array of a drawing's shapes, each an object;
+    /// `track[]` and `transition[]`, arrays of a document's tracks and transitions, each an object;
     /// `line[]`, an array of a code view's lines, each a string, an
     /// array of spans or an object; `expression`, a literal or an object of one operator; `expression[]`, an array of
     /// them; `array`, an array of anything; or `object`.
@@ -184,6 +189,22 @@ pub struct Description {
     /// The operators of an expression ([`operator_fields`]), each named by its key, with what it takes and gives.
     #[serde(default)]
     pub operators: Vec<FieldInfo>,
+    /// Since 0.1.0 (canvas #50): the fields of a track ([`track_fields`]).
+    #[serde(default)]
+    pub tracks: Vec<FieldInfo>,
+    /// Since 0.1.0 (canvas #50): the fields of a transition ([`transition_fields`]).
+    #[serde(default)]
+    pub transitions: Vec<FieldInfo>,
+    /// Since 0.1.0 (canvas #50): what a track or a transition moves, each target with the properties it takes and
+    /// their types ([`target_fields`]).
+    #[serde(default)]
+    pub targets: Vec<FieldInfo>,
+    /// Since 0.1.0 (canvas #50): the eases of a track or a transition ([`ease_fields`]).
+    #[serde(default)]
+    pub eases: Vec<FieldInfo>,
+    /// Since 0.1.0 (canvas #51): the fields of a moment of a `snapshot` ([`moment_fields`]).
+    #[serde(default)]
+    pub moments: Vec<FieldInfo>,
     /// The keys of a step of a `stand_in` ([`step_fields`]): listed by a canvas started for tests, which alone takes
     /// one, and left out by a canvas with a window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -337,6 +358,18 @@ pub fn operator_fields() -> Vec<FieldInfo> {
             "array",
             "a template, a string with `{}` where each value goes and `{{` and `}}` for braces, then one expression \
              for each `{}`: text, a whole number with no decimal point, `true` or `false`, a string as it is",
+        ),
+        op(
+            "clock",
+            "id",
+            "a clock of the board, by its name, which its document declares: its position in beats, a number, as it \
+             stands as the expression is worked out; not in a clock's `tempo`",
+        ),
+        op(
+            "playing",
+            "id",
+            "a clock of the board, by its name, which its document declares: true while it runs, false while it \
+             stands; not in a clock's `tempo`",
         ),
     ]
 }
@@ -691,6 +724,229 @@ pub fn step_fields() -> Vec<FieldInfo> {
     ]
 }
 
+/// The fields of a track (canvas #50), as a document's `tracks` gives each.
+pub fn track_fields() -> Vec<FieldInfo> {
+    let target = "a track names `item`, with `shape` or not, or `node`";
+    vec![
+        field(
+            "clock",
+            "id",
+            true,
+            "the clock whose position the track follows, as its loop wraps it, which the document declares",
+        ),
+        field(
+            "item",
+            "id",
+            false,
+            format!("the item it moves, or whose drawing's shape it moves; {target}"),
+        ),
+        field(
+            "shape",
+            "id",
+            false,
+            "with `item`, a drawing: the id of the shape it moves, a group's moving the shapes it holds",
+        ),
+        field(
+            "node",
+            "id",
+            false,
+            format!("the id of the layout's node it moves; {target}"),
+        ),
+        field(
+            "property",
+            "string",
+            true,
+            "the property it moves, one its target takes, as `targets` lists them; no live expression and no other \
+             track moves it",
+        ),
+        field(
+            "keys",
+            "array",
+            true,
+            format!(
+                "[[beat, value], ...], 1 to {} a track and {} a board's tracks together, beats within {} either side \
+                 of 0, in order and never decreasing, two keys at one beat making a jump there; each value of the \
+                 property's type. The value is the first key's before it, the last key's after it, and between two \
+                 keys as the ease takes it from one to the next; colours go in linear light",
+                thousands(MAX_TRACK_KEYS),
+                thousands(MAX_BOARD_TRACK_KEYS),
+                thousands(crate::clock::MAX_BEATS)
+            ),
+        ),
+        field(
+            "ease",
+            "string",
+            false,
+            "how a number, a point or a colour goes from a key to the next, one of `eases`; `linear` when not \
+             given; true or false and strings always step, and another ease on them is refused",
+        ),
+    ]
+}
+
+/// The fields of a transition (canvas #50), as a document's `transitions` gives each.
+pub fn transition_fields() -> Vec<FieldInfo> {
+    vec![
+        field(
+            "item",
+            "id",
+            false,
+            "the item whose `shown` it fades; a transition names `item` or `node`",
+        ),
+        field(
+            "node",
+            "id",
+            false,
+            "the id of the layout's node whose `shown` it fades, or whose `page` it slides",
+        ),
+        field(
+            "property",
+            "string",
+            true,
+            "`shown`, which fades in as it is shown, taking its room at once, and fades out as it is hidden, keeping \
+             its room until it has faded; or a pages node's `page`, which slides: to a higher page the new one comes \
+             in from the right, to a lower page from the left",
+        ),
+        field(
+            "secs",
+            "number",
+            true,
+            format!(
+                "how long it takes, above 0 and at most {MAX_TRANSITION_SECS} seconds of the system's clock, whatever \
+                 the board's clocks do; it starts in the frame the value changes, and one that starts while another \
+                 is under way takes over from it"
+            ),
+        ),
+        field(
+            "ease",
+            "string",
+            false,
+            "how it goes, one of `eases` but `step`; `in_out` when not given",
+        ),
+    ]
+}
+
+/// What a track or a transition moves (canvas #50): an item of each kind, a layout's node, a pages node, a shape and a
+/// group, each with the properties it takes and their types.
+pub fn target_fields() -> Vec<FieldInfo> {
+    use crate::track::{On, Takes};
+    let typed = |on: On<'_>| -> String {
+        Takes::properties(on)
+            .into_iter()
+            .filter_map(|property| {
+                let takes = Takes::of(on, property)?;
+                let what = match takes {
+                    Takes::Bool => "true or false".to_owned(),
+                    Takes::Text(cap) => format!("a string of at most {} bytes", thousands(cap)),
+                    Takes::Number(0.0, 1.0) => "a number from 0 to 1".to_owned(),
+                    Takes::Number(0.0, _) => "a number of at least 0".to_owned(),
+                    Takes::Number(..) => "a number".to_owned(),
+                    Takes::Point => "a point [x, y]".to_owned(),
+                    Takes::Colour => "a colour, a name or #rrggbb".to_owned(),
+                    Takes::Scale => "a number or [sx, sy]".to_owned(),
+                };
+                Some(format!("`{property}`, {what}"))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let mut targets: Vec<FieldInfo> = crate::Content::KINDS
+        .iter()
+        .map(|kind| {
+            field(
+                &format!("item:{kind}"),
+                "object",
+                false,
+                format!(
+                    "an item of the kind `{kind}`, by `item`: {}",
+                    typed(On::Item(kind))
+                ),
+            )
+        })
+        .collect();
+    targets.extend([
+        field(
+            "node",
+            "object",
+            false,
+            format!("a layout's node, by `node`, its `id`: {}", typed(On::Node { pages: false })),
+        ),
+        field(
+            "pages",
+            "object",
+            false,
+            format!(
+                "a pages node, by `node`: {}, the page it shows in place of its state value's",
+                typed(On::Node { pages: true })
+            ),
+        ),
+        field(
+            "shape",
+            "object",
+            false,
+            format!(
+                "a drawing's shape, by `item` and `shape`, its `id`: {}; a shape is shown unless a track hides it",
+                typed(On::Shape { group: false })
+            ),
+        ),
+        field(
+            "group",
+            "object",
+            false,
+            format!(
+                "a drawing's group, by `item` and `shape`: {}; `move`, `turn` and `scale` as the group's own are",
+                typed(On::Shape { group: true })
+            ),
+        ),
+    ]);
+    targets
+}
+
+/// The eases of a track or a transition (canvas #50), each by its name.
+pub fn ease_fields() -> Vec<FieldInfo> {
+    crate::track::Ease::ALL
+        .into_iter()
+        .map(|ease| {
+            let means = match ease {
+                crate::track::Ease::Step => {
+                    "the key's value holds until the next key; a track's only, and always \
+                                             for true or false and strings"
+                }
+                crate::track::Ease::Linear => "at an even pace; a track's when it gives none",
+                crate::track::Ease::In => "slowly at first, cubic",
+                crate::track::Ease::Out => "slowly at the end, cubic",
+                crate::track::Ease::InOut => {
+                    "slowly at both ends, cubic; a transition's when it gives none"
+                }
+            };
+            field(ease.name(), "string", false, means)
+        })
+        .collect()
+}
+
+/// The fields of a moment of a `snapshot` (canvas #51), as its `moments` gives each.
+pub fn moment_fields() -> Vec<FieldInfo> {
+    vec![
+        field(
+            "clocks",
+            "object",
+            false,
+            format!(
+                "positions in beats by the name of a clock the board's document declares, each within {} either side \
+                 of 0, taken as a seek takes one: a loop wraps it, and one below 0 is a count-in; a clock left out \
+                 stands where it stands now, playing or not",
+                thousands(crate::clock::MAX_BEATS)
+            ),
+        ),
+        field(
+            "state",
+            "object",
+            false,
+            "values of the board's state by name, each of its name's type, as `state_set` gives them; a name left \
+             out has the value it has now",
+        ),
+    ]
+}
+
 /// The fields a `board_apply` carries beside `command` and `board`: the document's `title`, `items`, `layout`,
 /// `state`, `keys` and `when`, and `show` and `reset_state`, which say what to do with it.
 pub fn apply_fields() -> Vec<FieldInfo> {
@@ -751,6 +1007,41 @@ pub fn apply_fields() -> Vec<FieldInfo> {
                 "the values the board follows, at most {MAX_WHENS}, each `changes`, a name its `state` declares, and \
                  `do`, the actions run as that value changes, whoever changed it; a change the actions of a `when` \
                  make sets off no `when`"
+            ),
+        ),
+        field(
+            "clocks",
+            "object",
+            false,
+            format!(
+                "the board's clocks, at most {MAX_CLOCKS}, each a name with its `tempo`, beats a minute from {} to \
+                 {}, or an expression of the state that gives one, 60 when not given; its `loop`, [from, to] in \
+                 beats, at least 1/{} of a beat long; and its `cues`, at most {MAX_CUES}, each `at` a position or `every` so many beats, at least \
+                 1/{}, from `from`, with `do`, the actions run as the running clock passes it. A clock the board has \
+                 keeps whether it runs and where it stands while the document declares it",
+                crate::clock::MIN_TEMPO,
+                crate::clock::MAX_TEMPO,
+                crate::clock::EVERY_PARTS,
+                crate::clock::EVERY_PARTS
+            ),
+        ),
+        field(
+            "tracks",
+            "track[]",
+            false,
+            format!(
+                "since 0.1.0: the board's tracks, at most {MAX_TRACKS}, each the keys of one property against one of \
+                 its clocks, as `tracks` describes them; the property moves with the clock's position, and a property \
+                 a track moves has no live expression"
+            ),
+        ),
+        field(
+            "transitions",
+            "transition[]",
+            false,
+            format!(
+                "since 0.1.0: the board's transitions, at most {MAX_TRANSITIONS}, as `transitions` describes them: a \
+                 pages node's `page` slides, and an item's or a node's `shown` fades, as it changes"
             ),
         ),
         field(
@@ -876,9 +1167,9 @@ pub fn event_fields() -> Vec<FieldInfo> {
             true,
             format!(
                 "what set it off, one of {}: `person`, the person in the canvas's window, whose alone it is; \
-                 `stand_in`, input in the person's place on a canvas started for tests; or `agent`, an agent's \
-                 `state_set` that changed a value a `when` of the board follows. A note says who wrote it with the \
-                 same names, `agent` for the agent of the board's session",
+                 `stand_in`, input in the person's place on a canvas started for tests; `agent`, an agent's \
+                 `state_set` that changed a value a `when` of the board follows; or `clock`, a cue of a clock of the \
+                 board. A note says who wrote it with the same names, `agent` for the agent of the board's session",
                 causes.join(", ")
             ),
         ),
@@ -915,8 +1206,8 @@ pub fn event_kinds() -> Vec<EventInfo> {
         },
         EventInfo {
             kind: "send".to_owned(),
-            means: "a `send` action ran, of an item's `do`, a key's or a `when`'s, with the values it names; one of \
-                    `item`, `key` and `when` says what ran it"
+            means: "a `send` action ran, of an item's `do`, a key's, a `when`'s or a clock's cue, with the values it \
+                    names; one of `item`, `key`, `when` and `clock` says what ran it"
                 .to_owned(),
             since: FIRST.to_owned(),
             payload: vec![
@@ -976,6 +1267,18 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     "id",
                     false,
                     "the value whose change a `when` follows, whose actions ran it",
+                ),
+                field(
+                    "clock",
+                    "id",
+                    false,
+                    "the clock whose cue ran it, with `at`; the event says `by` `clock`",
+                ),
+                field(
+                    "at",
+                    "number",
+                    false,
+                    "with `clock`: the beat of the cue that ran it, its `at`, or the position of an `every` it passed",
                 ),
             ],
         },
@@ -1057,10 +1360,10 @@ pub fn event_kinds() -> Vec<EventInfo> {
     ]
 }
 
-/// The keys an action may give, in the order of [`Action::KEYS`](crate::Action::KEYS): `set`, `toggle`, `step` and
-/// `send`, of which an action has exactly one, and what each takes beside it.
+/// The keys an action may give, in the order of [`Action::KEYS`](crate::Action::KEYS): `set`, `toggle`, `step`, `send`
+/// and `clock`, of which an action has exactly one, and what each takes beside it.
 pub fn action_fields() -> Vec<FieldInfo> {
-    let one = "an action has exactly one of `set`, `toggle`, `step` and `send`";
+    let one = "an action has exactly one of `set`, `toggle`, `step`, `send` and `clock`";
     vec![
         field(
             "set",
@@ -1130,6 +1433,31 @@ pub fn action_fields() -> Vec<FieldInfo> {
                  stand after the actions before it; none when not given"
             ),
         ),
+        field(
+            "clock",
+            "id",
+            false,
+            format!(
+                "a clock the board's document declares, which it seeks, then plays, pauses or flips; it needs \
+                 `transport`, `seek` or both; {one}"
+            ),
+        ),
+        field(
+            "transport",
+            "string",
+            false,
+            "with `clock`: `play`, `pause` or `toggle`, which plays a clock that stands and pauses one that runs",
+        ),
+        field(
+            "seek",
+            "expression",
+            false,
+            format!(
+                "with `clock`: the position it goes to first, in beats, a number within {MAX_BEATS} either side of \
+                 0, or an expression that gives one; a seek passes no cue",
+                MAX_BEATS = crate::clock::MAX_BEATS
+            ),
+        ),
     ]
 }
 
@@ -1160,6 +1488,17 @@ pub fn trigger_fields() -> Vec<FieldInfo> {
             "a document's: each `changes`, a value, with `do`, the actions run as that value changes, whoever \
              changed it, the person, the stand-in, an agent's `state_set` or an action; a change the actions of a \
              `when` make sets off no `when`, so that no loop can form",
+        ),
+        field(
+            "cues",
+            "cue[]",
+            false,
+            format!(
+                "a clock's: each `at` a position, or `every` so many beats from `from`, with `do`, the actions run as \
+                 the running clock passes it, once each pass and again each time its loop comes round; a seek or a \
+                 play passes none, and after late frames at most {MAX_CUES_A_FRAME} run in one frame. Their events \
+                 say `by` `clock`"
+            ),
         ),
     ]
 }
@@ -1354,6 +1693,39 @@ fn control_kinds() -> Vec<KindInfo> {
                     ),
                 ],
             ),
+        ),
+        kind(
+            "transport",
+            "a clock's transport with its label: one button that plays the clock while it stands and pauses it while \
+             it runs, the clock's position in beats to one decimal, and a slider that seeks it, over `range` or the \
+             clock's loop; it shows no value of the board's state, and the person's use of it is no event",
+            vec![
+                label_field(false, "words beside it"),
+                field(
+                    "clock",
+                    "id",
+                    true,
+                    "the name of the clock it plays, pauses and seeks, which the board's `clocks` declares",
+                ),
+                field(
+                    "range",
+                    "number[]",
+                    false,
+                    format!(
+                        "[from, to] in beats, `from` below `to`, each within {} either side of 0: the ends of its \
+                         slider; the clock's loop when not given, and no slider when the clock has none",
+                        crate::clock::MAX_BEATS
+                    ),
+                ),
+            ],
+            vec![
+                "`clock` a name the board's `clocks` declares".to_owned(),
+                format!(
+                    "`range` within {} beats either side of 0, `from` below `to`",
+                    crate::clock::MAX_BEATS
+                ),
+                format!("`label` at most {} bytes", thousands(MAX_LABEL_BYTES)),
+            ],
         ),
     ]
 }
@@ -1788,6 +2160,20 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("say_spans", count(MAX_SAY_SPANS)),
         ("say_bytes", count(MAX_SAY_BYTES)),
         ("chat_line_bytes", count(MAX_CHAT_LINE_BYTES)),
+        ("clocks", count(MAX_CLOCKS)),
+        ("cues", count(MAX_CUES)),
+        ("cues_a_frame", count(MAX_CUES_A_FRAME)),
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        ("tempo", crate::clock::MAX_TEMPO as u64),
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        ("beats", crate::clock::MAX_BEATS as u64),
+        ("tracks", count(MAX_TRACKS)),
+        ("track_keys", count(MAX_TRACK_KEYS)),
+        ("board_track_keys", count(MAX_BOARD_TRACK_KEYS)),
+        ("transitions", count(MAX_TRANSITIONS)),
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        ("transition_secs", MAX_TRANSITION_SECS as u64),
+        ("snapshot_moments", count(crate::MAX_MOMENTS)),
     ]
     .into_iter()
     .map(|(name, cap)| (name.to_owned(), cap))
@@ -1838,6 +2224,11 @@ pub fn description_when(for_tests: bool) -> Description {
         triggers: trigger_fields(),
         key_names: KEY_NAMES.iter().map(|name| (*name).to_owned()).collect(),
         operators: operator_fields(),
+        tracks: track_fields(),
+        transitions: transition_fields(),
+        targets: target_fields(),
+        eases: ease_fields(),
+        moments: moment_fields(),
         steps: if for_tests { step_fields() } else { Vec::new() },
         limits: limits(),
     }
@@ -1948,6 +2339,12 @@ mod tests {
                 "shapes": [{"id": "dot", "circle": [50, 30, 8], "fill": "red"}, {"text": "C", "at": [50, 52]}]
             }),
             "feed" => json!({"kind": "feed", "chat": true}),
+            "transport" => json!({
+                "kind": "transport",
+                "label": "Song",
+                "clock": "song",
+                "range": [0, 64]
+            }),
             _ => panic!("the tests have no content of the kind `{kind}`: add one"),
         }
     }
@@ -1978,7 +2375,8 @@ mod tests {
             "cell[][]" => value
                 .as_array()
                 .is_some_and(|rows| rows.iter().all(Value::is_array)),
-            "action[]" | "when[]" | "mark[]" | "span[]" | "shape[]" => value
+            "action[]" | "when[]" | "mark[]" | "span[]" | "shape[]" | "cue[]" | "track[]"
+            | "transition[]" => value
                 .as_array()
                 .is_some_and(|list| list.iter().all(Value::is_object)),
             "line[]" => value.as_array().is_some_and(|lines| {
@@ -2541,10 +2939,65 @@ mod tests {
             "state": {"bpm": 90},
             "keys": {"ArrowRight": [{"step": "bpm"}]},
             "when": [{"changes": "bpm", "do": [{"send": "tempo", "values": ["bpm"]}]}],
+            "clocks": {"song": {"tempo": {"value": "bpm"}, "loop": [0, 16], "cues": [{"every": 1, "do": [{"send": "beat"}]}]}},
+            "tracks": [{"clock": "song", "item": "intro", "property": "caption", "keys": [[0, "one"], [4, "two"]]}],
+            "transitions": [{"item": "intro", "property": "shown", "secs": 0.25}],
             "show": true,
             "reset_state": true
         });
         check_fields::<Request>("a board_apply", &full, &["command", "board"], &fields);
+    }
+
+    #[test]
+    fn a_moments_fields_are_the_ones_the_crate_reads_with_their_types() {
+        let moment = json!({"clocks": {"song": 8}, "state": {"bar": 2}});
+        check_fields::<crate::Moment>("a moment", &moment, &[], &moment_fields());
+        for field in moment_fields() {
+            assert_eq!(field.since, "0.1.0", "{}", field.name);
+        }
+    }
+
+    #[test]
+    fn a_tracks_and_a_transitions_fields_are_the_ones_the_crate_reads_with_their_types() {
+        let track = json!({"clock": "song", "item": "bars", "shape": "playhead", "node": "deck", "property": "move",
+            "keys": [[0, [0, 0]], [16, [640, 0]]], "ease": "linear"});
+        check_fields::<crate::Track>("a track", &track, &[], &track_fields());
+        let transition = json!({"item": "note", "node": "deck", "property": "shown", "secs": 0.25, "ease": "out"});
+        // `shape` reads, so that the check tells it at its place, and is no field a transition takes.
+        check_fields::<crate::Transition>("a transition", &transition, &[], &transition_fields());
+        let eases: Vec<String> = ease_fields().into_iter().map(|field| field.name).collect();
+        for ease in &eases {
+            assert!(
+                serde_json::from_value::<crate::Ease>(json!(ease)).is_ok(),
+                "{ease}"
+            );
+        }
+        assert_eq!(eases, ["step", "linear", "in", "out", "in_out"]);
+        let targets = target_fields();
+        assert_eq!(targets.len(), crate::Content::KINDS.len() + 4);
+        let draw = targets
+            .iter()
+            .find(|field| field.name == "item:draw")
+            .unwrap();
+        assert!(
+            draw.means.contains("`shown`, true or false"),
+            "{}",
+            draw.means
+        );
+        let group = targets.iter().find(|field| field.name == "group").unwrap();
+        assert!(
+            group.means.contains("`scale`, a number or [sx, sy]"),
+            "{}",
+            group.means
+        );
+        for field in track_fields()
+            .iter()
+            .chain(&transition_fields())
+            .chain(&targets)
+            .chain(&ease_fields())
+        {
+            assert_eq!(field.since, FIRST, "{field:?}");
+        }
     }
 
     #[test]
@@ -2666,7 +3119,23 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 51);
+        assert_eq!(described.limits.len(), 62);
+        assert_eq!(described.limits["snapshot_moments"], 16);
+        assert_eq!(described.moments, moment_fields());
+        assert_eq!(described.limits["tracks"], 256);
+        assert_eq!(described.limits["track_keys"], 1_000);
+        assert_eq!(described.limits["board_track_keys"], 10_000);
+        assert_eq!(described.limits["transitions"], 256);
+        assert_eq!(described.limits["transition_secs"], 10);
+        assert_eq!(described.tracks, track_fields());
+        assert_eq!(described.transitions, transition_fields());
+        assert_eq!(described.targets, target_fields());
+        assert_eq!(described.eases, ease_fields());
+        assert_eq!(described.limits["clocks"], 16);
+        assert_eq!(described.limits["cues"], 256);
+        assert_eq!(described.limits["cues_a_frame"], 32);
+        assert_eq!(described.limits["tempo"], 1_000);
+        assert_eq!(described.limits["beats"], 1_000_000);
         assert_eq!(described.limits["feed_entries"], 1_000);
         assert_eq!(described.limits["feeds_bytes"], 2 * 1_048_576);
         assert_eq!(described.limits["say_spans"], 1_000);
@@ -2774,6 +3243,8 @@ mod tests {
                 shape: Some(Id::new("dot").unwrap()),
                 key: Some("Ctrl+Enter".into()),
                 when: Some(Id::new("text").unwrap()),
+                clock: Some(Id::new("song").unwrap()),
+                at: Some(4.0),
             },
         ];
         for kind in &every {
@@ -2905,6 +3376,8 @@ mod tests {
             json!({"mod": [1, 2]}),
             json!({"choose": [true, 1, 2]}),
             json!({"format": ["{} of {}", 1, 2]}),
+            json!({"clock": "song"}),
+            json!({"playing": "song"}),
         ];
         for (field, sample) in operators.iter().zip(&samples) {
             assert!(
@@ -2998,6 +3471,7 @@ mod tests {
             json!({"toggle": "on"}),
             json!({"step": "slide", "by": 1, "min": 0, "max": 2, "wrap": true}),
             json!({"send": "note", "values": ["text"]}),
+            json!({"clock": "song", "transport": "play", "seek": 0}),
         ];
         for field in &fields {
             let sample = samples
@@ -3021,7 +3495,7 @@ mod tests {
         }
         let triggers = trigger_fields();
         let names: Vec<&str> = triggers.iter().map(|field| field.name.as_str()).collect();
-        assert_eq!(names, ["do", "keys", "when"]);
+        assert_eq!(names, ["do", "keys", "when", "cues"]);
         // An item's `do` and the document's `keys` and `when` are described where they are given as well.
         let item_do = item_fields()
             .into_iter()

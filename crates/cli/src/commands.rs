@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
     Answer, By, Bytes, Call, Code, Content, ContentHash, ContentLacking, Failure, Id, Item,
-    MAX_EVENTS_PAGE, MAX_NOTE_BYTES, MAX_SAY_BYTES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS,
-    PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken, Span, State, StateRead,
-    StateType, StateValue, check_label, check_note, check_say, socket_path,
+    MAX_EVENTS_PAGE, MAX_MOMENTS, MAX_NOTE_BYTES, MAX_SAY_BYTES, MAX_SMALL_LINE_BYTES,
+    MAX_WAIT_SECS, Moment, PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken,
+    Span, State, StateRead, StateType, StateValue, Transport, check_label, check_moments,
+    check_note, check_say, socket_path,
 };
 
 use crate::Env;
@@ -94,6 +95,7 @@ enum Runs {
     Item(OnItem),
     Layout,
     State(OnState),
+    Clock,
     Content(OnContent),
     Snapshot,
     Events,
@@ -159,7 +161,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 32] = [
+static COMMANDS: [Command; 33] = [
     Command {
         takes: Takes {
             name: "help",
@@ -287,7 +289,7 @@ static COMMANDS: [Command; 32] = [
         },
         does: "make one of the session's boards what a document says, in one call: the JSON {\"title\": ..., \
                \"items\": [<item>, ...], \"layout\": <node>, \"state\": {\"<name>\": <value>, ...}, \"keys\": {...}, \
-               \"when\": [...]}, read from a file or stdin, each part optional. An item is as `item_put` carries it, \
+               \"when\": [...], \"clocks\": {...}}, read from a file or stdin, each part optional. An item is as `item_put` carries it, \
                such as {\"id\": \"intro\", \"caption\": \"...\", \"content\": {\"kind\": \"markdown\", \"markdown\": \
                \"...\"}}, and its content may name a file in place of its own field, such as {\"kind\": \"image\", \
                \"file\": \"figure.png\", \"alt\": \"...\"}, read as `item put --file` reads it, a relative path from \
@@ -320,12 +322,25 @@ static COMMANDS: [Command; 32] = [
                \"name\"}, \"\"]}}; a `set` may give one in a value's place, such as {\"set\": {\"count\": {\"add\": \
                [{\"value\": \"count\"}, 2]}}}. Each expression is checked against the state's names and types, at most \
                256 nodes and 16 deep. `canvas kinds` lists the actions, what runs them, the key names, the operators \
-               and each kind's live properties. A file is sent only when the canvas's store lacks it, so the same \
-               document again sends no file, makes no revision and leaves the values as they are. A document with \
-               problems changes nothing: the failure, `bad_document`, lists each with its place. With --show, the \
-               board's tab comes to the front inside the canvas in the same call, as `board show` brings it. With \
-               --snapshot <path>, the board is drawn once it is applied, as `canvas snapshot` draws it, and the answer \
-               adds `snapshot`: what `canvas snapshot` prints, which says why when there is no picture; the board \
+               and each kind's live properties. Since 0.1.0, \"clocks\" declares at most 16 clocks, the board's \
+               own time, each by its name, such as {\"song\": {\"tempo\": 90, \"loop\": [0, 16], \"cues\": \
+               [{\"every\": 1, \"do\": [{\"send\": \"beat\"}]}]}}: a tempo in beats a minute, 60 when not \
+               given, or an expression of the state; a loop; and cues, which run actions as the running clock passes \
+               them, by `clock`. A clock stands at 0, paused, until {\"clock\": \"<name>\", \"transport\": \
+               \"play\"} (or \"pause\", \"toggle\", and \"seek\": <beats>), an action, `canvas clock`, or a \
+               \"transport\" control moves it; {\"clock\": \"<name>\"} and {\"playing\": \"<name>\"} read it \
+               in an expression, and `state get` tells where each stands. Since 0.1.0 as well, \"tracks\" moves \
+               properties with a clock, at most 256, each {\"clock\": \"song\", \"item\": \"bars\", \"shape\": \
+               \"playhead\", \"property\": \"move\", \"keys\": [[0, [0, 0]], [16, [640, 0]]]}, with \"node\" for a \
+               layout node's `shown` or a pages node's `page`, and \"ease\": step, linear, in, out or in_out; and \
+               \"transitions\" eases a property as it changes, such as {\"node\": \"deck\", \"property\": \"page\", \
+               \"secs\": 0.4}, which slides the page, or an item's or a node's `shown`, which fades; `canvas kinds` \
+               lists each target's properties in `targets`. A file is sent only when the canvas's store lacks it, \
+               so the same document again sends no file, makes no revision and leaves the values as they are. A \
+               document with problems changes nothing: the failure, `bad_document`, lists each with its place. \
+               With --show, the board's tab comes to the front inside the canvas in the same call, as `board show` \
+               brings it. With --snapshot <path>, the board is drawn once it is applied, as `canvas snapshot` draws \
+               it, and the answer adds `snapshot`: what `canvas snapshot` prints, which says why when there is no picture; the board \
                stays applied either way",
         example: "canvas board apply review --file review.json --show --snapshot review.png",
         runs: Runs::Apply,
@@ -508,6 +523,27 @@ static COMMANDS: [Command; 32] = [
     },
     Command {
         takes: Takes {
+            name: "clock",
+            usage: "canvas clock <board> <clock> (play | pause | toggle | seek <beats>) [--session <session>]",
+            arguments: &["<board>", "<clock>", "<what>", "[<beats>]"],
+            values: &[SESSION],
+            flags: &[],
+            repeats: &[],
+        },
+        does: "play, pause, toggle or seek one of the clocks a board of the session declares in its document's \
+               `clocks`, and print where it stands then: `board`, `clock`, `playing`, `position` in beats, and \
+               `tempo` in beats a minute, absent while a tempo bound to the board's state has no value or one out of \
+               range, which holds the clock. A seek sets the position, in beats, at most 1,000,000 either side of \
+               0, such as `-4` for a bar counted in before the song's first beat, and keeps the clock playing or \
+               paused; it passes no cue. A clock that plays runs its cues as its position \
+               reaches them, each a `send` event `by` `clock` with its `clock` and its `at`. A clock's position is \
+               no revision, is kept on disk when it is paused or sought, and stands still after the canvas starts \
+               again; `state get` shows every clock of the board. This changes no value and makes no event",
+        example: "canvas clock song song seek 16",
+        runs: Runs::Clock,
+    },
+    Command {
+        takes: Takes {
             name: "content put",
             usage: "canvas content put --kind <kind> (--file <path> | --stdin)",
             arguments: &[],
@@ -540,18 +576,29 @@ static COMMANDS: [Command; 32] = [
         takes: Takes {
             name: "snapshot",
             usage: "canvas snapshot <board> --out <path> [--item <item>] [--size <width>x<height>] \
-                    [--session <session>]",
+                    [--at <clock>=<beats>]... [--state <name>=<value>]... [--session <session>]",
             arguments: &["<board>"],
-            values: &["out", "item", "size", SESSION],
+            values: &["out", "item", "size", "at", "state", SESSION],
             flags: &[],
-            repeats: &[],
+            repeats: &["at", "state"],
         },
         does: "draw one of the session's boards, or with --item one item of it, off screen as the window draws the \
                board in front, write it as a PNG to the file --out names, and print the file's absolute path, its \
                size and the board's revision it shows. It is drawn at the window's scale and in its theme, from \
                the top, at the window's size or at --size, 16 to 4096 pixels a side, and works while the window is \
                covered or minimized. The file is the agent's: the canvas keeps no copy, and a file there already \
-               is replaced",
+               is replaced. Since 0.1.0, it draws the board as it would stand at a moment, without moving the board \
+               the person sees: each --at <clock>=<beats> is one moment, the clock at that position as a seek puts \
+               it, a loop wrapping it and one below 0 a count-in, and a bare --at <beats> names the board's one \
+               clock, `bad_arguments` on a board of none or several, which the command line asks the canvas for; \
+               --state <name>=<value> puts a value of the board's state in place, read as its name's type as \
+               `state set` reads it, in every moment, and in the one picture without --at. What a moment leaves out \
+               stands as it stands now; no cue runs, no value or clock of the board changes, and no event is \
+               recorded. One --at, or --state alone, gives one picture, and the answer adds `moments`, 1. Two to \
+               16 --at give one picture of a frame for each, left to right in rows, each --size, under a band \
+               that names its moment, such as `song 8, bar=2`, as many a row as fit in 4096 pixels: the answer \
+               adds `moments`, their count, and `frames`, where each frame is in the picture, its band the `band` \
+               pixels above its `y`, with the band's `words`. A strip past 4096 pixels a side is `too_large`",
         example: "canvas snapshot plan --out plan.png --size 1280x800",
         runs: Runs::Snapshot,
     },
@@ -783,6 +830,7 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
         Runs::Item(on) => item(on, &command.takes, &words, env).into(),
         Runs::Layout => layout(&command.takes, &words, env).into(),
         Runs::State(on) => state(on, &command.takes, &words, env).into(),
+        Runs::Clock => clock(&command.takes, &words, env).into(),
         Runs::Content(on) => in_store(on, &command.takes, &words, env).into(),
         Runs::Snapshot => snapshot(&command.takes, &words, env).into(),
         Runs::Events => events(&command.takes, &words, env).into(),
@@ -984,6 +1032,7 @@ impl Look {
             board: self.board.clone(),
             item: None,
             size: None,
+            moments: None,
         };
         match picture(&self.socket, Some(self.session.clone()), request, &self.out) {
             Ok(saved) => json!(Answer::Done(saved)),
@@ -1222,6 +1271,9 @@ fn apply_session(board: &Id, words: &Words, env: &Env) -> Result<Id, Failure> {
         items: Vec::new(),
         layout: None,
         state: State::new(),
+        clocks: Default::default(),
+        tracks: Vec::new(),
+        transitions: Vec::new(),
         show: false,
         reset_state: false,
     };
@@ -1253,6 +1305,9 @@ fn apply_read(
         state: document.state,
         keys: document.keys,
         when: document.when,
+        clocks: document.clocks,
+        tracks: document.tracks,
+        transitions: document.transitions,
         show: asks.show,
         reset_state: asks.reset_state,
     };
@@ -1521,15 +1576,178 @@ fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
     if let Some(size) = &size {
         size.check()?;
     }
+    let ats = words
+        .values("at")
+        .iter()
+        .map(|word| at(takes, word))
+        .collect::<Result<Vec<_>, _>>()?;
+    let named = named_values(takes, words.values("state"))?;
+    if ats.len() > MAX_MOMENTS {
+        return Err(refused(
+            takes,
+            format!(
+                "`snapshot` draws at most {MAX_MOMENTS} moments, and was given {} --at",
+                ats.len()
+            ),
+        )
+        .into());
+    }
     let out = writable(out)?;
     let session = session(words, env)?;
     let socket = socket_path(|name| env.var(name))?;
+    let request = Request::Snapshot {
+        board: board.clone(),
+        item: item.clone(),
+        size,
+        moments: None,
+    };
+    // Nothing is asked without a session, which the canvas would refuse the picture for.
+    Call::new(session.clone(), request).require_session()?;
+    let moments = moments(&socket, session.as_ref(), &board, ats, named)?;
     picture(
         &socket,
         session,
-        Request::Snapshot { board, item, size },
+        Request::Snapshot {
+            board,
+            item,
+            size,
+            moments,
+        },
         &out,
     )
+}
+
+/// One `--at` of `canvas snapshot`: `<clock>=<beats>`, or bare `<beats>` for the board's one clock, `None` in place
+/// of its name; the beats a finite number within [`MAX_BEATS`](symbios_canvas_protocol::clock::MAX_BEATS) either side
+/// of 0.
+fn at(takes: &Takes, word: &str) -> Result<(Option<Id>, f64), Failure> {
+    let (clock, beats) = match word.split_once('=') {
+        Some((clock, beats)) => (Some(id("clock", clock)?), beats),
+        None => (None, word),
+    };
+    let beats = beats
+        .parse::<f64>()
+        .ok()
+        .filter(|beats| beats.is_finite() && beats.abs() <= symbios_canvas_protocol::clock::MAX_BEATS)
+        .ok_or_else(|| {
+            refused(
+                takes,
+                format!(
+                    "`--at {word}` gives no position: write --at <clock>=<beats> or --at <beats>, the beats a finite \
+                     number from -1000000 to 1000000"
+                ),
+            )
+        })?;
+    Ok((clock, beats))
+}
+
+/// The moments `canvas snapshot` asks for: one for each `--at`, `ats`, its clock at its position, each with the values
+/// of `--state`, `named`, in place, or with no `--at` one with those values alone; none with neither. The board on
+/// `socket` is asked first with one [`Request::StateGet`] when it must be: for the types of the values, which are read
+/// as `state set` reads them ([`typed`]), and for the name of its one clock, which a bare `--at` names. A name the
+/// board does not declare is [`Code::NoSuchState`], every such name told, and a bare `--at` on a board of no clock or
+/// of several is [`Code::BadArguments`], both before the picture is asked for; the canvas's refusal of the
+/// `state_get` is passed on as it came.
+fn moments(
+    socket: &Path,
+    session: Option<&Id>,
+    board: &Id,
+    ats: Vec<(Option<Id>, f64)>,
+    named: Vec<(Id, String)>,
+) -> Result<Option<Vec<Moment>>, Refusal> {
+    if ats.is_empty() && named.is_empty() {
+        return Ok(None);
+    }
+    let bare = ats.iter().any(|(clock, _)| clock.is_none());
+    let read = if bare || !named.is_empty() {
+        let get = Request::StateGet {
+            board: board.clone(),
+            names: Vec::new(),
+        };
+        let result = ask(socket, &Call::new(session.cloned(), get))?.into_result()?;
+        Some(serde_json::from_value::<StateRead>(result).map_err(|error| {
+            Failure::new(
+                Code::Internal,
+                format!("the canvas's answer to `state_get` does not read: {error}"),
+                "this is a bug in the canvas or in this command line: report it with the command",
+            )
+        })?)
+    } else {
+        None
+    };
+    let state = match &read {
+        Some(read) if !named.is_empty() => {
+            let undeclared: Vec<String> = named
+                .iter()
+                .filter(|(name, _)| !read.state.contains_key(name))
+                .map(|(name, _)| format!("`{name}`"))
+                .collect();
+            if !undeclared.is_empty() {
+                let message = match undeclared.as_slice() {
+                    [one] => format!("board `{board}` declares no {one} in its state"),
+                    many => format!(
+                        "board `{board}` declares none of {} in its state",
+                        many.join(", ")
+                    ),
+                };
+                return Err(Failure::new(
+                    Code::NoSuchState,
+                    message,
+                    format!("run `canvas state get {board}` for the names it declares"),
+                )
+                .into());
+            }
+            typed(named, &read.state)?
+        }
+        _ => State::new(),
+    };
+    let one_clock = || -> Result<Id, Failure> {
+        let clocks: Vec<&Id> = read.iter().flat_map(|read| read.clocks.keys()).collect();
+        match clocks[..] {
+            [clock] => Ok(clock.clone()),
+            [] => Err(Failure::new(
+                Code::BadArguments,
+                format!(
+                    "board `{board}` declares no clock, and a bare --at names the board's one clock"
+                ),
+                "declare a clock in the board's document's `clocks`, or give no --at for a picture of now",
+            )),
+            _ => Err(Failure::new(
+                Code::BadArguments,
+                format!(
+                    "board `{board}` declares {} clocks, `{}`, and a bare --at does not say which",
+                    clocks.len(),
+                    clocks
+                        .iter()
+                        .map(|clock| clock.as_str())
+                        .collect::<Vec<_>>()
+                        .join("`, `")
+                ),
+                format!("name the clock, such as --at {}=8", clocks[0]),
+            )),
+        }
+    };
+    let moments = if ats.is_empty() {
+        vec![Moment {
+            clocks: Default::default(),
+            state,
+        }]
+    } else {
+        ats.into_iter()
+            .map(|(clock, beats)| {
+                let clock = match clock {
+                    Some(clock) => clock,
+                    None => one_clock()?,
+                };
+                Ok(Moment {
+                    clocks: [(clock, beats)].into(),
+                    state: state.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, Failure>>()?
+    };
+    check_moments(&moments)?;
+    Ok(Some(moments))
 }
 
 /// The picture `request`, a `snapshot`, asks the canvas on `socket` for, written to `out` ([`write_whole`]); and, in
@@ -1554,6 +1772,9 @@ fn picture(
         width: taken.width,
         height: taken.height,
         revision: taken.revision,
+        drawn_at: taken.drawn_at,
+        moments: taken.moments,
+        frames: taken.frames,
     }))
 }
 
@@ -1637,6 +1858,63 @@ fn layout(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
         &socket,
         &Call::new(session, Request::LayoutSet { board, layout }),
     )
+}
+
+/// The clock command, for the session that `--session` or `CANVAS_SESSION` names, with the canvas's answer as it
+/// came: `play`, `pause` or `toggle` the clock, or `seek` it to a number of beats, which must be finite and within
+/// a million either way. A command line the request cannot be made from is refused before any call.
+fn clock(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
+    let board = id("board", words.argument(0))?;
+    let clock = id("clock", words.argument(1))?;
+    let what = words.argument(2);
+    let beats = words.arguments_from(3);
+    let (transport, seek) = match (what, beats) {
+        ("seek", [beats]) => {
+            let read = beats.parse::<f64>().ok().filter(|beats| {
+                beats.is_finite() && beats.abs() <= symbios_canvas_protocol::clock::MAX_BEATS
+            });
+            let Some(beats) = read else {
+                return Err(refused(
+                    takes,
+                    format!(
+                        "`{beats}` is no number of beats: a finite number from -1000000 to 1000000"
+                    ),
+                ));
+            };
+            (None, Some(beats))
+        }
+        ("seek", _) => {
+            return Err(refused(
+                takes,
+                "`seek` takes one number of beats".to_owned(),
+            ));
+        }
+        (what, []) => match Transport::named(what) {
+            Some(transport) => (Some(transport), None),
+            None => {
+                return Err(refused(
+                    takes,
+                    format!("`{what}` is no clock command: play, pause, toggle or seek <beats>"),
+                ));
+            }
+        },
+        (what, _) => {
+            return Err(refused(
+                takes,
+                format!("`{what}` takes nothing after it: only `seek` takes a number of beats"),
+            ));
+        }
+    };
+    let session = session(words, env)?;
+    let request = Request::Clock {
+        board,
+        clock,
+        transport,
+        seek,
+    };
+    Call::new(session.clone(), request.clone()).require_session()?;
+    let socket = socket_path(|name| env.var(name))?;
+    ask(&socket, &Call::new(session, request))
 }
 
 /// A state command, for the session that `--session` or `CANVAS_SESSION` names, with the canvas's answer as it came:
@@ -2314,6 +2592,7 @@ mod tests {
                     "layout set",
                     "state get",
                     "state set",
+                    "clock",
                     "content put",
                     "content has",
                     "snapshot",
@@ -3131,6 +3410,10 @@ mod tests {
         assert_eq!(result["events"], json!(describe::event_kinds()));
         assert_eq!(result["events"][0]["kind"], "press");
         assert_eq!(result["limits"], json!(describe::limits()));
+        assert_eq!(result["tracks"], json!(describe::track_fields()));
+        assert_eq!(result["transitions"], json!(describe::transition_fields()));
+        assert_eq!(result["targets"], json!(describe::target_fields()));
+        assert_eq!(result["eases"], json!(describe::ease_fields()));
         let item: Vec<&str> = result["item"]
             .as_array()
             .unwrap()
@@ -3574,13 +3857,17 @@ mod tests {
         );
     }
 
-    /// A canvas's answer to `snapshot`: a picture of 64x32 whose PNG is `png`, of revision 7.
+    /// A canvas's answer to `snapshot`: a picture of 64x32 whose PNG is `png`, of revision 7, drawn at
+    /// 1765400000.125 s.
     fn taken(png: &[u8]) -> String {
         serde_json::to_string(&Answer::done(SnapshotTaken {
             png: Bytes(png.to_vec()),
             width: 64,
             height: 32,
             revision: 7,
+            drawn_at: Some(1_765_400_000_125_000),
+            moments: None,
+            frames: Vec::new(),
         }))
         .unwrap()
     }
@@ -3690,7 +3977,9 @@ mod tests {
         assert_eq!(result(&apply)["revision"], 1);
         assert_eq!(
             result(&apply)["snapshot"],
-            json!({"ok": true, "result": {"path": applied, "width": 64, "height": 32, "revision": 7}})
+            json!({"ok": true, "result": {
+                "path": applied, "width": 64, "height": 32, "revision": 7, "drawn_at": 1_765_400_000_125_000_u64
+            }})
         );
         assert_eq!(std::fs::read(&applied).unwrap(), png);
         assert_eq!(result(&patch)["revision"], 2);
@@ -4712,6 +5001,305 @@ mod tests {
         }
     }
 
+    /// A canvas's answer to `state_get` for board `song` with every value and `clocks`, the clocks named.
+    fn state_with_clocks(clocks: &[&str]) -> String {
+        let clocks: serde_json::Map<String, Value> = clocks
+            .iter()
+            .map(|clock| {
+                (
+                    (*clock).to_owned(),
+                    json!({"playing": true, "position": 3, "tempo": 120}),
+                )
+            })
+            .collect();
+        json!({"ok": true, "result": {"board": "song", "state": {"bar": 0, "key": "Am"}, "clocks": clocks}})
+            .to_string()
+    }
+
+    #[test]
+    fn snapshot_at_moments_reads_each_at_and_the_state_into_the_request_and_prints_the_frames() {
+        let dir = TestDir::new("snapshot-moments");
+        let socket = dir.join("c.sock");
+        let frame = |x: u32, words: &str| symbios_canvas_protocol::SnapshotFrame {
+            x,
+            y: 22,
+            width: 320,
+            height: 200,
+            band: 22,
+            words: words.into(),
+        };
+        let strip = serde_json::to_string(&Answer::done(SnapshotTaken {
+            png: Bytes(b"\x89PNG strip".to_vec()),
+            width: 960,
+            height: 222,
+            revision: 4,
+            drawn_at: Some(1_765_400_000_125_000),
+            moments: Some(3),
+            frames: vec![
+                frame(0, "song 0, bar=2, key=A minor"),
+                frame(320, "song 4, bar=2, key=A minor"),
+                frame(640, "song -4, bar=2, key=A minor"),
+            ],
+        }))
+        .unwrap();
+        let canvas = canvas_by_command(&socket, 2, move |call| {
+            match call["request"]["command"].as_str().unwrap() {
+                "state_get" => state_with_clocks(&["song"]),
+                "snapshot" => strip.clone(),
+                other => panic!("the command line sent `{other}`"),
+            }
+        });
+        let out = dir.join("strip.png");
+
+        let output = run(
+            &args(&[
+                "snapshot",
+                "song",
+                "--out",
+                out.to_str().unwrap(),
+                "--size",
+                "320x200",
+                "--at",
+                "0",
+                "--state",
+                "bar=2",
+                "--at=song=4",
+                "--at",
+                "-4",
+                "--state",
+                "key=A minor",
+            ]),
+            &session_env(&socket),
+        );
+
+        let calls = canvas.join().unwrap();
+        assert!(output.is_ok(), "{:?}", output.answer());
+        // The board is asked once, for its clocks and the types of its values.
+        assert_eq!(
+            calls[0]["request"],
+            json!({"command": "state_get", "board": "song"})
+        );
+        let state = json!({"bar": 2, "key": "A minor"});
+        assert_eq!(
+            calls[1],
+            json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": {
+                "command": "snapshot",
+                "board": "song",
+                "size": {"width": 320, "height": 200},
+                "moments": [
+                    {"clocks": {"song": 0}, "state": state},
+                    {"clocks": {"song": 4}, "state": state},
+                    {"clocks": {"song": -4}, "state": state}
+                ]
+            }})
+        );
+        let Answer::Done(printed) = output.answer() else {
+            panic!("not taken: {output:?}");
+        };
+        assert_eq!(printed["moments"], 3);
+        assert_eq!(printed["width"], 960);
+        assert_eq!(
+            printed["frames"][2],
+            json!({"x": 640, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song -4, bar=2, key=A minor"})
+        );
+        assert_eq!(printed["path"], out.to_str().unwrap());
+        assert_eq!(std::fs::read(&out).unwrap(), b"\x89PNG strip");
+    }
+
+    #[test]
+    fn snapshot_at_named_clocks_asks_nothing_first_and_with_state_alone_draws_one_moment() {
+        let dir = TestDir::new("snapshot-named");
+        let socket = dir.join("c.sock");
+        let canvas = canvas_by_command(&socket, 3, |call| {
+            match call["request"]["command"].as_str().unwrap() {
+                "state_get" => state_with_clocks(&["song", "talk"]),
+                "snapshot" => serde_json::to_string(&Answer::done(SnapshotTaken {
+                    png: Bytes(b"\x89PNG".to_vec()),
+                    width: 64,
+                    height: 32,
+                    revision: 1,
+                    drawn_at: None,
+                    moments: Some(1),
+                    frames: Vec::new(),
+                }))
+                .unwrap(),
+                other => panic!("the command line sent `{other}`"),
+            }
+        });
+        let out = dir.join("now.png");
+        let out = out.to_str().unwrap();
+
+        let named = run(
+            &args(&[
+                "snapshot", "song", "--out", out, "--at", "song=8", "--at", "talk=2.5",
+            ]),
+            &session_env(&socket),
+        );
+        let state = run(
+            &args(&["snapshot", "song", "--out", out, "--state", "bar=3"]),
+            &session_env(&socket),
+        );
+
+        let calls = canvas.join().unwrap();
+        assert!(named.is_ok() && state.is_ok(), "{named:?} {state:?}");
+        assert_eq!(
+            calls[0]["request"]["moments"],
+            json!([{"clocks": {"song": 8}}, {"clocks": {"talk": 2.5}}])
+        );
+        assert_eq!(calls[1]["request"]["command"], "state_get");
+        assert_eq!(
+            calls[2]["request"]["moments"],
+            json!([{"state": {"bar": 3}}])
+        );
+        let Answer::Done(printed) = state.answer() else {
+            panic!("not taken");
+        };
+        assert_eq!(
+            printed,
+            &json!({"path": out, "width": 64, "height": 32, "revision": 1, "moments": 1})
+        );
+    }
+
+    #[test]
+    fn a_bare_at_on_a_board_of_no_clock_or_of_several_and_a_state_it_does_not_declare_are_refused_before_the_picture()
+     {
+        let dir = TestDir::new("snapshot-bare");
+        let socket = dir.join("c.sock");
+        let clocks: [&[&str]; 3] = [&[], &["song", "talk"], &["song"]];
+        let answers: Vec<String> = clocks
+            .iter()
+            .map(|clocks| state_with_clocks(clocks))
+            .collect();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let canvas = canvas_by_command(&socket, 3, move |call| {
+            assert_eq!(
+                call["request"]["command"], "state_get",
+                "no picture is asked for"
+            );
+            answers[asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst)].clone()
+        });
+        let out = dir.join("never.png");
+        let out = out.to_str().unwrap();
+        let snapshot = |line: &[&str]| {
+            let mut words = vec!["snapshot", "song", "--out", out];
+            words.extend_from_slice(line);
+            failure(&run(&args(&words), &session_env(&socket))).clone()
+        };
+
+        let none = snapshot(&["--at", "8"]);
+        let several = snapshot(&["--at", "8"]);
+        let undeclared = snapshot(&["--at", "8", "--state", "tempo=90", "--state", "mood=calm"]);
+
+        canvas.join().unwrap();
+        assert_eq!(none.code, Code::BadArguments);
+        assert_eq!(
+            none.message,
+            "board `song` declares no clock, and a bare --at names the board's one clock"
+        );
+        assert_eq!(several.code, Code::BadArguments);
+        assert_eq!(
+            several.message,
+            "board `song` declares 2 clocks, `song`, `talk`, and a bare --at does not say which"
+        );
+        assert_eq!(several.hint, "name the clock, such as --at song=8");
+        assert_eq!(undeclared.code, Code::NoSuchState);
+        assert_eq!(
+            undeclared.message,
+            "board `song` declares none of `tempo`, `mood` in its state"
+        );
+        assert!(!std::path::Path::new(out).exists());
+    }
+
+    #[test]
+    fn snapshot_words_that_give_no_moment_are_refused_before_any_call() {
+        let dir = TestDir::new("snapshot-words");
+        // No canvas listens: each is refused before any call.
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", dir.join("nobody.sock").into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+        let out = dir.join("never.png");
+        let out = out.to_str().unwrap();
+        let seventeen: Vec<String> = (0..=MAX_MOMENTS)
+            .map(|beat| format!("--at=song={beat}"))
+            .collect();
+        let mut many = vec!["snapshot", "song", "--out", out];
+        many.extend(seventeen.iter().map(String::as_str));
+        for (line, says) in [
+            (
+                vec!["snapshot", "song", "--out", out, "--at", "song=fast"],
+                "`--at song=fast` gives no position",
+            ),
+            (
+                vec!["snapshot", "song", "--out", out, "--at", "song=2000000"],
+                "gives no position",
+            ),
+            (
+                vec!["snapshot", "song", "--out", out, "--at", "inf"],
+                "gives no position",
+            ),
+            (
+                vec!["snapshot", "song", "--out", out, "--at", "not a clock=4"],
+                "not an id",
+            ),
+            (
+                vec!["snapshot", "song", "--out", out, "--state", "bar"],
+                "`bar` gives no value",
+            ),
+            (
+                vec![
+                    "snapshot", "song", "--out", out, "--state", "bar=1", "--state", "bar=2",
+                ],
+                "`bar` is given twice",
+            ),
+            (many, "at most 16 moments, and was given 17 --at"),
+        ] {
+            let output = run(&args(&line), &env);
+            let failure = failure(&output);
+            assert!(
+                matches!(failure.code, Code::BadArguments | Code::BadId),
+                "{line:?}: {failure:?}"
+            );
+            assert!(
+                failure.message.contains(says),
+                "{line:?}: {}",
+                failure.message
+            );
+        }
+    }
+
+    #[test]
+    fn help_snapshot_says_how_to_ask_for_moments_and_what_the_answer_adds() {
+        let output = run(&args(&["help", "snapshot"]), &Env::default());
+        let Answer::Done(result) = output.answer() else {
+            panic!("{:?}", output.answer());
+        };
+        let snapshot = &result["commands"][0];
+        let usage = snapshot["usage"].as_str().unwrap();
+        assert!(
+            usage.contains("[--at <clock>=<beats>]... [--state <name>=<value>]..."),
+            "{usage}"
+        );
+        let does = snapshot["does"].as_str().unwrap();
+        for says in [
+            "each --at <clock>=<beats> is one moment",
+            "a bare --at <beats> names the board's one clock, `bad_arguments` on a board of none or several",
+            "--state <name>=<value>",
+            "in every moment, and in the one picture without --at",
+            "no cue runs, no value or clock of the board changes, and no event is recorded",
+            "One --at, or --state alone, gives one picture, and the answer adds `moments`, 1",
+            "Two to 16 --at give one picture of a frame for each",
+            "`moments`",
+            "`frames`",
+            "`too_large`",
+        ] {
+            assert!(does.contains(says), "`{says}` in {does}");
+        }
+    }
+
     #[test]
     fn snapshot_writes_the_picture_to_the_file_and_prints_where_it_is_not_its_bytes() {
         let dir = TestDir::new("snapshot");
@@ -4722,6 +5310,10 @@ mod tests {
             width: 640,
             height: 480,
             revision: 3,
+            // A canvas from before `drawn_at` (canvas #47): the printed answer leaves it out too.
+            drawn_at: None,
+            moments: None,
+            frames: Vec::new(),
         }))
         .unwrap();
         let canvas = stand_in(&socket, &line);
@@ -5039,6 +5631,104 @@ mod tests {
             json!({"command": "state_set", "board": "song", "values": {"bpm": 120, "key": "C", "playing": true}})
         );
         assert_eq!(calls[1]["request"]["values"], json!({"swing": 0.5}));
+    }
+
+    #[test]
+    fn clock_sends_play_pause_toggle_or_seek_and_prints_the_answer_as_it_came() {
+        let dir = TestDir::new("clock");
+        let socket = dir.join("c.sock");
+        let line = r#"{"ok": true, "result": {"board": "song", "clock": "beat", "playing": true, "position": 4, "tempo": 90}}"#;
+        let canvas = canvas_by_command(&socket, 5, move |_| line.to_owned());
+
+        let outputs: Vec<Output> = [
+            &["clock", "song", "beat", "play"][..],
+            &["clock", "song", "beat", "pause"][..],
+            &["clock", "song", "beat", "toggle"][..],
+            &["clock", "song", "beat", "seek", "16.5"][..],
+            &["clock", "song", "beat", "seek", "-4"][..],
+        ]
+        .iter()
+        .map(|words| run(&args(words), &session_env(&socket)))
+        .collect();
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(
+            calls[0],
+            json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": {
+                "command": "clock", "board": "song", "clock": "beat", "transport": "play"
+            }})
+        );
+        assert_eq!(calls[1]["request"]["transport"], "pause");
+        assert_eq!(calls[2]["request"]["transport"], "toggle");
+        assert_eq!(
+            calls[3]["request"],
+            json!({"command": "clock", "board": "song", "clock": "beat", "seek": 16.5})
+        );
+        // A position before 0, a count-in, reads as the number it is, not as an option.
+        assert_eq!(calls[4]["request"]["seek"], -4.0);
+        assert_eq!(outputs[0].line().unwrap(), line);
+        assert!(outputs.iter().all(Output::is_ok));
+    }
+
+    #[test]
+    fn a_clock_command_line_that_makes_no_request_is_refused_before_any_call() {
+        // No canvas: a call would fail with `not_running`.
+        let dir = TestDir::new("clock-refused");
+        let env = session_env(&dir.join("c.sock"));
+        for (line, code, says) in [
+            (
+                &["clock", "song", "beat"][..],
+                Code::BadArguments,
+                "needs <what>",
+            ),
+            (
+                &["clock", "song", "beat", "stop"][..],
+                Code::BadArguments,
+                "no clock command",
+            ),
+            (
+                &["clock", "song", "beat", "seek"][..],
+                Code::BadArguments,
+                "one number of beats",
+            ),
+            (
+                &["clock", "song", "beat", "seek", "x"][..],
+                Code::BadArguments,
+                "no number of beats",
+            ),
+            (
+                &["clock", "song", "beat", "seek", "1e7"][..],
+                Code::BadArguments,
+                "no number of beats",
+            ),
+            (
+                &["clock", "song", "beat", "seek", "inf"][..],
+                Code::BadArguments,
+                "no number of beats",
+            ),
+            (
+                &["clock", "song", "beat", "play", "4"][..],
+                Code::BadArguments,
+                "takes nothing after it",
+            ),
+            (&["clock", "song", "a b", "play"][..], Code::BadId, "a b"),
+        ] {
+            let output = run(&args(line), &env);
+            let Answer::Failed(failure) = output.answer() else {
+                panic!("{line:?} was not refused");
+            };
+            assert_eq!(failure.code, code, "{line:?}: {failure:?}");
+            assert!(
+                failure.message.contains(says),
+                "{line:?}: {}",
+                failure.message
+            );
+        }
+        let no_session = run(&args(&["clock", "song", "beat", "play"]), &Env::default());
+        let Answer::Failed(failure) = no_session.answer() else {
+            panic!("a clock command without a session was not refused");
+        };
+        assert_eq!(failure.code, Code::SessionRequired);
     }
 
     #[test]
@@ -5775,7 +6465,7 @@ mod tests {
             (
                 &["note", "remove", "review", "-2"][..],
                 Code::BadArguments,
-                "has no option `-2`",
+                "not `-2`",
             ),
             (
                 &["note", "remove", "review", "2", "--session", "a b"][..],

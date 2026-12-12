@@ -230,6 +230,8 @@ impl Pass<'_> {
             &found.values,
             egui::Id::new(("board", self.session, self.board)),
         )
+        .with_clocks(found.clocks_shown(Instant::now()))
+        .with_tracks(&found.tracks)
         .with_keys(&found.keys)
         .with_notes(&found.notes.list)
         .with_feeds(self.session, &found.feeds);
@@ -246,6 +248,7 @@ impl Pass<'_> {
             .drop_without_applying_deltas();
         let mut drawn = controls.finish();
         let said = std::mem::take(&mut drawn.said);
+        let moved = std::mem::take(&mut drawn.moved);
         page.places = drawn.places;
         page.items = drawn.items;
         page.links = drawn.links;
@@ -269,6 +272,15 @@ impl Pass<'_> {
                 }
                 Ok::<(), Failure>(())
             })?;
+        }
+        if !moved.is_empty() {
+            ui::move_clocks(
+                Source::StandIn,
+                self.session,
+                self.board,
+                moved,
+                &mut world.resource_mut::<Boards>(),
+            );
         }
         if drawn.changed.is_empty() && drawn.pressed.is_empty() && drawn.runs.is_empty() {
             return Ok(());
@@ -1154,14 +1166,15 @@ pub fn answer(
         }
         Ok::<(), Failure>(())
     })?;
-    let state = world
+    let (state, clocks) = world
         .resource::<Boards>()
         .find(session, board)
-        .map(|found| found.values.clone())
+        .map(|found| (found.values.clone(), found.clocks_now(Instant::now())))
         .unwrap_or_default();
     Ok(StateRead {
         board: board.clone(),
         state,
+        clocks,
     })
 }
 
@@ -1202,6 +1215,9 @@ mod tests {
                 items,
                 layout: layout.map(|layout| serde_json::from_value(layout).unwrap()),
                 state: serde_json::from_value(state.clone()).unwrap(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
             },
         )
     }
@@ -1541,6 +1557,9 @@ mod tests {
                 items,
                 layout: None,
                 state: serde_json::from_value(state).unwrap(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
             },
         );
 
@@ -1605,6 +1624,8 @@ mod tests {
                         shape: None,
                         key: None,
                         when: None,
+                        clock: None,
+                        at: None,
                     }
                 ),
                 (
@@ -1619,6 +1640,8 @@ mod tests {
                         shape: None,
                         key: None,
                         when: None,
+                        clock: None,
+                        at: None,
                     }
                 )
             ]

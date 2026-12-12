@@ -25,12 +25,23 @@
 //! its glyphs out at a new size in every pass. A line or a polyline has no area: a fill does not fill it, and does not
 //! keep it from being stroked in the theme's text colour. A path of fewer than two points apart on the page, and a
 //! text whose size is not finite, are passed over, so that nothing epaint cannot draw reaches it.
+//!
+//! A board's tracks (canvas #50) move a drawing's shapes by their ids ([`Motion`]): a shape's `shown`, `opacity`,
+//! `fill`, `stroke` and `stroke_width`, and a group's `move`, `turn` and `scale`. The drawing is made ready for the
+//! tracks that move it, once, as for no track: a group a track moves is a joint, whose shapes are made ready in its
+//! own units, their curves cut fine enough for the largest scale its track's keys reach, up to [`MOST_CUT_SCALE`],
+//! and the groups round it, and placed by its transform in each pass, worked out from the values the tracks give then
+//! ([`paint`]). A style a track moves is read from its value as the shape is painted; a colour goes from key to key
+//! in linear light, after each is shaded for the theme, and an arrow's heads are made again for a width a track
+//! moves. A pass draws, clicks and finds tips at the place and in the style the values give ([`Frame`]); a shape a
+//! track hides is neither painted nor found, nor is a text a joint's scale shrinks to nothing.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use bevy_egui::egui;
 use symbios_canvas_protocol::draw::{Align, Arrow, Geometry, TEXT_SIZE, Valign};
+use symbios_canvas_protocol::track::{KeyValue, Sample, Track};
 use symbios_canvas_protocol::{Color, Drawing, Id, Shape};
 
 use crate::shown::DISPLAY_SIDE;
@@ -47,6 +58,10 @@ const MOST_PIECES: usize = 2_048;
 /// are cut into together: past it, they are cut coarser ([`ShownDrawing::of`]), so that no drawing makes a frame
 /// paint more.
 pub const MOST_DRAWN_POINTS: usize = 250_000;
+
+/// The largest scale a track's keys make a group's curves ready for: one scaled past it shows their pieces, so that a
+/// key's size alone cannot make every curve of the drawing coarser to keep within [`MOST_DRAWN_POINTS`].
+const MOST_CUT_SCALE: f64 = 64.0;
 
 /// The tallest and the least a drawing's text is drawn, in points: egui keeps the glyphs of every size it lays out,
 /// so a text of a huge size is drawn at this one.
@@ -113,6 +128,187 @@ impl Transform {
     /// The angle it turns the x axis by, in radians, clockwise on the page.
     fn angle(self) -> f64 {
         self.0[1].atan2(self.0[0])
+    }
+
+    /// The angle the direction `angle`, in radians, is turned to: a text's angle in a joint's units on the page.
+    fn turned(self, angle: f64) -> f64 {
+        let [a, b, c, d, ..] = self.0;
+        let (sin, cos) = angle.sin_cos();
+        (b * cos + d * sin).atan2(a * cos + c * sin)
+    }
+
+    /// The map that undoes it; none for one that flattens the plane, as a scale of 0 does.
+    fn inverse(self) -> Option<Self> {
+        let [a, b, c, d, e, f] = self.0;
+        let det = a * d - b * c;
+        if det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        let [ia, ib, ic, id] = [d / det, -b / det, -c / det, a / det];
+        Some(Self([
+            ia,
+            ib,
+            ic,
+            id,
+            -(ia * e + ic * f),
+            -(ib * e + id * f),
+        ]))
+    }
+}
+
+/// A property of a drawing's shape a track moves (canvas #50), in the order a [`Motion`] lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Moves {
+    Shown,
+    Opacity,
+    Fill,
+    Stroke,
+    StrokeWidth,
+    Move,
+    Turn,
+    Scale,
+}
+
+impl Moves {
+    /// The property `name` names; none for another.
+    pub fn of(name: &str) -> Option<Self> {
+        Some(match name {
+            "shown" => Self::Shown,
+            "opacity" => Self::Opacity,
+            "fill" => Self::Fill,
+            "stroke" => Self::Stroke,
+            "stroke_width" => Self::StrokeWidth,
+            "move" => Self::Move,
+            "turn" => Self::Turn,
+            "scale" => Self::Scale,
+            _ => return None,
+        })
+    }
+}
+
+/// One property of one shape a track moves, as a drawing is made ready for it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Slot {
+    /// The shape's id.
+    pub shape: Id,
+    pub moves: Moves,
+    /// For a `scale`, the most its keys stretch along either axis, at most [`MOST_CUT_SCALE`], as the bits of an
+    /// `f64`: a joint's curves are cut fine enough for it. 0 for the other properties.
+    reach: u64,
+}
+
+/// What a board's tracks move in one drawing: each shape's property a track moves, in order. A drawing is made ready
+/// for it, once, and the window keeps one drawing made ready for each motion it is drawn with; the values of a pass
+/// are given in its order ([`Moved`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Motion(pub Vec<Slot>);
+
+impl Motion {
+    /// The motion of `tracks`, those of a board that move shapes of one drawing; none when no track moves a shape.
+    pub fn of<'t>(tracks: impl IntoIterator<Item = &'t Track>) -> Option<Self> {
+        let mut slots: Vec<Slot> = tracks
+            .into_iter()
+            .filter_map(|track| {
+                let moves = Moves::of(&track.property)?;
+                let reach = match moves {
+                    Moves::Scale => track
+                        .keys
+                        .iter()
+                        .filter_map(|key| key.value.pair())
+                        .map(|[x, y]| x.abs().max(y.abs()))
+                        .filter(|reach| reach.is_finite())
+                        .fold(0.0_f64, f64::max)
+                        .min(MOST_CUT_SCALE)
+                        .to_bits(),
+                    _ => 0,
+                };
+                Some(Slot {
+                    shape: track.shape.clone()?,
+                    moves,
+                    reach,
+                })
+            })
+            .collect();
+        slots.sort_by(|a, b| (&a.shape, a.moves).cmp(&(&b.shape, b.moves)));
+        slots.dedup_by(|a, b| a.shape == b.shape && a.moves == b.moves);
+        (!slots.is_empty()).then_some(Self(slots))
+    }
+}
+
+/// What a track gives a drawing's shape in a pass: true or false, a number, a point, or the way from one colour to
+/// another, and how far along it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Moved {
+    Bool(bool),
+    Number(f64),
+    Point([f64; 2]),
+    Colour(Color, Color, f32),
+}
+
+impl Moved {
+    /// What `sample`, a track's value, gives a shape; none for a value a shape's property does not take, which the
+    /// checks of a document keep from coming.
+    pub fn of(sample: Sample<'_>) -> Option<Self> {
+        let colour = |value: &KeyValue| match value {
+            KeyValue::Text(text) => Color::parse(text),
+            _ => None,
+        };
+        Some(match sample {
+            Sample::At(KeyValue::Bool(value)) => Self::Bool(*value),
+            Sample::At(KeyValue::Number(value)) => Self::Number(*value),
+            Sample::At(KeyValue::Point(value)) => Self::Point(*value),
+            Sample::At(text @ KeyValue::Text(_)) => {
+                let colour = colour(text)?;
+                Self::Colour(colour, colour, 0.0)
+            }
+            Sample::Between(KeyValue::Number(from), KeyValue::Number(to), t) => {
+                Self::Number(from + (to - from) * t)
+            }
+            Sample::Between(from, to, t) => match (from.pair(), to.pair()) {
+                (Some([x1, y1]), Some([x2, y2])) => {
+                    Self::Point([x1 + (x2 - x1) * t, y1 + (y2 - y1) * t])
+                }
+                _ => Self::Colour(colour(from)?, colour(to)?, t as f32),
+            },
+        })
+    }
+
+    fn bool(self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn number(self) -> Option<f64> {
+        match self {
+            Self::Number(value) => Some(value).filter(|value| value.is_finite()),
+            _ => None,
+        }
+    }
+
+    fn pair(self) -> Option<[f64; 2]> {
+        match self {
+            Self::Number(value) => Some([value, value]),
+            Self::Point(point) => Some(point),
+            _ => None,
+        }
+        .filter(|[x, y]| x.is_finite() && y.is_finite())
+    }
+
+    /// The colour on the theme `visuals`: the two shaded for it, and mixed in linear light.
+    fn colour(self, dark: bool) -> Option<egui::Color32> {
+        let Self::Colour(from, to, t) = self else {
+            return None;
+        };
+        let (from, to) = (shade(from, dark), shade(to, dark));
+        if t <= 0.0 {
+            return Some(from);
+        }
+        let t = t.min(1.0);
+        Some(egui::Color32::from(
+            egui::Rgba::from(from) * (1.0 - t) + egui::Rgba::from(to) * t,
+        ))
     }
 }
 
@@ -230,7 +426,8 @@ enum Form {
     },
 }
 
-/// One shape made ready: what it draws and how, and what a click and the pointer find of it.
+/// One shape made ready: what it draws and how, and what a click and the pointer find of it. In a joint, its points,
+/// its stroke's width and its text's size and angle are in the joint's units.
 #[derive(Debug, Clone, PartialEq)]
 struct Ready {
     form: Form,
@@ -241,26 +438,111 @@ struct Ready {
     named: Option<Id>,
     /// The words the pointer over it shows: its own, or its innermost group's that has some.
     tip: Option<Arc<str>>,
+    /// What tracks move of it, when any does; none for the shapes of a drawing no track moves.
+    motion: Option<Box<ShapeMotion>>,
+}
+
+/// What tracks move of one shape: by the places of their values in a pass's ([`Motion`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ShapeMotion {
+    /// The joint it is in, its innermost; none outside every joint.
+    joint: Option<u16>,
+    /// The `shown` of it and its groups that tracks move: it is drawn while each gives true.
+    shown: Vec<u16>,
+    /// The `opacity` of it and its groups that tracks move, by which its own is multiplied.
+    opacity: Vec<u16>,
+    /// The fill it takes from a track, in place of [`Ready::fill`].
+    fill: Option<u16>,
+    /// The stroke's colour it takes from a track, in place of the [`Stroke`]'s.
+    stroke: Option<u16>,
+    /// The stroke's width it takes from a track, with what its groups inside the joint scale a width by.
+    width: Option<(u16, f64)>,
+    /// The line an arrow's heads are made on, with the arrow, when a track moves the stroke's width: the heads are
+    /// made again for the width a pass gives.
+    line: Option<(Vec<Point>, Arrow)>,
+}
+
+/// A part of a joint's map: as its group gives it, or by a track, at the place of its value in a pass's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Part<T> {
+    Given(T),
+    Tracked(u16),
+}
+
+/// A group a track moves: the map from its parent's units to the place of the group, where no track moves anything,
+/// and its own move, turn and scale, each as given or by a track.
+#[derive(Debug, Clone, PartialEq)]
+struct Joint {
+    parent: Option<u16>,
+    pre: Transform,
+    moved: Part<Option<[f64; 2]>>,
+    turn: Part<Option<f64>>,
+    scale: Part<Option<[f64; 2]>>,
 }
 
 /// A drawing made ready to draw: its view, and each shape of it in the order it is drawn, groups gone, in the view's
-/// units.
+/// units, or in the units of the joint it is in; with the joints, parents first, and the motion it was made for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShownDrawing {
     view: [f64; 4],
     shapes: Vec<Ready>,
+    joints: Vec<Joint>,
+    motion: Motion,
 }
 
-/// What a group gives the shapes in it: its map, and what they take from it where they give none.
+/// Where a shape's style comes from: none given, given, or a track, at the place of its value in a pass's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Source<T> {
+    None,
+    Given(T),
+    Tracked(u16),
+}
+
+impl<T: Copy> Source<T> {
+    /// It, or `outer` where it gives nothing.
+    fn or(self, outer: Self) -> Self {
+        match self {
+            Self::None => outer,
+            given => given,
+        }
+    }
+
+    fn is_none(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    fn given(self) -> Option<T> {
+        match self {
+            Self::Given(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn tracked(self) -> Option<u16> {
+        match self {
+            Self::Tracked(at) => Some(at),
+            _ => None,
+        }
+    }
+}
+
+/// What a group gives the shapes in it: its map, from the units of the joint it is in, and what they take from it
+/// where they give none.
 #[derive(Clone)]
 struct Inherited {
     transform: Transform,
-    stroke: Option<Color>,
-    stroke_width: Option<f64>,
-    fill: Option<Color>,
+    stroke: Source<Color>,
+    stroke_width: Source<f64>,
+    fill: Source<Color>,
     tip: Option<Arc<str>>,
     opacity: f64,
     named: Option<Id>,
+    /// The innermost joint, and the most its map, and those of the joints round it, stretch a length.
+    joint: Option<u16>,
+    reach: f64,
+    /// The `shown` and `opacity` tracks of the groups round the shape.
+    shown: Vec<u16>,
+    opacities: Vec<u16>,
 }
 
 impl ShownDrawing {
@@ -268,6 +550,28 @@ impl ShownDrawing {
     /// draws it at, or coarser, fourfold at a time, while the points they would make pass [`MOST_DRAWN_POINTS`]
     /// ([`drawn_points`]).
     pub fn of(drawing: &Drawing) -> Self {
+        Self::moved_by(drawing, &Motion::default())
+    }
+
+    /// `drawing` made ready as [`ShownDrawing::of`] makes it, for `motion`, the tracks that move it: each group a
+    /// track moves a joint ([`Joint`]), whose shapes are made ready in its own units, cut fine enough for the largest
+    /// scale its keys and the joints round it reach; and each shape's style a track moves taken from its value in a
+    /// pass ([`ShapeMotion`]). A slot whose shape the drawing lacks, or whose property its shape does not take, moves
+    /// nothing.
+    pub fn moved_by(drawing: &Drawing, motion: &Motion) -> Self {
+        let mut slots: HashMap<&str, Vec<(Moves, u16)>> = HashMap::new();
+        for (at, slot) in motion.0.iter().enumerate() {
+            if let Ok(at) = u16::try_from(at) {
+                slots
+                    .entry(slot.shape.as_str())
+                    .or_default()
+                    .push((slot.moves, at));
+            }
+        }
+        let scaled = |shape: &Shape| -> Option<f64> {
+            let at = slot_of(&slots, shape, Moves::Scale)?;
+            Some(f64::from_bits(motion.0[usize::from(at)].reach))
+        };
         let [width, height] = drawn_size(drawing.view, drawing.size);
         // A view unit is this many points at the drawn size.
         let points = Fit::new(drawing.view, [0.0, 0.0, width, height])
@@ -277,50 +581,93 @@ impl ShownDrawing {
         // Each round cuts every curve about half as fine; past the least pieces a curve takes, a round changes
         // nothing, so a drawing whose least is within the budget, as every drawing's is, ends well before the last.
         for _ in 0..64 {
-            if drawn_points(&drawing.shapes, Transform::IDENTITY, flatness) <= MOST_DRAWN_POINTS {
+            if drawn_points(&drawing.shapes, Transform::IDENTITY, flatness, &scaled)
+                <= MOST_DRAWN_POINTS
+            {
                 break;
             }
             flatness *= 4.0;
         }
-        let mut shapes = Vec::new();
-        let top = Inherited {
-            transform: Transform::IDENTITY,
-            stroke: None,
-            stroke_width: None,
-            fill: None,
-            tip: None,
-            opacity: 1.0,
-            named: None,
+        let mut made = Making {
+            slots: &slots,
+            motion,
+            flatness,
+            shapes: Vec::new(),
+            joints: Vec::new(),
         };
-        ready_all(&drawing.shapes, &top, flatness, &mut shapes);
+        made.all(&drawing.shapes, &Inherited::top());
         Self {
             view: drawing.view,
-            shapes,
+            shapes: made.shapes,
+            joints: made.joints,
+            motion: motion.clone(),
         }
+    }
+
+    /// The motion it was made ready for, in whose order a pass gives the tracks' values ([`paint`]).
+    pub fn motion(&self) -> &Motion {
+        &self.motion
+    }
+
+    /// Where each joint is in a pass whose tracks give `values`: its map from its units to the view's.
+    fn poses(&self, values: &[Option<Moved>]) -> Vec<Transform> {
+        let value = |at: u16| values.get(usize::from(at)).copied().flatten();
+        let mut poses: Vec<Transform> = Vec::with_capacity(self.joints.len());
+        for joint in &self.joints {
+            let outer = joint
+                .parent
+                .and_then(|parent| poses.get(usize::from(parent)).copied())
+                .unwrap_or(Transform::IDENTITY);
+            let moved = match joint.moved {
+                Part::Given(given) => given,
+                Part::Tracked(at) => value(at).and_then(Moved::pair),
+            };
+            let turn = match joint.turn {
+                Part::Given(given) => given,
+                Part::Tracked(at) => value(at).and_then(Moved::number),
+            };
+            let scale = match joint.scale {
+                Part::Given(given) => given,
+                Part::Tracked(at) => value(at).and_then(Moved::pair),
+            };
+            poses.push(
+                outer
+                    .then(joint.pre)
+                    .then(Transform::of_group(moved, turn, scale)),
+            );
+        }
+        poses
     }
 
     /// About how many bytes it holds.
     pub fn bytes(&self) -> usize {
-        self.shapes
-            .iter()
-            .map(|shape| {
-                size_of::<Ready>()
-                    + match &shape.form {
-                        Form::Path { lines, area, heads } => {
-                            lines
-                                .iter()
-                                .map(|(points, _)| points.len() * 16)
-                                .sum::<usize>()
-                                + area.as_ref().map_or(0, |area| {
-                                    area.outline.len() * 16 + area.triangles.len() * 12
-                                })
-                                + heads.len() * 48
+        self.joints.len() * size_of::<Joint>()
+            + self
+                .shapes
+                .iter()
+                .map(|shape| {
+                    size_of::<Ready>()
+                        + shape.motion.as_ref().map_or(0, |motion| {
+                            size_of::<ShapeMotion>()
+                                + (motion.shown.len() + motion.opacity.len()) * 2
+                                + motion.line.as_ref().map_or(0, |(line, _)| line.len() * 16)
+                        })
+                        + match &shape.form {
+                            Form::Path { lines, area, heads } => {
+                                lines
+                                    .iter()
+                                    .map(|(points, _)| points.len() * 16)
+                                    .sum::<usize>()
+                                    + area.as_ref().map_or(0, |area| {
+                                        area.outline.len() * 16 + area.triangles.len() * 12
+                                    })
+                                    + heads.len() * 48
+                            }
+                            Form::Text { words, .. } => words.len(),
                         }
-                        Form::Text { words, .. } => words.len(),
-                    }
-                    + shape.tip.as_ref().map_or(0, |tip| tip.len())
-            })
-            .sum()
+                        + shape.tip.as_ref().map_or(0, |tip| tip.len())
+                })
+                .sum::<usize>()
     }
 
     /// Whether any of its shapes shows a tip.
@@ -334,38 +681,129 @@ fn color(given: Option<&String>) -> Option<Color> {
     given.and_then(|given| Color::parse(given))
 }
 
-/// Makes `shapes` ready, inside groups that give `outer`, cut to `flatness` in the view's units, into `out`.
-fn ready_all(shapes: &[Shape], outer: &Inherited, flatness: f64, out: &mut Vec<Ready>) {
-    for shape in shapes {
-        let opacity = outer.opacity * shape.opacity.unwrap_or(1.0);
-        let named = shape
-            .id
-            .as_deref()
-            .and_then(|id| Id::new(id).ok())
-            .or_else(|| outer.named.clone());
-        let tip = shape
-            .tip
-            .as_deref()
-            .map(Arc::from)
-            .or_else(|| outer.tip.clone());
-        let inherited = Inherited {
-            transform: outer.transform,
-            stroke: color(shape.stroke.as_ref()).or(outer.stroke),
-            stroke_width: shape.stroke_width.or(outer.stroke_width),
-            fill: color(shape.fill.as_ref()).or(outer.fill),
-            tip,
-            opacity,
-            named,
-        };
-        if let Geometry::Group(inner) = &shape.geometry {
-            let group = Inherited {
-                transform: outer.transform.then(group_map(shape)),
-                ..inherited
-            };
-            ready_all(inner, &group, flatness, out);
-            continue;
+/// The place of the value of the track that moves `moves` of `shape`, in a pass's, by its id; none when none does.
+fn slot_of(slots: &HashMap<&str, Vec<(Moves, u16)>>, shape: &Shape, moves: Moves) -> Option<u16> {
+    let id = shape.id.as_deref()?;
+    slots
+        .get(id)?
+        .iter()
+        .find(|(given, _)| *given == moves)
+        .map(|(_, at)| *at)
+}
+
+impl Inherited {
+    /// What the drawing gives its shapes outside every group.
+    fn top() -> Self {
+        Self {
+            transform: Transform::IDENTITY,
+            stroke: Source::None,
+            stroke_width: Source::None,
+            fill: Source::None,
+            tip: None,
+            opacity: 1.0,
+            named: None,
+            joint: None,
+            reach: 1.0,
+            shown: Vec::new(),
+            opacities: Vec::new(),
         }
-        out.push(ready(shape, &inherited, flatness));
+    }
+}
+
+/// A drawing being made ready ([`ShownDrawing::moved_by`]): the tracks that move it, by the ids of the shapes they
+/// move, the flatness its curves are cut to in the view's units, and the shapes and joints made so far.
+struct Making<'m> {
+    slots: &'m HashMap<&'m str, Vec<(Moves, u16)>>,
+    motion: &'m Motion,
+    flatness: f64,
+    shapes: Vec<Ready>,
+    joints: Vec<Joint>,
+}
+
+impl Making<'_> {
+    /// Makes `shapes` ready, inside groups that give `outer`.
+    fn all(&mut self, shapes: &[Shape], outer: &Inherited) {
+        for shape in shapes {
+            let slot = |moves: Moves| slot_of(self.slots, shape, moves);
+            let named = shape
+                .id
+                .as_deref()
+                .and_then(|id| Id::new(id).ok())
+                .or_else(|| outer.named.clone());
+            let tip = shape
+                .tip
+                .as_deref()
+                .map(Arc::from)
+                .or_else(|| outer.tip.clone());
+            // A track takes the place of what the shape gives, and of what it would take from its groups.
+            let own = |tracked: Option<u16>, given: Option<Color>| match (tracked, given) {
+                (Some(at), _) => Source::Tracked(at),
+                (None, Some(color)) => Source::Given(color),
+                (None, None) => Source::None,
+            };
+            let mut shown = outer.shown.clone();
+            shown.extend(slot(Moves::Shown));
+            let mut opacities = outer.opacities.clone();
+            let opacity = match slot(Moves::Opacity) {
+                Some(at) => {
+                    opacities.push(at);
+                    outer.opacity
+                }
+                None => outer.opacity * shape.opacity.unwrap_or(1.0),
+            };
+            let stroke_width = match (slot(Moves::StrokeWidth), shape.stroke_width) {
+                (Some(at), _) => Source::Tracked(at),
+                (None, Some(width)) => Source::Given(width),
+                (None, None) => Source::None,
+            };
+            let inherited = Inherited {
+                transform: outer.transform,
+                stroke: own(slot(Moves::Stroke), color(shape.stroke.as_ref())).or(outer.stroke),
+                stroke_width: stroke_width.or(outer.stroke_width),
+                fill: own(slot(Moves::Fill), color(shape.fill.as_ref())).or(outer.fill),
+                tip,
+                opacity,
+                named,
+                joint: outer.joint,
+                reach: outer.reach,
+                shown,
+                opacities,
+            };
+            if let Geometry::Group(inner) = &shape.geometry {
+                let [moved, turn, scale] = [Moves::Move, Moves::Turn, Moves::Scale].map(slot);
+                let group = if moved.is_none() && turn.is_none() && scale.is_none() {
+                    Inherited {
+                        transform: outer.transform.then(group_map(shape)),
+                        ..inherited
+                    }
+                } else {
+                    let given = shape.scale.map(|scale| scale.pair());
+                    let reach = match scale {
+                        Some(at) => f64::from_bits(self.motion.0[usize::from(at)].reach),
+                        None => given.map_or(1.0, |[x, y]| x.abs().max(y.abs())),
+                    };
+                    let joint = u16::try_from(self.joints.len()).ok();
+                    self.joints.push(Joint {
+                        parent: outer.joint,
+                        pre: outer.transform,
+                        moved: moved.map_or(Part::Given(shape.moved), Part::Tracked),
+                        turn: turn.map_or(Part::Given(shape.turn), Part::Tracked),
+                        scale: scale.map_or(Part::Given(given), Part::Tracked),
+                    });
+                    Inherited {
+                        transform: Transform::IDENTITY,
+                        joint,
+                        reach: outer.reach * outer.transform.stretch() * reach,
+                        ..inherited
+                    }
+                };
+                self.all(inner, &group);
+                continue;
+            }
+            let reach = inherited.reach.max(f64::MIN_POSITIVE);
+            self.shapes
+                .push(ready(shape, &inherited, self.flatness / reach));
+        }
     }
 }
 
@@ -392,12 +830,25 @@ fn corner_radius(w: f64, h: f64, radius: f64) -> f64 {
 /// counted without making them: a line's two, a polyline's or a polygon's own, a text's one, and the points an arc, a
 /// circle, a rectangle's rounded corners or a curve is cut into, by the same counts as the cut ([`pieces`],
 /// [`bezier_pieces`]), an arc's band twice its curve's and a slice one more, for its centre.
-pub fn drawn_points(shapes: &[Shape], map: Transform, flatness: f64) -> usize {
+///
+/// A group whose scale a track moves, as `scaled` says, is counted at the largest scale its keys reach.
+pub fn drawn_points(
+    shapes: &[Shape],
+    map: Transform,
+    flatness: f64,
+    scaled: &dyn Fn(&Shape) -> Option<f64>,
+) -> usize {
     let local = local_flatness(flatness, map);
     shapes
         .iter()
         .map(|shape| match &shape.geometry {
-            Geometry::Group(inner) => drawn_points(inner, map.then(group_map(shape)), flatness),
+            Geometry::Group(inner) => {
+                let group = match scaled(shape) {
+                    Some(reach) => Transform([reach, 0.0, 0.0, reach, 0.0, 0.0]),
+                    None => group_map(shape),
+                };
+                drawn_points(inner, map.then(group), flatness, scaled)
+            }
             Geometry::Line(_) => 2,
             Geometry::Polyline(points) | Geometry::Polygon(points) => points.len(),
             Geometry::Text(_) => 1,
@@ -428,21 +879,38 @@ fn ready(shape: &Shape, given: &Inherited, flatness: f64) -> Ready {
     let map = given.transform;
     // The flatness in the shape's own units, which the map stretches.
     let local = local_flatness(flatness, map);
-    let stroke_given = given.stroke.is_some() || shape.stroke.is_some();
+    let stroke_given = !given.stroke.is_none() || shape.stroke.is_some();
     let is_text = matches!(shape.geometry, Geometry::Text(_));
     // A line or a polyline has no area: a fill, its own or its group's, neither fills it nor changes how it draws.
-    let fill = given
-        .fill
-        .filter(|_| !matches!(shape.geometry, Geometry::Line(_) | Geometry::Polyline(_)));
+    let fill_source = if matches!(shape.geometry, Geometry::Line(_) | Geometry::Polyline(_)) {
+        Source::None
+    } else {
+        given.fill
+    };
+    // A fill a track gives is there at every position: what the shape is made of follows from it as from a given
+    // fill, and the colour from the track's value in a pass. The colour kept here is never painted.
+    let fill = match fill_source {
+        Source::None => None,
+        Source::Given(color) => Some(color),
+        Source::Tracked(_) => Some(Color::Rgb([0, 0, 0])),
+    };
     // A shape with neither stroke nor fill is stroked in the theme's text colour; a text is drawn in its fill.
     let stroke = (!is_text && (stroke_given || fill.is_none())).then(|| Stroke {
-        color: given.stroke,
-        width: given.stroke_width.unwrap_or(1.0) * map.width_scale(),
+        color: given.stroke.given(),
+        width: given.stroke_width.given().unwrap_or(1.0) * map.width_scale(),
     });
+    let width_moves = stroke.is_some() && given.stroke_width.tracked().is_some();
     let place = |points: Vec<Point>| -> Vec<Point> {
         points.into_iter().map(|point| map.apply(point)).collect()
     };
     let arrow = shape.arrow;
+    let mut line_kept = None;
+    let mut open = |line: Vec<Point>, area: Option<Area>, arrow: Option<Arrow>, stroke| {
+        if let (true, Some(arrow)) = (width_moves, arrow) {
+            line_kept = Some((line.clone(), arrow));
+        }
+        open(line, area, arrow, stroke)
+    };
     let form = match &shape.geometry {
         Geometry::Line([x1, y1, x2, y2]) => {
             open(place(vec![[*x1, *y1], [*x2, *y2]]), None, arrow, stroke)
@@ -517,6 +985,20 @@ fn ready(shape: &Shape, given: &Inherited, flatness: f64) -> Ready {
             heads: Vec::new(),
         },
     };
+    let motion = ShapeMotion {
+        joint: given.joint,
+        shown: given.shown.clone(),
+        opacity: given.opacities.clone(),
+        fill: fill_source.tracked(),
+        stroke: stroke.and(given.stroke.tracked()),
+        width: stroke.and(
+            given
+                .stroke_width
+                .tracked()
+                .map(|at| (at, map.width_scale())),
+        ),
+        line: line_kept,
+    };
     Ready {
         form,
         stroke,
@@ -524,6 +1006,7 @@ fn ready(shape: &Shape, given: &Inherited, flatness: f64) -> Ready {
         opacity: given.opacity.clamp(0.0, 1.0) as f32,
         named: given.named.clone(),
         tip: given.tip.clone(),
+        motion: (motion != ShapeMotion::default()).then(|| Box::new(motion)),
     }
 }
 
@@ -951,6 +1434,110 @@ fn paint_color(color: Option<Color>, visuals: &egui::Visuals, opacity: f32) -> e
 /// units.
 pub type Texts = Vec<(usize, [Point; 4])>;
 
+/// What a pass drew of a drawing, for a click and the pointer to find it there: where its texts went ([`Texts`]),
+/// the values its tracks gave, in its motion's order, and where each of its joints was.
+#[derive(Debug, Clone, Default)]
+pub struct Frame {
+    pub texts: Texts,
+    values: Vec<Option<Moved>>,
+    poses: Vec<Transform>,
+}
+
+/// The value at `at` of `values`.
+fn value(values: &[Option<Moved>], at: u16) -> Option<Moved> {
+    values.get(usize::from(at)).copied().flatten()
+}
+
+impl Ready {
+    /// Whether a pass whose tracks give `values` draws it: while each `shown` a track moves of it and its groups
+    /// gives true.
+    fn shown(&self, values: &[Option<Moved>]) -> bool {
+        self.motion.as_ref().is_none_or(|motion| {
+            motion
+                .shown
+                .iter()
+                .all(|at| value(values, *at).and_then(Moved::bool).unwrap_or(true))
+        })
+    }
+
+    /// Its opacity in such a pass: its own, by each a track gives it and its groups, each held to 0 to 1.
+    fn opacity_in(&self, values: &[Option<Moved>]) -> f32 {
+        let Some(motion) = &self.motion else {
+            return self.opacity;
+        };
+        motion.opacity.iter().fold(self.opacity, |opacity, at| {
+            let by = value(values, *at).and_then(Moved::number).unwrap_or(1.0);
+            opacity * by.clamp(0.0, 1.0) as f32
+        })
+    }
+
+    /// Its stroke's width in such a pass, in its units: a track's when one moves it, at least 0.
+    fn width_in(&self, values: &[Option<Moved>]) -> Option<f64> {
+        let stroke = self.stroke?;
+        Some(match self.motion.as_ref().and_then(|motion| motion.width) {
+            Some((at, scale)) => value(values, at)
+                .and_then(Moved::number)
+                .map_or(stroke.width, |width| width.max(0.0) * scale),
+            None => stroke.width,
+        })
+    }
+
+    /// The colour of its fill in such a pass, on the theme `visuals`, at `opacity`. A fill a track gives that has no
+    /// value in the pass is the theme's text colour, as a stroke's is: the colour it was made ready with is a stand-in.
+    fn fill_in(
+        &self,
+        values: &[Option<Moved>],
+        visuals: &egui::Visuals,
+        opacity: f32,
+    ) -> egui::Color32 {
+        match self.motion.as_ref().and_then(|motion| motion.fill) {
+            Some(at) => value(values, at)
+                .and_then(|moved| moved.colour(visuals.dark_mode))
+                .map_or_else(
+                    || paint_color(None, visuals, opacity),
+                    |colour| colour.gamma_multiply(opacity),
+                ),
+            None => paint_color(self.fill, visuals, opacity),
+        }
+    }
+
+    /// The colour of its stroke in such a pass, as [`Ready::fill_in`] gives its fill's.
+    fn stroke_in(
+        &self,
+        values: &[Option<Moved>],
+        visuals: &egui::Visuals,
+        opacity: f32,
+    ) -> egui::Color32 {
+        let tracked = self.motion.as_ref().and_then(|motion| motion.stroke);
+        match tracked.and_then(|at| value(values, at)?.colour(visuals.dark_mode)) {
+            Some(colour) => colour.gamma_multiply(opacity),
+            None => paint_color(
+                self.stroke.and_then(|stroke| stroke.color),
+                visuals,
+                opacity,
+            ),
+        }
+    }
+
+    /// Its lines and its arrows' heads made again for a stroke `width` wide, when a track moves its width and it has
+    /// an arrow; none otherwise, when those it was made with hold.
+    fn reshaped(&self, width: f64) -> Option<Form> {
+        let (line, arrow) = self.motion.as_ref()?.line.as_ref()?;
+        Some(open(
+            line.clone(),
+            None,
+            Some(*arrow),
+            Some(Stroke { color: None, width }),
+        ))
+    }
+
+    /// The map from its units to the view's in a pass whose joints are at `poses`; none outside every joint.
+    fn pose(&self, poses: &[Transform]) -> Option<Transform> {
+        let joint = self.motion.as_ref()?.joint?;
+        poses.get(usize::from(joint)).copied()
+    }
+}
+
 /// A drawing as a pass drew it at its place: what a click on it and the pointer over it find there.
 #[derive(Clone)]
 pub struct Placed {
@@ -958,9 +1545,8 @@ pub struct Placed {
     pub place: egui::Rect,
     /// Its view, `[x, y, w, h]` in its units.
     pub view: [f64; 4],
-    /// The drawing, when it was there to draw, with where each of its texts was drawn, by the shape's place in the
-    /// drawing's order, as four corners in its units.
-    pub ready: Option<(Arc<ShownDrawing>, Texts)>,
+    /// The drawing, when it was there to draw, with what the pass drew of it ([`Frame`]).
+    pub ready: Option<(Arc<ShownDrawing>, Frame)>,
 }
 
 impl Placed {
@@ -978,11 +1564,11 @@ impl Placed {
     /// The id of the topmost shape with an id, its own or its group's, under the spot `at` of the page: its fill, its
     /// stroke within [`HIT_POINTS`] of it, or its words.
     pub fn shape_at(&self, at: egui::Pos2) -> Option<Id> {
-        let (drawing, texts) = self.ready.as_ref()?;
+        let (drawing, frame) = self.ready.as_ref()?;
         let point = self.exact(at)?;
         let found = topmost(
             drawing,
-            texts,
+            frame,
             point,
             HIT_POINTS / self.fit().scale(),
             |shape| shape.named.is_some(),
@@ -992,11 +1578,11 @@ impl Placed {
 
     /// The tip of the topmost shape with one under the spot `at` of the page.
     pub fn tip_at(&self, at: egui::Pos2) -> Option<Arc<str>> {
-        let (drawing, texts) = self.ready.as_ref()?;
+        let (drawing, frame) = self.ready.as_ref()?;
         let point = self.exact(at)?;
         let found = topmost(
             drawing,
-            texts,
+            frame,
             point,
             HIT_POINTS / self.fit().scale(),
             |shape| shape.tip.is_some(),
@@ -1015,22 +1601,38 @@ impl Placed {
 }
 
 /// The place in the drawing's order of the topmost shape that `wanted` takes and `point`, in the view's units, falls
-/// on: in a triangle of its fill, within half its stroke's width and `reach` of its line or in an arrow's head, or
-/// in the four corners `texts` gives its words.
+/// on, as `frame` drew it: in a triangle of its fill, within half its stroke's width and `reach` of its line or in an
+/// arrow's head, or in the four corners the frame gives its words. A path in a joint is looked for in the joint's
+/// units, where the frame put the joint, and a text where the frame drew it, its corners in the view's units; one a
+/// track hid is not found, nor one whose joint's scale shrinks it to nothing.
 fn topmost(
     drawing: &ShownDrawing,
-    texts: &[(usize, [Point; 4])],
+    frame: &Frame,
     point: Point,
     reach: f64,
     wanted: impl Fn(&Ready) -> bool,
 ) -> Option<usize> {
-    let words: HashMap<usize, &[Point; 4]> =
-        texts.iter().map(|(at, corners)| (*at, corners)).collect();
+    let words: HashMap<usize, &[Point; 4]> = frame
+        .texts
+        .iter()
+        .map(|(at, corners)| (*at, corners))
+        .collect();
+    let undone: Vec<Option<Transform>> = frame.poses.iter().map(|pose| pose.inverse()).collect();
     (0..drawing.shapes.len()).rev().find(|at| {
         let shape = &drawing.shapes[*at];
-        if !wanted(shape) {
+        if !wanted(shape) || !shape.shown(&frame.values) {
             return false;
         }
+        let (local, reach) = match shape.motion.as_ref().and_then(|motion| motion.joint) {
+            None => (point, reach),
+            Some(joint) => {
+                let Some(Some(undo)) = undone.get(usize::from(joint)) else {
+                    return false;
+                };
+                let scale = frame.poses[usize::from(joint)].width_scale();
+                (undo.apply(point), reach / scale.max(f64::MIN_POSITIVE))
+            }
+        };
         match &shape.form {
             Form::Text { .. } => words.get(at).is_some_and(|[a, b, c, d]| {
                 in_triangle(point, *a, *b, *c) || in_triangle(point, *a, *c, *d)
@@ -1040,19 +1642,24 @@ fn topmost(
                     && area.as_ref().is_some_and(|area| {
                         area.triangles.iter().any(|[a, b, c]| {
                             in_triangle(
-                                point,
+                                local,
                                 area.outline[*a as usize],
                                 area.outline[*b as usize],
                                 area.outline[*c as usize],
                             )
                         })
                     });
-                let stroked = shape.stroke.is_some_and(|stroke| {
-                    let near = stroke.width / 2.0 + reach;
+                let stroked = shape.width_in(&frame.values).is_some_and(|width| {
+                    let reshaped = shape.reshaped(width);
+                    let (lines, heads) = match &reshaped {
+                        Some(Form::Path { lines, heads, .. }) => (lines, heads),
+                        _ => (lines, heads),
+                    };
+                    let near = width / 2.0 + reach;
                     lines
                         .iter()
-                        .any(|(points, closes)| near_line(points, *closes, point, near))
-                        || heads.iter().any(|[a, b, c]| in_triangle(point, *a, *b, *c))
+                        .any(|(points, closes)| near_line(points, *closes, local, near))
+                        || heads.iter().any(|[a, b, c]| in_triangle(local, *a, *b, *c))
                 });
                 filled || stroked
             }
@@ -1110,24 +1717,42 @@ fn apart_on_page(points: Vec<egui::Pos2>, closes: bool, least: usize) -> Option<
 /// its fill under its stroke, then its arrows' heads; a text in its fill, or the theme's text colour. A path of fewer
 /// than two points apart on the page, a fill of fewer than three, and a text whose size on the page is not finite are
 /// passed over. Gives back where each text was drawn, as four corners in the drawing's units, for a click and the
-/// pointer to find it ([`Placed`]).
-pub fn paint(ui: &egui::Ui, drawing: &ShownDrawing, place: egui::Rect) -> Texts {
+/// pointer to find it ([`Placed`]). `values` are the values the drawing's tracks give in the pass, in the order of
+/// the motion it was made ready for ([`ShownDrawing::motion`]): each joint is placed by them, and each style a track
+/// moves taken from them; a shape a track hides is passed over, as is a text its joint's scale shrinks to nothing,
+/// which its least size on the page would otherwise leave as a speck. A drawing no track moves is painted with none.
+pub fn paint(
+    ui: &egui::Ui,
+    drawing: &ShownDrawing,
+    place: egui::Rect,
+    values: &[Option<Moved>],
+) -> Frame {
     let painter = ui.painter().with_clip_rect(place.intersect(ui.clip_rect()));
     let visuals = ui.visuals();
     let fit = Fit::into_rect(drawing.view, place);
     let scale = fit.scale();
+    let mut frame = Frame {
+        texts: Vec::new(),
+        values: values.to_vec(),
+        poses: drawing.poses(values),
+    };
     if scale <= 0.0 || !scale.is_finite() {
-        return Vec::new();
+        return frame;
     }
-    let on_page = |point: Point| fit.on_page(point);
     let in_units = |at: egui::Pos2| fit.in_units(at);
     let hairline = 1.0 / ui.ctx().pixels_per_point();
-    let mut texts = Vec::new();
     for (index, shape) in drawing.shapes.iter().enumerate() {
+        if !shape.shown(values) {
+            continue;
+        }
+        let pose = shape.pose(&frame.poses);
+        let on_page = |point: Point| fit.on_page(pose.map_or(point, |pose| pose.apply(point)));
+        let opacity = shape.opacity_in(values);
+        let pose_scale = pose.map_or(1.0, Transform::width_scale);
         match &shape.form {
             Form::Path { lines, area, heads } => {
-                if let (Some(fill), Some(area)) = (shape.fill, area) {
-                    let color = paint_color(Some(fill), visuals, shape.opacity);
+                if let (Some(_), Some(area)) = (shape.fill, area) {
+                    let color = shape.fill_in(values, visuals, opacity);
                     let outline: Vec<egui::Pos2> =
                         area.outline.iter().map(|point| on_page(*point)).collect();
                     if area.convex {
@@ -1160,9 +1785,14 @@ pub fn paint(ui: &egui::Ui, drawing: &ShownDrawing, place: egui::Rect) -> Texts 
                         }
                     }
                 }
-                if let Some(stroke) = shape.stroke {
-                    let color = paint_color(stroke.color, visuals, shape.opacity);
-                    let width = (stroke.width * scale) as f32;
+                if let Some(width) = shape.width_in(values) {
+                    let color = shape.stroke_in(values, visuals, opacity);
+                    let reshaped = shape.reshaped(width);
+                    let (lines, heads) = match &reshaped {
+                        Some(Form::Path { lines, heads, .. }) => (lines, heads),
+                        _ => (lines, heads),
+                    };
+                    let width = (width * pose_scale * scale) as f32;
                     for (points, closes) in lines.iter().filter(|_| width > 0.0) {
                         let Some(points) = apart_on_page(
                             points.iter().map(|point| on_page(*point)).collect(),
@@ -1201,9 +1831,13 @@ pub fn paint(ui: &egui::Ui, drawing: &ShownDrawing, place: egui::Rect) -> Texts 
                 align,
                 valign,
             } => {
-                let color = paint_color(shape.fill, visuals, shape.opacity);
-                let points = (*size * scale) as f32;
+                if pose_scale <= 0.0 {
+                    continue;
+                }
+                let color = shape.fill_in(values, visuals, opacity);
+                let points = (*size * pose_scale * scale) as f32;
                 let anchor = on_page(*at);
+                let angle = pose.map_or(*angle, |pose| pose.turned(*angle));
                 if !points.is_finite() || !anchor.x.is_finite() || !anchor.y.is_finite() {
                     continue;
                 }
@@ -1225,7 +1859,7 @@ pub fn paint(ui: &egui::Ui, drawing: &ShownDrawing, place: egui::Rect) -> Texts 
                     Valign::Middle => size.y / 2.0,
                     Valign::Bottom => size.y,
                 };
-                let (sin, cos) = (*angle as f32).sin_cos();
+                let (sin, cos) = (angle as f32).sin_cos();
                 let turn = |x: f32, y: f32| egui::vec2(x * cos - y * sin, x * sin + y * cos);
                 let top_left = anchor - turn(across, down);
                 let corners = [
@@ -1234,14 +1868,14 @@ pub fn paint(ui: &egui::Ui, drawing: &ShownDrawing, place: egui::Rect) -> Texts 
                     top_left + turn(size.x, size.y),
                     top_left + turn(0.0, size.y),
                 ];
-                texts.push((index, corners.map(in_units)));
+                frame.texts.push((index, corners.map(in_units)));
                 painter.add(
-                    egui::epaint::TextShape::new(top_left, galley, color).with_angle(*angle as f32),
+                    egui::epaint::TextShape::new(top_left, galley, color).with_angle(angle as f32),
                 );
             }
         }
     }
-    texts
+    frame
 }
 
 #[cfg(test)]
@@ -1537,9 +2171,13 @@ mod tests {
 
     /// The drawing `wire` as a pass draws it at `place` on a page of the dark theme, with where its texts went.
     fn drawn(wire: Value, place: egui::Rect) -> Placed {
-        let shown = Arc::new(ShownDrawing::of(&drawing(wire.clone())));
+        drawn_with(Arc::new(ShownDrawing::of(&drawing(wire))), place, &[])
+    }
+
+    /// The drawing `shown` as a pass whose tracks give `values` draws it at `place` on a page of the dark theme.
+    fn drawn_with(shown: Arc<ShownDrawing>, place: egui::Rect, values: &[Option<Moved>]) -> Placed {
         let ctx = egui::Context::default();
-        let mut texts = Vec::new();
+        let mut frame = Frame::default();
         ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -1548,14 +2186,14 @@ mod tests {
                 )),
                 ..egui::RawInput::default()
             },
-            |ui| texts = paint(ui, &shown, place),
+            |ui| frame = paint(ui, &shown, place, values),
         )
         .textures_delta
         .clear();
         Placed {
             place,
             view: shown.view,
-            ready: Some((shown, texts)),
+            ready: Some((shown, frame)),
         }
     }
 
@@ -1663,7 +2301,7 @@ mod tests {
         let read = drawing(json!({"view": [0, 0, 1_000_000, 1_000_000], "shapes": circles}));
         let fine = FLATNESS / (2048.0 / 1e6);
         assert!(
-            drawn_points(&read.shapes, Transform::IDENTITY, fine) > MOST_DRAWN_POINTS,
+            drawn_points(&read.shapes, Transform::IDENTITY, fine, &|_| None) > MOST_DRAWN_POINTS,
             "the drawing is past the budget at the finest flatness"
         );
 
@@ -1702,17 +2340,16 @@ mod tests {
             ], "scale": [3, 0.5], "turn": 20}
         ]}));
         for flatness in [0.01, 0.25, 4.0] {
-            let mut shapes = Vec::new();
-            let top = Inherited {
-                transform: Transform::IDENTITY,
-                stroke: None,
-                stroke_width: None,
-                fill: None,
-                tip: None,
-                opacity: 1.0,
-                named: None,
+            let (slots, motion) = (HashMap::new(), Motion::default());
+            let mut made = Making {
+                slots: &slots,
+                motion: &motion,
+                flatness,
+                shapes: Vec::new(),
+                joints: Vec::new(),
             };
-            ready_all(&read.shapes, &top, flatness, &mut shapes);
+            made.all(&read.shapes, &Inherited::top());
+            let shapes = made.shapes;
             let made: usize = shapes
                 .iter()
                 .map(|shape| match &shape.form {
@@ -1727,7 +2364,7 @@ mod tests {
                 // The circle's line leaves out its last point, which is its first.
                 + 1;
             assert_eq!(
-                drawn_points(&read.shapes, Transform::IDENTITY, flatness),
+                drawn_points(&read.shapes, Transform::IDENTITY, flatness, &|_| None),
                 made,
                 "at {flatness}"
             );
@@ -1925,6 +2562,7 @@ mod tests {
                     ui,
                     &shown,
                     egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0)),
+                    &[],
                 );
             },
         );
@@ -1943,5 +2581,354 @@ mod tests {
             }
         }
         assert!(vertices > 0, "the polygon and the text are drawn");
+    }
+
+    /// The tracks `wire`, as a document gives them.
+    fn tracks(wire: Value) -> Vec<Track> {
+        serde_json::from_value(wire).unwrap()
+    }
+
+    /// What `tracks` give at `position`, in the order of `motion`, as a pass works them out.
+    fn values_at(tracks: &[Track], motion: &Motion, position: f64) -> Vec<Option<Moved>> {
+        motion
+            .0
+            .iter()
+            .map(|slot| {
+                let track = tracks.iter().find(|track| {
+                    track.shape.as_ref() == Some(&slot.shape)
+                        && Moves::of(&track.property) == Some(slot.moves)
+                })?;
+                Moved::of(track.sample(position)?)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_group_a_track_moves_is_made_ready_once_in_its_own_units_and_drawn_and_clicked_where_its_value_puts_it()
+     {
+        let wire = json!({"view": [0, 0, 100, 100], "shapes": [
+            {"id": "head", "move": [10, 0], "group": [{"rect": [-5, 0, 10, 100], "fill": "red"}]},
+            {"id": "still", "rect": [90, 0, 10, 10], "fill": "blue"}
+        ]});
+        let moving = tracks(json!([
+            {"clock": "song", "item": "bars", "shape": "head", "property": "move",
+             "keys": [[0, [0, 0]], [4, [80, 0]]]}
+        ]));
+        let motion = Motion::of(&moving).unwrap();
+        let shown = Arc::new(ShownDrawing::moved_by(&drawing(wire), &motion));
+        let place = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+
+        // One joint, the group, whose rect is kept in its own units, round its 0; the other shape as it was.
+        assert_eq!(shown.joints.len(), 1);
+        let Form::Path { lines, .. } = &shown.shapes[0].form else {
+            panic!("a rect");
+        };
+        let xs: Vec<f64> = lines[0].0.iter().map(|[x, _]| *x).collect();
+        assert_eq!(
+            (
+                xs.iter().copied().fold(f64::MAX, f64::min),
+                xs.iter().copied().fold(f64::MIN, f64::max)
+            ),
+            (-5.0, 5.0)
+        );
+        assert!(shown.shapes[1].motion.is_none());
+        for (position, at) in [
+            (0.0, 0.0),
+            (1.0, 20.0),
+            (2.0, 40.0),
+            (4.0, 80.0),
+            (9.0, 80.0),
+        ] {
+            let values = values_at(&moving, &motion, position);
+            let placed = drawn_with(Arc::clone(&shown), place, &values);
+            assert_eq!(
+                placed
+                    .shape_at(egui::pos2(at as f32, 50.0))
+                    .as_ref()
+                    .map(Id::as_str),
+                Some("head"),
+                "at beat {position} the head is at {at}"
+            );
+            // Where the group's own move put it, the track's value stands in its place.
+            if at != 10.0 {
+                assert_ne!(
+                    placed
+                        .shape_at(egui::pos2(10.0, 50.0))
+                        .as_ref()
+                        .map(Id::as_str),
+                    Some("head"),
+                    "at beat {position}"
+                );
+            }
+            assert_eq!(
+                placed
+                    .shape_at(egui::pos2(95.0, 5.0))
+                    .as_ref()
+                    .map(Id::as_str),
+                Some("still")
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_in_a_group_a_track_moves_is_clicked_and_tipped_where_it_is_drawn_and_not_elsewhere() {
+        let wire = json!({"view": [0, 0, 100, 100], "shapes": [
+            {"id": "label", "tip": "the word", "group": [{"text": "now", "at": [0, 50], "size": 10}]}
+        ]});
+        let moving = tracks(json!([
+            {"clock": "song", "item": "bars", "shape": "label", "property": "move",
+             "keys": [[0, [0, 0]], [4, [80, 0]]]}
+        ]));
+        let motion = Motion::of(&moving).unwrap();
+        let shown = Arc::new(ShownDrawing::moved_by(&drawing(wire), &motion));
+        let place = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let named = |placed: &Placed, x: f32| {
+            placed
+                .shape_at(egui::pos2(x, 50.0))
+                .map(|id| id.as_str().to_owned())
+        };
+        for (position, at) in [(0.0, 0.0), (2.0, 40.0), (4.0, 80.0)] {
+            let placed = drawn_with(
+                Arc::clone(&shown),
+                place,
+                &values_at(&moving, &motion, position),
+            );
+            assert_eq!(
+                named(&placed, at).as_deref(),
+                Some("label"),
+                "at beat {position} the word is drawn round {at}"
+            );
+            assert_eq!(
+                placed.tip_at(egui::pos2(at, 50.0)).as_deref(),
+                Some("the word")
+            );
+            // Not where it stood before the track moved it, nor as far again past where it is.
+            for elsewhere in [0.0, 2.0 * at] {
+                if elsewhere != at {
+                    assert_eq!(
+                        named(&placed, elsewhere),
+                        None,
+                        "at beat {position}, {elsewhere}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_its_joint_scales_to_nothing_is_neither_drawn_nor_found() {
+        let wire = json!({"view": [0, 0, 100, 100], "shapes": [
+            {"id": "pop", "move": [50, 50], "group": [{"text": "now", "at": [0, 0], "size": 10}]}
+        ]});
+        let growing = tracks(json!([
+            {"clock": "song", "item": "bars", "shape": "pop", "property": "scale", "keys": [[0, 0], [1, 1]]}
+        ]));
+        let motion = Motion::of(&growing).unwrap();
+        let shown = Arc::new(ShownDrawing::moved_by(&drawing(wire), &motion));
+        let place = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        for (position, drawn) in [(0.0, false), (0.5, true), (1.0, true)] {
+            let placed = drawn_with(
+                Arc::clone(&shown),
+                place,
+                &values_at(&growing, &motion, position),
+            );
+            let Some((_, frame)) = placed.ready.as_ref() else {
+                panic!("drawn");
+            };
+            assert_eq!(frame.texts.len(), usize::from(drawn), "at beat {position}");
+            assert_eq!(
+                placed.shape_at(egui::pos2(50.0, 50.0)).is_some(),
+                drawn,
+                "at beat {position}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scale_key_past_the_most_cut_scale_cuts_its_group_for_that_and_leaves_the_other_curves_as_they_were()
+     {
+        // A still circle first, then a group of 150 rings that a track may scale a long way.
+        let rings: Vec<Value> = (0..150)
+            .map(|at| json!({"circle": [at % 15 * 6, at / 15 * 6, 2]}))
+            .collect();
+        let wire = json!({"view": [0, 0, 100, 100], "shapes": [
+            {"circle": [50, 50, 40], "stroke": "blue"},
+            {"id": "zoom", "group": rings}
+        ]});
+        let made = |keys: Option<Value>| {
+            let motion = keys.map_or_else(Motion::default, |keys| {
+                Motion::of(&tracks(json!([
+                    {"clock": "song", "item": "bars", "shape": "zoom", "property": "scale", "keys": keys}
+                ])))
+                .unwrap()
+            });
+            let shown = ShownDrawing::moved_by(&drawing(wire.clone()), &motion);
+            (
+                motion,
+                lines_of(&shown, 0)[0].0.len(),
+                lines_of(&shown, 1)[0].0.len(),
+            )
+        };
+        let (_, still, ring) = made(None);
+        let (capped, still_capped, ring_capped) = made(Some(json!([[0, 1], [4, MOST_CUT_SCALE]])));
+        let (far, still_far, ring_far) = made(Some(json!([[0, 1], [4, 100_000]])));
+        assert_eq!(far.0[0].reach, MOST_CUT_SCALE.to_bits());
+        assert_eq!(
+            far, capped,
+            "a key past it makes the drawing ready as one at it"
+        );
+        assert_eq!((still_far, ring_far), (still_capped, ring_capped));
+        assert_eq!(
+            still_far, still,
+            "the still circle is cut as without the track"
+        );
+        assert!(
+            ring_far > 4 * ring,
+            "{ring_far} points a ring cut for {MOST_CUT_SCALE} times, {ring} at 1"
+        );
+    }
+
+    #[test]
+    fn a_fill_a_track_gives_is_the_themes_text_colour_in_a_pass_that_has_no_value_for_it() {
+        let fill = tracks(json!([
+            {"clock": "song", "item": "bars", "shape": "dot", "property": "fill",
+             "keys": [[0, "#ff0000"], [2, "#0000ff"]]}
+        ]));
+        let motion = Motion::of(&fill).unwrap();
+        let shown = ShownDrawing::moved_by(
+            &drawing(json!({"view": [0, 0, 100, 100], "shapes": [
+                {"id": "dot", "circle": [50, 50, 20], "fill": "green"}
+            ]})),
+            &motion,
+        );
+        let dot = &shown.shapes[0];
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            assert_eq!(dot.fill_in(&[None], &visuals, 1.0), visuals.text_color());
+            assert_eq!(
+                dot.fill_in(&values_at(&fill, &motion, 0.0), &visuals, 1.0),
+                shade(Color::Rgb([255, 0, 0]), visuals.dark_mode)
+            );
+        }
+    }
+
+    #[test]
+    fn a_colour_track_goes_from_key_to_key_in_linear_light_after_each_is_shaded_for_the_theme() {
+        let (red, blue) = (Color::Rgb([255, 0, 0]), Color::Rgb([0, 0, 255]));
+        let half = Moved::Colour(red, blue, 0.5).colour(true).unwrap();
+        let mid = egui::ecolor::gamma_u8_from_linear_f32(0.5);
+        assert_eq!(half, egui::Color32::from_rgb(mid, 0, mid));
+        assert!(
+            mid > 180,
+            "brighter than the sRGB numbers' half, 128: {mid}"
+        );
+        assert_eq!(
+            Moved::Colour(red, blue, 0.0).colour(true),
+            Some(shade(red, true))
+        );
+        assert_eq!(
+            Moved::Colour(red, blue, 1.0).colour(false),
+            Some(shade(blue, false))
+        );
+        // A named colour is shaded for each theme before the two are mixed.
+        let named = Color::parse("green").unwrap();
+        for dark in [true, false] {
+            assert_eq!(
+                Moved::Colour(named, named, 0.5).colour(dark),
+                Some(shade(named, dark))
+            );
+        }
+        // From the tracks' keys, as a pass samples them.
+        let fill = tracks(json!([
+            {"clock": "song", "item": "bars", "shape": "dot", "property": "fill",
+             "keys": [[0, "#ff0000"], [2, "#0000ff"]]}
+        ]));
+        assert_eq!(
+            Moved::of(fill[0].sample(1.0).unwrap())
+                .unwrap()
+                .colour(true),
+            Some(half)
+        );
+    }
+
+    #[test]
+    fn a_group_a_track_scales_has_its_curves_cut_for_the_largest_scale_its_keys_reach() {
+        let wire = json!({"view": [0, 0, 100, 100], "shapes": [
+            {"id": "ring", "group": [{"circle": [0, 0, 10]}]}
+        ]});
+        let points = |keys: Value| {
+            let scaling = tracks(json!([
+                {"clock": "song", "item": "bars", "shape": "ring", "property": "scale", "keys": keys}
+            ]));
+            let shown =
+                ShownDrawing::moved_by(&drawing(wire.clone()), &Motion::of(&scaling).unwrap());
+            let Form::Path { lines, .. } = &shown.shapes[0].form else {
+                panic!("a circle");
+            };
+            lines[0].0.len()
+        };
+        let (small, large) = (
+            points(json!([[0, 1], [4, 1]])),
+            points(json!([[0, 1], [4, [8, 2]]])),
+        );
+        assert!(
+            large > 2 * small,
+            "{small} points at a scale of 1, {large} at 8"
+        );
+    }
+
+    #[test]
+    fn a_shape_a_track_hides_is_neither_drawn_nor_found_and_opacities_multiply_down_its_groups() {
+        let wire = json!({"view": [0, 0, 100, 100], "shapes": [
+            {"id": "group", "opacity": 0.5, "group": [
+                {"id": "dot", "circle": [50, 50, 20], "fill": "red", "opacity": 0.8}
+            ]}
+        ]});
+        let moving = tracks(json!([
+            {"clock": "song", "item": "bars", "shape": "dot", "property": "shown", "keys": [[0, true], [2, false]]},
+            {"clock": "song", "item": "bars", "shape": "group", "property": "opacity",
+             "keys": [[0, 1], [2, 0.25]]}
+        ]));
+        let motion = Motion::of(&moving).unwrap();
+        let shown = Arc::new(ShownDrawing::moved_by(&drawing(wire), &motion));
+        let place = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let centre = egui::pos2(50.0, 50.0);
+
+        let values = values_at(&moving, &motion, 1.0);
+        // The group's track takes the place of its own 0.5: 0.625 at beat 1, by the dot's own 0.8.
+        assert!((shown.shapes[0].opacity_in(&values) - 0.5).abs() < 1e-6);
+        let placed = drawn_with(Arc::clone(&shown), place, &values);
+        assert_eq!(
+            placed.shape_at(centre).as_ref().map(Id::as_str),
+            Some("dot")
+        );
+        let hidden = values_at(&moving, &motion, 2.0);
+        assert!(!shown.shapes[0].shown(&hidden));
+        let placed = drawn_with(Arc::clone(&shown), place, &hidden);
+        assert_eq!(placed.shape_at(centre), None);
+    }
+
+    #[test]
+    fn an_arrow_whose_stroke_width_a_track_moves_has_heads_made_for_the_width_of_the_pass() {
+        let wire = json!({"view": [0, 0, 100, 100], "shapes": [
+            {"id": "pointer", "line": [0, 50, 100, 50], "arrow": "end"}
+        ]});
+        let widening = tracks(json!([
+            {"clock": "song", "item": "bars", "shape": "pointer", "property": "stroke_width",
+             "keys": [[0, 1], [4, 5]]}
+        ]));
+        let motion = Motion::of(&widening).unwrap();
+        let shown = ShownDrawing::moved_by(&drawing(wire), &motion);
+        let shape = &shown.shapes[0];
+        let head_length = |width: f64| {
+            let Some(Form::Path { heads, .. }) = shape.reshaped(width) else {
+                panic!("made again");
+            };
+            100.0 - heads[0][1][0]
+        };
+        let values = values_at(&widening, &motion, 2.0);
+        assert_eq!(shape.width_in(&values), Some(3.0));
+        // Five widths long, as a head made with the shape is.
+        assert!((head_length(3.0) - 15.0).abs() < 1e-9);
+        assert!((head_length(5.0) - 25.0).abs() < 1e-9);
     }
 }

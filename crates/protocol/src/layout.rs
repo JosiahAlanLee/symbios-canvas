@@ -156,6 +156,32 @@ impl Node {
         }
     }
 
+    /// The names of the board's clocks the layout's nodes' `shown` read, depth first, with the place of the node that
+    /// reads each, a name once for each place that names it.
+    pub fn shown_clocks(&self) -> Vec<(String, &Id)> {
+        let mut found = Vec::new();
+        self.walk("layout", &mut |place, node| {
+            if let Some(shown) = &node.live.shown {
+                found.extend(
+                    shown
+                        .clocks()
+                        .into_iter()
+                        .map(|clock| (place.to_owned(), clock)),
+                );
+            }
+        });
+        found
+    }
+
+    /// The node of the id `id`, depth first; none when the layout gives no node that id (canvas #50: what a track or a
+    /// transition names by `node`).
+    pub fn with_id(&self, id: &Id) -> Option<&Node> {
+        if self.id.as_ref() == Some(id) {
+            return Some(self);
+        }
+        self.children().iter().find_map(|child| child.with_id(id))
+    }
+
     /// Whether the layout holds a `scroll` node anywhere, which makes its board fill the window rather than scroll
     /// as a whole.
     pub fn has_scroll(&self) -> bool {

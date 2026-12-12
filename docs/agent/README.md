@@ -8,33 +8,36 @@ prints what the running canvas has: its kinds of item, the requests it answers a
 [../protocol.md](../protocol.md) is the wire under them.
 
 **What works today (2026-12-12: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
-scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts, whether the
-person is there and drawings):** `canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board new`,
-`apply`, `patch`, `list`, `get`, `remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG or
-JPEG image, a table (CSV or JSON), or a styled text or a code view (JSON), or a drawing (JSON), from a file or stdin,
-`item remove`, `canvas kinds`, which asks the running canvas what it has, `layout set`, which arranges a board's items
-in rows, columns, pages, scrolling regions and layers, `state get` and `state set`, and `events` and `watch`, which tell
-you what the person did. `board apply` makes a whole board from one document in one call, and `board patch` changes one
-by a list of small changes in one call; `canvas show notes.md plot.png` puts files on a board with no document to write.
-The canvas keeps its own copy of each content, so a board does not miss a source file you delete, and a file travels
-once: `board apply`, `board patch` and `show` send only the files the canvas lacks, and `content put` keeps one by
-itself, which `item put --hash` then names on any board. Every change is a revision on disk: boards survive a restart at
-their latest revision, and `board get <id> --revision N` reads an older one back. `canvas snapshot` draws a board, or
-one item of it, as the window shows it, to a PNG you can read, also while the window is minimized. A board holds named
-values, its state, which its document declares: `state get` reads them and `state set` sets them, and the person changes
-them with its controls, items they operate: a button, a toggle, a choice, a slider, a number and a text field. What the
-person does reaches you as events: `canvas events` reads them, and waits for the next with `--wait`, and `canvas watch`
-prints each as it happens. A board also acts by itself, with no agent attached: a click, a key or a change of a value
-runs its actions, which set, toggle or step its values, turn its pages and send you an event; and a property of an item
-can follow its values, so that the item shows, hides, greys or frames itself as they change. The person leaves notes on
-a board, on an item or at a pixel of an image, which reach you as events, and you answer with notes of your own. `canvas
-ask` puts a question with choices or a field to the person, and each board lets the person say whether it helped.
-`canvas code` shows lines of a file, numbered, coloured and marked, and `canvas diff` what changed between two files; a
-`styled` item shows words in colours, with links that run actions. `canvas chat` puts a conversation on a board, where
-`canvas say` adds your lines and the person writes theirs, which reach you as events. The person sees which of their
-sends you have read, and whether you listen, and `canvas status` tells you what the window knows of whether the person
-is there. A `draw` item shows shapes you place in units of your own, and a click on one names it. `canvas` refuses the
-commands still to come as `unknown_command`. This page grows with every milestone and says what works.
+scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts and whether
+the person is there, and of M3 drawings, clocks, tracks, transitions and snapshots at a moment):** `canvas help`,
+`start`, `status`, `stop`, `restart`, the board commands `board new`, `apply`, `patch`, `list`, `get`, `remove` and
+`show`, and items: `item put` of a text, a Markdown document, a PNG or JPEG image, a table (CSV or JSON), or a styled
+text or a code view (JSON), or a drawing (JSON), from a file or stdin, `item remove`, `canvas kinds`, which asks the
+running canvas what it has, `layout set`, which arranges a board's items in rows, columns, pages, scrolling regions and
+layers, `state get` and `state set`, `clock`, which plays, pauses and seeks a board's clocks, and `events` and `watch`,
+which tell you what the person did. `board apply` makes a whole board from one document in one call, and `board patch`
+changes one by a list of small changes in one call; `canvas show notes.md plot.png` puts files on a board with no
+document to write. The canvas keeps its own copy of each content, so a board does not miss a source file you delete, and
+a file travels once: `board apply`, `board patch` and `show` send only the files the canvas lacks, and `content put`
+keeps one by itself, which `item put --hash` then names on any board. Every change is a revision on disk: boards survive
+a restart at their latest revision, and `board get <id> --revision N` reads an older one back. `canvas snapshot` draws a
+board, or one item of it, as the window shows it, to a PNG you can read, also while the window is minimized. A board
+holds named values, its state, which its document declares: `state get` reads them and `state set` sets them, and the
+person changes them with its controls, items they operate: a button, a toggle, a choice, a slider, a number and a text
+field. What the person does reaches you as events: `canvas events` reads them, and waits for the next with `--wait`, and
+`canvas watch` prints each as it happens. A board also acts by itself, with no agent attached: a click, a key or a
+change of a value runs its actions, which set, toggle or step its values, turn its pages and send you an event; and a
+property of an item can follow its values, so that the item shows, hides, greys or frames itself as they change. The
+person leaves notes on a board, on an item or at a pixel of an image, which reach you as events, and you answer with
+notes of your own. `canvas ask` puts a question with choices or a field to the person, and each board lets the person
+say whether it helped. `canvas code` shows lines of a file, numbered, coloured and marked, and `canvas diff` what
+changed between two files; a `styled` item shows words in colours, with links that run actions. `canvas chat` puts a
+conversation on a board, where `canvas say` adds your lines and the person writes theirs, which reach you as events. The
+person sees which of their sends you have read, and whether you listen, and `canvas status` tells you what the window
+knows of whether the person is there. A `draw` item shows shapes you place in units of your own, and a click on one
+names it. A board keeps time by itself: a clock with a tempo runs actions on its beats and moves properties along
+tracks, and `canvas snapshot --at` draws the board as it would stand at a moment. `canvas` refuses the commands still to
+come as `unknown_command`. This page grows with every milestone and says what works.
 
 | Topic | Read it before |
 | --- | --- |
@@ -350,6 +353,36 @@ over a shape with a `tip`, its words show. A text takes its colour from `fill`, 
 in it: keep labels in a group of their own. A line or a polyline is never filled, so a group's `fill` leaves it in the
 theme's text colour unless it or its group gives a `stroke`. Colours are the span colours (see Code and diffs). The
 protocol page's "Drawings" has every field, the limits, and the chord box and a circle of fifths in full.
+
+## Time: clocks, tracks and moments
+
+A board keeps time by itself, with you away: a song's beat, a slide show's pace, a timer. Its document declares
+`clocks`, each by a name, with a `tempo` in beats a minute (60 when not given, so that it counts seconds), or `{"value":
+"bpm"}` so that a slider of `bpm` sets it; a `loop`, `[from, to]` in beats; and `cues`, actions that run as it passes a
+beat, `{"at": 4, "do": [...]}`, or every so many beats, `{"every": 1, "do": [...]}`. A clock new to a board stands at 0,
+paused. The person plays it with a `transport` item, `{"kind": "transport", "clock": "song"}`: a button, the position
+and a slider that seeks. Or a key you bind does, `"keys": {"Space": [{"clock": "song", "transport": "toggle"}]}`, and so
+does any action list, with `seek` as well. You move it with `canvas clock song song play`, `pause`, `toggle` or `seek
+16`, and `canvas state get` shows where each clock stands. A cue's `send` reaches you as an event `by` `clock`, with the
+clock and the cue's beat in `at`, and marks nothing unread. A clock keeps to the system's clock, not to frames: it keeps
+time while the window is covered or minimized, though a cue then runs later after its beat, and the event's `time` says
+when.
+
+What should move with the beat is a track: `{"clock": "song", "item": "bars", "shape": "playhead", "property": "move",
+"keys": [[0, [0, 0]], [16, [640, 0]]]}` moves a drawing's group with the clock, round its loop, and stands where a
+paused clock stands. A track moves an item's live properties (`shown`, `title`, `caption`, `text` and the like), a
+layout node's `shown` or a pages node's `page`, or a drawing's shape: its `shown`, `opacity`, `fill`, `stroke` and
+`stroke_width`, and a group's `move`, `turn` and `scale`. Two keys at one beat make a jump, and `ease` is `step`,
+`linear`, the default, `in`, `out` or `in_out`. A property a track moves takes no live expression. Write what follows
+the beat as a track, not as a cue that sets a value: a track's value follows the clock's position alone, so it is right
+however the clock got there, after a seek too. `transitions` ease what changes otherwise: `{"node": "words", "property":
+"page", "secs": 0.4}` slides a deck's page, and `shown` fades an item or a node in and out.
+
+You cannot watch a board move, so read it from pictures. `canvas snapshot song --out song.png --at song=0 --at song=4
+--at song=8` draws the board as it would stand at each moment, side by side, each frame under a band that names it,
+without moving the board the person sees; a bare `--at 8` names the board's one clock, and `--state part=1` puts a value
+in place in every moment. No cue runs in a moment. The answer's `frames` say where each frame is in the picture. The
+protocol page's "Clocks", "Tracks and transitions" and "snapshot" have every field and limit.
 
 ## A canvas older than your command line
 

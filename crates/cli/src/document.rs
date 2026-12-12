@@ -11,19 +11,21 @@
 //! place, before anything goes out. What only the canvas can check, an image's pixels and a content named by its hash,
 //! the canvas checks, and answers so as well.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
+use symbios_canvas_protocol::track::{Found, Listed, Track, Transition};
 use symbios_canvas_protocol::{
-    Action, Change, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind, Links,
-    Live, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Mark, Node,
+    Action, Change, Clocks, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind,
+    Links, Live, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Mark, Node,
     Problem, SharedCells, State, StateType, StateValue, When, action_problems,
     board_expression_problem, board_marks_problem, check_label, check_layouts_len,
-    check_span_links, check_state_change, content_cap_failure, control_problems, document_problems,
-    doing_problems, live_problems, page_problems, state_problems,
+    check_span_links, check_state_change, clock_problems, clock_use_problems, content_cap_failure,
+    control_problems, document_problems, doing_problems, live_problems, page_problems,
+    state_problems, track_problems,
 };
 
 use crate::Env;
@@ -45,6 +47,13 @@ pub struct Document {
     pub keys: Keys,
     /// What the board does as its values change; nothing when the document gives no `when`.
     pub when: Vec<When>,
+    /// The clocks the board runs, by name; none when the document declares none.
+    pub clocks: Clocks,
+    /// The tracks that move the board's properties with its clocks (canvas #50); none when the document gives none.
+    pub tracks: Vec<Track>,
+    /// The transitions that ease the board's properties to their new values (canvas #50); none when the document gives
+    /// none.
+    pub transitions: Vec<Transition>,
     /// The files the items name, each once, in the order the document first names them.
     pub files: Vec<Named>,
 }
@@ -128,6 +137,12 @@ struct Written<'a> {
     keys: Option<&'a RawValue>,
     #[serde(default, borrow, rename = "when")]
     whens: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    clocks: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    tracks: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    transitions: Option<&'a RawValue>,
 }
 
 /// A document's `state` as it is written: each name as written with its starting value's text, in the order written,
@@ -209,7 +224,7 @@ struct FileContent {
 
 /// What every problem of a document that does not read is told to do.
 const UNREAD_HINT: &str = "write the document as JSON: {\"title\": ..., \"items\": [...], \"layout\": ..., \"state\": \
-                           {...}, \"keys\": {...}, \"when\": [...]}, each item as `item_put` carries it, whose content may give \"file\" in place of its \
+                           {...}, \"keys\": {...}, \"when\": [...], \"clocks\": {...}, \"tracks\": [...], \"transitions\": [...]}, each item as `item_put` carries it, whose content may give \"file\" in place of its \
                            own field; `canvas help board apply` shows one, and `canvas kinds` lists each kind's fields";
 
 /// What a document's `keys` or `when` that does not read is told to do.
@@ -420,6 +435,22 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
             .ok(),
     };
     let doing = (keys.unwrap_or_default(), when.unwrap_or_default());
+    // The clocks, read on their own as well.
+    let clocks: Clocks = match written.clocks {
+        None => Clocks::default(),
+        Some(raw) => serde_json::from_str(raw.get())
+            .map_err(|error| problems.push(unread_clocks(&error)))
+            .unwrap_or_default(),
+    };
+    // The tracks and the transitions, each read on its own, so that one that does not read is one problem, at its
+    // place, and the rest are checked.
+    let tracks: Owned<Track> = read_each(written.tracks, "tracks", TRACK_HINT, &mut problems);
+    let transitions: Owned<Transition> = read_each(
+        written.transitions,
+        "transitions",
+        TRANSITION_HINT,
+        &mut problems,
+    );
     // The values the controls show, the values the pages turn on, the keys and whens with their own rules, the
     // values the actions name, and the expressions of the live properties, as the canvas checks them: a state that
     // does not read says nothing of the values, and the keys and whens follow its problems.
@@ -442,6 +473,7 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
             &doing.1,
             declared,
         ));
+        problems.extend(clock_problems(&clocks, declared));
         problems.extend(live_problems(
             read_at
                 .iter()
@@ -453,6 +485,68 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
     } else {
         problems.extend(doing_problems(&doing.0, &doing.1));
     }
+    problems.extend(clock_use_problems(
+        read_at.iter().zip(&items).map(|(index, item)| {
+            let control = match &item.content {
+                Content::Control(control) => Some(control),
+                _ => None,
+            };
+            (
+                *index,
+                &item.id,
+                item.actions.as_slice(),
+                &item.links,
+                &item.live,
+                control,
+            )
+        }),
+        layout.as_ref(),
+        &doing.0,
+        &doing.1,
+        &clocks,
+    ));
+    // The tracks and the transitions against the items, the layout and the clocks, as the canvas checks them; a
+    // drawing named by its hash or read from a file is the canvas's to check for the shapes they name.
+    let shapes: BTreeMap<&Id, HashMap<Id, bool>> = items
+        .iter()
+        .filter_map(|item| match &item.content {
+            Content::Draw(drawing) => Some((&item.id, drawing.shape_ids())),
+            _ => None,
+        })
+        .collect();
+    let glanced_ids: HashSet<Id> = glanced
+        .iter()
+        .filter_map(|(_, glance)| glanced_id(glance.as_ref()))
+        .collect();
+    problems.extend(track_problems(
+        Listed {
+            given: tracks.given,
+            read: tracks
+                .read
+                .iter()
+                .map(|(index, track)| (*index, track))
+                .collect(),
+        },
+        Listed {
+            given: transitions.given,
+            read: transitions
+                .read
+                .iter()
+                .map(|(index, transition)| (*index, transition))
+                .collect(),
+        },
+        &clocks,
+        |id| match items.iter().find(|item| item.id == *id) {
+            Some(item) => Found::Item {
+                kind: item.content.kind(),
+                live: &item.live,
+                shapes: shapes.get(id),
+            },
+            None if glanced_ids.contains(id) => Found::Unread,
+            None => Found::Missing,
+        },
+        layout.as_ref(),
+    ));
     // The board's marks together, then its expressions together, last, as the canvas checks them, whatever the
     // state declares.
     problems.extend(board_marks_problem(
@@ -474,6 +568,7 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
         layout.as_ref(),
         &doing.0,
         &doing.1,
+        &clocks,
     ));
     if !problems.is_empty() {
         return Err(Failure::document(problems));
@@ -486,6 +581,13 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
         state,
         keys,
         when,
+        clocks,
+        tracks: tracks.read.into_iter().map(|(_, track)| track).collect(),
+        transitions: transitions
+            .read
+            .into_iter()
+            .map(|(_, transition)| transition)
+            .collect(),
         files,
     })
 }
@@ -700,6 +802,97 @@ fn unread_doing(what: &str, error: &serde_json::Error) -> Problem {
                 without_place(error)
             ),
             KEYS_HINT,
+        ),
+    )
+}
+
+/// What a document's track that does not read is told to do.
+const TRACK_HINT: &str = "write each track as {\"clock\": \"<clock>\", \"item\": \"<item>\", \"property\": \"<property>\", \
+                          \"keys\": [[<beat>, <value>], ...]}, with \"shape\" for a drawing's shape, or \"node\" in place \
+                          of \"item\", and \"ease\" if it needs one; `canvas kinds` lists the fields in `tracks`";
+
+/// What a document's transition that does not read is told to do.
+const TRANSITION_HINT: &str = "write each transition as {\"node\": \"<node>\", \"property\": \"page\", \"secs\": \
+                               0.4}, or with \"item\" and \"shown\"; `canvas kinds` lists the fields in `transitions`";
+
+/// A document's list `list`, named `what`, each entry read on its own: how many it gives, and those that read, each
+/// with its index; and a problem in `problems` for each that does not, at its place, such as `tracks[2]`, or one at
+/// `what` for a list that is no list.
+fn read_each<T: serde::de::DeserializeOwned>(
+    list: Option<&RawValue>,
+    what: &str,
+    hint: &str,
+    problems: &mut Vec<Problem>,
+) -> Owned<T> {
+    let none = || Owned {
+        given: 0,
+        read: Vec::new(),
+    };
+    let Some(list) = list else {
+        return none();
+    };
+    let entries: Vec<&RawValue> = match serde_json::from_str(list.get()) {
+        Ok(entries) => entries,
+        Err(error) => {
+            problems.push(Problem::new(
+                what,
+                None,
+                Failure::new(
+                    Code::BadDocument,
+                    format!(
+                        "the document's `{what}` does not read: {}",
+                        without_place(&error)
+                    ),
+                    hint,
+                ),
+            ));
+            return none();
+        }
+    };
+    let given = entries.len();
+    let read = entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match serde_json::from_str(entry.get()) {
+            Ok(read) => Some((index, read)),
+            Err(error) => {
+                problems.push(Problem::new(
+                    format!("{what}[{index}]"),
+                    None,
+                    Failure::new(
+                        Code::BadDocument,
+                        format!("{what}[{index}] does not read: {}", without_place(&error)),
+                        hint,
+                    ),
+                ));
+                None
+            }
+        })
+        .collect();
+    Owned { given, read }
+}
+
+/// A list of a document read each entry on its own ([`read_each`]): how many it gives, and each that reads, with its
+/// index among them.
+struct Owned<T> {
+    given: usize,
+    read: Vec<(usize, T)>,
+}
+
+/// The problem of a document's `clocks` that does not read, at `clocks`: it is read on its own, so its line and
+/// column would not be the document's.
+fn unread_clocks(error: &serde_json::Error) -> Problem {
+    Problem::new(
+        "clocks",
+        None,
+        Failure::new(
+            Code::BadDocument,
+            format!(
+                "the document's `clocks` does not read: {}",
+                without_place(error)
+            ),
+            "write `clocks` as an object of clock names, each such as {\"tempo\": 90, \"loop\": [0, 16], \
+             \"cues\": [{\"every\": 1, \"do\": [{\"send\": \"beat\"}]}]}",
         ),
     )
 }
@@ -1744,6 +1937,9 @@ mod tests {
             Document {
                 keys: Default::default(),
                 when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 title: None,
                 items: vec![],
                 layout: None,
@@ -2002,6 +2198,114 @@ mod tests {
         assert_eq!(read.items[0].actions.len(), 1);
         assert!(read.keys.bound("Ctrl+ArrowRight").is_some());
         assert_eq!(read.when.len(), 1);
+    }
+
+    #[test]
+    fn a_documents_clocks_are_read_and_checked_as_the_canvas_checks_them_each_at_its_place() {
+        let dir = TestDir::new("document-clocks");
+
+        let failure = read_in(
+            &dir,
+            r#"{"state": {"bpm": 90, "mood": "calm"}, "items": [
+                {"id": "go", "content": {"kind": "transport", "clock": "ghost"}},
+                {"id": "jump", "content": {"kind": "button", "label": "Jump"}, "do": [{"clock": "song", "seek": 0}]}
+            ], "clocks": {
+                "song": {"tempo": {"value": "mood"}, "loop": [4, 4], "cues": [
+                    {"every": 0.001, "do": [{"send": "beat"}]},
+                    {"at": 1, "do": [{"clock": "other", "transport": "play"}]}
+                ]},
+                "slow": {"tempo": 0}
+            }}"#,
+        )
+        .unwrap_err();
+        let unread = read_in(&dir, r#"{"clocks": [1]}"#).unwrap_err();
+        let read = read_in(
+            &dir,
+            r#"{"state": {"bpm": 90}, "items": [
+                {"id": "go", "content": {"kind": "transport", "clock": "song", "range": [0, 16]}}
+            ], "clocks": {"song": {"tempo": {"value": "bpm"}, "loop": [0, 16],
+                "cues": [{"every": 1, "do": [{"send": "beat"}]}]}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            places(&failure),
+            [
+                ("clocks.song.loop", None, Code::BadDocument),
+                ("clocks.song.cues[0].every", None, Code::BadDocument),
+                ("clocks.song.tempo", None, Code::BadDocument),
+                ("clocks.slow.tempo", None, Code::BadDocument),
+                ("items[0].content.clock", Some("go"), Code::NoSuchClock),
+                ("clocks.song.cues[1].do[0].clock", None, Code::NoSuchClock),
+            ]
+        );
+        assert_eq!(places(&unread), [("clocks", None, Code::BadDocument)]);
+        assert_eq!(read.clocks.0.len(), 1);
+    }
+
+    #[test]
+    fn a_documents_tracks_and_transitions_are_read_each_on_its_own_and_checked_at_their_places() {
+        let dir = TestDir::new("document-tracks");
+        let notes = dir.join("bars.json");
+        std::fs::write(
+            &notes,
+            r#"{"view": [0, 0, 10, 10], "shapes": [{"id": "far", "line": [0, 0, 1, 1]}]}"#,
+        )
+        .unwrap();
+        let board = format!(
+            r#"{{"items": [
+                {{"id": "bars", "content": {{"kind": "draw", "view": [0, 0, 640, 120], "shapes": [
+                    {{"id": "playhead", "group": [{{"line": [0, 0, 0, 120]}}]}}]}}}},
+                {{"id": "filed", "content": {{"kind": "draw", "file": {:?}}}}},
+                {{"id": "one", "content": {{"kind": "markdown", "markdown": "one"}}}},
+                {{"id": "two", "content": {{"kind": "markdown", "markdown": "two"}}}}
+            ], "layout": {{"column": [{{"pages": [{{"item": "one"}}, {{"item": "two"}}], "page": "slide", "id": "deck"}},
+                {{"item": "bars"}}, {{"item": "filed"}}]}},
+            "state": {{"slide": 0}}, "clocks": {{"song": {{"tempo": 120}}}}"#,
+            notes.to_str().unwrap()
+        );
+        let read = read_in(
+            &dir,
+            &format!(
+                r#"{board}, "tracks": [
+                    {{"clock": "song", "item": "bars", "shape": "playhead", "property": "move", "keys": [[0, [0, 0]], [16, [640, 0]]]}},
+                    {{"clock": "song", "item": "filed", "shape": "unknown-here", "property": "opacity", "keys": [[0, 1]]}}
+                ], "transitions": [{{"node": "deck", "property": "page", "secs": 0.4}}]}}"#
+            ),
+        )
+        .unwrap();
+        let failure = read_in(
+            &dir,
+            &format!(
+                r#"{board}, "tracks": [
+                    {{"clock": "beat", "item": "bars", "shape": "playhead", "property": "move", "keys": [[0, [0, 0]]]}},
+                    {{"clock": "song", "item": "bars", "shape": "dot", "property": "shown", "keys": [[0, true]]}},
+                    {{"clock": "song", "item": "bars", "property": "shown", "keys": [[0, true]], "speed": 2}},
+                    {{"clock": "song", "node": "deck", "property": "page", "keys": [[1, 0], [0, 1]]}}
+                ], "transitions": [{{"node": "deck", "property": "page", "secs": 0}}, 7]}}"#
+            ),
+        )
+        .unwrap_err();
+        let unread = read_in(&dir, r#"{"tracks": {"clock": "song"}}"#).unwrap_err();
+
+        assert_eq!(
+            read.tracks.len(),
+            2,
+            "a shape of a drawing from a file is the canvas's to check"
+        );
+        assert_eq!(read.transitions.len(), 1);
+        assert_eq!(
+            places(&failure),
+            [
+                ("tracks[2]", None, Code::BadDocument),
+                ("transitions[1]", None, Code::BadDocument),
+                ("tracks[0].clock", Some("bars"), Code::NoSuchClock),
+                ("tracks[1].shape", Some("bars"), Code::BadDocument),
+                ("tracks[3].keys[1]", None, Code::BadDocument),
+                ("transitions[0].secs", None, Code::BadDocument),
+            ]
+        );
+        assert_eq!(places(&unread), [("tracks", None, Code::BadDocument)]);
     }
 
     #[test]

@@ -68,6 +68,8 @@ impl Entry {
             Source::Person => "You".to_owned(),
             Source::StandIn => "stand-in".to_owned(),
             Source::Agent => format!("agent ({session})"),
+            // No clock writes an entry: a file that says one did does not read ([`check_kept`]).
+            Source::Clock => "clock".to_owned(),
         }
     }
 }
@@ -272,6 +274,11 @@ pub fn check_kept(feeds: &Feeds) -> Result<(), String> {
                 ));
             }
             match entry.by {
+                Source::Clock => {
+                    return Err(format!(
+                        "entry {number} of feed `{id}` is a clock's, and no clock writes an entry"
+                    ));
+                }
                 Source::Agent => check_say(&entry.spans).map_err(|failure| {
                     format!(
                         "entry {number} of feed `{id}` holds spans a `say` refuses: {}",
@@ -663,7 +670,10 @@ pub fn draw(
     } else {
         0.0
     };
-    let caption = if item.caption.is_some() || item.live.caption.is_some() {
+    let caption = if item.caption.is_some()
+        || item.live.caption.is_some()
+        || controls.caption_of(item).is_some()
+    {
         line
     } else {
         0.0

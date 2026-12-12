@@ -8,11 +8,12 @@ use std::time::Instant;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContexts, egui};
+use symbios_canvas_protocol::clock::Transport;
 use symbios_canvas_protocol::{HeldContent, HeldItem, Id, Keys, Node, Part, State};
 
 use crate::actions::{self, Run};
 use crate::boards::{Boards, Source};
-use crate::controls::{Controls, Press};
+use crate::controls::{ClockMove, Controls, Press};
 use crate::events::EventLog;
 use crate::feeds::{self, Feeds};
 use crate::heard::Heard;
@@ -118,6 +119,7 @@ fn window(
     let notes: &[Note] = found.map_or(&[], |board| board.notes.list.as_slice());
     let mut tab_picked = None;
     let mut done = None;
+    let mut moved = None;
     let mut spot = None;
     let mut asked = notes::Asked::default();
     let mut rated = None;
@@ -172,6 +174,16 @@ fn window(
             let no_feeds = Feeds::new();
             let salt = egui::Id::new(("board", &tab.session, &tab.board));
             let mut controls = Controls::live(found.map_or(&none, |board| &board.values), salt)
+                .with_clocks(
+                    found
+                        .map(|board| board.clocks_shown(Instant::now()))
+                        .unwrap_or_default(),
+                )
+                .with_tracks(found.map_or(&[], |board| board.tracks.as_slice()))
+                .with_transitions(
+                    found.map_or(&[], |board| board.transitions.as_slice()),
+                    ui.input(|input| input.time),
+                )
                 .with_notes(notes)
                 .with_feeds(&tab.session, found.map_or(&no_feeds, |board| &board.feeds))
                 .picking(picking);
@@ -200,6 +212,9 @@ fn window(
             );
             let drawn = controls.finish();
             spot = drawn.picked;
+            if !drawn.moved.is_empty() {
+                moved = Some((tab.session.clone(), tab.board.clone(), drawn.moved));
+            }
             if !drawn.said.is_empty() {
                 said = Some((tab.session.clone(), tab.board.clone(), salt, drawn.said));
             }
@@ -232,6 +247,11 @@ fn window(
             panel.stop_picking();
         }
         None => {}
+    }
+    if let Some((session, board, moved)) = moved {
+        move_clocks(Source::Person, &session, &board, moved, boards);
+        // The transport shows where the clock stands now in the next frame.
+        ctx.request_repaint();
     }
     if let Some((session, board, changed, pressed, runs)) = done {
         let values = !changed.is_empty() || !runs.is_empty();
@@ -340,6 +360,33 @@ pub fn take(
     actions::perform(source, session, board, &runs, &mut budget, boards, events);
     if let Some(before) = before {
         actions::follow(source, session, board, &before, &mut budget, boards, events);
+    }
+}
+
+/// Moves the clocks of the session's board as `source`, the person in the window or the stand-in in the person's place,
+/// did with its transports in a pass, in order ([`Boards::move_clock`]): a toggle plays a paused clock and pauses a
+/// playing one, and a seek sets its position, playing or paused as it was. It is no event, as a slider's move is not.
+pub fn move_clocks(
+    source: Source,
+    session: &Id,
+    board: &Id,
+    moved: Vec<(Id, ClockMove)>,
+    boards: &mut Boards,
+) {
+    for (clock, done) in moved {
+        let (seek, transport) = match done {
+            ClockMove::Toggle => (None, Some(Transport::Toggle)),
+            ClockMove::Seek(beats) => (Some(beats), None),
+        };
+        if let Err(failure) =
+            boards.move_clock(session, board, &clock, seek, transport, Instant::now())
+        {
+            debug!(
+                "board {session}/{board}: a move of the clock `{clock}` {} made is not taken: {}",
+                source.who(),
+                failure.message
+            );
+        }
     }
 }
 
@@ -506,6 +553,9 @@ mod tests {
             items: vec![held.clone()],
             layout: None,
             state: serde_json::from_value(json!({"plays": 0})).unwrap(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
         };
         boards.apply(&s1, &song, document, false).unwrap();
         let mut events = EventLog::default();
@@ -595,6 +645,9 @@ mod tests {
             items: vec![held.clone()],
             layout: None,
             state: serde_json::from_value(json!({"slide": 0})).unwrap(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
         };
         boards.apply(&s1, &deck, document, false).unwrap();
         let mut events = EventLog::default();
@@ -1311,6 +1364,72 @@ mod tests {
             items: serde_json::Value,
             (state, keys): (serde_json::Value, serde_json::Value),
         ) -> Self {
+            let document = Document {
+                title: "Board".into(),
+                items: serde_json::from_value(items).unwrap(),
+                layout: None,
+                state: serde_json::from_value(state).unwrap(),
+                keys: serde_json::from_value(keys).unwrap(),
+                when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
+            };
+            Self::of(dir, document)
+        }
+
+        /// The window of a board whose document is `document`, as a `board_apply` gives one, its items kept in the
+        /// store in `dir` and the whole checked as the canvas keeps a document ([`crate::items::keep_document`]),
+        /// drawn until each content its items show is ready.
+        fn applied(dir: crate::control::tests::TestDir, document: serde_json::Value) -> Self {
+            let store = crate::store::Store::open(
+                &dir.join("store"),
+                symbios_canvas_protocol::MAX_STORE_BYTES,
+            )
+            .unwrap();
+            let part =
+                |name: &str, none: serde_json::Value| document.get(name).cloned().unwrap_or(none);
+            let items: Vec<symbios_canvas_protocol::Item> =
+                serde_json::from_value(part("items", json!([]))).unwrap();
+            let layout: Option<symbios_canvas_protocol::Node> =
+                serde_json::from_value(part("layout", serde_json::Value::Null)).unwrap();
+            let state: State = serde_json::from_value(part("state", json!({}))).unwrap();
+            let clocks: symbios_canvas_protocol::Clocks =
+                serde_json::from_value(part("clocks", json!({}))).unwrap();
+            let tracks: Vec<symbios_canvas_protocol::Track> =
+                serde_json::from_value(part("tracks", json!([]))).unwrap();
+            let transitions: Vec<symbios_canvas_protocol::Transition> =
+                serde_json::from_value(part("transitions", json!([]))).unwrap();
+            let held = crate::items::keep_document(
+                &store,
+                None,
+                &items,
+                layout.as_ref(),
+                &state,
+                (&Keys::default(), &[], &clocks),
+                (&tracks, &transitions),
+            )
+            .unwrap_or_else(|failure| panic!("{failure:?}"));
+            drop(store);
+            Self::of(
+                dir,
+                Document {
+                    title: "Board".into(),
+                    items: held,
+                    layout,
+                    state,
+                    keys: Keys::default(),
+                    when: Vec::new(),
+                    clocks,
+                    tracks,
+                    transitions,
+                },
+            )
+        }
+
+        /// The window of a board of `document`, whose store is the one in `dir`, drawn until each content its items
+        /// show is ready.
+        fn of(dir: crate::control::tests::TestDir, document: Document) -> Self {
             let store = crate::store::Store::open(
                 &dir.join("store"),
                 symbios_canvas_protocol::MAX_STORE_BYTES,
@@ -1320,14 +1439,6 @@ mod tests {
             let loader = Loader::start(store, crate::control::Waker::Headless(wake)).unwrap();
             let (s1, board) = (id("s1"), id("board"));
             let mut boards = Boards::default();
-            let document = Document {
-                title: "Board".into(),
-                items: serde_json::from_value(items).unwrap(),
-                layout: None,
-                state: serde_json::from_value(state).unwrap(),
-                keys: serde_json::from_value(keys).unwrap(),
-                when: Vec::new(),
-            };
             boards.apply(&s1, &board, document, false).unwrap();
             let mut tabs = Tabs::default();
             tabs.put(&s1, &board, "Board", 1);
@@ -1342,18 +1453,25 @@ mod tests {
                 time: 0.0,
                 _dir: dir,
             };
-            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
             windowed.pass(Vec::new());
-            while windowed.shown.waiting() {
+            windowed.made_ready();
+            windowed.pass(Vec::new());
+            windowed
+        }
+
+        /// Passes, each a 60th of a second after the one before, as a window's frames come while the loader works,
+        /// until every content the board asked for is ready: a content an item shows for the first time, as a page
+        /// a slide brings in, is read from the store meanwhile and drawn as loading until it is.
+        fn made_ready(&mut self) {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while self.shown.waiting() {
                 assert!(
                     std::time::Instant::now() < until,
                     "the contents are made ready"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                windowed.pass(Vec::new());
+                self.pass(Vec::new());
             }
-            windowed.pass(Vec::new());
-            windowed
         }
 
         /// One pass with `events` as its input: the words it drew, each with its rect.
@@ -1513,6 +1631,92 @@ mod tests {
                 _ => None,
             })
             .expect("the picture is drawn")
+    }
+
+    #[test]
+    fn a_transport_is_drawn_its_button_plays_and_pauses_its_clock_and_its_slider_seeks_it_with_no_event()
+     {
+        let item =
+            json!({"id": "go", "content": {"kind": "transport", "label": "Song", "clock": "song"}});
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-transport"),
+            json!([]),
+            (json!({}), json!({})),
+        );
+        let (s1, board, song) = (id("s1"), id("board"), id("song"));
+        let document = Document {
+            title: "Board".into(),
+            items: serde_json::from_value(json!([item])).unwrap(),
+            layout: None,
+            state: State::new(),
+            keys: Keys::default(),
+            when: Vec::new(),
+            clocks: serde_json::from_value(json!({"song": {"tempo": 60, "loop": [0, 16]}}))
+                .unwrap(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
+        };
+        windowed.boards.apply(&s1, &board, document, false).unwrap();
+        let stands = |windowed: &Windowed| {
+            windowed
+                .boards
+                .clock_now(&s1, &board, &song, std::time::Instant::now())
+                .unwrap()
+        };
+        let drawn = windowed.pass(Vec::new());
+        let words: Vec<&str> = drawn.iter().map(|(text, _)| text.as_str()).collect();
+
+        assert!(
+            words.contains(&"Song") && words.contains(&"Play") && words.contains(&"0.0"),
+            "{words:?}"
+        );
+        windowed.click_words("Play");
+        assert!(stands(&windowed).playing);
+        windowed.click_words("Pause");
+        let paused = stands(&windowed);
+        assert!(!paused.playing);
+        // The slider's handle shows where the clock stands within its loop; a click further along its rail seeks.
+        let shapes = windowed.shapes(Vec::new());
+        let button = texts(&shapes)
+            .into_iter()
+            .find(|(text, _)| text == "Play")
+            .expect("the button is drawn")
+            .1;
+        // Below the button, the slider's rail: a long, low rect.
+        let rail = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.top() > button.bottom()
+                        && rect.rect.width() >= 100.0
+                        && rect.rect.height() <= 10.0 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("the slider's rail is drawn");
+        windowed.click_at(rail.lerp_inside(egui::vec2(0.5, 0.5)));
+        let sought = stands(&windowed);
+        assert!(!sought.playing, "a seek keeps it paused");
+        // Half way along a rail over the loop from 0 to 16, give or take the handle's room at its two ends.
+        assert!((sought.position - 8.0).abs() < 1.0, "{sought:?}");
+        let shown = format!("{:.1}", sought.position);
+        assert!(
+            windowed
+                .pass(Vec::new())
+                .iter()
+                .any(|(text, _)| *text == shown),
+            "{shown}"
+        );
+        assert!(
+            windowed.events().is_empty(),
+            "the person's use of a transport is no event"
+        );
+        assert!(
+            windowed.boards.has_unsaved(),
+            "where it stands waits to be kept"
+        );
     }
 
     #[test]
@@ -2547,6 +2751,9 @@ mod tests {
                 .unwrap(),
             keys: Default::default(),
             when: Vec::new(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
         };
         windowed.boards.apply(&s1, &board, document, false).unwrap();
         let drawn = windowed.pass(Vec::new());
@@ -2589,6 +2796,9 @@ mod tests {
             state: State::new(),
             keys: Default::default(),
             when: Vec::new(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
         };
         boards.apply(&s1, &board, document, false).unwrap();
         boards
@@ -2927,6 +3137,9 @@ mod tests {
             state: State::new(),
             keys: Default::default(),
             when: Vec::new(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
         };
         boards
             .apply(&id("s1"), &id("board"), document, false)
@@ -3898,7 +4111,7 @@ mod tests {
             .unwrap()
             .1
             .lines()
-            .filter(|line| line.contains(r#""kind": "draw""#))
+            .filter(|line| line.contains(r#""command": "item_put""#) && line.contains(r#""kind": "draw""#))
             .map(|line| {
                 let item = &serde_json::from_str::<serde_json::Value>(line).unwrap()["request"]["item"];
                 let content: symbios_canvas_protocol::Content =
@@ -3924,6 +4137,467 @@ mod tests {
             painted(&mut windowed, theme, 1.0, egui::vec2(480.0, 760.0))
                 .save(dir.join(name))
                 .unwrap();
+        }
+    }
+
+    /// The window of the board of tracks of [`each_track_moves_its_target_where_its_paused_clock_stands`]: a song
+    /// clock at 60 beats a minute, paused, and a track on each kind of target.
+    fn tracked(name: &str) -> Windowed {
+        Windowed::applied(
+            crate::control::tests::TestDir::new(name),
+            json!({
+                "items": [
+                    {"id": "note", "title": "Verse", "content": {"kind": "text", "text": "The words"}},
+                    {"id": "aside", "content": {"kind": "text", "text": "An aside"}},
+                    {"id": "go", "content": {"kind": "button", "label": "Go"}, "do": [{"send": "went"}]},
+                    {"id": "first", "content": {"kind": "text", "text": "The first page"}},
+                    {"id": "second", "content": {"kind": "text", "text": "The second page"}},
+                    {"id": "bars", "do": [{"send": "hit"}], "content": {"kind": "draw", "view": [0, 0, 640, 100],
+                        "shapes": [
+                            {"rect": [0, 0, 640, 100], "stroke": "gray"},
+                            {"id": "playhead", "group": [{"rect": [-5, 0, 10, 100], "fill": "red"}]}
+                        ]}}
+                ],
+                "layout": {"column": [
+                    {"item": "note"},
+                    {"id": "extra", "column": [{"item": "aside"}]},
+                    {"item": "go"},
+                    {"id": "deck", "pages": [{"item": "first"}, {"item": "second"}], "page": "p"},
+                    {"item": "bars"}
+                ]},
+                "state": {"p": 0},
+                "clocks": {"song": {"tempo": 60}},
+                "tracks": [
+                    {"clock": "song", "item": "note", "property": "title", "keys": [[0, "Verse"], [4, "Chorus"]]},
+                    {"clock": "song", "node": "extra", "property": "shown", "keys": [[0, true], [4, false]]},
+                    {"clock": "song", "item": "go", "property": "label", "keys": [[0, "Go"], [4, "Stop"]]},
+                    {"clock": "song", "node": "deck", "property": "page", "keys": [[0, 0], [4, 1]]},
+                    {"clock": "song", "item": "bars", "shape": "playhead", "property": "move",
+                     "keys": [[0, [0, 0]], [16, [640, 0]]]}
+                ]
+            }),
+        )
+    }
+
+    /// The rects of the paths `shapes` fills, each round its points: a drawing's filled shapes.
+    fn filled_paths(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Path(path) if path.fill.a() > 0 => {
+                    Some(egui::Rect::from_points(&path.points))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The rects of the closed paths `shapes` strokes and does not fill: a drawing's outlines.
+    fn outlines(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Rect> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Path(path) if path.closed && path.fill.a() == 0 => {
+                    Some(egui::Rect::from_points(&path.points))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `hit` events of the board's drawing: the shape each click named.
+    fn hits(windowed: &mut Windowed) -> Vec<serde_json::Value> {
+        windowed
+            .events()
+            .into_iter()
+            .map(|event| serde_json::to_value(event).unwrap()["payload"].clone())
+            .filter(|payload| payload["what"] == "hit")
+            .map(|payload| payload["shape"].clone())
+            .collect()
+    }
+
+    #[test]
+    fn each_track_moves_its_target_where_its_paused_clock_stands() {
+        let mut windowed = tracked("ui-tracks");
+        let (s1, board, song) = (id("s1"), id("board"), id("song"));
+        let seek = |windowed: &mut Windowed, beat: f64| {
+            windowed
+                .boards
+                .move_clock(&s1, &board, &song, Some(beat), None, Instant::now())
+                .unwrap();
+            windowed.pass(Vec::new());
+            // What a track shows for the first time, as the second page at beat 6, is read from the store meanwhile.
+            windowed.made_ready();
+            windowed.shapes(Vec::new())
+        };
+        let words = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            texts(shapes).into_iter().map(|(text, _)| text).collect()
+        };
+        // Where the playhead stands across the drawing, in points from its left: the drawing's frame is its outline.
+        let playhead = |shapes: &[egui::epaint::ClippedShape]| -> f32 {
+            let frame = outlines(shapes)
+                .into_iter()
+                .find(|rect| (rect.width() - 640.0).abs() < 1.0)
+                .expect("the drawing's frame is drawn at its size");
+            let filled = filled_paths(shapes);
+            assert_eq!(filled.len(), 1, "the playhead alone is filled: {filled:?}");
+            filled[0].center().x - frame.left()
+        };
+
+        let at_2 = seek(&mut windowed, 2.0);
+        let at_6 = seek(&mut windowed, 6.0);
+        // Back at 2, as a paused clock's tracks stand wherever it is sought.
+        let again = seek(&mut windowed, 2.0);
+
+        for (shapes, beat) in [(&at_2, 2.0), (&at_6, 6.0), (&again, 2.0)] {
+            let words = words(shapes);
+            let before = beat < 4.0;
+            let has = |text: &str| words.iter().any(|word| word == text);
+            assert_eq!(
+                [
+                    has("Verse"),
+                    has("Chorus"),
+                    has("An aside"),
+                    has("Go"),
+                    has("Stop"),
+                    has("The first page"),
+                    has("The second page")
+                ],
+                [before, !before, before, before, !before, before, !before],
+                "at beat {beat}: {words:?}"
+            );
+            // 640 units over 16 beats, drawn at 1 point a unit.
+            let expected = (beat * 40.0) as f32;
+            assert!(
+                (playhead(shapes) - expected).abs() < 0.5,
+                "at beat {beat}: {} for {expected}",
+                playhead(shapes)
+            );
+        }
+
+        // A click lands on the playhead where it moved to, and names it; where it stood before, it names nothing.
+        let shapes = seek(&mut windowed, 6.0);
+        let head = filled_paths(&shapes)[0];
+        windowed.click_at(head.center());
+        windowed.click_at(head.center() - egui::vec2(160.0, 0.0));
+        assert_eq!(
+            hits(&mut windowed),
+            [json!("playhead"), serde_json::Value::Null]
+        );
+        // The button's press carries the words it showed then.
+        windowed.click_words("Stop");
+        let label = windowed
+            .events()
+            .into_iter()
+            .map(|event| serde_json::to_value(event).unwrap()["payload"].clone())
+            .find(|payload| payload["what"] == "went")
+            .expect("the button was pressed");
+        assert_eq!(label["label"], "Stop");
+    }
+
+    /// The window of a board whose deck slides as its page turns, over ten seconds, linearly, slow enough that a
+    /// click's passes find its buttons where they were; and whose `tip` fades as a paused clock's track shows and
+    /// hides it, over a second.
+    fn eased(name: &str) -> Windowed {
+        Windowed::applied(
+            crate::control::tests::TestDir::new(name),
+            json!({
+                "items": [
+                    {"id": "turn", "content": {"kind": "button", "label": "Turn"},
+                     "do": [{"step": "p", "by": 1, "min": 0, "max": 1, "wrap": true}]},
+                    {"id": "back-words", "content": {"kind": "text", "text": BACK_WORDS}},
+                    {"id": "back", "content": {"kind": "button", "label": "Back"}, "do": [{"send": "back"}]},
+                    {"id": "next-words", "content": {"kind": "text", "text": NEXT_WORDS}},
+                    {"id": "next", "content": {"kind": "button", "label": "Next"}, "do": [{"send": "next"}]},
+                    {"id": "tip", "content": {"kind": "button", "label": "Tip"}, "do": [{"send": "tip"}]},
+                    {"id": "below", "content": {"kind": "text", "text": "Below"}}
+                ],
+                "layout": {"column": [
+                    {"item": "turn"},
+                    {"id": "deck", "pages": [
+                        {"column": [{"item": "back-words"}, {"item": "back"}]},
+                        {"column": [{"item": "next-words"}, {"item": "next"}]}
+                    ], "page": "p"},
+                    {"item": "tip"},
+                    {"item": "below"}
+                ]},
+                "state": {"p": 0},
+                "clocks": {"song": {"tempo": 60}},
+                "tracks": [
+                    {"clock": "song", "item": "tip", "property": "shown", "keys": [[0, true], [4, false]]}
+                ],
+                "transitions": [
+                    {"node": "deck", "property": "page", "secs": 10, "ease": "linear"},
+                    {"item": "tip", "property": "shown", "secs": 1, "ease": "linear"}
+                ]
+            }),
+        )
+    }
+
+    /// The words of the first page of [`eased`]'s deck: wide enough that half of them still show half way through a
+    /// slide that takes them out to the left.
+    const BACK_WORDS: &str = "The first page of the deck, whose words run on long enough to cross more than the \
+                              middle of the window as it is drawn here";
+
+    /// The words of its second page, as wide.
+    const NEXT_WORDS: &str = "The second page of the deck, whose words run on long enough to cross more than the \
+                              middle of the window as it is drawn here";
+
+    /// The events the board's buttons sent, by what they sent, in order.
+    fn sent(windowed: &mut Windowed) -> Vec<String> {
+        windowed
+            .events()
+            .into_iter()
+            .map(|event| serde_json::to_value(event).unwrap()["payload"]["what"].clone())
+            .filter_map(|what| what.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Where `words` was drawn in `shapes`, and how opaque: the alpha of the colour it was drawn in, from 0 to 1, as
+    /// a painter's opacity multiplies it ([`egui::Ui::multiply_opacity`]). None where they were not drawn, as at an
+    /// opacity of 0.
+    fn words_at(shapes: &[egui::epaint::ClippedShape], words: &str) -> Option<(egui::Rect, f32)> {
+        shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == words => Some((
+                text.galley.rect.translate(text.pos.to_vec2()),
+                f32::from(text.fallback_color.a()) / 255.0,
+            )),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_page_turned_by_an_action_slides_and_only_the_new_page_takes_input_with_frames_asked_while_it_slides()
+     {
+        let mut windowed = eased("ui-slide");
+        let before = windowed.shapes(Vec::new());
+        let (back, _) = words_at(&before, BACK_WORDS).expect("the first page shows");
+        assert!(words_at(&before, NEXT_WORDS).is_none());
+        for _ in 0..3 {
+            windowed.pass(Vec::new());
+        }
+        assert!(
+            !windowed.ctx.has_requested_repaint(),
+            "a board at rest asks for no frame"
+        );
+
+        // Turned to the higher page: the old one leaves to the left as the new one comes in from the right. The pass
+        // after the click's starts the slide, at its time; five seconds on, it is half way.
+        windowed.click_words("Turn");
+        let started = windowed.time + 1.0 / 60.0;
+        windowed.pass(Vec::new());
+        assert!(
+            windowed.ctx.has_requested_repaint(),
+            "a slide asks for the next frame"
+        );
+        // The new page's words are read from the store as it first shows, and drawn as loading until they are
+        // ready, as in a window: the frames go on until they are, so that half way both pages show.
+        windowed.made_ready();
+        windowed.time = started + 5.0 - 1.0 / 60.0;
+        let half = windowed.shapes(Vec::new());
+        let (leaving, _) = words_at(&half, BACK_WORDS).expect("the old page leaves");
+        let (coming, _) = words_at(&half, NEXT_WORDS).expect("the new page comes");
+        let width = coming.left() - leaving.left();
+        assert!(width > 500.0, "the two pages a width apart: {width}");
+        assert!(
+            (back.left() - leaving.left() - width / 2.0).abs() < 1.0
+                && (coming.left() - back.left() - width / 2.0).abs() < 1.0,
+            "half way: {back:?} {leaving:?} {coming:?}"
+        );
+        assert!(
+            windowed.ctx.has_requested_repaint(),
+            "a slide asks for frames"
+        );
+        windowed.time = started + 10.01;
+        let after = windowed.shapes(Vec::new());
+        let (next, _) = words_at(&after, NEXT_WORDS).expect("the new page shows");
+        assert!(
+            words_at(&after, BACK_WORDS).is_none(),
+            "the old page is gone"
+        );
+        assert!((next.left() - back.left()).abs() < 0.5, "{next:?} {back:?}");
+        windowed.pass(Vec::new());
+        assert!(
+            !windowed.ctx.has_requested_repaint(),
+            "no frame is asked for once the slide ends"
+        );
+        windowed.click_words("Next");
+        assert_eq!(sent(&mut windowed), ["next"]);
+
+        // Turned back to the lower page: the old one leaves to the right, and a press on its button, in sight half
+        // way, reaches nothing.
+        windowed.click_words("Turn");
+        let started = windowed.time + 1.0 / 60.0;
+        windowed.pass(Vec::new());
+        windowed.made_ready();
+        windowed.time = started + 5.0 - 1.0 / 60.0;
+        let half = windowed.shapes(Vec::new());
+        let (leaving, _) = words_at(&half, NEXT_WORDS).expect("the old page leaves");
+        let (coming, _) = words_at(&half, BACK_WORDS).expect("the new page comes");
+        assert!(
+            (leaving.left() - back.left() - width / 2.0).abs() < 1.0
+                && (back.left() - coming.left() - width / 2.0).abs() < 1.0,
+            "half way back: {back:?} {leaving:?} {coming:?}"
+        );
+        let (button, _) = words_at(&half, "Next").expect("the old page's button is in sight");
+        windowed.click_at(button.center());
+        assert_eq!(
+            sent(&mut windowed),
+            ["next"],
+            "the page that leaves takes nothing"
+        );
+        windowed.time = started + 10.01;
+        windowed.pass(Vec::new());
+        windowed.click_words("Back");
+        assert_eq!(sent(&mut windowed), ["next", "back"]);
+    }
+
+    #[test]
+    fn a_shown_fades_in_at_once_in_its_room_and_out_keeping_it_and_a_new_fade_takes_over_from_one_under_way()
+     {
+        let mut windowed = eased("ui-fade");
+        let (s1, board, song) = (id("s1"), id("board"), id("song"));
+        let seek = |windowed: &mut Windowed, beat: f64| {
+            windowed
+                .boards
+                .move_clock(&s1, &board, &song, Some(beat), None, Instant::now())
+                .unwrap();
+        };
+        let at = |windowed: &mut Windowed, secs: f64| {
+            windowed.time = secs - 1.0 / 60.0;
+            windowed.shapes(Vec::new())
+        };
+        let shown = windowed.shapes(Vec::new());
+        let (tip, opacity) = words_at(&shown, "Tip").expect("the tip shows");
+        let (below, _) = words_at(&shown, "Below").unwrap();
+        assert_eq!(opacity, 1.0);
+
+        // Hidden by its track: it fades out in its room, and takes no press meanwhile.
+        seek(&mut windowed, 5.0);
+        let started = windowed.time + 1.0 / 60.0;
+        windowed.pass(Vec::new());
+        let half = at(&mut windowed, started + 0.5);
+        let (faded, opacity) = words_at(&half, "Tip").expect("it fades out");
+        assert!((opacity - 0.5).abs() < 0.02, "{opacity}");
+        assert_eq!(faded, tip, "in its room");
+        assert_eq!(
+            words_at(&half, "Below").unwrap().0,
+            below,
+            "what follows stays"
+        );
+        windowed.click_at(tip.center());
+        assert_eq!(sent(&mut windowed), Vec::<String>::new());
+        let gone = at(&mut windowed, started + 1.01);
+        assert!(words_at(&gone, "Tip").is_none());
+        let (moved_up, _) = words_at(&gone, "Below").unwrap();
+        assert!(moved_up.top() < below.top() - 5.0, "its room goes with it");
+
+        // Shown again: it takes its room at once, faint, and comes in over the second.
+        seek(&mut windowed, 1.0);
+        let started = windowed.time + 1.0 / 60.0;
+        windowed.pass(Vec::new());
+        let first = at(&mut windowed, started + 0.1);
+        let (back, opacity) = words_at(&first, "Tip").expect("it fades in");
+        assert_eq!(back, tip, "in its room at once");
+        assert!((opacity - 0.1).abs() < 0.02, "{opacity}");
+        assert_eq!(words_at(&first, "Below").unwrap().0, below);
+        let half = at(&mut windowed, started + 0.5);
+        assert!((words_at(&half, "Tip").unwrap().1 - 0.5).abs() < 0.02);
+
+        // Hidden half way in: the fade in ends at once, and the fade out starts from the full tip.
+        seek(&mut windowed, 5.0);
+        let taken = windowed.time + 1.0 / 60.0;
+        let over = at(&mut windowed, taken);
+        assert!(words_at(&over, "Tip").unwrap().1 > 0.98);
+        let quarter = at(&mut windowed, taken + 0.25);
+        assert!((words_at(&quarter, "Tip").unwrap().1 - 0.75).abs() < 0.02);
+        let ended = at(&mut windowed, taken + 1.01);
+        assert!(words_at(&ended, "Tip").is_none());
+        windowed.pass(Vec::new());
+        assert!(!windowed.ctx.has_requested_repaint());
+    }
+
+    #[test]
+    fn a_scroll_or_a_feed_fading_out_keeps_the_height_its_column_shares_until_it_has_faded() {
+        let cases = [
+            (
+                "ui-fade-scroll",
+                json!({"id": "log", "content": {"kind": "text", "text": "Log"}}),
+                json!({"id": "region", "scroll": {"item": "log"}}),
+                json!({"node": "region"}),
+            ),
+            (
+                "ui-fade-feed",
+                json!({"id": "log", "content": {"kind": "feed", "chat": true}}),
+                json!({"item": "log"}),
+                json!({"item": "log"}),
+            ),
+        ];
+        for (name, item, node, target) in cases {
+            // The track and the transition of `shown`, each naming the target as `target` does.
+            let of_target = |more: serde_json::Value| {
+                let mut named = target.clone();
+                named
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(more.as_object().unwrap().clone());
+                named
+            };
+            let mut windowed = Windowed::applied(
+                crate::control::tests::TestDir::new(name),
+                json!({
+                    "items": [item, {"id": "below", "content": {"kind": "text", "text": "Below"}}],
+                    "layout": {"column": [node, {"item": "below"}]},
+                    "clocks": {"song": {"tempo": 60}},
+                    "tracks": [of_target(
+                        json!({"clock": "song", "property": "shown", "keys": [[0, true], [4, false]]})
+                    )],
+                    "transitions": [of_target(json!({"property": "shown", "secs": 1, "ease": "linear"}))]
+                }),
+            );
+            let (s1, board, song) = (id("s1"), id("board"), id("song"));
+            // A feed is as tall as its lines, up to its room: enough of them fill it.
+            if name == "ui-fade-feed" {
+                for number in 0..80 {
+                    windowed
+                        .boards
+                        .say(
+                            &s1,
+                            &board,
+                            &id("log"),
+                            Source::Agent,
+                            vec![symbios_canvas_protocol::Span::plain(format!(
+                                "line {number}"
+                            ))],
+                        )
+                        .unwrap();
+                }
+            }
+            for _ in 0..3 {
+                windowed.pass(Vec::new());
+            }
+            // At rest the shared node takes the height the window has left: `Below` stands at its foot.
+            let (_, rest) = windowed.frame();
+            let (below, _) = words_at(&rest, "Below").expect("it shows");
+            windowed
+                .boards
+                .move_clock(&s1, &board, &song, Some(5.0), None, Instant::now())
+                .unwrap();
+            let started = windowed.time + 1.0 / 60.0;
+            windowed.pass(Vec::new());
+            windowed.time = started + 0.5 - 1.0 / 60.0;
+            let (_, half) = windowed.frame();
+            assert_eq!(
+                words_at(&half, "Below").unwrap().0,
+                below,
+                "{name}: half faded, it keeps its room"
+            );
+            windowed.time = started + 1.01 - 1.0 / 60.0;
+            let (_, gone) = windowed.frame();
+            assert!(
+                words_at(&gone, "Below").unwrap().0.top() < below.top() - 50.0,
+                "{name}: its room goes once it has faded"
+            );
         }
     }
 }

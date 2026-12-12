@@ -17,6 +17,7 @@
 mod actions;
 mod boards;
 mod clock;
+mod clocks;
 mod control;
 mod controls;
 mod draw;
@@ -104,7 +105,10 @@ fn main() -> AppExit {
             Err(message) => return refuse(&message),
         },
         Mode::Headless => without_window(&mut app, false),
-        Mode::Rendering => without_window(&mut app, true),
+        Mode::Rendering => match snapshot::WindowlessSize::of_env(env) {
+            Ok(size) => without_window(app.insert_resource(size), true),
+            Err(message) => return refuse(&message),
+        },
     };
     // Once the log is set up, so that a revision passed over as the boards load is said in it.
     let boards = match Boards::open(disk) {
@@ -126,15 +130,23 @@ fn main() -> AppExit {
     // The boards, their events, their tabs and the store of what they show, which calls change in either mode; and
     // the values of the boards' state that wait to be kept on disk, and what each session's agent was given, written
     // at the end of a frame, and in the app's last frame after Bevy's exit systems, which end the app when its window
-    // closes.
+    // closes. The cues the boards' clocks passed run first in each frame, before its calls and its input, and the
+    // next cue wakes the canvas once the frame has changed what it changes (canvas #49).
     app.insert_resource(boards)
         .insert_resource(events)
         .insert_resource(tabs)
         .insert_resource(store.clone())
         .insert_resource(waker.clone())
+        .init_resource::<clocks::Cueing>()
+        .add_systems(First, clocks::run_cues)
         .add_systems(
             Last,
-            (boards::keep_values, events::keep_read).after(ExitSystems),
+            (
+                boards::keep_values,
+                events::keep_read,
+                clocks::wake_for_cues,
+            )
+                .after(ExitSystems),
         );
     let connections = match control::serve(&mut app, &socket, listener, waker, store) {
         Ok(connections) => connections,
@@ -218,6 +230,7 @@ fn with_window(
     .add_systems(EguiPrimaryContextPass, ui::draw)
     .add_plugins((window_state::plugin, snapshot::plugin, presence::plugin))
     .add_systems(Update, say_focus)
+    .add_systems(Last, draw_while_clocks_run)
     // After Bevy's exit systems, which end the app in `Last` when its window closes, so that the last frame is
     // counted and said.
     .add_systems(Last, (count_frames, say_frames).chain().after(ExitSystems));
@@ -308,6 +321,43 @@ fn quiet() -> UpdateMode {
     UpdateMode::reactive_low_power(Duration::MAX)
 }
 
+/// How the window's loop waits between frames while a clock of the board in front runs, or while none does: then it
+/// draws every frame, in Bevy's continuous mode, so that the clock moves on screen; otherwise it is [`quiet`] again.
+/// A clock that runs on a board behind draws nothing: its cues wake the canvas as they come
+/// ([`clocks::wake_for_cues`]).
+fn update_mode(front_clock_runs: bool) -> UpdateMode {
+    if front_clock_runs {
+        UpdateMode::Continuous
+    } else {
+        quiet()
+    }
+}
+
+/// Has the window draw every frame while a clock of the board in front runs, and wait quietly again once none does
+/// ([`update_mode`]): Bevy reads its settings again after each frame.
+fn draw_while_clocks_run(
+    boards: Res<Boards>,
+    tabs: Res<Tabs>,
+    mut settings: ResMut<WinitSettings>,
+) {
+    let runs = tabs
+        .front_tab()
+        .is_some_and(|tab| boards.runs_a_clock(&tab.session, &tab.board));
+    let mode = update_mode(runs);
+    if settings.focused_mode != mode || settings.unfocused_mode != mode {
+        debug!(
+            "the window {}",
+            if runs {
+                "draws every frame while a clock of the board in front runs"
+            } else {
+                "waits quietly again"
+            }
+        );
+        settings.focused_mode = mode;
+        settings.unfocused_mode = mode;
+    }
+}
+
 /// Logs the app's version and the protocol version it speaks, so that the log says which build is running.
 fn say_versions() {
     info!(
@@ -374,5 +424,12 @@ mod tests {
         assert!(!Mode::Window.takes_stand_in());
         assert!(Mode::Headless.takes_stand_in());
         assert!(Mode::Rendering.takes_stand_in());
+    }
+
+    #[test]
+    fn the_window_draws_every_frame_only_while_a_clock_of_the_board_in_front_runs() {
+        assert_eq!(update_mode(true), UpdateMode::Continuous);
+        assert_eq!(update_mode(false), quiet());
+        assert_ne!(update_mode(false), UpdateMode::Continuous);
     }
 }

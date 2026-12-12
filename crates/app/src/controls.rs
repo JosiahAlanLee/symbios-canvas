@@ -34,25 +34,41 @@
 //! field of a feed with `chat` names ([`Controls::with_feeds`]); the lines the person sends in such a field in a pass
 //! are collected as well ([`Drawn::said`]), for the caller to keep as the feed's entries after the pass.
 //!
+//! So are the board's clocks (canvas #49), as they stood as the pass began: an expression reads where a clock stands
+//! and whether it plays, and a transport control plays and pauses its clock with one button, shows its position to one
+//! decimal, and seeks it with a slider over its `range`, or the clock's loop without one ([`Controls::with_clocks`]).
+//! What the person does with a transport is collected ([`Drawn::moved`]), for the caller to move the clock after the
+//! pass; it is no event, as a slider's move is not.
+//!
+//! So are the board's tracks (canvas #50), each at its clock's position as the pass began ([`Controls::with_tracks`]):
+//! a track's value takes the place of the live property it moves, or of the item's own, wherever the page reads it,
+//! for an item, a layout's node and a pages node's page; and the values a drawing's tracks give are worked out for
+//! its paint ([`Controls::moved`]). And the board's transitions, with the time of the pass
+//! ([`Controls::with_transitions`]), on the window's page only: a snapshot and the stand-in draw a transition as it
+//! ends ([`crate::shown`]).
+//!
 //! And how the board stands with the agent of its session (canvas #46), on the window's page and the stand-in's, not
 //! on a snapshot's: the mark of each item whose latest send waits or was just read, and whether each of the person's
 //! entries and notes was read ([`Controls::with_heard`]).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use bevy_egui::egui;
 use symbios_canvas_protocol::action::key_binding;
+use symbios_canvas_protocol::clock::ClockNow;
 use symbios_canvas_protocol::control::{
-    Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, shown,
+    Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, TransportControl, shown,
 };
+use symbios_canvas_protocol::track::{KeyValue, Sample, Track, Transition};
 use symbios_canvas_protocol::{
-    Control, Expression, HeldContent, HeldItem, Id, Keys, Live, MAX_LABEL_BYTES, Point, State,
-    StateValue,
+    Control, Expression, HeldContent, HeldItem, Id, Keys, Live, MAX_LABEL_BYTES, Node, Point,
+    State, StateValue,
 };
 
 use crate::actions::{Run, Trigger};
-use crate::draw::Placed;
+use crate::draw::{Motion, Moved, Moves, Placed};
 use crate::feeds::{Feed, Feeds};
 use crate::heard::{Heard, Mark, Owned};
 use crate::notes::{Note, Spot};
@@ -122,6 +138,50 @@ pub struct Controls<'v> {
     said: Vec<(Id, String)>,
     /// How the board stands with the agent of its session; none on a page that does not show it, as a snapshot's.
     heard: Option<&'v Heard>,
+    /// The board's clocks as they stood as the pass began, by name; none on a page drawn without them.
+    clocks: BTreeMap<Id, ClockShown>,
+    /// What the person did with the transports in the pass, in order, each with its clock.
+    moved: Vec<(Id, ClockMove)>,
+    /// The board's tracks, by what they move; none on a page drawn without them.
+    tracks: Tracked<'v>,
+    /// The board's transitions, by what they ease, with the time of the pass, in seconds of the system clock; none
+    /// on a page that draws each as it ends, as a snapshot's and the stand-in's.
+    transitions: Option<(Eases<'v>, f64)>,
+}
+
+/// A board's tracks, by what they move: an item's property, a node's, and the shapes of each item's drawing, with
+/// the motion its drawing is made ready for ([`Motion`]).
+#[derive(Default, Clone)]
+struct Tracked<'v> {
+    items: HashMap<&'v Id, Vec<&'v Track>>,
+    nodes: HashMap<&'v Id, Vec<&'v Track>>,
+    shapes: HashMap<&'v Id, (Arc<Motion>, Vec<&'v Track>)>,
+}
+
+/// A board's transitions, by the item's or the node's id and the property they ease.
+#[derive(Default)]
+struct Eases<'v> {
+    items: HashMap<(&'v Id, &'v str), &'v Transition>,
+    nodes: HashMap<(&'v Id, &'v str), &'v Transition>,
+}
+
+/// A clock of the board as a page shows it: where it stands, and the beats a transport's slider seeks over when the
+/// transport gives no `range`, its loop's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClockShown {
+    /// Where it stands, whether it plays and its tempo.
+    pub now: ClockNow,
+    /// Its loop, `(from, to)`; none when it has none.
+    pub looped: Option<(f64, f64)>,
+}
+
+/// What the person did with a transport control in a pass ([`Drawn::moved`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ClockMove {
+    /// Pressed its button: a playing clock pauses, and a paused one plays.
+    Toggle,
+    /// Moved its slider: the clock goes to the position, in beats, playing or paused as it was.
+    Seek(f64),
 }
 
 /// What a guard, a live `shown`, `enabled` or `mark`, gives in a pass ([`Controls::shows`]).
@@ -238,6 +298,9 @@ pub struct Drawn {
     /// The lines sent in the fields of feeds, in order, each with its feed's id: the person's in the window, or the
     /// stand-in's ([`Controls::say`]).
     pub said: Vec<(Id, String)>,
+    /// What was done with the transports, in order, each with its clock: the caller moves the clocks after the pass,
+    /// and makes no event of it ([`crate::ui::move_clocks`]).
+    pub moved: Vec<(Id, ClockMove)>,
 }
 
 impl<'v> Controls<'v> {
@@ -268,6 +331,10 @@ impl<'v> Controls<'v> {
             feeds: None,
             said: Vec::new(),
             heard: None,
+            clocks: BTreeMap::new(),
+            moved: Vec::new(),
+            tracks: Tracked::default(),
+            transitions: None,
         }
     }
 
@@ -320,6 +387,153 @@ impl<'v> Controls<'v> {
             heard: Some(heard),
             ..self
         }
+    }
+
+    /// The controls, which show the board's `clocks` as they stood as the pass began: to the expressions that read
+    /// them, and on the transports.
+    pub fn with_clocks(self, clocks: BTreeMap<Id, ClockShown>) -> Self {
+        Self { clocks, ..self }
+    }
+
+    /// The controls, which show the board's `tracks`, each at the position its clock stood at as the pass began
+    /// ([`Controls::with_clocks`]): a track's value takes the place of the property it moves.
+    pub fn with_tracks(self, tracks: &'v [Track]) -> Self {
+        let mut tracked = Tracked::default();
+        let mut shapes: HashMap<&'v Id, Vec<&'v Track>> = HashMap::new();
+        for track in tracks {
+            match (&track.item, &track.shape, &track.node) {
+                (Some(item), Some(_), None) => shapes.entry(item).or_default().push(track),
+                (Some(item), None, None) => tracked.items.entry(item).or_default().push(track),
+                (None, None, Some(node)) => tracked.nodes.entry(node).or_default().push(track),
+                _ => {}
+            }
+        }
+        tracked.shapes = shapes
+            .into_iter()
+            .filter_map(|(item, tracks)| {
+                let motion = Motion::of(tracks.iter().copied())?;
+                Some((item, (Arc::new(motion), tracks)))
+            })
+            .collect();
+        Self {
+            tracks: tracked,
+            ..self
+        }
+    }
+
+    /// The controls, which ease the properties the board's `transitions` name as they change, by the time `now`, the
+    /// pass's, in seconds of the system clock: egui's input time, which bevy_egui takes from Bevy's real time
+    /// ([`crate::shown`]).
+    pub fn with_transitions(self, transitions: &'v [Transition], now: f64) -> Self {
+        let mut eases = Eases::default();
+        for transition in transitions {
+            let property = transition.property.as_str();
+            match (&transition.item, &transition.node) {
+                (Some(item), None) => {
+                    eases.items.insert((item, property), transition);
+                }
+                (None, Some(node)) => {
+                    eases.nodes.insert((node, property), transition);
+                }
+                _ => {}
+            }
+        }
+        Self {
+            transitions: Some((eases, now)),
+            ..self
+        }
+    }
+
+    /// Controls for what leaves the page in a transition ([`crate::shown`]): they show what these show, with the
+    /// values as the pass began, and take nothing, as a snapshot's do.
+    pub fn leaving(&self) -> Controls<'v> {
+        Controls {
+            live: false,
+            notes: self.notes.clone(),
+            session: self.session,
+            feeds: self.feeds,
+            clocks: self.clocks.clone(),
+            tracks: self.tracks.clone(),
+            ..Controls::live(self.values, self.salt)
+        }
+    }
+
+    /// The transition that eases `property` of the item `item`, with the time of the pass; none on a page that draws
+    /// transitions as they end.
+    pub fn item_transition(&self, item: &Id, property: &str) -> Option<(&'v Transition, f64)> {
+        let (eases, now) = self.transitions.as_ref()?;
+        Some((*eases.items.get(&(item, property))?, *now))
+    }
+
+    /// The transition that eases `property` of `node`, as [`Controls::item_transition`] gives an item's.
+    pub fn node_transition(&self, node: &Node, property: &str) -> Option<(&'v Transition, f64)> {
+        let (eases, now) = self.transitions.as_ref()?;
+        Some((*eases.nodes.get(&(node.id.as_ref()?, property))?, *now))
+    }
+
+    /// What `track` gives at the position its clock stood at as the pass began; none for a clock the page lacks.
+    fn sampled(&self, track: &'v Track) -> Option<Sample<'v>> {
+        track.sample(self.clocks.get(&track.clock)?.now.position)
+    }
+
+    /// What the track that moves `property` of `tracks`' target gives in the pass, when one does.
+    fn tracked(&self, tracks: Option<&Vec<&'v Track>>, property: &str) -> Option<Sample<'v>> {
+        let track = tracks?.iter().find(|track| track.property == property)?;
+        self.sampled(track)
+    }
+
+    /// What the track that moves `property` of the item `item` gives in the pass, as a value of the board's state:
+    /// true or false, or a string, which a track gives a step at a time.
+    fn item_value(&self, item: &Id, property: &str) -> Option<StateValue> {
+        match self.tracked(self.tracks.items.get(item), property)? {
+            Sample::At(KeyValue::Bool(value)) => Some(StateValue::Bool(*value)),
+            Sample::At(KeyValue::Text(text)) => Some(StateValue::Text(text.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether the track that moves `property` of the item `item` gives true; none without such a track.
+    fn item_flag(&self, item: &Id, property: &str) -> Option<bool> {
+        match self.item_value(item, property)? {
+            StateValue::Bool(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The words the track that moves `property` of the item `item` gives; none without such a track.
+    fn item_words(&self, item: &Id, property: &str) -> Option<String> {
+        match self.item_value(item, property)? {
+            StateValue::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The motion the drawing of the item `item` is made ready for: what the board's tracks move of it; none when no
+    /// track moves a shape of it.
+    pub fn motion_of(&self, item: &Id) -> Option<Arc<Motion>> {
+        self.tracks
+            .shapes
+            .get(item)
+            .map(|(motion, _)| Arc::clone(motion))
+    }
+
+    /// The values the tracks that move the drawing of the item `item` give in the pass, in the order of `motion`, the
+    /// motion the drawing was made ready for: none for a slot no track of the board moves now.
+    pub fn moved(&self, item: &Id, motion: &Motion) -> Vec<Option<Moved>> {
+        let Some((_, tracks)) = self.tracks.shapes.get(item) else {
+            return vec![None; motion.0.len()];
+        };
+        motion
+            .0
+            .iter()
+            .map(|slot| {
+                let track = tracks.iter().find(|track| {
+                    track.shape.as_ref() == Some(&slot.shape)
+                        && Moves::of(&track.property) == Some(slot.moves)
+                })?;
+                Moved::of(self.sampled(track)?)
+            })
+            .collect()
     }
 
     /// The mark the item `item` shows of its latest send, on a page that shows how the board stands with its agent.
@@ -390,6 +604,7 @@ impl<'v> Controls<'v> {
             picked: self.picked,
             images: self.images,
             said: self.said,
+            moved: self.moved,
         }
     }
 
@@ -434,15 +649,26 @@ impl<'v> Controls<'v> {
         self.items.insert(item.clone(), Place::of(rect, clip));
     }
 
-    /// The number `name` holds in the pass, as a `pages` node turns on it; none when it holds no number.
-    pub fn page_number(&self, name: &Id) -> Option<f64> {
-        self.number_of(name)
+    /// The number `node`, a `pages` node turning on the value `name`, shows the page of in the pass: its track's,
+    /// when a track moves its `page`, or the number `name` holds; none when it holds no number.
+    pub fn page_number(&self, node: &Node, name: &Id) -> Option<f64> {
+        let tracks = node.id.as_ref().and_then(|id| self.tracks.nodes.get(id));
+        match self.tracked(tracks, "page") {
+            Some(Sample::At(KeyValue::Number(number))) => Some(*number),
+            Some(Sample::Between(KeyValue::Number(from), KeyValue::Number(to), t)) => {
+                Some(from + (to - from) * t)
+            }
+            _ => self.number_of(name),
+        }
     }
 
     /// The value of `expression` with the values as the pass has them: as a control changed them earlier in the
-    /// pass, or as they were; borrowed where it can be ([`Expression::evaluate`]). None when it has none.
+    /// pass, or as they were; and the board's clocks as they stood as the pass began; borrowed where it can be
+    /// ([`Expression::evaluate_with`]). None when it has none.
     fn eval<'e>(&'e self, expression: &'e Expression) -> Option<Cow<'e, StateValue>> {
-        expression.evaluate(&|name| self.value(name))
+        expression.evaluate_with(&|name| self.value(name), &|clock| {
+            self.clocks.get(clock).map(|shown| shown.now)
+        })
     }
 
     /// The text `expression` gives, when there is one and it gives text: borrowed where it can be, as a value of the
@@ -479,8 +705,38 @@ impl<'v> Controls<'v> {
 
     /// Whether what `live` belongs to, an item or a layout's node, is drawn: while its `shown` gives true, or it has
     /// none ([`Guard`]).
-    pub fn shows(&self, live: &Live) -> Guard {
+    fn shows(&self, live: &Live) -> Guard {
         self.guard(live.shown.as_ref())
+    }
+
+    /// Whether `item` is drawn: as a track of its `shown` gives it, or its live `shown` ([`Controls::shows`]).
+    pub fn shows_item(&self, item: &HeldItem) -> Guard {
+        match self.item_flag(&item.id, "shown") {
+            Some(true) => Guard::Holds,
+            Some(false) => Guard::False,
+            None => self.shows(&item.live),
+        }
+    }
+
+    /// Whether `node` is drawn: as a track of its `shown` gives it, or its live `shown` ([`Controls::shows`]).
+    pub fn shows_node(&self, node: &Node) -> Guard {
+        let tracks = node.id.as_ref().and_then(|id| self.tracks.nodes.get(id));
+        match self.tracked(tracks, "shown") {
+            Some(Sample::At(KeyValue::Bool(true))) => Guard::Holds,
+            Some(Sample::At(KeyValue::Bool(false))) => Guard::False,
+            _ => self.shows(&node.live),
+        }
+    }
+
+    /// Whether a page drawn with these controls has a track on the `shown` of `node`, which [`Shown`]'s pass asks
+    /// before it keeps an answer.
+    ///
+    /// [`Shown`]: crate::shown::Shown
+    pub fn tracks_node(&self, node: &Node) -> bool {
+        node.id
+            .as_ref()
+            .and_then(|id| self.tracks.nodes.get(id))
+            .is_some_and(|tracks| tracks.iter().any(|track| track.property == "shown"))
     }
 
     /// Notes that the item `item` is not drawn, as its `shown`, or that of a node it is in, gave false or no value,
@@ -495,6 +751,9 @@ impl<'v> Controls<'v> {
     /// Whether `item` is drawn marked, framed for the person to see: while its live `mark` gives true when it has one,
     /// one that gives no value marking nothing, as a [`Guard`] holds; and as its own `mark` says when it has none.
     pub fn marked(&self, item: &HeldItem) -> bool {
+        if let Some(mark) = self.item_flag(&item.id, "mark") {
+            return mark;
+        }
         match &item.live.mark {
             Some(mark) => self.guard(Some(mark)).holds(),
             None => item.mark,
@@ -511,14 +770,36 @@ impl<'v> Controls<'v> {
         }
     }
 
-    /// The title `item` shows ([`Controls::words_of`]).
+    /// The title `item` shows: a track's words, none when they are empty, as live words are; or as
+    /// [`Controls::words_of`] gives it.
     pub fn title_of(&self, item: &HeldItem) -> Option<String> {
+        if let Some(words) = self.item_words(&item.id, "title") {
+            return (!words.is_empty()).then_some(words);
+        }
         self.words_of(item.live.title.as_ref(), item.title.as_ref())
     }
 
-    /// The caption `item` shows ([`Controls::words_of`]).
+    /// The caption `item` shows, as [`Controls::title_of`] gives its title.
     pub fn caption_of(&self, item: &HeldItem) -> Option<String> {
+        if let Some(words) = self.item_words(&item.id, "caption") {
+            return (!words.is_empty()).then_some(words);
+        }
         self.words_of(item.live.caption.as_ref(), item.caption.as_ref())
+    }
+
+    /// The text the item `item` shows in place of its content, as its `property`, `text` or `markdown`, gives it:
+    /// a track's, or its live expression's ([`Controls::live_text`]); none when it has neither, or the expression
+    /// gives no text.
+    pub fn content_text<'e>(&'e self, item: &'e HeldItem, property: &str) -> Option<Cow<'e, str>> {
+        if let Some(words) = self.item_words(&item.id, property) {
+            return Some(Cow::Owned(words));
+        }
+        let live = match property {
+            "text" => item.live.text.as_ref(),
+            "markdown" => item.live.markdown.as_ref(),
+            _ => None,
+        };
+        self.live_text(live)
     }
 
     /// Draws a control, the item `item`'s, with the value it shows, and takes what the person changes through it.
@@ -532,9 +813,13 @@ impl<'v> Controls<'v> {
             | Control::Choice(Choice { label, .. })
             | Control::Slider(Slider { label, .. })
             | Control::Number(Number { label, .. })
-            | Control::Field(Field { label, .. }) => label.as_ref(),
+            | Control::Field(Field { label, .. })
+            | Control::Transport(TransportControl { label, .. }) => label.as_ref(),
         };
-        let label = match self.live_words(item.live.label.as_ref()) {
+        let words = self
+            .item_words(&item.id, "label")
+            .or_else(|| self.live_words(item.live.label.as_ref()));
+        let label = match words {
             Some(text) if text.is_empty() && !matches!(control, Control::Button(_)) => None,
             Some(text) => Some(text),
             None => own.cloned(),
@@ -547,11 +832,15 @@ impl<'v> Controls<'v> {
             Control::Slider(slider) => controls.slider(ui, slider, label),
             Control::Number(number) => controls.number(ui, number, label),
             Control::Field(field) => controls.field(ui, item, field, label),
+            Control::Transport(transport) => controls.transport(ui, transport, label),
         };
-        let (rect, reached) = match &item.live.enabled {
-            None => draw(self, ui),
-            Some(enabled) => {
-                let guard = self.guard(Some(enabled));
+        let tracked = self
+            .item_flag(&item.id, "enabled")
+            .map(|enabled| if enabled { Guard::Holds } else { Guard::False });
+        let (rect, reached) = match (tracked, &item.live.enabled) {
+            (None, None) => draw(self, ui),
+            (tracked, enabled) => {
+                let guard = tracked.unwrap_or_else(|| self.guard(enabled.as_ref()));
                 if !guard.holds() {
                     self.disabled.insert(item.id.clone());
                     if guard == Guard::NoValue {
@@ -872,6 +1161,67 @@ impl<'v> Controls<'v> {
             }
         }
         (response.rect, reaches(&response))
+    }
+
+    /// A transport (canvas #49): `label` above, then one button that plays its clock, "Play", or pauses it, "Pause",
+    /// with the clock's position beside it to one decimal of a beat; and below them, over its `range`, or over the
+    /// clock's loop without one, a slider that shows the position within it and seeks the clock to the beat a move
+    /// sets. Without either there is no slider. A clock the board does not have is drawn greyed, and takes nothing.
+    fn transport(
+        &mut self,
+        ui: &mut egui::Ui,
+        transport: &TransportControl,
+        label: Option<&str>,
+    ) -> (egui::Rect, bool) {
+        let shown = self.clocks.get(&transport.clock).copied();
+        let range = transport
+            .range
+            .map(|[from, to]| (from, to))
+            .or_else(|| shown.and_then(|shown| shown.looped));
+        let inner = ui.vertical(|ui| {
+            if let Some(label) = label {
+                ui.label(cut(label, SHOWN_LABEL_CHARS));
+            }
+            let (pressed, button_reaches) = ui
+                .horizontal(|ui| {
+                    let playing = shown.is_some_and(|shown| shown.now.playing);
+                    let response = ui.add_enabled(
+                        shown.is_some(),
+                        egui::Button::new(if playing { "Pause" } else { "Play" }),
+                    );
+                    if let Some(shown) = shown {
+                        ui.label(format!("{:.1}", shown.now.position));
+                    }
+                    (response.clicked(), reaches(&response))
+                })
+                .inner;
+            let (sought, slider_reaches) = match range {
+                Some((from, to)) if from < to => {
+                    let mut value = shown.map_or(from, |shown| shown.now.position.clamp(from, to));
+                    ui.spacing_mut().slider_width =
+                        (ui.available_width() - VALUE_ROOM).clamp(SLIDER_WIDTH.0, SLIDER_WIDTH.1);
+                    let response = ui.add_enabled(
+                        shown.is_some(),
+                        egui::Slider::new(&mut value, from..=to).show_value(false),
+                    );
+                    (response.changed().then_some(value), reaches(&response))
+                }
+                _ => (None, false),
+            };
+            (pressed, sought, button_reaches || slider_reaches)
+        });
+        let (pressed, sought, reached) = inner.inner;
+        if self.live {
+            if pressed {
+                self.moved
+                    .push((transport.clock.clone(), ClockMove::Toggle));
+            }
+            if let Some(beats) = sought {
+                self.moved
+                    .push((transport.clock.clone(), ClockMove::Seek(beats)));
+            }
+        }
+        (inner.response.rect, reached)
     }
 
     /// A toggle: a checkbox, ticked while its value is true, with `label` beside it; a click flips the value.
@@ -1489,5 +1839,75 @@ mod tests {
                 "{value} on {min}..={max} by {step:?} shown as {shown}"
             );
         }
+    }
+
+    /// A clock of the board standing at `position`, paused.
+    fn standing(position: f64) -> BTreeMap<Id, ClockShown> {
+        BTreeMap::from([(
+            Id::new("song").unwrap(),
+            ClockShown {
+                now: ClockNow {
+                    playing: false,
+                    position,
+                    tempo: Some(60.0),
+                },
+                looped: None,
+            },
+        )])
+    }
+
+    #[test]
+    fn a_tracks_value_takes_the_place_of_the_property_it_moves_at_its_clocks_position() {
+        let item: HeldItem = serde_json::from_value(serde_json::json!({
+            "id": "note", "title": "Own", "live": {"caption": "words"},
+            "content": {"kind": "text", "hash": "00000000000000000000000000000000", "size": 1}
+        }))
+        .unwrap();
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "id": "deck", "pages": [{"item": "a"}, {"item": "b"}, {"item": "c"}], "page": "p"
+        }))
+        .unwrap();
+        let tracks: Vec<Track> = serde_json::from_value(serde_json::json!([
+            {"clock": "song", "item": "note", "property": "title", "keys": [[0, "One"], [2, "Two"], [2, ""]]},
+            {"clock": "song", "item": "note", "property": "shown", "keys": [[1, true], [3, false]]},
+            {"clock": "song", "item": "note", "property": "mark", "keys": [[0, false], [3, true]]},
+            {"clock": "song", "node": "deck", "property": "page", "keys": [[0, 0], [4, 2]]},
+            {"clock": "elsewhere", "item": "note", "property": "caption", "keys": [[0, "never"]]}
+        ]))
+        .unwrap();
+        let values = State::from([(Id::new("p").unwrap(), StateValue::Number(2.0))]);
+        let at = |position: f64| {
+            let controls = Controls::still(&values)
+                .with_clocks(standing(position))
+                .with_tracks(&tracks);
+            (
+                controls.title_of(&item),
+                controls.shows_item(&item),
+                controls.marked(&item),
+                controls.page_number(&node, &Id::new("p").unwrap()),
+            )
+        };
+
+        // Before the first key, its value; a jump at beat 2 takes the later key; an empty title takes it away.
+        assert_eq!(
+            at(0.0),
+            (Some("One".into()), Guard::Holds, false, Some(0.0))
+        );
+        assert_eq!(
+            at(1.0),
+            (Some("One".into()), Guard::Holds, false, Some(0.5))
+        );
+        assert_eq!(at(2.0), (None, Guard::Holds, false, Some(1.0)));
+        assert_eq!(at(3.5), (None, Guard::False, true, Some(1.75)));
+        assert_eq!(at(9.0), (None, Guard::False, true, Some(2.0)));
+        // A track on a clock the pass lacks gives nothing: the live caption's expression stands.
+        let controls = Controls::still(&values)
+            .with_clocks(standing(0.0))
+            .with_tracks(&tracks);
+        assert_eq!(controls.caption_of(&item).as_deref(), Some("words"));
+        // Without tracks, the node's page is its value's.
+        let bare = Controls::still(&values).with_clocks(standing(0.0));
+        assert_eq!(bare.page_number(&node, &Id::new("p").unwrap()), Some(2.0));
+        assert_eq!(bare.title_of(&item), Some("Own".into()));
     }
 }

@@ -26,8 +26,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
+use crate::clock::{Transport, check_beats};
 use crate::control::write_some_number;
-use crate::expression::set_failure;
+use crate::expression::{seek_failure, set_failure};
 use crate::{
     Code, Expression, Failure, Id, Links, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_KEYS, MAX_LINKS,
     MAX_WHENS, Problem, StateType, StateValue,
@@ -69,6 +70,18 @@ pub enum Action {
         /// The names of the values it carries, each once; none when not given.
         values: Vec<Id>,
     },
+    /// Since 0.1.0 (canvas #49): seek the board's clock `clock` to a position, play it, pause it, or flip between the
+    /// two, or seek and then play, pause or flip: `{"clock": "<name>", "transport": "play", "seek": 0}`. It needs one
+    /// of `transport` and `seek`, or both.
+    Clock {
+        /// The clock, which the board's document declares.
+        clock: Id,
+        /// The position it goes to, in beats, first: a number, or an expression that gives one, within
+        /// [`MAX_BEATS`](crate::clock::MAX_BEATS) either side of 0; none when not given.
+        seek: Option<Expression>,
+        /// Whether it plays, pauses or flips, after the seek; none when not given.
+        transport: Option<Transport>,
+    },
 }
 
 /// What a `set` sets a value to: a value of the board's state, a number, true or false, or a string, as written; or
@@ -102,11 +115,22 @@ impl<'de> Deserialize<'de> for SetTo {
 
 impl Action {
     /// Every action's name, as its key writes it.
-    pub const NAMES: [&'static str; 4] = ["set", "toggle", "step", "send"];
+    pub const NAMES: [&'static str; 5] = ["set", "toggle", "step", "send", "clock"];
 
     /// Every key an action may give, as its wire form reads them: the one that names it, and what it takes beside it.
-    pub const KEYS: [&'static str; 9] = [
-        "set", "toggle", "step", "by", "min", "max", "wrap", "send", "values",
+    pub const KEYS: [&'static str; 12] = [
+        "set",
+        "toggle",
+        "step",
+        "by",
+        "min",
+        "max",
+        "wrap",
+        "send",
+        "values",
+        "clock",
+        "transport",
+        "seek",
     ];
 
     /// Its name, as its key writes it.
@@ -116,6 +140,26 @@ impl Action {
             Self::Toggle(_) => "toggle",
             Self::Step { .. } => "step",
             Self::Send { .. } => "send",
+            Self::Clock { .. } => "clock",
+        }
+    }
+
+    /// The expression a `clock` action seeks to, when it is one rather than a number; none for every other action.
+    /// It gives a number ([`seek_failure`]).
+    pub fn seek(&self) -> Option<&Expression> {
+        match self {
+            Self::Clock {
+                seek: Some(seek), ..
+            } if !matches!(seek, Expression::Literal(_)) => Some(seek),
+            _ => None,
+        }
+    }
+
+    /// The clock a `clock` action names; none for every other action.
+    pub fn clock(&self) -> Option<&Id> {
+        match self {
+            Self::Clock { clock, .. } => Some(clock),
+            _ => None,
         }
     }
 
@@ -224,6 +268,36 @@ impl Action {
                 }
                 Ok(())
             }
+            Self::Clock {
+                seek, transport, ..
+            } => {
+                if seek.is_none() && transport.is_none() {
+                    return Err(Failure::new(
+                        Code::BadDocument,
+                        "a `clock` action neither seeks nor plays, pauses or flips its clock",
+                        "give it `transport`, \"play\", \"pause\" or \"toggle\", or `seek`, a position in beats, or both",
+                    ));
+                }
+                match seek {
+                    Some(Expression::Literal(StateValue::Number(beats))) => {
+                        check_beats("seek", *beats)
+                    }
+                    Some(Expression::Literal(other)) => Err(Failure::new(
+                        Code::BadDocument,
+                        format!(
+                            "a `clock` action's `seek` is a number of beats, or an expression that gives one, and \
+                             this one is {}",
+                            other.type_of().a_value()
+                        ),
+                        "seek to a number of beats, such as 0, or to an expression of numbers",
+                    )),
+                    Some(expression) => expression.check().map_err(|failure| Failure {
+                        message: format!("seek: {}", failure.message),
+                        ..failure
+                    }),
+                    None => Ok(()),
+                }
+            }
         }
     }
 
@@ -267,6 +341,8 @@ impl Action {
                     needs: None,
                 })
                 .collect(),
+            // A seek's expression reads values, which [`Action::seek`] gives.
+            Self::Clock { .. } => Vec::new(),
         }
     }
 
@@ -390,6 +466,12 @@ struct ActionWire {
     send: Option<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     values: Option<Vec<Id>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clock: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    transport: Option<Transport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seek: Option<Expression>,
 }
 
 /// A `set`'s names, read as a document's `state` is: each an id, given once.
@@ -408,6 +490,7 @@ impl TryFrom<ActionWire> for Action {
             ("toggle", wire.toggle.is_some()),
             ("step", wire.step.is_some()),
             ("send", wire.send.is_some()),
+            ("clock", wire.clock.is_some()),
         ];
         let given: Vec<&str> = named
             .iter()
@@ -418,14 +501,14 @@ impl TryFrom<ActionWire> for Action {
             [one] => *one,
             [] => {
                 return Err(
-                    "an action names one of `set`, `toggle`, `step` and `send`, and this one none"
+                    "an action names one of `set`, `toggle`, `step`, `send` and `clock`, and this one none"
                         .to_owned(),
                 );
             }
             many => {
                 return Err(format!(
-                    "an action names one of `set`, `toggle`, `step` and `send`, and this one {}: write each as an \
-                     action of its own",
+                    "an action names one of `set`, `toggle`, `step`, `send` and `clock`, and this one {}: write \
+                     each as an action of its own",
                     many.iter()
                         .map(|name| format!("`{name}`"))
                         .collect::<Vec<_>>()
@@ -439,10 +522,13 @@ impl TryFrom<ActionWire> for Action {
             ("max", wire.max.is_some()),
             ("wrap", wire.wrap.is_some()),
             ("values", wire.values.is_some()),
+            ("transport", wire.transport.is_some()),
+            ("seek", wire.seek.is_some()),
         ];
         let own: &[&str] = match name {
             "step" => &["by", "min", "max", "wrap"],
             "send" => &["values"],
+            "clock" => &["transport", "seek"],
             _ => &[],
         };
         if let Some((stray, _)) = beside
@@ -471,9 +557,14 @@ impl TryFrom<ActionWire> for Action {
                 max: wire.max,
                 wrap: wire.wrap.unwrap_or(false),
             },
-            _ => Self::Send {
+            "send" => Self::Send {
                 what: wire.send.ok_or("a `send` names what it sends")?,
                 values: wire.values.unwrap_or_default(),
+            },
+            _ => Self::Clock {
+                clock: wire.clock.ok_or("a `clock` action names its clock")?,
+                seek: wire.seek,
+                transport: wire.transport,
             },
         })
     }
@@ -491,6 +582,9 @@ impl From<Action> for ActionWire {
             wrap: None,
             send: None,
             values: None,
+            clock: None,
+            transport: None,
+            seek: None,
         };
         match action {
             Action::Set(names) => wire.set = Some(names),
@@ -511,6 +605,15 @@ impl From<Action> for ActionWire {
             Action::Send { what, values } => {
                 wire.send = Some(what);
                 wire.values = (!values.is_empty()).then_some(values);
+            }
+            Action::Clock {
+                clock,
+                seek,
+                transport,
+            } => {
+                wire.clock = Some(clock);
+                wire.seek = seek;
+                wire.transport = transport;
             }
         }
         wire
@@ -876,6 +979,14 @@ pub fn check_uses(
                 }));
             }
         }
+        if let Some(seek) = action.seek()
+            && let Some(failure) = seek_failure(seek, &types)
+        {
+            return Err(at(Failure {
+                message: format!("seek: {}", failure.message),
+                ..failure
+            }));
+        }
     }
     Ok(())
 }
@@ -965,6 +1076,58 @@ fn not_empty(at: &str, actions: &[Action]) -> Result<(), Failure> {
     Ok(())
 }
 
+/// The problems of one list of actions with the board's state, at `at`, such as `items[2].do` or
+/// `clocks.song.cues[0].do`, as [`action_problems`] finds them in each list it reads: each value an action names, of
+/// the type it needs, each expression a `set` sets, of its name's type, and each expression a `clock` action seeks
+/// to, a number ([`seek_failure`]). A list past [`MAX_ACTIONS`] is a problem of its own, and is not read for its
+/// names. `declared` is as for [`action_problems`].
+pub fn list_problems(
+    at: &str,
+    item: Option<&Id>,
+    actions: &[Action],
+    declared: &dyn Fn(&Id) -> Option<Option<StateType>>,
+) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    if actions.len() > MAX_ACTIONS {
+        return problems;
+    }
+    for (index, action) in actions.iter().enumerate() {
+        for used in action.uses() {
+            let declared = match declared(used.name) {
+                None => None,
+                Some(None) => continue,
+                Some(Some(declared)) => Some(declared),
+            };
+            if let Err(failure) = used.check(declared) {
+                problems.push(Problem::new(
+                    format!("{at}[{index}].{}", used.at),
+                    item,
+                    failure,
+                ));
+            }
+        }
+        for (name, expression) in action.expressions() {
+            if let Some(Some(type_of)) = declared(name)
+                && expression.check().is_ok()
+                && let Some(failure) = set_failure(name, type_of, expression, declared)
+            {
+                problems.push(Problem::new(
+                    format!("{at}[{index}].set.{name}"),
+                    item,
+                    failure,
+                ));
+            }
+        }
+        if let Some(seek) = action.seek()
+            && seek.check().is_ok()
+            && let Some(failure) = seek_failure(seek, declared)
+        {
+            problems.push(Problem::new(format!("{at}[{index}].seek"), item, failure));
+        }
+    }
+    problems
+}
+
 /// The problems of a document's actions and whens with its state: each value an action names must be one the
 /// document's `state` declares, of the type the action needs ([`Use::check`]), and so must the value each `when`
 /// follows, of any type; and each expression a `set` sets a declared name to must give the name's type, naming values
@@ -984,37 +1147,7 @@ pub fn action_problems<'a>(
 ) -> Vec<Problem> {
     let mut problems = Vec::new();
     let check = |problems: &mut Vec<Problem>, at: String, item: Option<&Id>, actions: &[Action]| {
-        if actions.len() > MAX_ACTIONS {
-            return;
-        }
-        for (index, action) in actions.iter().enumerate() {
-            for used in action.uses() {
-                let declared = match declared(used.name) {
-                    None => None,
-                    Some(None) => continue,
-                    Some(Some(declared)) => Some(declared),
-                };
-                if let Err(failure) = used.check(declared) {
-                    problems.push(Problem::new(
-                        format!("{at}[{index}].{}", used.at),
-                        item,
-                        failure,
-                    ));
-                }
-            }
-            for (name, expression) in action.expressions() {
-                if let Some(Some(type_of)) = declared(name)
-                    && expression.check().is_ok()
-                    && let Some(failure) = set_failure(name, type_of, expression, &declared)
-                {
-                    problems.push(Problem::new(
-                        format!("{at}[{index}].set.{name}"),
-                        item,
-                        failure,
-                    ));
-                }
-            }
-        }
+        problems.extend(list_problems(&at, item, actions, &declared));
     };
     for (index, id, actions, links) in items {
         check(
@@ -1106,8 +1239,11 @@ mod tests {
         round_trip(json!({"step": "gain", "by": 0.25, "max": 1}));
         let send = round_trip(json!({"send": "note", "values": ["text", "mode"]}));
         round_trip(json!({"send": "done"}));
+        let clock = round_trip(json!({"clock": "song", "transport": "play", "seek": 4}));
+        round_trip(json!({"clock": "song", "transport": "toggle"}));
+        round_trip(json!({"clock": "song", "seek": {"add": [{"clock": "song"}, 1]}}));
 
-        let names = [&set, &toggle, &step, &send].map(Action::name);
+        let names = [&set, &toggle, &step, &send, &clock].map(Action::name);
         assert_eq!(names, Action::NAMES);
         assert_eq!(
             step,

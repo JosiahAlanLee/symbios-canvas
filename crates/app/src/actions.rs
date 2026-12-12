@@ -19,8 +19,10 @@
 //! session's events, nor holds up the frame.
 
 use std::collections::HashSet;
+use std::time::Instant;
 
 use bevy::log::{debug, warn};
+use symbios_canvas_protocol::clock::check_beats;
 use symbios_canvas_protocol::{
     Action, Id, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, Point, SetTo,
     State, StateValue,
@@ -53,6 +55,15 @@ pub enum Trigger {
     Key(String),
     /// A `when` of the board, by the value it follows.
     When(Id),
+    /// A cue of a clock of the board, by the clock, as it passed the cue's beat `at` (canvas #49).
+    Cue {
+        /// The clock.
+        clock: Id,
+        /// The cue's place among the clock's cues.
+        index: usize,
+        /// The beat of the cue it passed.
+        at: f64,
+    },
 }
 
 impl Trigger {
@@ -67,6 +78,7 @@ impl Trigger {
             Self::Item { item, .. } => format!("the `do` of item `{item}`"),
             Self::Key(key) => format!("the key `{key}`"),
             Self::When(name) => format!("the `when` on `{name}`"),
+            Self::Cue { clock, at, .. } => format!("the cue at beat {at} of the clock `{clock}`"),
         }
     }
 }
@@ -164,6 +176,7 @@ pub fn perform(
         return;
     };
     let mut values = found.values.clone();
+    let now = Instant::now();
     'runs: for run in runs {
         for action in &run.actions {
             if let Err(cap) = budget.action() {
@@ -178,7 +191,9 @@ pub fn perform(
                     .filter_map(|(name, to)| match to {
                         SetTo::Value(value) => Some((name.clone(), value.clone())),
                         SetTo::Expression(expression) => {
-                            let computed = expression.eval(&|name| values.get(name));
+                            let computed = expression.eval_with(&|name| values.get(name), &|clock| {
+                                boards.clock_now(session, board, clock, now)
+                            });
                             if computed.is_none() {
                                 debug!(
                                     "board {session}/{board}: the expression a `set` that {} set off sets `{name}` \
@@ -222,7 +237,7 @@ pub fn perform(
                         spend(budget, source, session, board, &run.trigger, &cap);
                         break 'runs;
                     }
-                    let (item, label, (point, shape), link, key, when) = match &run.trigger {
+                    let (item, label, (point, shape), link, key, when, cue) = match &run.trigger {
                         Trigger::Item {
                             item,
                             label,
@@ -236,14 +251,37 @@ pub fn perform(
                             link.clone(),
                             None,
                             None,
+                            None,
                         ),
-                        Trigger::Key(key) => {
-                            (None, None, (None, None), None, Some(key.clone()), None)
-                        }
-                        Trigger::When(name) => {
-                            (None, None, (None, None), None, None, Some(name.clone()))
-                        }
+                        Trigger::Key(key) => (
+                            None,
+                            None,
+                            (None, None),
+                            None,
+                            Some(key.clone()),
+                            None,
+                            None,
+                        ),
+                        Trigger::When(name) => (
+                            None,
+                            None,
+                            (None, None),
+                            None,
+                            None,
+                            Some(name.clone()),
+                            None,
+                        ),
+                        Trigger::Cue { clock, at, .. } => (
+                            None,
+                            None,
+                            (None, None),
+                            None,
+                            None,
+                            None,
+                            Some((clock.clone(), *at)),
+                        ),
                     };
+                    let (clock, at) = cue.unzip();
                     events.append(
                         session,
                         board,
@@ -258,8 +296,49 @@ pub fn perform(
                             link,
                             key,
                             when,
+                            clock,
+                            at,
                         },
                     );
+                    continue;
+                }
+                // A seek first, to its number or to what its expression gives as the values and the clocks stand,
+                // then the transport; an expression with no value seeks nowhere.
+                Action::Clock {
+                    clock,
+                    seek,
+                    transport,
+                } => {
+                    let to = seek.as_ref().and_then(|seek| {
+                        let computed = seek.eval_with(&|name| values.get(name), &|clock| {
+                            boards.clock_now(session, board, clock, now)
+                        });
+                        match computed {
+                            Some(StateValue::Number(beats)) if check_beats("seek", beats).is_ok() => Some(beats),
+                            _ => {
+                                debug!(
+                                    "board {session}/{board}: the seek of the clock `{clock}` that {} set off gives no \
+                                     number of beats, and the clock is not sought",
+                                    source.who()
+                                );
+                                None
+                            }
+                        }
+                    });
+                    let moves = boards.clock_moves(session, board, clock);
+                    if let Err(failure) = boards.move_clock(session, board, clock, to, *transport, now) {
+                        debug!(
+                            "board {session}/{board}: a `clock` action {} set off is not taken: {}",
+                            source.who(),
+                            failure.message
+                        );
+                    } else if let Trigger::Cue { clock: cued, index, .. } = &run.trigger
+                        && cued == clock
+                        && boards.clock_moves(session, board, clock) != moves
+                    {
+                        // A cue that moved its own clock does not run again where it left it.
+                        boards.cue_moved_clock(session, board, clock, *index);
+                    }
                     continue;
                 }
             };
@@ -384,6 +463,9 @@ mod tests {
             state: serde_json::from_value(state).unwrap(),
             keys: Keys::default(),
             when: serde_json::from_value::<Vec<When>>(when).unwrap(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
         };
         boards
             .apply(&id("s1"), &id("deck"), document, false)
@@ -594,6 +676,8 @@ mod tests {
                 shape: None,
                 key: None,
                 when: None,
+                clock: None,
+                at: None,
             }
         );
         assert_eq!(page.events[1].by, By::Person);

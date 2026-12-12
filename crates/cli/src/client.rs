@@ -214,6 +214,14 @@ fn check_length(request: &Request, length: usize) -> Result<(), Failure> {
             "split the content over several items: in the call, a text's line ends, tabs, quotes and backslashes \
              take two bytes each, and its other control characters six",
         ),
+        Request::Snapshot {
+            moments: Some(moments),
+            ..
+        } if moments.len() > 1 => (
+            MAX_SMALL_LINE_BYTES,
+            "a snapshot's moments share its call, and each --at carries every --state value again: give fewer --at, or \
+             shorter values",
+        ),
         _ => (MAX_SMALL_LINE_BYTES, "send less at once"),
     };
     if length <= cap {
@@ -478,6 +486,39 @@ pub(crate) mod tests {
         assert_eq!(
             call(&socket, &status_call()).unwrap_err().code,
             Code::NotRunning
+        );
+
+        // A snapshot's moments share its call: a value within its own cap, given to 16 moments, passes the call's, and
+        // the hint says why.
+        let moment: symbios_canvas_protocol::Moment = serde_json::from_value(json!({
+            "clocks": {"song": 4},
+            "state": {"words": "w".repeat(65_536)}
+        }))
+        .unwrap();
+        let snapshot = |moments: usize| {
+            Call::new(
+                Some(Id::new("s1").unwrap()),
+                Request::Snapshot {
+                    board: Id::new("b").unwrap(),
+                    item: None,
+                    size: None,
+                    moments: Some(vec![moment.clone(); moments]),
+                },
+            )
+        };
+        let failure = call(&socket, &snapshot(16)).unwrap_err();
+        assert_eq!(failure.code, Code::TooLarge);
+        assert!(
+            failure
+                .hint
+                .contains("each --at carries every --state value again"),
+            "{}",
+            failure.hint
+        );
+        assert_eq!(
+            call(&socket, &snapshot(2)).unwrap_err().code,
+            Code::NotRunning,
+            "two such moments are within the call's cap, and go out"
         );
     }
 

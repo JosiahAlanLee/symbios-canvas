@@ -68,7 +68,8 @@ fn describe_within(socket: &Path, within: Duration) -> Described {
 /// `board_apply`, its own fields, the same of each item, the keys its layout's nodes use, and the types of its state's
 /// starting values; for a `board_patch`, each change's key, the same of each item it puts and each layout it sets, the
 /// fields each `set` gives, and the types of the starting values it declares; for a `layout_set`, the keys its nodes
-/// use; for a `state_set`, the types of its values. Each is read from
+/// use; for a `state_set`, the types of its values; for a `snapshot` with `moments`, those, which a canvas that
+/// describes no `snapshot_moments` among its limits lacks (canvas #51). Each is read from
 /// the call as it goes out, so nothing the canvas reads goes unchecked. A list the description leaves empty says
 /// nothing, as a description of another build may lack it, and is not checked against.
 ///
@@ -132,6 +133,11 @@ pub fn missing(call: &Call, canvas: &Description) -> Vec<String> {
             }
         }
         Request::StateSet { values, .. } => values_lack(values.values(), canvas, &mut lacks),
+        Request::Snapshot {
+            moments: Some(_), ..
+        } if !canvas.limits.is_empty() && !canvas.limits.contains_key("snapshot_moments") => {
+            push_once(&mut lacks, "the field `moments` of `snapshot`".to_owned());
+        }
         Request::LayoutSet {
             layout: Some(layout),
             ..
@@ -594,6 +600,9 @@ pub(crate) mod tests {
         before.values.clear();
         let call = |request| Call::new(Some(id("s1")), request);
         let apply = call(Request::BoardApply {
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
             keys: Default::default(),
             when: Vec::new(),
             board: id("song"),
@@ -866,6 +875,85 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn clocks_a_transport_and_the_clock_request_sent_to_a_canvas_from_before_them_are_named_as_lacking()
+     {
+        let id = |name: &str| Id::new(name).unwrap();
+        let mut before = describe::description();
+        before.build = "0.0.9".into();
+        before.kinds.retain(|info| info.kind != "transport");
+        before.requests.retain(|command| command != "clock");
+        before.apply.retain(|field| field.name != "clocks");
+        let transport: Content = serde_json::from_value(serde_json::json!(
+            {"kind": "transport", "clock": "song"}
+        ))
+        .unwrap();
+        let clock = Call::new(
+            Some(id("s1")),
+            Request::Clock {
+                board: id("song"),
+                clock: id("song"),
+                transport: Some(symbios_canvas_protocol::Transport::Play),
+                seek: None,
+            },
+        );
+        let apply: Call = serde_json::from_value(serde_json::json!({
+            "protocol": symbios_canvas_protocol::PROTOCOL_VERSION,
+            "session": "s1",
+            "request": {"command": "board_apply", "board": "song", "items": [],
+                "clocks": {"song": {"tempo": 90}}}
+        }))
+        .unwrap();
+
+        assert_eq!(
+            missing(&put(transport.clone(), None), &before),
+            ["the kind `transport`"]
+        );
+        assert_eq!(missing(&clock, &before), ["the request `clock`"]);
+        assert_eq!(
+            missing(&apply, &before),
+            ["the field `clocks` of `board_apply`"]
+        );
+        let own = describe::description();
+        assert!(missing(&put(transport, None), &own).is_empty());
+        assert!(missing(&clock, &own).is_empty());
+        assert!(missing(&apply, &own).is_empty());
+        assert_eq!(
+            known_only_here(&before),
+            [
+                "the request `clock`",
+                "the kind `transport`",
+                "the field `clocks` of `board_apply`"
+            ]
+        );
+    }
+
+    #[test]
+    fn moments_of_a_snapshot_sent_to_a_canvas_from_before_them_are_named_as_lacking() {
+        let mut before = describe::description();
+        before.build = "0.0.9".into();
+        before.limits.remove("snapshot_moments");
+        let snapshot = |moments: Option<Vec<symbios_canvas_protocol::Moment>>| {
+            Call::new(
+                Some(Id::new("s1").unwrap()),
+                Request::Snapshot {
+                    board: Id::new("song").unwrap(),
+                    item: None,
+                    size: None,
+                    moments,
+                },
+            )
+        };
+        let at = snapshot(Some(vec![Default::default()]));
+
+        assert_eq!(missing(&at, &before), ["the field `moments` of `snapshot`"]);
+        assert!(missing(&snapshot(None), &before).is_empty());
+        assert!(missing(&at, &describe::description()).is_empty());
+        // A description that gives no limits says nothing of them.
+        before.limits.clear();
+        assert!(missing(&at, &before).is_empty());
+    }
+
+    #[test]
     fn a_document_names_once_what_its_items_and_its_layout_use_that_the_canvas_lacks() {
         let table = |id: &str| Item {
             links: Default::default(),
@@ -902,6 +990,9 @@ pub(crate) mod tests {
         let apply = Call::new(
             Some(Id::new("s1").unwrap()),
             Request::BoardApply {
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 keys: Default::default(),
                 when: Vec::new(),
                 board: Id::new("plan").unwrap(),
@@ -1066,6 +1157,9 @@ pub(crate) mod tests {
             Call::new(
                 Some(id("s1")),
                 Request::BoardApply {
+                    clocks: Default::default(),
+                    tracks: Vec::new(),
+                    transitions: Vec::new(),
                     keys: Default::default(),
                     when: Vec::new(),
                     board: id("song"),
@@ -1153,6 +1247,9 @@ pub(crate) mod tests {
         let document = Call::new(
             Some(id("s1")),
             Request::BoardApply {
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
                 keys: Default::default(),
                 when: Vec::new(),
                 board: id("review"),

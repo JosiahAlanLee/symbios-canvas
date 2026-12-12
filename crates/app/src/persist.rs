@@ -10,7 +10,9 @@
 //! board's notes (canvas #19): they are one file beside the revisions too, `notes.json`, written whole in place of the
 //! one before with each note written or removed, with the number the next note takes ([`Disk::save_notes`]). Nor are
 //! the entries of its feeds (canvas #45): one file beside the revisions, `feeds.json`, written whole with each entry,
-//! each feed with the number its next entry takes ([`Disk::save_feeds`]). Ids name the directories, which is why an id
+//! each feed with the number its next entry takes ([`Disk::save_feeds`]). Nor is where its clocks stand (canvas #49):
+//! one file beside the revisions, `clocks.json`, written whole as a clock is paused or sought and as the canvas ends,
+//! never while a clock only runs ([`Disk::save_clocks`]). Ids name the directories, which is why an id
 //! leaves no room for a path; the file system must tell case apart, as ids do, or two boards whose ids differ only in
 //! case would share a directory. Everything is private to its owner, and a file is written beside its place and moved
 //! there, so that a canvas that stops while it writes leaves no half revision under a number.
@@ -26,6 +28,7 @@
 //!
 //! One canvas keeps its boards in a directory at a time: it holds the lock beside it ([`Disk::open`]).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{
@@ -38,7 +41,9 @@ use std::{process, thread};
 
 use bevy::log::warn;
 use serde::{Deserialize, Serialize};
-use symbios_canvas_protocol::{HeldItem, Id, Keys, Node, State, When, lock_holder};
+use symbios_canvas_protocol::{
+    Clocks, HeldItem, Id, Keys, Node, State, Track, Transition, When, lock_holder,
+};
 
 use crate::feeds::{Feed, Feeds};
 use crate::notes::{Note, Notes};
@@ -67,6 +72,9 @@ const NOTES: &str = "notes.json";
 /// The name of the file that holds the entries of a board's feeds, in the board's directory.
 const FEEDS: &str = "feeds.json";
 
+/// The name of the file that holds where a board's clocks stand, in the board's directory.
+const CLOCKS: &str = "clocks.json";
+
 /// The highest revision number the canvas reads. A file numbered past it was not written by a canvas, and is left
 /// alone; up to it, a number stays exact as a JSON number in any client.
 const LAST_REVISION: u64 = 1 << 53;
@@ -86,6 +94,9 @@ static NOTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// Tells apart the files of feeds one canvas writes, beside their place, before each is moved there.
 static FEEDS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Tells apart the files of clocks one canvas writes, beside their place, before each is moved there.
+static CLOCKS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// How often the lock is tried while another canvas holds it.
 const LOCK_POLL: Duration = Duration::from_millis(50);
@@ -119,6 +130,16 @@ pub struct Saved {
     /// The values its document follows, each with its actions; none in a revision of a build before them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub when: Vec<When>,
+    /// The clocks its document declares; none in a revision of a build before them. Where they stand is not a
+    /// revision's ([`Disk::save_clocks`]).
+    #[serde(default, skip_serializing_if = "Clocks::is_empty")]
+    pub clocks: Clocks,
+    /// The tracks its document moves its properties with; none in a revision of a build before them (canvas #50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<Track>,
+    /// The properties its document eases to a new value as they change; none in a revision of a build before them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transitions: Vec<Transition>,
 }
 
 /// The values of a board's state, as its file of values holds them, with whose they are.
@@ -172,6 +193,23 @@ struct FeedsIn {
     session: Id,
     board: Id,
     feeds: Feeds,
+}
+
+/// Where a board's clocks stand, as their file holds them, with whose they are.
+#[derive(Serialize)]
+struct ClocksOut<'a> {
+    session: &'a Id,
+    board: &'a Id,
+    clocks: &'a BTreeMap<Id, f64>,
+}
+
+/// A board's file of clocks as it is read back.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClocksIn {
+    session: Id,
+    board: Id,
+    clocks: BTreeMap<Id, f64>,
 }
 
 /// The boards' directory, and the lock that makes this canvas the only one that keeps boards there.
@@ -548,6 +586,98 @@ impl Disk {
         }))
     }
 
+    /// Writes where a board's clocks stand, each by its name, in place of what was written before, beside its
+    /// revisions, as its feeds are ([`Disk::save_feeds`]).
+    pub fn save_clocks(
+        &self,
+        session: &Id,
+        board: &Id,
+        clocks: &BTreeMap<Id, f64>,
+    ) -> io::Result<()> {
+        let dir = self.board_dir(session, board);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let json = serde_json::to_vec(&ClocksOut {
+            session,
+            board,
+            clocks,
+        })
+        .map_err(io::Error::other)?;
+        let writing = dir.join(format!(
+            "{WRITING}{}-clocks-{}",
+            process::id(),
+            CLOCKS_WRITTEN.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written =
+            write_new(&writing, &json).and_then(|()| fs::rename(&writing, dir.join(CLOCKS)));
+        if written.is_err() {
+            // INTENTIONAL: best effort; one left is removed at the next start.
+            let _ = fs::remove_file(&writing);
+        }
+        written
+    }
+
+    /// Where a board's clocks stood when they were last kept, each by its name, or `None` when the disk keeps
+    /// nothing of them. Which of them the board keeps, its latest revision says. A file that does not read, such as
+    /// one a later build wrote, or one that gives a position that is no finite number, is set aside as values that do
+    /// not read are ([`Disk::load_values`]), and the board's clocks stand at 0. One that cannot be set aside fails the
+    /// load.
+    pub fn load_clocks(
+        &self,
+        session: &Id,
+        board: &Id,
+    ) -> Result<Option<BTreeMap<Id, f64>>, String> {
+        let dir = self.board_dir(session, board);
+        let path = dir.join(CLOCKS);
+        let read = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<ClocksIn>(&bytes)
+                .map_err(|error| error.to_string())
+                .and_then(|saved| {
+                    if saved.session != *session || saved.board != *board {
+                        Err(format!(
+                            "it holds the clocks of {}/{}",
+                            saved.session, saved.board
+                        ))
+                    } else if let Some((name, _)) =
+                        saved.clocks.iter().find(|(_, at)| !at.is_finite())
+                    {
+                        Err(format!("the clock `{name}` stands at no finite position"))
+                    } else {
+                        Ok(saved.clocks)
+                    }
+                }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
+        let error = match read {
+            Ok(clocks) => return Ok(Some(clocks)),
+            Err(error) => error,
+        };
+        let since = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let aside = dir.join(format!(
+            "{SET_ASIDE}clocks-{since}-{}.json",
+            MOVED_ASIDE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::rename(&path, &aside).map_err(|set_aside| {
+            format!(
+                "board {session}/{board}: its clocks at {} do not read ({error}), and could not be set aside, so as \
+                 not to be written over: {set_aside}",
+                path.display()
+            )
+        })?;
+        warn!(
+            "board {session}/{board}: where its clocks stood does not read, and they stand at 0; what was there is kept \
+             at {}: {error}",
+            aside.display()
+        );
+        Ok(None)
+    }
+
     /// Writes the entries of a board's feeds, all of them, each feed with the number its next entry takes, in place of
     /// those written before, beside its revisions, as its notes are ([`Disk::save_notes`]).
     pub fn save_feeds(&self, session: &Id, board: &Id, feeds: &Feeds) -> io::Result<()> {
@@ -861,6 +991,9 @@ mod tests {
                 },
             }],
             state: State::new(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
         }
     }
 
