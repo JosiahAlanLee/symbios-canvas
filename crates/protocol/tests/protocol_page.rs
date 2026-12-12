@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use symbios_canvas_protocol::clock::{MAX_BEATS, MAX_TEMPO, MIN_TEMPO};
 use symbios_canvas_protocol::draw::{GEOMETRIES, MAX_GROUP_DEPTH, SHAPE_FIELDS, TEXT_SIZE};
+use symbios_canvas_protocol::sound::{MAX_TONE_HZ, MAX_TONE_SECS, MIN_TONE_HZ, MIN_TONE_SECS};
 use symbios_canvas_protocol::span::{
     ColorName, MAX_LINE_NUMBER, MAX_SPAN_SIZE, MIN_SPAN_SIZE, Span,
 };
@@ -34,8 +35,8 @@ use symbios_canvas_protocol::{
     MAX_FEEDS_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
     MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_MOMENTS, MAX_NOTE_BYTES, MAX_NOTES,
     MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS, MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES,
-    MAX_SOCKET_PATH_BYTES, MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES,
-    MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
+    MAX_SOCKET_PATH_BYTES, MAX_SOUND_SECS, MAX_SOUNDS, MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES,
+    MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
     MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES,
     MAX_WHENS, Node, Note, NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION, Request, Said, Size,
     SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching, describe, read_call,
@@ -829,6 +830,18 @@ fn the_limits_on_the_page_are_the_crates() {
         (
             "A transition's time",
             format!("{MAX_TRANSITION_SECS} seconds"),
+        ),
+        ("Sounds at once in the canvas", thousands(MAX_SOUNDS)),
+        (
+            "A sound's file: how long it plays once",
+            format!("{} seconds", thousands(MAX_SOUND_SECS)),
+        ),
+        (
+            "A tone",
+            format!(
+                "{MIN_TONE_HZ} to {} Hz, {MIN_TONE_SECS} to {MAX_TONE_SECS} seconds",
+                thousands(MAX_TONE_HZ)
+            ),
         ),
         (
             "An `item_put`, `content_put`, `board_apply`, `board_patch` or `state_set` line",

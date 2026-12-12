@@ -61,10 +61,11 @@ use symbios_canvas_protocol::clock::ClockNow;
 use symbios_canvas_protocol::control::{
     Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, TransportControl, shown,
 };
+use symbios_canvas_protocol::sound::SoundTransport;
 use symbios_canvas_protocol::track::{KeyValue, Sample, Track, Transition};
 use symbios_canvas_protocol::{
-    Control, Expression, HeldContent, HeldItem, Id, Keys, Live, MAX_LABEL_BYTES, Node, Point,
-    State, StateValue,
+    Action, Control, Expression, HeldContent, HeldItem, Id, Keys, Live, MAX_LABEL_BYTES, Node,
+    Point, State, StateValue,
 };
 
 use crate::actions::{Run, Trigger};
@@ -150,6 +151,14 @@ pub struct Controls<'v> {
     /// The board's transitions, by what they ease, with the time of the pass, in seconds of the system clock; none
     /// on a page that draws each as it ends, as a snapshot's and the stand-in's.
     transitions: Option<(Eases<'v>, f64)>,
+    /// The board's sound items that play as the pass began, by their ids (canvas #30): their buttons stop them, and a
+    /// `sounding` reads them; none on a page drawn without them.
+    sounding: HashSet<Id>,
+    /// Where the board's "Allow sound here" was drawn in the pass, when it was ([`Controls::allow_sound`]), and
+    /// whether a press at the pointer would reach it.
+    allow: Option<(Place, bool)>,
+    /// Whether the person, or the stand-in, pressed "Allow sound here" in the pass.
+    allowed: bool,
 }
 
 /// A board's tracks, by what they move: an item's property, a node's, and the shapes of each item's drawing, with
@@ -304,6 +313,12 @@ pub struct Drawn {
     /// What was done with the transports, in order, each with its clock: the caller moves the clocks after the pass,
     /// and makes no event of it ([`crate::ui::move_clocks`]).
     pub moved: Vec<(Id, ClockMove)>,
+    /// Where the board's "Allow sound here" was drawn, when the page drew it, and whether a press at the pointer
+    /// would reach it (canvas #30).
+    pub allow: Option<(Place, bool)>,
+    /// Whether it was pressed: the caller allows sound on the board after the pass
+    /// ([`crate::sound::Sounds::allow`]).
+    pub allowed: bool,
 }
 
 impl<'v> Controls<'v> {
@@ -339,6 +354,9 @@ impl<'v> Controls<'v> {
             moved: Vec::new(),
             tracks: Tracked::default(),
             transitions: None,
+            sounding: HashSet::new(),
+            allow: None,
+            allowed: false,
         }
     }
 
@@ -615,6 +633,72 @@ impl<'v> Controls<'v> {
             images: self.images,
             said: self.said,
             moved: self.moved,
+            allow: self.allow,
+            allowed: self.allowed,
+        }
+    }
+
+    /// The controls, which show the sound items of `sounding` as they play: their buttons stop them, and a `sounding`
+    /// reads them as true (canvas #30).
+    pub fn with_sounding(self, sounding: impl IntoIterator<Item = Id>) -> Self {
+        Self {
+            sounding: sounding.into_iter().collect(),
+            ..self
+        }
+    }
+
+    /// Draws the line that asks the person to allow sound on the board, under its title, as a board that tried to play
+    /// a sound before they did shows it: "This board tried to play a sound.", and the button "Allow sound here", whose
+    /// press the caller takes after the pass ([`Drawn::allowed`]). Its place is noted, for the stand-in's `allow` step.
+    pub fn allow_sound(&mut self, ui: &mut egui::Ui) {
+        let response = ui
+            .horizontal_wrapped(|ui| {
+                ui.label("This board tried to play a sound.");
+                ui.button("Allow sound here")
+            })
+            .inner;
+        if self.live && response.clicked() {
+            self.allowed = true;
+        }
+        self.allow = Some((Place::of(response.rect, ui.clip_rect()), reaches(&response)));
+    }
+
+    /// A sound item (canvas #30): one button that plays it, "Play", or stops it while it plays, "Stop", then
+    /// `label`, then its length, `secs` as m:ss.s, quieter. A press runs a `sound` action that flips it, as the item's
+    /// own, which allows sound on the board when the person or the stand-in pressed it ([`crate::sound`]). It is noted
+    /// where it was drawn, as a control is, so that the stand-in presses it as the person would.
+    pub fn sound(&mut self, ui: &mut egui::Ui, item: &HeldItem, label: Option<&str>, secs: f64) {
+        let playing = self.sounding.contains(&item.id);
+        let response = ui
+            .horizontal(|ui| {
+                let response = ui.button(if playing { "Stop" } else { "Play" });
+                if let Some(label) = label.filter(|label| !label.is_empty()) {
+                    ui.label(cut(label, SHOWN_LABEL_CHARS));
+                }
+                ui.label(egui::RichText::new(length(secs)).weak());
+                response
+            })
+            .inner;
+        if self.live && response.clicked() {
+            self.runs.push(Run {
+                trigger: Trigger::Item {
+                    item: item.id.clone(),
+                    label: label.map(str::to_owned),
+                    point: None,
+                    shape: None,
+                    link: None,
+                },
+                actions: vec![Action::Sound {
+                    item: item.id.clone(),
+                    transport: SoundTransport::Toggle,
+                }],
+            });
+        }
+        // The button's own place, so that the stand-in's click at its centre presses it.
+        self.places
+            .insert(item.id.clone(), Place::of(response.rect, ui.clip_rect()));
+        if reaches(&response) {
+            self.pointed.insert(item.id.clone());
         }
     }
 
@@ -676,9 +760,11 @@ impl<'v> Controls<'v> {
     /// pass, or as they were; and the board's clocks as they stood as the pass began; borrowed where it can be
     /// ([`Expression::evaluate_with`]). None when it has none.
     fn eval<'e>(&'e self, expression: &'e Expression) -> Option<Cow<'e, StateValue>> {
-        expression.evaluate_with(&|name| self.value(name), &|clock| {
-            self.clocks.get(clock).map(|shown| shown.now)
-        })
+        expression.evaluate_with(
+            &|name| self.value(name),
+            &|clock| self.clocks.get(clock).map(|shown| shown.now),
+            &|item| Some(self.sounding.contains(item)),
+        )
     }
 
     /// The text `expression` gives, when there is one and it gives text: borrowed where it can be, as a value of the
@@ -1547,6 +1633,13 @@ pub fn pixel_at(place: egui::Rect, size: [u32; 2], at: egui::Pos2) -> Option<[u3
 /// ([`egui::Response::hovered`]). egui's `contains_pointer` would not do: it holds for every widget under the pointer
 /// in the same layer, the one drawn over the other among them. A disabled widget, which no press reaches and egui
 /// never hovers, counts as reached when the pointer is over it, and nothing of another layer covers it.
+/// A sound's length as its item shows it, `m:ss.s`: `0:00.5`, `1:15.3`.
+pub fn length(secs: f64) -> String {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let tenths = (secs.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths % 600 / 10, tenths % 10)
+}
+
 fn reaches(response: &egui::Response) -> bool {
     if response.enabled() {
         response.hovered()

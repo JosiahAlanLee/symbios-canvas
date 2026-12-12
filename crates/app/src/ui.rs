@@ -145,6 +145,7 @@ fn window(
     let mut asked = notes::Asked::default();
     let mut rated = None;
     let mut said = None;
+    let mut allowed = None;
     let mut full_asked = false;
     if !tabs.tabs().is_empty() && !in_full {
         egui::Panel::top("tabs")
@@ -206,8 +207,15 @@ fn window(
         .and_then(|board| board.layout.as_ref())
         .and_then(Node::sized_pages)
         .and_then(|node| node.size.map(|size| (node, size)));
+    // The band that asks for sound at the top of the full view takes its room above the page (canvas #30).
+    let above = match &front {
+        Some((session, board)) if found.is_some() && boards.sounds.asks(session, board) => {
+            full::ASK_BAND
+        }
+        _ => 0.0,
+    };
     match sized {
-        Some((_, size)) => full::fit(ctx, size, beside),
+        Some((_, size)) => full::fit(ctx, size, (beside, above)),
         None => full::give_back(ctx),
     }
     let central = match sized {
@@ -234,6 +242,7 @@ fn window(
                 )
                 .with_notes(notes)
                 .with_feeds(&tab.session, found.map_or(&no_feeds, |board| &board.feeds))
+                .with_sounding(boards.sounds.sounding_on(&tab.session, &tab.board))
                 .picking(picking);
             if keys_run {
                 controls = controls
@@ -254,6 +263,7 @@ fn window(
                     .unwrap_or_default(),
                 layout: found.and_then(|board| board.layout.as_ref()),
                 heard: heard.as_ref(),
+                asks_sound: found.is_some() && boards.sounds.asks(&tab.session, &tab.board),
             };
             match sized {
                 Some(sized) => full::page(ui, sized, &shows, shown, loader, &mut controls),
@@ -261,6 +271,9 @@ fn window(
             }
             let drawn = controls.finish();
             spot = drawn.picked;
+            if drawn.allowed {
+                allowed = Some((tab.session.clone(), tab.board.clone()));
+            }
             if !drawn.moved.is_empty() {
                 moved = Some((tab.session.clone(), tab.board.clone(), drawn.moved));
             }
@@ -301,6 +314,12 @@ fn window(
             panel.stop_picking();
         }
         None => {}
+    }
+    if let Some((session, board)) = allowed {
+        // The person's press allows sound on the board until the canvas ends (canvas #30); the line goes in the next
+        // frame.
+        boards.sounds.allow(&session, &board);
+        ctx.request_repaint();
     }
     if let Some((session, board, moved)) = moved {
         move_clocks(Source::Person, &session, &board, moved, boards);
@@ -494,6 +513,9 @@ pub struct Page<'a> {
     /// How it stands with the agent of its session, which the line under its title says; none on a page that does
     /// not show it, as a snapshot's.
     pub heard: Option<&'a Heard>,
+    /// Whether a sound of the board was refused as sound is not allowed on it yet (canvas #30): the page shows the line
+    /// "This board tried to play a sound." under its title, with the button "Allow sound here".
+    pub asks_sound: bool,
 }
 
 /// A board as a page: its heading, the line that says where it comes from, and its items as its layout places them,
@@ -532,6 +554,9 @@ pub fn page(
         from.push_str(&heard.words());
     }
     ui.label(egui::RichText::new(from).weak());
+    if page.asks_sound {
+        controls.allow_sound(ui);
+    }
     ui.separator();
     let has_feed = page
         .items
@@ -853,6 +878,7 @@ mod tests {
                 items: &self.items,
                 layout: Some(&self.layout),
                 heard: None,
+                asks_sound: false,
             };
             let output = self.ctx.run_ui(input, |ui| {
                 passes += 1;
@@ -1045,6 +1071,7 @@ mod tests {
                 items: &drawing.items,
                 layout: Some(&drawing.layout),
                 heard: None,
+                asks_sound: false,
             };
             let mut controls =
                 Controls::live(&drawing.values, egui::Id::new(("board", &s1, &board)))
@@ -2410,6 +2437,7 @@ mod tests {
                 items: &drawing.items,
                 layout: Some(&drawing.layout),
                 heard: None,
+                asks_sound: false,
             };
             let (shown, loader) = (&mut drawing.shown, &drawing.loader);
             shown.take_ready(loader, &drawing.ctx);
@@ -2644,6 +2672,7 @@ mod tests {
                             items: &held,
                             layout: None,
                             heard: None,
+                            asks_sound: false,
                         },
                         &mut shown,
                         &loader,
@@ -2908,6 +2937,7 @@ mod tests {
                             items: &found.items,
                             layout: None,
                             heard: None,
+                            asks_sound: false,
                         },
                         &mut shown,
                         &loader,
@@ -3900,6 +3930,7 @@ mod tests {
                                 items: &found.items,
                                 layout: None,
                                 heard: None,
+                                asks_sound: false,
                             },
                             &mut windowed.shown,
                             &windowed.loader,

@@ -41,6 +41,57 @@ pub struct Status {
     /// will be seen now; null when the canvas runs without a window, and when a canvas leaves it out.
     #[serde(default)]
     pub window: Option<WindowStatus>,
+    /// Since 0.1.0 (canvas #30): the canvas's sound, whether its device is open and what its settings allow; null
+    /// when a canvas leaves it out.
+    #[serde(default)]
+    pub sound: Option<SoundStatus>,
+}
+
+/// The canvas's sound, as `status` reports it in `sound` (canvas #30).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SoundStatus {
+    /// The sound device: `closed` while nothing has played for a minute, or nothing since the canvas started;
+    /// `open` while it is open; `silent` for a canvas started for tests, which opens no device and keeps each
+    /// sound's time in silence; `failed` when the last try to open it failed, which the next play tries again.
+    pub device: SoundDevice,
+    /// What the settings file allows: `allowed`, sound on every board, or `board by board`, each board once the person
+    /// allows it there.
+    pub settings: SoundSettings,
+}
+
+/// The state of the canvas's sound device ([`SoundStatus`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundDevice {
+    /// Not open.
+    Closed,
+    /// Open.
+    Open,
+    /// No device: a canvas started for tests keeps each sound's time in silence.
+    Silent,
+    /// The last try to open it failed.
+    Failed,
+}
+
+/// What the canvas's settings file allows of sound ([`SoundStatus`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SoundSettings {
+    /// Sound on every board: the file says `{"sound": "allowed"}`.
+    #[serde(rename = "allowed")]
+    Allowed,
+    /// Sound on a board once the person allows it there.
+    #[serde(rename = "board by board")]
+    BoardByBoard,
+}
+
+/// Whether a board may sound, and which of its sound items play, as `board_get` reports it in `sound` (canvas #30).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardSound {
+    /// Whether the board may sound: the person allowed it there since the canvas started, or the settings file allows
+    /// every board.
+    pub allowed: bool,
+    /// The board's sound items that play now, in the order they started.
+    pub sounding: Vec<Id>,
 }
 
 /// What the canvas's window knows of whether its person is there, as `status` reports it in `window` (canvas #21):
@@ -204,6 +255,10 @@ pub struct Board {
     /// Since 0.1.0 (canvas #50): the transitions its document gives at this revision; left out when it gives none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transitions: Vec<Transition>,
+    /// Since 0.1.0 (canvas #30): whether the board may sound and which of its sound items play now; left out for a
+    /// board that holds no sound item at this revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sound: Option<BoardSound>,
 }
 
 /// What `board_remove` answers.
@@ -529,6 +584,10 @@ mod tests {
                         board: id("plan"),
                     }),
                 }),
+                sound: Some(SoundStatus {
+                    device: SoundDevice::Closed,
+                    settings: SoundSettings::BoardByBoard,
+                }),
             },
             json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5, "watchers": 1, "pid": 4242,
                     "listening": [
@@ -537,7 +596,8 @@ mod tests {
                     ],
                     "window": {"focused": false, "visible": null, "last_input": 1_765_400_020.25,
                                "front": {"session": "s1", "board": "plan"},
-                               "full": {"session": "s1", "board": "plan"}} }),
+                               "full": {"session": "s1", "board": "plan"}},
+                    "sound": {"device": "closed", "settings": "board by board"} }),
         );
         round_trip(
             &WindowStatus {
@@ -599,6 +659,7 @@ mod tests {
                 clocks: Default::default(),
                 tracks: Vec::new(),
                 transitions: Vec::new(),
+                sound: None,
                 board: id("plan"),
                 session: id("s1"),
                 title: "The plan".into(),
@@ -846,6 +907,7 @@ mod tests {
                 pid: 0,
                 listening: Vec::new(),
                 window: None,
+                sound: None,
             }
         );
     }
@@ -881,6 +943,7 @@ mod tests {
             clocks: Default::default(),
             tracks: Vec::new(),
             transitions: Vec::new(),
+            sound: None,
             board: id("plan"),
             session: id("s1"),
             title: "The plan".into(),

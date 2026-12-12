@@ -62,6 +62,9 @@ pub enum Kit {
     /// `canvas guitar progression`: a board that plays a song's chords at a tempo the person sets
     /// ([`guitar::progression`]).
     GuitarProgression,
+    /// `canvas guitar metronome`: a click on each beat at a tempo the person sets, with a light for the beat of the
+    /// bar ([`guitar::metronome`]).
+    GuitarMetronome,
 }
 
 impl Kit {
@@ -80,6 +83,7 @@ impl Kit {
             | Self::GuitarScale
             | Self::GuitarCircle
             | Self::GuitarProgression => guitar::board(words),
+            Self::GuitarMetronome => guitar::metronome::board_of(words),
         }
     }
 
@@ -98,6 +102,7 @@ impl Kit {
             Self::GuitarScale => guitar::scale::write(words),
             Self::GuitarCircle => guitar::circle::write(words),
             Self::GuitarProgression => guitar::progression::write(words, env),
+            Self::GuitarMetronome => guitar::metronome::write(words),
         }
     }
 

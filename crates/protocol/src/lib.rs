@@ -82,6 +82,9 @@
 //! - A snapshot can draw a board at moments of its clocks and with values of its state, without moving the board the
 //!   person sees, several side by side in a strip (canvas #51, [`moment`]): each a [`Moment`], which
 //!   [`check_moments`] and [`check_moments_on`] check.
+//! - A `sound` item plays a WAV or an OGG Vorbis from the store, or a tone the canvas makes, with a button the person
+//!   presses (canvas #30, [`sound`]); a `sound` action plays and stops one, and `{"sounding": "<item>"}` says whether
+//!   it plays. Nothing sounds on a board before the person allows it there, by their own press.
 //! - [`describe`] says what each kind of item shows, its fields and its limits, for a client to learn them from:
 //!   `canvas kinds` prints it.
 
@@ -107,6 +110,7 @@ mod patch;
 mod place;
 mod reply;
 mod request;
+pub mod sound;
 pub mod span;
 mod stand_in;
 mod state;
@@ -139,11 +143,16 @@ pub use patch::{Change, ItemSet, check_layouts_len};
 pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_path, state_dir};
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
-    BoardSummary, ClockRead, ContentKept, ContentLacking, EventPage, Front, ItemRemoved,
-    ItemWritten, LayoutWritten, Listening, NoteAdded, NoteList, NoteRemoved, Said, SnapshotFrame,
-    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching, WindowStatus,
+    BoardSound, BoardSummary, ClockRead, ContentKept, ContentLacking, EventPage, Front,
+    ItemRemoved, ItemWritten, LayoutWritten, Listening, NoteAdded, NoteList, NoteRemoved, Said,
+    SnapshotFrame, SnapshotSaved, SnapshotTaken, SoundDevice, SoundSettings, SoundStatus,
+    StateRead, StateWritten, Status, Watching, WindowStatus,
 };
 pub use request::{Call, Request, Size, read_call};
+pub use sound::{
+    Sound, SoundFacts, SoundFormat, SoundSource, SoundTransport, Tone, ToneShape, read_sound,
+    sound_use_problems,
+};
 pub use span::{
     CodeLine, CodeMark, CodeView, Color, ColorName, LineChange, LineWords, Span, check_span_links,
     check_styled, read_code, read_styled, span_links,
@@ -315,6 +324,14 @@ pub const MAX_BOARD_EXPRESSION_NODES: usize = 4_096;
 /// The most clocks one board's document declares ([`Clocks`]). Past it, the document is refused with
 /// [`Code::TooLarge`], at `clocks`.
 pub const MAX_CLOCKS: usize = 16;
+
+/// The most sounds that play at once in the canvas, its boards together (canvas #30): a sound that starts past it
+/// stops the one that started first, so that a board cannot pile up sounds the person cannot stop.
+pub const MAX_SOUNDS: usize = 32;
+
+/// The longest a sound's file plays once, in seconds: a day (canvas #30). A file whose header says it plays longer is
+/// refused as it is put, [`Code::BadContent`], as one whose header does not read is ([`read_sound`]).
+pub const MAX_SOUND_SECS: u32 = 86_400;
 
 /// The most cues one clock has ([`Cue`]). Past it, the document is refused with [`Code::TooLarge`], at the clock's
 /// `cues`.

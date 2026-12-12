@@ -33,6 +33,7 @@ mod presence;
 mod rating;
 mod shown;
 mod snapshot;
+mod sound;
 mod stand_in;
 mod store;
 mod styled;
@@ -52,7 +53,7 @@ use bevy::window::{ExitCondition, ExitSystems, WindowFocused};
 use bevy::winit::{UpdateMode, WinitPlugin, WinitSettings};
 use bevy_egui::{EguiGlobalSettings, EguiInputSet, EguiPlugin, EguiPrimaryContextPass};
 use symbios_canvas_protocol::{
-    MAX_STORE_BYTES, PROTOCOL_VERSION, data_dir, socket_path, state_dir,
+    MAX_STORE_BYTES, PROTOCOL_VERSION, SoundSettings, data_dir, socket_path, state_dir,
 };
 
 use crate::boards::Boards;
@@ -112,10 +113,28 @@ fn main() -> AppExit {
         },
     };
     // Once the log is set up, so that a revision passed over as the boards load is said in it.
-    let boards = match Boards::open(disk) {
+    let mut boards = match Boards::open(disk) {
         Ok(boards) => boards,
         Err(message) => return refuse(&message),
     };
+    // What the settings file allows of sound, read once as the canvas starts (canvas #30); and what plays the boards'
+    // sounds: the sound device, opened at the first play the canvas allows, or, on a canvas started for tests,
+    // nothing aloud.
+    let settings = match sound::settings_path(env) {
+        Some(path) => {
+            let (settings, why) = sound::read_settings(&path);
+            if let Some(why) = why {
+                warn!("{why}; sound is allowed board by board, as the person allows it");
+            }
+            settings
+        }
+        None => SoundSettings::BoardByBoard,
+    };
+    let output: Box<dyn sound::Output> = match mode {
+        Mode::Window => Box::new(sound::Device::new(store.clone(), waker.clone())),
+        Mode::Headless | Mode::Rendering => Box::new(sound::Silent::default()),
+    };
+    boards.sounds = sound::Sounds::new(output, settings);
     let events = events.unwrap_or_else(|| {
         warn!(
             "there is no place for the events: neither XDG_STATE_HOME nor HOME is set to an absolute path; they are \
@@ -132,20 +151,26 @@ fn main() -> AppExit {
     // the values of the boards' state that wait to be kept on disk, and what each session's agent was given, written
     // at the end of a frame, and in the app's last frame after Bevy's exit systems, which end the app when its window
     // closes. The cues the boards' clocks passed run first in each frame, before its calls and its input, and the
-    // next cue wakes the canvas once the frame has changed what it changes (canvas #49).
+    // next cue wakes the canvas once the frame has changed what it changes (canvas #49). So do the sounds that end,
+    // and the next end wakes it (canvas #30). At the end of each frame, before the wakes, the plays of the cues ahead
+    // are placed on the sound device at their beats (canvas #55), and the next to place wakes it as a cue does.
     app.insert_resource(boards)
         .insert_resource(events)
         .insert_resource(tabs)
         .insert_resource(store.clone())
         .insert_resource(waker.clone())
         .init_resource::<clocks::Cueing>()
-        .add_systems(First, clocks::run_cues)
+        .add_systems(First, (sound::tick, clocks::run_cues).chain())
         .add_systems(
             Last,
             (
                 boards::keep_values,
                 events::keep_read,
+                clocks::place_cues
+                    .before(clocks::wake_for_cues)
+                    .before(sound::wake_for_sounds),
                 clocks::wake_for_cues,
+                sound::wake_for_sounds,
             )
                 .after(ExitSystems),
         );

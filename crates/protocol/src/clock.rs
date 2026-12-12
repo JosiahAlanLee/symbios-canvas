@@ -208,10 +208,19 @@ impl Clock {
                     "give a tempo such as 90, or one that follows a value, such as {\"value\": \"bpm\"}",
                 )),
                 expression => expression.check().err().or_else(|| {
-                    (!expression.clocks().is_empty()).then(|| {
+                    let reads = if !expression.clocks().is_empty() {
+                        Some("a clock")
+                    } else if !expression.sounds().is_empty() {
+                        Some("a sound")
+                    } else {
+                        None
+                    };
+                    reads.map(|reads| {
                         Failure::new(
                             Code::BadDocument,
-                            "a clock's `tempo` reads a clock, and a tempo follows the board's state alone",
+                            format!(
+                                "a clock's `tempo` reads {reads}, and a tempo follows the board's state alone"
+                            ),
                             "let the tempo follow a value of the board's state, such as {\"value\": \"bpm\"}",
                         )
                     })

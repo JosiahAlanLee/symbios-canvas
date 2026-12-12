@@ -198,6 +198,9 @@ the crate's `Content::stored` writes.
 | A track's keys; and the keys of all a board's tracks together | 1,000 a track, and 10,000 a board | `too_large`, at the track that takes them past it |
 | A board's transitions | 256 | `too_large` |
 | A transition's time, its `secs` | 10 seconds | `bad_document`; and for 0 or less |
+| Sounds at once in the canvas, its boards together ([Sound](#sound)) | 32 | the sound that started first stops |
+| A sound's file: how long it plays once, as its header says ([Sound](#sound)) | 86,400 seconds | `bad_content` |
+| A tone: its pitch and its length | 20 to 20,000 Hz, 0.01 to 60 seconds | `bad_content` |
 | An `item_put`, `content_put`, `board_apply`, `board_patch` or `state_set` line: an image at the cap in base64, and a mebibyte | 23,418,200 bytes | `too_large` |
 | The line of any other call; the layout a `board_apply` carries, and the layouts of a `board_patch` together, as JSON | 1,048,576 bytes | `too_large` |
 | An id | 64 bytes | `bad_id` |
@@ -285,6 +288,7 @@ view and a drawing must read and keep to their rules and caps. A hash the store 
 | `styled` | `spans`: runs of words drawn as one wrapped flow, each a span, an object of `text`, its words, with optional `color`, `background`, `strong`, `italic`, `mono`, `size` and `link`, the name of one of the item's `links` ([Styled text and code](#styled-text-and-code)). `hash`, optional: in place of `spans`, a styled text the store holds. |
 | `code` | `lines`: 1 to 20,000 lines, each a string, an array of spans, or an object of `text` or `spans` with, in a diff, `change`, `old` and `new` ([Styled text and code](#styled-text-and-code)). `first`, optional: the first line's number, 1 when not given. `diff`, optional: `true` for a diff, whose lines have the old file's number and the new one's. `marks`, optional: at most 100 marked lines, each `{"line": n}` or `{"lines": [from, to]}`, with an optional `label`. `hash`, optional: in place of `lines`, `first`, `diff` and `marks`, a code view the store holds. |
 | `draw` | `view`: the drawing's own units, as an SVG viewBox: `[x, y, w, h]`, its top left corner, then its width and height, both at least 0.000001; y grows downward ([Drawings](#drawings)). `size`, optional: the size it is drawn at, `[w, h]` in points, the view's width and height taken as points when not given, held to 2,048 points on its longer side and narrowed to the board, keeping its shape; a view of another shape is fitted into it and centred. `shapes`: the shapes, drawn in their order, each over the ones before it, each an object of exactly one geometry key and the fields every shape takes. `hash`, optional: in place of `view`, `size` and `shapes`, a drawing the store holds. |
+| `sound` | Since 0.1.0. `tone`: a tone the canvas makes, such as `{"shape": "sine", "hz": 440, "secs": 0.5}`, its shape `sine`, `square`, `triangle` or `click`, its pitch from 20 to 20,000 Hz and its length from 0.01 to 60 seconds, which a click may leave out, for 2,000 Hz and 0.03 seconds. `hash`, optional: in place of `tone`, a WAV or an OGG Vorbis file the store holds; a sound gives one of the two. `label`, optional: words beside its button. `loop`, optional: `true` to play it again from its start each time it ends, until it is stopped; `false` when not given. `volume`, optional: its gain, from 0, silent, to 1, the sound as it is; 1 when not given. It shows a button that plays it and stops it, its label and its length ([Sound](#sound)), and takes no `do` and no `marks`. |
 | `feed` | `chat`, optional: `true` for a field under the entries, in which the person writes a line and sends it to the board's session ([Chat](#chat)); `false` when not given. A feed holds no content of its own: its entries come from [say](#say) and from its field, and it takes no `do` and no `marks`. |
 | `button` | `label`: the words on the button. `value`, optional: the name of a number in the board's state, to which each press adds 1. Each press is a `press` event as well ([Events](#events)), unless the item has a `do`, which runs in its place; a button has `value`, a `do` or both. |
 | `toggle` | `label`, optional: words beside the checkbox. `value`: the name of a `true` or `false` value in the board's state; the checkbox is ticked while it is `true`, and a click flips it. |
@@ -328,6 +332,7 @@ board survives its source changing or going away.
 | `styled` | `hash`, `size`, `spans`: how many spans it has, and `links`, when its spans name any: the names of the links they name, sorted, each once. |
 | `code` | `hash`, `size`, `lines`: how many lines it has, and `diff`: whether it is a diff. |
 | `draw` | `hash`, `size`, `shapes`: how many shapes it holds, its groups and the shapes they hold counted, `view` as it was put, and `drawn`, the `size` it was put with, when it gives one. |
+| `sound` | For a file: `hash`, `size`, `format` (`wav` or `ogg`), `rate`, its samples a second, and `channels`; for a tone, `tone` as it was put. For both, `secs`, how long it plays once, and `label`, `loop` and `volume` when it has them. |
 | `feed` | `chat` when it is `true`, as it was put, and `entries`: how many entries the feed holds now. |
 | `button` | The fields it was put with: `label`, and `value` when it has one. |
 | `toggle` | The fields it was put with: `value`, and `label` when it has one. |
@@ -485,6 +490,86 @@ topmost shape's. A chord box, C major, whose dots name their strings, and a circ
 {"ok": true, "result": {"board": "song", "item": "fifths", "revision": 3, "replaced": false}}
 ```
 
+### Sound
+
+Since 0.1.0. A `sound` item shows a button, "Play", that plays it, or "Stop" while it plays, its `label`, and its
+length as m:ss.s. It plays a tone the canvas makes, or a file the canvas's store holds, named by its `hash`: a WAV, its
+samples PCM of 8, 16, 24 or 32 bits or 32-bit floats, or an OGG Vorbis, kept first with [content_put](#content_put).
+`canvas item put <board> <item> --kind sound --file chime.wav` does both, and a document's sound may name its file as
+an image does, with its `label`, `loop` and `volume` beside it. The canvas reads the file's format, length, sample rate
+and channels as the item is put, and decodes its first sample with the decoder that plays it, which must read the
+sample rate and the channels the header says: a file that does not read or decode, or that plays longer than 86,400
+seconds, a day, is `bad_content`. It decodes the rest as it plays, from the bytes in memory. A tone's peak, at a
+`volume` of 1, is half of full scale, and it fades in and out over 5 ms; a click is a sine that rises in half a
+millisecond and dies away, with no fade at its end.
+
+Nothing sounds on a board before the person allows sound there, by their own direct press: of a sound's button, of a
+button or another item whose `do` or link plays a sound, of a key the board binds to actions that play one, or of
+"Allow sound here". On a canvas started for tests the [stand_in](#stand_in) counts as the person. Nothing else allows
+it. A `when` never does, whatever set it off, the person's own change of a value included, nor does a clock's cue or
+an agent's request: a play that runs from one of them before then makes no sound and is not kept to play later, and
+the board shows "This board tried to play a sound." under its title, with the button "Allow sound here", until sound
+is allowed on it; in the full view, as a band at the top of the window. Once sound is allowed on a board, a `when` or
+a cue plays there as any list of actions does. The person's consent holds until the canvas ends: after a restart
+nothing sounds on the board until they allow it again, and a board that is removed forgets it. The settings file can
+allow every board: `symbios-canvas/settings.json` in `XDG_CONFIG_HOME`, or in `~/.config`, read once as the canvas
+starts, as `{"sound": "allowed"}`. `"board by board"`, or no file, leaves it to the person; other keys are passed
+over, and a file that does not read leaves sound board by board, and the canvas's log says why. The settings file is
+the person's alone: the canvas only reads it, and an agent never writes it or changes it.
+
+A press of its button plays the sound from its start, or stops it while it plays; a `sound` action plays, stops or
+flips it ([Actions](#actions)), and a cue's play sounds on its beat (below). A sound played while it plays starts
+again from its start, and one with `loop` plays until it is stopped. Each item plays once at a time, and at most 32
+sounds play at once in the canvas, its boards together: a sound that starts past that stops the one that started first.
+A sound stops when its item no longer plays it: when the item is removed, is put as another kind, or is put with
+another `hash`, `tone` or `loop`; and when its board is removed. Any other change of the item, such as its title, its
+label or its `do`, keeps it playing, and a new `volume` applies to it as it plays. `sounding` reads whether it plays
+([Live properties](#live-properties)), and [board_get](#board_get) says which play.
+
+A change that removes a sound item, or puts an item of another kind under its id, while anything of the board still
+names it, by a `sound` action of an item's `do` or link, of a key, of a `when` or of a cue, or by a `sounding` in an
+expression, is `bad_document` at that change, and says what names it: a patch's `remove` or `put`, an
+[item_remove](#item_remove), or an [item_put](#item_put). Take away what names it first, as for a name of the state
+([board_patch](#board_patch)).
+
+Since 0.1.0 (canvas #55), a cue's play sounds on its beat's instant, whatever the frames do. While a clock plays on a
+board where sound is allowed, the canvas places the plays of its cues on the sound device ahead of their beats, up to a
+quarter of a second ahead, each at its beat's instant worked out from the clock's start and tempo, and the device starts
+it at the sample of that instant: a window minimized, or a frame that comes late, moves no click. The canvas follows the
+device's own clock by a line through the instants it is asked for samples, smoothed over seconds, so that one late
+request does not move it. The cue's other actions still run in the frame, and a play placed counts as the cue's from its
+beat on, as one started in a frame does: `sounding` reads it from the frame its beat comes in. What is placed and has
+not started yet is taken back when its clock pauses, is sought, changes its tempo, or is declared anew, as by a changed
+loop; when its item no longer plays the same sound, or is removed; when its board is removed; and when a `sound` action
+stops the item; it is placed again from where the clock then stands. What the device has computed is committed: a play
+whose instant falls before the instant up to which the device has computed its samples, about a request of the device
+ahead of now, is in its buffer already, and is never taken back to be placed again, so that a change of tempo or a stop
+just before a beat sounds it once, on its instant; a pause, a seek, or its item or its board gone still cut it. Lateness
+is judged as the canvas places a play: one placed no more than 20 ms, about a frame, after its beat is never dropped,
+and starts at its own sample, or at the first sample of the device's next request when the device has computed that
+sample already; a beat the canvas reaches later than that, too late to place at all, as after a stall of the canvas, is
+not placed, and plays in its frame, heard late. A slow open of the device makes the first beat late: when the device
+has to open first, which takes up to about a tenth of a second, the first beat is heard late by the time it took, and of
+the beats that came due while it opened, only the newest sounds, at once, the older ones dropped, so that they are
+never summed into one; the canvas's log counts them. A cue's play placed at the very instant its item started, as when
+a press plays a click and starts the clock whose first beat plays it, is that sound, and does not sound twice. On a
+board where sound is not allowed nothing is placed: a cue's play there makes no sound, and the
+board asks, as above. A canvas started for tests places its plays on its silent output, whose log says each play it was
+asked for, with its instant.
+
+The canvas opens the machine's default sound device at the first play it allows, off the frame, and closes it after a
+minute with nothing playing or placed; [status](#status) says how it stands. A device that does not open plays nothing,
+the log says why once, and the next play tries again; the sound's time, and its `sounding`, run all the same. A canvas
+started for tests opens no device: it plays silently, and keeps each sound's time as if it played. A chime, and a button
+that plays it:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "item_put", "board": "song", "item": {"id": "chime", "content": {"kind": "sound", "label": "Chime", "tone": {"shape": "sine", "hz": 880, "secs": 0.5}, "volume": 0.5}}}}
+{"ok": true, "result": {"board": "song", "item": "chime", "revision": 2, "replaced": false}}
+{"protocol": 1, "session": "s1", "request": {"command": "item_put", "board": "song", "item": {"id": "ring", "content": {"kind": "button", "label": "Ring"}, "do": [{"sound": "chime", "transport": "play"}]}}}
+{"ok": true, "result": {"board": "song", "item": "ring", "revision": 3, "replaced": false}}
+```
+
 ## Layouts
 
 A board's layout is a tree of nodes whose leaves are items. Each node is an object with exactly one of `row`,
@@ -606,7 +691,7 @@ values alone, and a board removed takes its values with it.
 A board can do things by itself, in the frame the person acts, without its agent. An item's `do`, each of a styled
 text's `links`, each key of the document's `keys`, and each `when` of the document hold a list of actions, at most 32,
 run in their order, each on the values as the actions before it left them; so do a clock's cues ([Clocks](#clocks)).
-An action is an object with exactly one of `set`, `toggle`, `step`, `send` and, since 0.1.0, `clock`:
+An action is an object with exactly one of `set`, `toggle`, `step`, `send` and, since 0.1.0, `clock` and `sound`:
 
 | Action | Does |
 | --- | --- |
@@ -615,6 +700,7 @@ An action is an object with exactly one of `set`, `toggle`, `step`, `send` and, 
 | `{"step": "<name>", "by": 1, "min": 0, "max": 3, "wrap": true}` | Adds `by`, a finite number other than 0 and 1 when not given, to a number. The number stops at `min` and `max`, each optional; with `"wrap": true`, which needs both, a number outside them, as an agent may set one, is brought within them first, and then a step past `max` goes to `min`, and one below `min` to `max`. Turning a page is a step of the number its `pages` node shows ([Layouts](#layouts)). |
 | `{"send": "<what>", "values": ["<name>", ...]}` | Records an event of the kind `send` for the board's agent ([Events](#events)), with `what` as the action gives it, each value `values` names, at most 32 and each once, as it stands after the actions before it, and what ran it. |
 | `{"clock": "<name>", "transport": "play", "seek": 0}` | Since 0.1.0: moves a clock the board's document declares ([Clocks](#clocks)). `seek`, optional: the position it goes to first, in beats, a number within 1,000,000 either side of 0, or an [expression](#live-properties) that gives one; one that gives no value, or one out of range, seeks nothing. `transport`, optional: `play`, `pause`, or `toggle`, which plays a clock that stands and pauses one that runs. It has one of them or both. A seek passes no cue. |
+| `{"sound": "<item>", "transport": "play"}` | Since 0.1.0: plays a sound item of the board ([Sound](#sound)). `transport`: `play`, which plays it from its start, again from its start while it plays; `stop`; or `toggle`, which plays a quiet sound and stops one that plays. Before the person allowed sound on the board, a play from anything but their own direct press, a `when`'s included, makes no sound, and the board asks them. |
 
 What runs them:
 
@@ -659,13 +745,14 @@ off, or, since 0.1.0, `clock` for a cue's actions and those of the `when`s they 
 Each name an action uses must be one the board's state declares, `no_such_state` otherwise, of the type the action
 needs, `bad_document` otherwise: a `set`'s value, or what its expression gives, of its name's type, a `toggle`'s a
 `true` or `false`, a `step`'s a number; a `send`'s values and a `when`'s `changes` may be of any type. The names a
-`set`'s expression reads count as used too. A document is checked as a whole, as for a control's value
-([Items](#items)), each problem at its place, such as `items[2].do[0].step`, `keys.ArrowRight[0].set.mode` or
-`when[1].changes`. A key egui does not name, one bound twice, a key or a `when` that
-runs no action, and an action that does not keep its own rules, such as a `wrap` without both ends, are
-`bad_document`, at their places as well. An `item_put` or a patch's put meets the board's state as it stands, and no
-change declares a name an action or a `when` uses no more, or gives it a starting value of another type
-([board_patch](#board_patch)). `keys` and `when` come with a [board_apply](#board_apply), and a patch keeps them.
+`set`'s expression reads count as used too. A `sound` action, and a `sounding`, names a sound item of the board,
+`bad_document` otherwise, in a document at its place, such as `items[2].do[0].sound`. A document is checked as a whole,
+as for a control's value ([Items](#items)), each problem at its place, such as `items[2].do[0].step`,
+`keys.ArrowRight[0].set.mode` or `when[1].changes`. A key egui does not name, one bound twice, a key or a `when` that
+runs no action, and an action that does not keep its own rules, such as a `wrap` without both ends, are `bad_document`,
+at their places as well. An `item_put` or a patch's put meets the board's state as it stands, and no change declares a
+name an action or a `when` uses no more, or gives it a starting value of another type ([board_patch](#board_patch)).
+`keys` and `when` come with a [board_apply](#board_apply), and a patch keeps them.
 
 A deck of two pages that a button, the arrow keys and a `when` turn, and a field that sends its text to the agent as
 the person presses Enter:
@@ -687,6 +774,7 @@ an operator, whose value is what it works on:
 | `{"value": "<name>"}` | The value `<name>` of the board's state holds, of its type. |
 | `{"clock": "<name>"}` | Since 0.1.0: the position of a clock the board's document declares, in beats, a number, as it stands as the expression is worked out ([Clocks](#clocks)); not in a clock's `tempo`. |
 | `{"playing": "<name>"}` | Since 0.1.0: `true` while the clock runs, and `false` while it stands; not in a clock's `tempo`. |
+| `{"sounding": "<item>"}` | Since 0.1.0: `true` while the sound item plays, and `false` while it does not ([Sound](#sound)); not in a clock's `tempo`. |
 | `{"eq": [a, b]}`, `{"ne": [a, b]}` | `true` while two expressions of one type are equal, or differ. |
 | `{"lt": [a, b]}`, `{"le": [a, b]}`, `{"gt": [a, b]}`, `{"ge": [a, b]}` | `true` while the first number is below, at most, above or at least the second. |
 | `{"and": [a, b, ...]}`, `{"or": [a, b, ...]}` | `true` while every one, or one, of two or more `true` or `false` is. |
@@ -756,7 +844,7 @@ document declares its clocks in `clocks`, at most 16, each by a name, an id, as 
 
 | Field | What |
 | --- | --- |
-| `tempo`, optional | Beats a minute, from 1 to 1,000; 60 when not given, so that a clock without a tempo counts seconds. Or an [expression](#live-properties) of the board's state that gives one, such as `{"value": "bpm"}`: as the value changes, the clock goes on at the new tempo from where it stands. While it gives no value, or one outside 1 to 1,000, the clock is held where it stands, and runs on once it gives one again. A tempo follows the board's state alone: `clock` and `playing` in it are `bad_document`. |
+| `tempo`, optional | Beats a minute, from 1 to 1,000; 60 when not given, so that a clock without a tempo counts seconds. Or an [expression](#live-properties) of the board's state that gives one, such as `{"value": "bpm"}`: as the value changes, the clock goes on at the new tempo from where it stands. While it gives no value, or one outside 1 to 1,000, the clock is held where it stands, and runs on once it gives one again. A tempo follows the board's state alone: `clock`, `playing` and `sounding` in it are `bad_document`. |
 | `loop`, optional | `[from, to]` in beats, at least 1/64 of a beat long: a running clock at `to` or past it goes on from `from`, the overshoot kept, so that no time is lost at the wrap, wherever it was played or sought from; one before `from` runs into the loop. Without a loop a clock runs on. |
 | `cues`, optional | At most 256, each `{"at": <beat>, "do": [<action>, ...]}`, or `{"every": <beats>, "from": <beat>, "do": [<action>, ...]}`: the actions `do` runs, 1 to 32 ([Actions](#actions)), as the running clock passes the cue's position, `at` one beat, or each `every` beats from `from`, 0 when not given; `every` is at least 1/64 of a beat. |
 
@@ -770,25 +858,27 @@ answers where each clock stands in `clocks`, beside the values: `playing`, `posi
 while the clock is held.
 
 A clock keeps to the system's clock, not to frames: each play, pause, seek and change of tempo takes where the clock
-stands, and when, as its new start, and its position is worked out from that start as it is read, so that a frame
-that comes late loses no time. A cue runs as the running clock passes its position, from where it stood at the frame
-before, its own position counted, up to where it stands, once each pass, and again each time its loop brings it
-round. A seek or a play passes nothing: a clock that plays from a cue's position, or that a seek brings to one, runs
-that cue as it starts, and no cue between where it stood and where it was sought to; but a cue whose own actions play
-or seek its clock does not run again where they leave it, though the clock's other cues there do. The canvas wakes
-for the next cue when it is due, and no sooner than a millisecond after its last frame, whether its window is in
+stands, and when, as its new start, and its position is worked out from that start as it is read, so that a frame that
+comes late loses no time. A cue runs as the running clock passes its position, from where it stood at the frame before,
+its own position counted, up to where it stands, once each pass, and again each time its loop brings it round. A seek or
+a play passes nothing: a clock that plays from a cue's position, or that a seek brings to one, runs that cue as it
+starts, and no cue between where it stood and where it was sought to; but a cue whose own actions play or seek its clock
+does not run again where they leave it, though the clock's other cues there do. The canvas wakes for the next cue when
+it is due, or a quarter of a second before it when it plays a sound on a board where sound is allowed, to place its play
+on the sound device ([Sound](#sound)), and no sooner than a millisecond after its last frame, whether its window is in
 front or not, and runs it at the start of the first frame after. A frame that comes late runs the cues it passed in
 their order, at most 32 a clock, so 512 a board, and the canvas's log counts those it passes over; once a cue plays,
 pauses or seeks its own clock, the cues of that clock after it in that frame do not run. Each cue's actions are a
-trigger of their own, with the `when`s they set off ([Actions](#actions)), and the events they record say `by`
-`clock`: a `send` carries `clock`, the clock, and `at`, the cue's beat, in place of an item, a key or a `when`, and a
-`send` of a `when` that a cue set off carries that `when` ([Events](#events)). Neither marks anything unread. While a
-clock of the board in front runs, the window draws every frame the screen shows, so that what follows a clock moves
-smoothly; once every one stands, it draws only as anything else changes.
+trigger of their own, with the `when`s they set off ([Actions](#actions)), and the events they record say `by` `clock`:
+a `send` carries `clock`, the clock, and `at`, the cue's beat, in place of an item, a key or a `when`, and a `send` of a
+`when` that a cue set off carries that `when` ([Events](#events)). Neither marks anything unread. While a clock of the
+board in front runs, the window draws every frame the screen shows, so that what follows a clock moves smoothly; once
+every one stands, it draws only as anything else changes.
 
 In a window, a frame comes when the window system gives one, so that a cue runs up to a frame after its beat while
 the window draws every frame, and later while it is minimized, when it is given fewer frames; the events the cue
-records carry its beat all the same, in `at`, and when it ran, in `time`.
+records carry its beat all the same, in `at`, and when it ran, in `time`. A cue's play sounds on its beat all the
+same, placed ahead on the sound device ([Sound](#sound)).
 
 A `board_apply` that declares a clock the board has already keeps where it stands and whether it runs, a changed loop
 wrapping it from there; a clock new to the board stands at 0, paused; and a clock the document declares no more goes.
@@ -1175,9 +1265,16 @@ kept on disk: a restart starts it afresh.
 | `front` | The board in front, the one the window shows, as `{"session": ..., "board": ...}`; `null` while there is none. |
 | `full` | Since 0.1.0: the board the full view shows ([board_show](#board_show)), as `{"session": ..., "board": ...}`, the board in front; `null` while the window shows its tabs. |
 
+Since 0.1.0, `sound` says how the canvas's sound stands ([Sound](#sound)); a canvas older than the field leaves it out.
+
+| Field | What |
+| --- | --- |
+| `device` | `closed` while no sound has played since the canvas started, or since the device was closed after a quiet minute; `open` while the device is open, or opening; `failed` when it did not open, which the next play tries again; `silent` for a canvas started for tests, which opens none. |
+| `settings` | What the settings file allows: `allowed`, every board, or `board by board`, the boards the person allowed sound on. |
+
 ```json
 {"protocol": 1, "request": {"command": "status"}}
-{"ok": true, "result": {"app": "0.1.0", "protocol": 1, "uptime_secs": 5400, "sessions": 2, "boards": 3, "watchers": 1, "pid": 31337, "listening": [{"session": "s1", "watches": 1, "waiting": 0, "read": 42, "newest": 43, "looked": 1765400031.5}, {"session": "s2", "watches": 0, "waiting": 0, "read": 0, "newest": 0, "looked": null}], "window": {"focused": false, "visible": null, "last_input": 1765400020.25, "front": {"session": "s1", "board": "plan"}, "full": null}}}
+{"ok": true, "result": {"app": "0.1.0", "protocol": 1, "uptime_secs": 5400, "sessions": 2, "boards": 3, "watchers": 1, "pid": 31337, "listening": [{"session": "s1", "watches": 1, "waiting": 0, "read": 42, "newest": 43, "looked": 1765400031.5}, {"session": "s2", "watches": 0, "waiting": 0, "read": 0, "newest": 0, "looked": null}], "window": {"focused": false, "visible": null, "last_input": 1765400020.25, "front": {"session": "s1", "board": "plan"}, "full": null}, "sound": {"device": "closed", "settings": "board by board"}}}
 ```
 
 ### stop
@@ -1212,7 +1309,7 @@ each list but `requests`:
 
 ```json
 {"protocol": 1, "request": {"command": "describe"}}
-{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "clock", "content_put", "content_has", "snapshot", "events", "watch", "note_add", "note_list", "note_remove", "say", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"], "live": [{"name": "shown", "type": "expression", "required": false, "means": "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in cannot reach it", "since": "0.1.0"}, {"name": "title", "type": "expression", "required": false, "means": "text: the heading above the item, in place of its `title`", "since": "0.1.0"}, {"name": "caption", "type": "expression", "required": false, "means": "text: the line below the item, in place of its `caption`", "since": "0.1.0"}, {"name": "mark", "type": "expression", "required": false, "means": "true or false: whether the item is framed for the person to see, in place of its `mark`; one that gives no value frames nothing", "since": "0.1.0"}, {"name": "text", "type": "expression", "required": false, "means": "text: what the item shows, in place of its content's text", "since": "0.1.0"}]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type, or an expression that gives one, computed from the values as they stand after the actions before it; an action has exactly one of `set`, `toggle`, `step`, `send` and `clock`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view or a drawing; a button with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that names one of its item's `links` runs that link's actions in its place", "since": "0.1.0"}], "key_names": ["ArrowDown"], "operators": [{"name": "value", "type": "id", "required": false, "means": "a value of the board's state, by its name, which the state declares: of its type", "since": "0.1.0"}], "tracks": [{"name": "clock", "type": "id", "required": true, "means": "the clock whose position the track follows, as its loop wraps it, which the document declares", "since": "0.1.0"}], "transitions": [{"name": "item", "type": "id", "required": false, "means": "the item whose `shown` it fades; a transition names `item` or `node`", "since": "0.1.0"}], "targets": [{"name": "item:text", "type": "object", "required": false, "means": "an item of the kind `text`, by `item`: `shown`, true or false; `title`, a string of at most 4,096 bytes; `caption`, a string of at most 4,096 bytes; `mark`, true or false; `text`, a string of at most 65,536 bytes", "since": "0.1.0"}], "eases": [{"name": "step", "type": "string", "required": false, "means": "the key's value holds until the next key; a track's only, and always for true or false and strings", "since": "0.1.0"}], "moments": [{"name": "clocks", "type": "object", "required": false, "means": "positions in beats by the name of a clock the board's document declares, each within 1,000,000 either side of 0, taken as a seek takes one: a loop wraps it, and one below 0 is a count-in; a clock left out stands where it stands now, playing or not", "since": "0.1.0"}], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "beats": 1000000, "board_expression_nodes": 4096, "board_items": 1000, "board_marks": 1000, "board_track_keys": 10000, "chat_line_bytes": 4096, "clocks": 16, "code_lines": 20000, "content_bytes": 16777216, "cues": 256, "cues_a_frame": 32, "draw_points": 100000, "draw_shapes": 10000, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "expression_depth": 16, "expression_nodes": 256, "feed_entries": 1000, "feeds_bytes": 2097152, "group_depth": 16, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "links": 100, "marks": 100, "note_bytes": 4096, "notes": 200, "page_points": 10000, "patch_changes": 1000, "say_bytes": 16384, "say_spans": 1000, "shape_points": 4096, "small_line_bytes": 1048576, "snapshot_moments": 16, "spans": 250000, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "tempo": 1000, "track_keys": 1000, "tracks": 256, "transition_secs": 10, "transitions": 256, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
+{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "clock", "content_put", "content_has", "snapshot", "events", "watch", "note_add", "note_list", "note_remove", "say", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"], "live": [{"name": "shown", "type": "expression", "required": false, "means": "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in cannot reach it", "since": "0.1.0"}, {"name": "title", "type": "expression", "required": false, "means": "text: the heading above the item, in place of its `title`", "since": "0.1.0"}, {"name": "caption", "type": "expression", "required": false, "means": "text: the line below the item, in place of its `caption`", "since": "0.1.0"}, {"name": "mark", "type": "expression", "required": false, "means": "true or false: whether the item is framed for the person to see, in place of its `mark`; one that gives no value frames nothing", "since": "0.1.0"}, {"name": "text", "type": "expression", "required": false, "means": "text: what the item shows, in place of its content's text", "since": "0.1.0"}]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type, or an expression that gives one, computed from the values as they stand after the actions before it; an action has exactly one of `set`, `toggle`, `step`, `send`, `clock` and `sound`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view or a drawing; a button with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that names one of its item's `links` runs that link's actions in its place", "since": "0.1.0"}], "key_names": ["ArrowDown"], "operators": [{"name": "value", "type": "id", "required": false, "means": "a value of the board's state, by its name, which the state declares: of its type", "since": "0.1.0"}], "tracks": [{"name": "clock", "type": "id", "required": true, "means": "the clock whose position the track follows, as its loop wraps it, which the document declares", "since": "0.1.0"}], "transitions": [{"name": "item", "type": "id", "required": false, "means": "the item whose `shown` it fades; a transition names `item` or `node`", "since": "0.1.0"}], "targets": [{"name": "item:text", "type": "object", "required": false, "means": "an item of the kind `text`, by `item`: `shown`, true or false; `title`, a string of at most 4,096 bytes; `caption`, a string of at most 4,096 bytes; `mark`, true or false; `text`, a string of at most 65,536 bytes", "since": "0.1.0"}], "eases": [{"name": "step", "type": "string", "required": false, "means": "the key's value holds until the next key; a track's only, and always for true or false and strings", "since": "0.1.0"}], "moments": [{"name": "clocks", "type": "object", "required": false, "means": "positions in beats by the name of a clock the board's document declares, each within 1,000,000 either side of 0, taken as a seek takes one: a loop wraps it, and one below 0 is a count-in; a clock left out stands where it stands now, playing or not", "since": "0.1.0"}], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "beats": 1000000, "board_expression_nodes": 4096, "board_items": 1000, "board_marks": 1000, "board_track_keys": 10000, "chat_line_bytes": 4096, "clocks": 16, "code_lines": 20000, "content_bytes": 16777216, "cues": 256, "cues_a_frame": 32, "draw_points": 100000, "draw_shapes": 10000, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "expression_depth": 16, "expression_nodes": 256, "feed_entries": 1000, "feeds_bytes": 2097152, "group_depth": 16, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "links": 100, "marks": 100, "note_bytes": 4096, "notes": 200, "page_points": 10000, "patch_changes": 1000, "say_bytes": 16384, "say_spans": 1000, "shape_points": 4096, "small_line_bytes": 1048576, "snapshot_moments": 16, "sound_secs": 86400, "sounds": 32, "spans": 250000, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "tempo": 1000, "track_keys": 1000, "tracks": 256, "transition_secs": 10, "transitions": 256, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
 ```
 
 ### board_new
@@ -1285,7 +1382,7 @@ as one revision. Each change is an object of one key, which names it:
 | Change | Does |
 | --- | --- |
 | `{"put": <item>}` | Puts an item as [item_put](#item_put) does: one of an id the board has replaces that item in its place, and a new one goes at the end. Its content comes in the call or is named by its hash. |
-| `{"remove": "<item>"}` | Removes an item as [item_remove](#item_remove) does, from the layout too; one the board does not have is no failure. |
+| `{"remove": "<item>"}` | Removes an item as [item_remove](#item_remove) does, from the layout too; one the board does not have is no failure. A sound item that anything of the board names is not removed, nor put as another kind ([Sound](#sound)). |
 | `{"set": {"item": "<item>", ...}}` | Gives an item on the board new words: `title`, `caption`, and for an image `alt`, each a string; a new `mark`, `true` or `false`, and for an image new `marks`, a list as an item's ([Items](#items)), which on an item that is no image is `bad_content`; each `null` to take it away. A field left out stays as it is, and the item keeps its content and its place. |
 | `{"layout": <node>}` | Sets the layout as [layout_set](#layout_set) does; `null` goes back to the default, one column. |
 | `{"title": "..."}` | Sets the title on the board's tab. |
@@ -1357,7 +1454,9 @@ A board at its latest revision, or at `revision`. The canvas keeps every revisio
 back from there as it was; a revision past the latest is `no_such_revision`. Since 0.1.0 it answers the board's
 `clocks`, `tracks` and `transitions` as its document gives them, each left out when it has none. A board whose document declares a
 [state](#state) gives it in `state`, each name with its starting value; its values now are
-[state_get](#state_get)'s, as they are no revision:
+[state_get](#state_get)'s, as they are no revision. Since 0.1.0 a board that holds a sound item gives `sound`, how its
+sound stands now, at any revision: `allowed`, whether sound is allowed on it, by the person or by the settings file,
+and `sounding`, the ids of its sound items that play, in the order they started ([Sound](#sound)):
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "board_get", "board": "plan", "revision": 6}}
@@ -1432,7 +1531,8 @@ A table:
 ```
 
 The same image on another board, named by its hash, which [content_put](#content_put) answered: nothing but the
-hash travels, and the board holds the item as if the file had come in the call:
+hash travels, and the board holds the item as if the file had come in the call. A sound's file is always named so, and
+`canvas item put --kind sound --file <path>` keeps the WAV or the OGG with `content_put` first ([Sound](#sound)):
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "item_put", "board": "review", "item": {"id": "before", "caption": "0.26.1", "content": {"kind": "image", "hash": "b3c1f6e2a9d04c7e8f1a2b3c4d5e6f70", "alt": "the old hair, side view"}}}}
@@ -1442,7 +1542,8 @@ hash travels, and the board holds the item as if the file had come in the call:
 ### item_remove
 
 Removes an item from a board, and from its layout, with any row or column it leaves empty. Removing one that is not
-there is no failure: it answers `removed: false` and leaves the revision as it was.
+there is no failure: it answers `removed: false` and leaves the revision as it was. A sound item that anything of the
+board still names is `bad_document`, which says what names it ([Sound](#sound)).
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "item_remove", "board": "plan", "item": "times"}}
@@ -1537,7 +1638,8 @@ session. An image, its file shortened here to its first 16 bytes:
 ```
 
 `canvas content put --kind <kind>` reads a file or stdin as `canvas item put` does, a table from CSV or JSON, and
-sends it as the kind's content is kept.
+sends it as the kind's content is kept; a sound, since 0.1.0, as its WAV or OGG file is, once its header reads
+([Sound](#sound)).
 
 ### content_has
 
@@ -1814,8 +1916,8 @@ person's next line in that feed after its own, read from the answer's `since` on
 ### stand_in
 
 For tests: input in the person's place, so that a test presses, drags and types through a board's controls, scrolls its
-scrolling regions, writes notes, rates the board and sends lines in a feed, as the person would. Only a canvas started
-for tests, with `CANVAS_HEADLESS` set (`1` or `render`), takes it, and lists it among the requests its
+scrolling regions, writes notes, rates the board, sends lines in a feed and allows sound, as the person would. Only a
+canvas started for tests, with `CANVAS_HEADLESS` set (`1` or `render`), takes it, and lists it among the requests its
 [describe](#describe) answers. A canvas with a window refuses it, as the person's input is the person's. No command of
 the command line sends it: a test sends it with the command line's library.
 
@@ -1829,7 +1931,7 @@ scrolling region is scrolled.
 
 | Step | What it does |
 | --- | --- |
-| `{"click": "<item>"}` | Presses the primary button at the centre of the item's control, or of an item with a `do`, which runs as it is clicked ([Actions](#actions)), and lets it go there; with `"at": [0.25, 0.5]`, at that spot, two fractions of the control's width and height from its top left corner. Of an image with a `do`, the spot is one of the image as it is drawn, without its title and caption, so that a test aims at a pixel, at its centre, at any scale: `[0, 0]` is the top left pixel, `[1, 1]` the bottom right one, and the `send` the click records carries the pixel in `point` ([Events](#events)). Of a drawing, the spot is one of the drawing as it is drawn, half a point inside its edges, and the `send` the click records carries it in the drawing's units in `point`, and the shape it falls on in `shape` ([Drawings](#drawings)). A click into a field gives it the keyboard focus. |
+| `{"click": "<item>"}` | Presses the primary button at the centre of the item's control, of a sound's button, which plays or stops it and allows sound on the board ([Sound](#sound)), or of an item with a `do`, which runs as it is clicked ([Actions](#actions)), and lets it go there; with `"at": [0.25, 0.5]`, at that spot, two fractions of the control's width and height from its top left corner. Of an image with a `do`, the spot is one of the image as it is drawn, without its title and caption, so that a test aims at a pixel, at its centre, at any scale: `[0, 0]` is the top left pixel, `[1, 1]` the bottom right one, and the `send` the click records carries the pixel in `point` ([Events](#events)). Of a drawing, the spot is one of the drawing as it is drawn, half a point inside its edges, and the `send` the click records carries it in the drawing's units in `point`, and the shape it falls on in `shape` ([Drawings](#drawings)). A click into a field gives it the keyboard focus. |
 | `{"click": "<item>", "link": "<name>"}` | Clicks a styled text's link, as the person would: at the middle of the first character in sight of the spans that name it, which runs the link's actions in place of the item's `do` ([Styled text and code](#styled-text-and-code)). It takes no `at`. Since 0.1.0. |
 | `{"drag": "<item>", "from": [0.5, 0.5], "to": [0.9, 0.5]}` | Presses at the spot `from` of the item's control, moves to `to` with the button held, and lets go there. |
 | `{"type": "<text>"}` | Types the text into what has the keyboard focus. |
@@ -1837,29 +1939,30 @@ scrolling region is scrolled.
 | `{"note": "<text>", "on": "<item>", "at": [0.25, 0.5]}` | Writes a note as the person writes one in the window's panel of notes, by `stand_in`, which records its `note` event ([Notes](#notes)): on the board, or with `on` on that item, or with `at` as well at the pixel of the image `on` names that the spot falls on, two fractions of the image as it is drawn, read as a `click`'s `at`, whether the image has a `do` or not. While the image's picture is not there yet, the note is on the image. Since 0.1.0. |
 | `{"rate": "helpful"}` | Rates the board as the person rates it with the pair in the window's tab bar ([Notes](#notes)), `helpful` or `not_helpful`, at its latest revision, by `stand_in`: the same pick as the last one at that revision records nothing, and any other records a `rating` event ([Events](#events)). Since 0.1.0. |
 | `{"chat": "<item>", "text": "<words>"}` | Sends a line in the field of a feed with `chat`, as the person sends one: clicks into the field, types the words at its end and presses Enter, by `stand_in`, which makes the feed's entry and records a `chat` event ([Chat](#chat)). A line that is blank once trimmed is not sent, as the field sends none. Since 0.1.0. |
+| `{"allow": "sound"}` | Presses the board's "Allow sound here", as the person presses it, which allows sound on the board until the canvas ends ([Sound](#sound)). The board shows it under its title once a sound of it was refused, until sound is allowed there: a step while it shows none, or while it is out of sight, is `bad_request` as it runs. A canvas started for tests plays its sounds silently. Since 0.1.0. |
 | `{"scroll": "<item>", "by": [0, 400]}` | Turns the mouse wheel with the pointer over the item, any item the board draws, at the centre of the part of it in sight, which moves the scrolling region under the pointer, or the board when it scrolls as a whole ([Layouts](#layouts)), by `by`: `[dx, dy]` in points, each from -100,000 to 100,000, a positive `dy` bringing what is further down into sight, as far as the region goes. Every region scrolls up and down only, so `dx` moves nothing yet: it is kept for regions that scroll sideways. Since 0.1.0. |
 
 A call is checked before any step runs: a step that does not read is `bad_request`, as any call that does not read is,
 and so is a `note` step with `at` and no `on`, or a `rate` step that gives neither `helpful` nor `not_helpful`; more
-than 100 steps are `too_large`; a `size` out of range is
-`bad_content`; a `note` step's text is checked as [note_add](#note_add) checks one, blank `bad_content` and past 4,096
-bytes `too_large`; a `chat` step's words past 4,096 bytes are `too_large`; a step that names an item the board does not
-have is `no_such_item`, a `note` step's `at` on an item that is no image `bad_content`, a `note` step that would take
-the board past 200 notes `too_large`, and a `click` that names an item that is no control and has no `do`, a `drag` that
-names an item that is no control, a `click` with `link` on an item that is no styled text, of a link the item lacks, or
-of a link no span in sight names, a key egui does not name, or a `chat` step on an item that is no feed or on a feed
-without `chat`, `bad_request`. So is a step before the first `scroll` step that aims at a control or an item out of
-sight on the page, below its bottom or outside the scrolling region it is in, with a `size` that reaches it in the hint,
-and a first step that aims at one the page does not draw: on a page of a `pages` node that does not show, or hidden by a
-live `shown` ([Live properties](#live-properties)). A later step at one the page does not draw is checked as it runs, as
-a step before it can show it: a press that turns the page, a toggle that a `shown` reads. A step can still move a later
-step's control out of sight, as text typed into a field of several lines grows the field, and a `scroll` step moves what
-the steps after it aim at, which are checked as they run, a `note` step's `at` as a `click`'s spot: such a step out of
-sight, or not drawn, fails the call, `bad_request` as well, after the steps before it ran, and what they changed stays;
-the message names the step, as `input[2]`, and says so. A `click` or a `drag` whose spot is covered by what is drawn
-over its control, as a node of `layers` drawn after it, which a press there would reach in its place, fails the call in
-the same way, before the press, so that nothing is pressed: aim at a spot of the control that nothing covers, with `at`,
-or change the layout. A scroll to the end of a feed and a press of the button there:
+than 100 steps are `too_large`; a `size` out of range is `bad_content`; a `note` step's text is checked as
+[note_add](#note_add) checks one, blank `bad_content` and past 4,096 bytes `too_large`; a `chat` step's words past 4,096
+bytes are `too_large`; a step that names an item the board does not have is `no_such_item`, a `note` step's `at` on an
+item that is no image `bad_content`, a `note` step that would take the board past 200 notes `too_large`, and a `click`
+that names an item that is no control or sound and has no `do`, a `drag` that names an item that is no control, a
+`click` with `link` on an item that is no styled text, of a link the item lacks, or of a link no span in sight names, a
+key egui does not name, or a `chat` step on an item that is no feed or on a feed without `chat`, `bad_request`. So is a
+step before the first `scroll` step that aims at a control or an item out of sight on the page, below its bottom or
+outside the scrolling region it is in, with a `size` that reaches it in the hint, and a first step that aims at one the
+page does not draw: on a page of a `pages` node that does not show, or hidden by a live `shown` ([Live
+properties](#live-properties)). A later step at one the page does not draw is checked as it runs, as a step before it
+can show it: a press that turns the page, a toggle that a `shown` reads. A step can still move a later step's control
+out of sight, as text typed into a field of several lines grows the field, and a `scroll` step moves what the steps
+after it aim at, which are checked as they run, a `note` step's `at` as a `click`'s spot: such a step out of sight, or
+not drawn, fails the call, `bad_request` as well, after the steps before it ran, and what they changed stays; the
+message names the step, as `input[2]`, and says so. A `click` or a `drag` whose spot is covered by what is drawn over
+its control, as a node of `layers` drawn after it, which a press there would reach in its place, fails the call in the
+same way, before the press, so that nothing is pressed: aim at a spot of the control that nothing covers, with `at`, or
+change the layout. A scroll to the end of a feed and a press of the button there:
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "stand_in", "board": "feed", "input": [{"scroll": "post1", "by": [0, 100000]}, {"click": "more"}]}}

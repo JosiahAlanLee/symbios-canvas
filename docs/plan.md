@@ -233,7 +233,9 @@ not the protocol; a kit command would write it from the chord names):
   (`src/agent/daemon/look.rs`), so it works while the window is covered or minimized. It can render a board as it
   would stand at a clock position and a state, without moving the board the person sees.
 - While a clock runs or a transition is under way, the canvas draws every frame. Otherwise it sleeps.
-- Sound is played from buffers, timed by the sound device. A symbios-audio patch is baked into one.
+- Sound plays through rodio from a file's bytes, decoded as it plays, or from a tone the canvas makes; the device is
+  open only while sound plays (#30). A clock's cue places its sound on the device a quarter second ahead, at its beat's
+  own sample, so that it keeps the beat while no frame is drawn (#55). A symbios-audio patch is baked into one (M6).
 
 ### The kit
 
@@ -364,9 +366,23 @@ recommended.
    or to a pre-release of it, and the owner chooses the number released); and two dependency changes (serde_json's
    `raw_value` feature, and serde used directly by the CLI).
 
+## Owner decisions (2026-12-12)
+
+Asked for #30 in chat, each with a recommendation; the owner chose the one recommended each time.
+
+1. **How the person allows sound on a board: their own press there that plays a sound.** Before it nothing on the
+   board sounds, whoever asks. As built (Claude's reading): the sound's button, a button, a link or a key of the board
+   whose actions play a sound, or "Allow sound here", which the board shows once something tried to play; never a
+   `when`, a cue or an agent. A settings file of the person's can allow every board.
+2. **How long it lasts: until the canvas ends.** After a restart nothing sounds on that board until the person allows
+   it again, so nothing old sounds by surprise.
+3. **The sound device: rodio, opened when needed.** The canvas plays through rodio 0.22 itself, not through Bevy's
+   audio plugin, which opens the device when the app starts and keeps a stream of silence open for the whole run: the
+   canvas opens the device when a sound first plays and closes it after a quiet minute.
+
 ## Open decisions (the owner's)
 
-None open (2026-12-11).
+None open (2026-12-12).
 
 ## Not planned, noted
 
@@ -380,8 +396,8 @@ None open (2026-12-11).
 - Off-screen rendering for `snapshot` while the window is minimized under Wayland. Checked with the owner at the
   window on 2026-12-11 (#14): snapshots kept answering, each in the same time, while it was minimized, then covered.
 - A hidden Wayland window is sent no frames: clocks and sound must not depend on frames drawn.
-- Sound on the beat: how late a click is when bevy_audio starts it from a frame, measured from a recording, before
-  choosing between scheduling ahead and baking the coming bars into one buffer.
+- Sound on the beat: placing each click ahead on the sound device was chosen before the measurement (#55); a recording
+  with the owner, of clicks started in frames (#30) and of clicks placed ahead, checks the choice.
 - The drawing kind's renderer: egui's painter fills convex paths only (epaint 0.36.2, `PathShape`); filled concave
   shapes need a tessellator.
 - egui companion crates (Markdown, plots) on the egui version that bevy_egui 0.43 brings.

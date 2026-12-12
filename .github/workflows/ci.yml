@@ -34,15 +34,17 @@ jobs:
           cache: false
 
       # Building the window needs Wayland's client library, which wayland-sys looks for when it builds, and
-      # libxkbcommon, winit's keyboard companion. No ALSA and no udev: the Bevy features the canvas builds bring
-      # neither (`cargo tree -i alsa-sys` and `cargo tree -i libudev-sys` find nothing), and X11 is loaded when a
-      # window opens, never at build time. The tests run the canvas without a window; the one that looks at pixels
-      # (#16) renders without one too, and the runner has no GPU: it renders on lavapipe, Mesa's software Vulkan
+      # libxkbcommon, winit's keyboard companion. The sound device (#30) needs ALSA's headers (libasound2-dev):
+      # rodio's cpal builds alsa-sys (`cargo tree -i alsa-sys`), though the tests open no device. No udev: nothing the
+      # canvas builds brings it (`cargo tree -i libudev-sys` finds nothing), and X11 is loaded when a window opens,
+      # never at build time. The tests run the canvas without a window; the one that looks at pixels (#16) renders
+      # without one too, and the runner has no GPU: it renders on lavapipe, Mesa's software Vulkan
       # (mesa-vulkan-drivers), through the Vulkan loader (libvulkan1).
       - name: Install system packages for the window and the renderer
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libasound2-dev libvulkan1 mesa-vulkan-drivers
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2

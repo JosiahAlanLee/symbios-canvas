@@ -184,6 +184,9 @@ pub enum Expression {
     /// Since 0.1.0 (canvas #49): whether the board's clock of this name runs: true while it plays, false while it
     /// stands.
     Playing(Id),
+    /// Since 0.1.0 (canvas #30): whether the board's sound item of this id plays: true from the frame it starts to
+    /// the frame it ends or is stopped ([`crate::sound`]).
+    Sounding(Id),
 }
 
 /// A format's template ([`Expression::Format`]): as it was written, which it writes back, and read into its parts once,
@@ -229,16 +232,20 @@ impl PartialEq for Template {
 impl Expression {
     /// Every operator's key, as the protocol page lists them: `value`, the comparisons, `and`, `or`, `not`, the
     /// arithmetic, `choose` and `format`.
-    pub const OPERATORS: [&'static str; 19] = [
+    pub const OPERATORS: [&'static str; 20] = [
         "value", "eq", "ne", "lt", "le", "gt", "ge", "and", "or", "not", "add", "sub", "mul",
-        "div", "mod", "choose", "format", "clock", "playing",
+        "div", "mod", "choose", "format", "clock", "playing", "sounding",
     ];
 
     /// The expressions in it, in their order: an operator's, `not`'s one, `choose`'s three and the values of a
     /// `format`; none for a literal or a value.
     pub fn children(&self) -> &[Expression] {
         match self {
-            Self::Literal(_) | Self::Value(_) | Self::Clock(_) | Self::Playing(_) => &[],
+            Self::Literal(_)
+            | Self::Value(_)
+            | Self::Clock(_)
+            | Self::Playing(_)
+            | Self::Sounding(_) => &[],
             Self::Apply(_, children) | Self::Format(_, children) => children,
             Self::Not(child) => std::slice::from_ref(&**child),
             Self::Choose(three) => &three[..],
@@ -256,6 +263,7 @@ impl Expression {
             Self::Format(..) => Some("format"),
             Self::Clock(_) => Some("clock"),
             Self::Playing(_) => Some("playing"),
+            Self::Sounding(_) => Some("sounding"),
         }
     }
 
@@ -519,7 +527,8 @@ impl Expression {
             Self::Format(..) => Ok(Some(StateType::Text)),
             // The clock it names is checked against the board's clocks on its own ([`crate::clock`]).
             Self::Clock(_) => Ok(Some(StateType::Number)),
-            Self::Playing(_) => Ok(Some(StateType::Bool)),
+            // The sound it names is checked against the board's items on its own ([`crate::sound`]).
+            Self::Playing(_) | Self::Sounding(_) => Ok(Some(StateType::Bool)),
         }
     }
 
@@ -534,13 +543,16 @@ impl Expression {
 
     /// Its value as [`Expression::eval`] gives it, with the board's clocks as `clock` gives them, by name: a clock's
     /// position in beats and whether it runs, as they stand as it is worked out; none for a clock the board does not
-    /// have, which the checks keep a board from.
+    /// have, which the checks keep a board from. Whether a sound item plays `sounding` gives, by its id; none for an
+    /// item that is no sound of the board's, which a `sounding` then has as false.
     pub fn eval_with<'v>(
         &self,
         value: &dyn Fn(&Id) -> Option<&'v StateValue>,
         clock: &dyn Fn(&Id) -> Option<ClockNow>,
+        sounding: &dyn Fn(&Id) -> Option<bool>,
     ) -> Option<StateValue> {
-        self.evaluate_with(value, clock).map(Cow::into_owned)
+        self.evaluate_with(value, clock, sounding)
+            .map(Cow::into_owned)
     }
 
     /// Its value as [`Expression::eval`] gives it, borrowed where it can be: a literal, a value of the board's and
@@ -550,27 +562,29 @@ impl Expression {
         &'a self,
         value: &dyn Fn(&Id) -> Option<&'v StateValue>,
     ) -> Option<Cow<'a, StateValue>> {
-        self.eval_within(value, &|_| None, MAX_EXPRESSION_DEPTH)
+        self.eval_within(value, &|_| None, &|_| None, MAX_EXPRESSION_DEPTH)
     }
 
-    /// Its value as [`Expression::evaluate`] gives it, with the board's clocks as `clock` gives them
-    /// ([`Expression::eval_with`]).
+    /// Its value as [`Expression::evaluate`] gives it, with the board's clocks as `clock` gives them and its sounds
+    /// as `sounding` gives them ([`Expression::eval_with`]).
     pub fn evaluate_with<'a, 'v: 'a>(
         &'a self,
         value: &dyn Fn(&Id) -> Option<&'v StateValue>,
         clock: &dyn Fn(&Id) -> Option<ClockNow>,
+        sounding: &dyn Fn(&Id) -> Option<bool>,
     ) -> Option<Cow<'a, StateValue>> {
-        self.eval_within(value, clock, MAX_EXPRESSION_DEPTH)
+        self.eval_within(value, clock, sounding, MAX_EXPRESSION_DEPTH)
     }
 
     fn eval_within<'a, 'v: 'a>(
         &'a self,
         value: &dyn Fn(&Id) -> Option<&'v StateValue>,
         clock: &dyn Fn(&Id) -> Option<ClockNow>,
+        sounding: &dyn Fn(&Id) -> Option<bool>,
         depth: usize,
     ) -> Option<Cow<'a, StateValue>> {
         let depth = depth.checked_sub(1)?;
-        let of = |child: &'a Expression| child.eval_within(value, clock, depth);
+        let of = |child: &'a Expression| child.eval_within(value, clock, sounding, depth);
         let number = |child: &'a Expression| match *of(child)? {
             StateValue::Number(number) => Some(number),
             _ => None,
@@ -585,6 +599,7 @@ impl Expression {
             Self::Value(name) => value(name).map(Cow::Borrowed),
             Self::Clock(name) => made(StateValue::Number(clock(name)?.position)),
             Self::Playing(name) => made(StateValue::Bool(clock(name)?.playing)),
+            Self::Sounding(item) => made(StateValue::Bool(sounding(item).unwrap_or(false))),
             Self::Not(child) => made(StateValue::Bool(!truth(child)?)),
             Self::Choose(three) => {
                 let [condition, then, otherwise] = &**three;
@@ -779,7 +794,7 @@ impl Serialize for Expression {
         let mut map = serializer.serialize_map(Some(1))?;
         match self {
             Self::Literal(_) => {}
-            Self::Value(name) | Self::Clock(name) | Self::Playing(name) => {
+            Self::Value(name) | Self::Clock(name) | Self::Playing(name) | Self::Sounding(name) => {
                 map.serialize_entry(key, name)?;
             }
             Self::Apply(_, children) => map.serialize_entry(key, children)?,
@@ -876,6 +891,7 @@ impl<'de> Visitor<'de> for ExpressionVisitor {
             "value" => Expression::Value(map.next_value()?),
             "clock" => Expression::Clock(map.next_value()?),
             "playing" => Expression::Playing(map.next_value()?),
+            "sounding" => Expression::Sounding(map.next_value()?),
             "not" => Expression::Not(Box::new(map.next_value()?)),
             "choose" => {
                 let three = list(map.next_value()?, "three")?;
@@ -1461,6 +1477,7 @@ mod tests {
             json!({"format": ["{} of {}", 1, 2]}),
             json!({"clock": "song"}),
             json!({"playing": "song"}),
+            json!({"sounding": "chime"}),
         ];
         let mut keys = vec![];
         for sample in samples {

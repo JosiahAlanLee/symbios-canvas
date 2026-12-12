@@ -29,6 +29,7 @@ use std::fmt;
 use crate::clock::{Transport, check_beats};
 use crate::control::write_some_number;
 use crate::expression::{seek_failure, set_failure};
+use crate::sound::SoundTransport;
 use crate::{
     Code, Expression, Failure, Id, Links, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_KEYS, MAX_LINKS,
     MAX_WHENS, Problem, StateType, StateValue,
@@ -82,6 +83,15 @@ pub enum Action {
         /// Whether it plays, pauses or flips, after the seek; none when not given.
         transport: Option<Transport>,
     },
+    /// Since 0.1.0 (canvas #30): play the board's sound item `sound` from the start, stop it, or flip between the two:
+    /// `{"sound": "<item>", "transport": "play"}`. Nothing sounds on a board before the person allows it there: a play
+    /// before that makes no sound, and the board asks the person.
+    Sound {
+        /// The sound item, which the board holds.
+        item: Id,
+        /// Whether it plays, stops or flips.
+        transport: SoundTransport,
+    },
 }
 
 /// What a `set` sets a value to: a value of the board's state, a number, true or false, or a string, as written; or
@@ -115,10 +125,10 @@ impl<'de> Deserialize<'de> for SetTo {
 
 impl Action {
     /// Every action's name, as its key writes it.
-    pub const NAMES: [&'static str; 5] = ["set", "toggle", "step", "send", "clock"];
+    pub const NAMES: [&'static str; 6] = ["set", "toggle", "step", "send", "clock", "sound"];
 
     /// Every key an action may give, as its wire form reads them: the one that names it, and what it takes beside it.
-    pub const KEYS: [&'static str; 12] = [
+    pub const KEYS: [&'static str; 13] = [
         "set",
         "toggle",
         "step",
@@ -131,6 +141,7 @@ impl Action {
         "clock",
         "transport",
         "seek",
+        "sound",
     ];
 
     /// Its name, as its key writes it.
@@ -141,6 +152,7 @@ impl Action {
             Self::Step { .. } => "step",
             Self::Send { .. } => "send",
             Self::Clock { .. } => "clock",
+            Self::Sound { .. } => "sound",
         }
     }
 
@@ -159,6 +171,14 @@ impl Action {
     pub fn clock(&self) -> Option<&Id> {
         match self {
             Self::Clock { clock, .. } => Some(clock),
+            _ => None,
+        }
+    }
+
+    /// The sound item a `sound` action names; none for every other action.
+    pub fn sound(&self) -> Option<&Id> {
+        match self {
+            Self::Sound { item, .. } => Some(item),
             _ => None,
         }
     }
@@ -298,6 +318,7 @@ impl Action {
                     None => Ok(()),
                 }
             }
+            Self::Sound { .. } => Ok(()),
         }
     }
 
@@ -342,7 +363,7 @@ impl Action {
                 })
                 .collect(),
             // A seek's expression reads values, which [`Action::seek`] gives.
-            Self::Clock { .. } => Vec::new(),
+            Self::Clock { .. } | Self::Sound { .. } => Vec::new(),
         }
     }
 
@@ -469,9 +490,48 @@ struct ActionWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clock: Option<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    transport: Option<Transport>,
+    transport: Option<WireTransport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seek: Option<Expression>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sound: Option<Id>,
+}
+
+/// A `transport` as an action's wire form reads it: a clock's or a sound's, which the action's name tells apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WireTransport {
+    Play,
+    Pause,
+    Stop,
+    Toggle,
+}
+
+impl WireTransport {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Play => "play",
+            Self::Pause => "pause",
+            Self::Stop => "stop",
+            Self::Toggle => "toggle",
+        }
+    }
+
+    fn of_clock(transport: Transport) -> Self {
+        match transport {
+            Transport::Play => Self::Play,
+            Transport::Pause => Self::Pause,
+            Transport::Toggle => Self::Toggle,
+        }
+    }
+
+    fn of_sound(transport: SoundTransport) -> Self {
+        match transport {
+            SoundTransport::Play => Self::Play,
+            SoundTransport::Stop => Self::Stop,
+            SoundTransport::Toggle => Self::Toggle,
+        }
+    }
 }
 
 /// A `set`'s names, read as a document's `state` is: each an id, given once.
@@ -491,6 +551,7 @@ impl TryFrom<ActionWire> for Action {
             ("step", wire.step.is_some()),
             ("send", wire.send.is_some()),
             ("clock", wire.clock.is_some()),
+            ("sound", wire.sound.is_some()),
         ];
         let given: Vec<&str> = named
             .iter()
@@ -501,13 +562,13 @@ impl TryFrom<ActionWire> for Action {
             [one] => *one,
             [] => {
                 return Err(
-                    "an action names one of `set`, `toggle`, `step`, `send` and `clock`, and this one none"
+                    "an action names one of `set`, `toggle`, `step`, `send`, `clock` and `sound`, and this one none"
                         .to_owned(),
                 );
             }
             many => {
                 return Err(format!(
-                    "an action names one of `set`, `toggle`, `step`, `send` and `clock`, and this one {}: write \
+                    "an action names one of `set`, `toggle`, `step`, `send`, `clock` and `sound`, and this one {}: write \
                      each as an action of its own",
                     many.iter()
                         .map(|name| format!("`{name}`"))
@@ -529,6 +590,7 @@ impl TryFrom<ActionWire> for Action {
             "step" => &["by", "min", "max", "wrap"],
             "send" => &["values"],
             "clock" => &["transport", "seek"],
+            "sound" => &["transport"],
             _ => &[],
         };
         if let Some((stray, _)) = beside
@@ -561,10 +623,43 @@ impl TryFrom<ActionWire> for Action {
                 what: wire.send.ok_or("a `send` names what it sends")?,
                 values: wire.values.unwrap_or_default(),
             },
+            "sound" => Self::Sound {
+                item: wire.sound.ok_or("a `sound` action names its sound item")?,
+                transport: match wire.transport {
+                    Some(WireTransport::Play) => SoundTransport::Play,
+                    Some(WireTransport::Stop) => SoundTransport::Stop,
+                    Some(WireTransport::Toggle) => SoundTransport::Toggle,
+                    Some(WireTransport::Pause) => {
+                        return Err(
+                            "a `sound` action's `transport` is `play`, `stop` or `toggle`, and this one `pause`: a \
+                             sound stops and plays again from the start"
+                                .to_owned(),
+                        );
+                    }
+                    None => {
+                        return Err(
+                            "a `sound` action needs `transport`: `play`, `stop` or `toggle`"
+                                .to_owned(),
+                        );
+                    }
+                },
+            },
             _ => Self::Clock {
                 clock: wire.clock.ok_or("a `clock` action names its clock")?,
                 seek: wire.seek,
-                transport: wire.transport,
+                transport: match wire.transport {
+                    None => None,
+                    Some(WireTransport::Play) => Some(Transport::Play),
+                    Some(WireTransport::Pause) => Some(Transport::Pause),
+                    Some(WireTransport::Toggle) => Some(Transport::Toggle),
+                    Some(other @ WireTransport::Stop) => {
+                        return Err(format!(
+                            "a `clock` action's `transport` is `play`, `pause` or `toggle`, and this one `{}`: a \
+                             clock pauses where it stands",
+                            other.name()
+                        ));
+                    }
+                },
             },
         })
     }
@@ -585,6 +680,7 @@ impl From<Action> for ActionWire {
             clock: None,
             transport: None,
             seek: None,
+            sound: None,
         };
         match action {
             Action::Set(names) => wire.set = Some(names),
@@ -613,7 +709,11 @@ impl From<Action> for ActionWire {
             } => {
                 wire.clock = Some(clock);
                 wire.seek = seek;
-                wire.transport = transport;
+                wire.transport = transport.map(WireTransport::of_clock);
+            }
+            Action::Sound { item, transport } => {
+                wire.sound = Some(item);
+                wire.transport = Some(WireTransport::of_sound(transport));
             }
         }
         wire
@@ -1266,8 +1366,18 @@ mod tests {
         let clock = round_trip(json!({"clock": "song", "transport": "play", "seek": 4}));
         round_trip(json!({"clock": "song", "transport": "toggle"}));
         round_trip(json!({"clock": "song", "seek": {"add": [{"clock": "song"}, 1]}}));
+        let sound = round_trip(json!({"sound": "chime", "transport": "play"}));
+        round_trip(json!({"sound": "chime", "transport": "stop"}));
+        round_trip(json!({"sound": "chime", "transport": "toggle"}));
+        assert_eq!(
+            sound,
+            Action::Sound {
+                item: id("chime"),
+                transport: SoundTransport::Play
+            }
+        );
 
-        let names = [&set, &toggle, &step, &send, &clock].map(Action::name);
+        let names = [&set, &toggle, &step, &send, &clock, &sound].map(Action::name);
         assert_eq!(names, Action::NAMES);
         assert_eq!(
             step,
@@ -1320,6 +1430,30 @@ mod tests {
             (json!({"set": {"a b": 1}}), "not ' '"),
             (json!({"toggle": "a/b"}), "not '/'"),
             (json!(["toggle", "a"]), "invalid type"),
+            (
+                json!({"sound": "chime"}),
+                "a `sound` action needs `transport`: `play`, `stop` or `toggle`",
+            ),
+            (
+                json!({"sound": "chime", "transport": "pause"}),
+                "a `sound` action's `transport` is `play`, `stop` or `toggle`, and this one `pause`",
+            ),
+            (
+                json!({"clock": "song", "transport": "stop"}),
+                "a `clock` action's `transport` is `play`, `pause` or `toggle`, and this one `stop`",
+            ),
+            (
+                json!({"sound": "chime", "transport": "play", "seek": 0}),
+                "a `sound` action has no `seek`; it takes `transport`",
+            ),
+            (
+                json!({"sound": "chime", "clock": "song"}),
+                "`clock` and `sound`",
+            ),
+            (
+                json!({"sound": "chime", "transport": "rewind"}),
+                "unknown variant `rewind`",
+            ),
         ] {
             let error = serde_json::from_value::<Action>(wrong.clone())
                 .unwrap_err()

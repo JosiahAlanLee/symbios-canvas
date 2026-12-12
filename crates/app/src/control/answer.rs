@@ -492,6 +492,7 @@ fn status(world: &mut World) -> Status {
         pid: std::process::id(),
         listening,
         window,
+        sound: Some(boards.sounds.status()),
     }
 }
 

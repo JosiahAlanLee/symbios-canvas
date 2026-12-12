@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::action::check_actions;
 use crate::control::{
     Button, ChoiceOption, ChoiceStyle, Control, Field, Number, Slider, Toggle, TransportControl,
+    write_some_number,
 };
 use crate::draw::{self, Drawing, Shape, capped_shapes};
+use crate::sound::{Sound, SoundFormat, SoundSource, Tone};
 use crate::span::{
     self, CodeLine, CodeMark, CodeView, Span, StoredStyled, WireLines, capped_marks, capped_spans,
     check_styled, wire_lines,
@@ -118,6 +120,12 @@ impl Item {
         if let Content::Control(control) = &self.content {
             control.check_labels()?;
         }
+        if let Content::Sound(Sound {
+            label: Some(label), ..
+        }) = &self.content
+        {
+            check_label("label", label)?;
+        }
         Ok(())
     }
 }
@@ -147,6 +155,14 @@ fn check_do(kind: &str, content: &Content, actions: &[Action]) -> Result<(), Fai
             Code::BadContent,
             "a feed takes no `do`: the person's lines in its field come to the session as `chat` events",
             "leave `do` out of the feed's item, and read the person's lines with `canvas events`",
+        ));
+    }
+    if matches!(content, Content::Sound(_)) {
+        return Err(Failure::new(
+            Code::BadContent,
+            "a sound takes no `do`: its button plays it and stops it",
+            "leave `do` out of the sound's item; to do more as it plays, give the document a `when` that follows \
+             {\"sounding\": \"<item>\"} through a value, or a button whose `do` plays it with a `sound` action",
         ));
     }
     if !KINDS_WITH_DO.contains(&kind) {
@@ -485,6 +501,9 @@ pub enum Content {
     Code(CodeView),
     /// A drawing: shapes in its own units, in a view box the canvas scales ([`Drawing`]).
     Draw(Drawing),
+    /// A sound (canvas #30): a WAV or an OGG Vorbis the store holds, named by its hash, or a tone the canvas makes,
+    /// with a button that plays it ([`Sound`]). Its file is never carried in the item: `content_put` keeps it first.
+    Sound(Sound),
     /// A content the canvas's store holds already, named by its hash in place of the kind's own field, so that it
     /// travels once: `content_put` keeps one and answers its hash. Its bytes are what [`Content::stored`] gives for the
     /// kind: a text's UTF-8, an image's file, a table as the JSON object of its columns and rows, a styled text, a code
@@ -535,6 +554,15 @@ impl Serialize for Content {
                 flat.size = drawing.size.as_ref();
                 flat.shapes = Some(&drawing.shapes);
             }
+            Self::Sound(sound) => {
+                match &sound.source {
+                    SoundSource::Stored(hash) => flat.hash = Some(hash),
+                    SoundSource::Tone(tone) => flat.tone = Some(tone),
+                }
+                flat.label = sound.label.as_deref();
+                flat.looped = sound.looped.then_some(true);
+                flat.volume = sound.volume;
+            }
             Self::Stored { hash, alt, .. } => {
                 flat.hash = Some(hash);
                 flat.alt = alt.as_deref();
@@ -582,6 +610,17 @@ struct ContentOut<'a> {
     alt: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chat: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tone: Option<&'a Tone>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<&'a str>,
+    #[serde(rename = "loop", skip_serializing_if = "Option::is_none")]
+    looped: Option<bool>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "write_some_number"
+    )]
+    volume: Option<f64>,
 }
 
 /// The kinds an item can be, as `kind` names them.
@@ -602,6 +641,8 @@ pub enum Kind {
     Code,
     /// A drawing.
     Draw,
+    /// A sound (canvas #30).
+    Sound,
     /// A feed: a conversation's entries.
     Feed,
     /// A button, a control.
@@ -622,7 +663,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, in the order of [`Content::KINDS`].
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Text,
         Self::Markdown,
         Self::Image,
@@ -630,6 +671,7 @@ impl Kind {
         Self::Styled,
         Self::Code,
         Self::Draw,
+        Self::Sound,
         Self::Feed,
         Self::Button,
         Self::Toggle,
@@ -650,6 +692,7 @@ impl Kind {
             Self::Styled => "styled",
             Self::Code => "code",
             Self::Draw => "draw",
+            Self::Sound => "sound",
             Self::Feed => "feed",
             Self::Button => "button",
             Self::Toggle => "toggle",
@@ -674,9 +717,9 @@ impl Kind {
 }
 
 impl Content {
-    /// Every kind's name, as `kind` carries it: the seven kinds of content, the feed, then the controls
+    /// Every kind's name, as `kind` carries it: the seven kinds of content, the sound, the feed, then the controls
     /// ([`Control::KINDS`]).
-    pub const KINDS: [&'static str; 15] = [
+    pub const KINDS: [&'static str; 16] = [
         "text",
         "markdown",
         "image",
@@ -684,6 +727,7 @@ impl Content {
         "styled",
         "code",
         "draw",
+        "sound",
         "feed",
         "button",
         "toggle",
@@ -704,6 +748,7 @@ impl Content {
             Self::Styled { .. } => "styled",
             Self::Code(_) => "code",
             Self::Draw(_) => "draw",
+            Self::Sound(_) => "sound",
             Self::Stored { kind, .. } => kind.name(),
             Self::Feed(_) => "feed",
             Self::Control(control) => control.kind(),
@@ -714,12 +759,13 @@ impl Content {
     /// table whose rows and columns agree and that keeps to [`MAX_TABLE_COLUMNS`] and [`MAX_TABLE_CELLS`], a styled
     /// text as [`check_styled`] checks it, a code view as [`CodeView::check`] checks it, a drawing as
     /// [`Drawing::check`] checks it, a control as
-    /// [`Control::check`] checks it; a feed has nothing to check. A content named by its hash is checked by the
-    /// canvas, from its store, when an item names it.
+    /// [`Control::check`] checks it, a sound as [`Sound::check`] checks it; a feed has nothing to check. A content
+    /// named by its hash is checked by the canvas, from its store, when an item names it, and so is a sound's file.
     pub fn check(&self) -> Result<(), Failure> {
         match self {
             Self::Stored { .. } | Self::Feed(_) => Ok(()),
             Self::Control(control) => control.check(),
+            Self::Sound(sound) => sound.check(),
             _ => self.stored().map(drop),
         }
     }
@@ -784,6 +830,14 @@ impl Content {
                 return Err(Failure::new(
                     Code::Internal,
                     "a feed is held as it is put, its entries beside the board, and has no content for the store",
+                    "this is a bug: report it with the call",
+                ));
+            }
+            Self::Sound(_) => {
+                return Err(Failure::new(
+                    Code::Internal,
+                    "a sound is held as it is put, its file named by its hash, and has no content of its own for \
+                     the store",
                     "this is a bug: report it with the call",
                 ));
             }
@@ -1042,6 +1096,12 @@ struct ContentWire {
     clock: Option<Id>,
     #[serde(default)]
     range: Option<[f64; 2]>,
+    #[serde(default)]
+    tone: Option<Tone>,
+    #[serde(default, rename = "loop")]
+    looped: Option<bool>,
+    #[serde(default)]
+    volume: Option<f64>,
 }
 
 impl TryFrom<ContentWire> for Content {
@@ -1076,6 +1136,9 @@ impl TryFrom<ContentWire> for Content {
             ("chat", wire.chat.is_some()),
             ("clock", wire.clock.is_some()),
             ("range", wire.range.is_some()),
+            ("tone", wire.tone.is_some()),
+            ("loop", wire.looped.is_some()),
+            ("volume", wire.volume.is_some()),
         ];
         // The kind's own fields, those that carry its content first, in the order `describe` lists them. A control
         // carries no content: its fields are all its own.
@@ -1099,6 +1162,7 @@ impl TryFrom<ContentWire> for Content {
             Kind::Field => (&[], &["label", "value", "lines", "placeholder"]),
             Kind::Feed => (&[], &["chat"]),
             Kind::Transport => (&[], &["label", "clock", "range"]),
+            Kind::Sound => (&[], &["tone", "hash", "label", "loop", "volume"]),
         };
         if let Some((field, _)) = present
             .iter()
@@ -1115,6 +1179,29 @@ impl TryFrom<ContentWire> for Content {
         if wire.kind == Kind::Feed {
             return Ok(Self::Feed(Feed {
                 chat: wire.chat.unwrap_or(false),
+            }));
+        }
+        if wire.kind == Kind::Sound {
+            let source = match (wire.hash, wire.tone) {
+                (Some(hash), None) => SoundSource::Stored(hash),
+                (None, Some(tone)) => SoundSource::Tone(tone),
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "a {name} item gives `hash`, a file the canvas's store holds, or `tone`, not both"
+                    ));
+                }
+                (None, None) => {
+                    return Err(format!(
+                        "a {name} item needs `hash`, a WAV or an OGG the canvas's store holds, or `tone`, such as \
+                         {{\"shape\": \"sine\", \"hz\": 440, \"secs\": 0.5}}"
+                    ));
+                }
+            };
+            return Ok(Self::Sound(Sound {
+                source,
+                label: wire.label,
+                looped: wire.looped.unwrap_or(false),
+                volume: wire.volume,
             }));
         }
         let carried = carry
@@ -1187,8 +1274,9 @@ impl TryFrom<ContentWire> for Content {
                 size: wire.size,
                 shapes: wire.shapes.ok_or_else(|| missing("shapes"))?,
             }),
-            // Read above, as a feed or a control.
+            // Read above, as a feed, a sound or a control.
             Kind::Feed
+            | Kind::Sound
             | Kind::Button
             | Kind::Toggle
             | Kind::Choice
@@ -1275,6 +1363,7 @@ fn control(wire: ContentWire) -> Result<Control, String> {
         | Kind::Styled
         | Kind::Code
         | Kind::Draw
+        | Kind::Sound
         | Kind::Feed => {
             return Err(format!("a {name} item is no control"));
         }
@@ -1597,6 +1686,39 @@ pub enum HeldContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drawn: Option<[f64; 2]>,
     },
+    /// A sound (canvas #30): its file's hash, size and facts, read when it was put, or its tone; its length; and its
+    /// label, whether it loops and its volume, as it was put.
+    Sound {
+        /// The hash of its file in the canvas's store; none for a tone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
+        /// The file's length in bytes; none for a tone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        /// The file's format; none for a tone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format: Option<SoundFormat>,
+        /// The tone, as it was put; none for a file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<Tone>,
+        /// How long it plays once, in seconds: a file's, as its header says, or a tone's.
+        secs: f64,
+        /// The file's sample rate, in samples a second for each channel; none for a tone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate: Option<u32>,
+        /// The file's channels; none for a tone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channels: Option<u16>,
+        /// The words beside its button, as it was put.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// Whether it loops, as it was put.
+        #[serde(default, rename = "loop", skip_serializing_if = "std::ops::Not::not")]
+        looped: bool,
+        /// Its volume, as it was put; none for 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume: Option<f64>,
+    },
     /// A feed, held as it was put, with how many entries it has now, which only an answer gives.
     Feed {
         /// Whether the person writes into it, as it was put ([`Feed::chat`]).
@@ -1624,6 +1746,7 @@ impl HeldContent {
             Self::Styled { .. } => "styled",
             Self::Code { .. } => "code",
             Self::Draw { .. } => "draw",
+            Self::Sound { .. } => "sound",
             Self::Feed { .. } => "feed",
             Self::Control(control) => control.kind(),
         }
@@ -2242,6 +2365,16 @@ mod tests {
                 view: [0.0, 0.0, 1.0, 1.0],
                 size: None,
                 shapes: vec![],
+            }),
+            Content::Sound(Sound {
+                source: SoundSource::Tone(Tone {
+                    shape: crate::sound::ToneShape::Click,
+                    hz: None,
+                    secs: None,
+                }),
+                label: None,
+                looped: false,
+                volume: None,
             }),
             Content::Feed(Feed { chat: true }),
         ]

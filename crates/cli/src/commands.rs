@@ -162,7 +162,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 40] = [
+static COMMANDS: [Command; 41] = [
     Command {
         takes: Takes {
             name: "help",
@@ -301,6 +301,12 @@ static COMMANDS: [Command; 40] = [
         does: guitar::PROGRESSION_DOES,
         example: guitar::PROGRESSION_EXAMPLE,
         runs: Runs::Kit(Kit::GuitarProgression),
+    },
+    Command {
+        takes: guitar::METRONOME_TAKES,
+        does: guitar::METRONOME_DOES,
+        example: guitar::METRONOME_EXAMPLE,
+        runs: Runs::Kit(Kit::GuitarMetronome),
     },
     Command {
         takes: guitar::QUIZ_TAKES,
@@ -489,7 +495,8 @@ static COMMANDS: [Command; 40] = [
         },
         does: "put an item on one of the session's boards, its content read from a file or stdin, or named with \
                --hash as a content the canvas's store holds, which `canvas content put` keeps; a put on an item the \
-               board has replaces it in its place. `canvas kinds` lists the kinds",
+               board has replaces it in its place. A sound's WAV or OGG file is kept in the store first, and the \
+               item names it by its hash. `canvas kinds` lists the kinds",
         example: "canvas item put plan intro --kind markdown --file intro.md --title \"Where we are\"",
         runs: Runs::Item(OnItem::Put),
     },
@@ -1523,6 +1530,25 @@ fn item(on: OnItem, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Fa
             }
             let alt = words.value("alt");
             let content = match from {
+                // A sound's file goes to the canvas's store first, and the item names it by its hash (canvas #30):
+                // the store keeps it once, however many items play it.
+                Source::File(_) | Source::Stdin if kind == "sound" => {
+                    let path = match from {
+                        Source::File(path) => Some(path),
+                        _ => None,
+                    };
+                    let bytes = content::load_stored(kind, path, alt, env)?;
+                    let hash = ContentHash::of(&bytes);
+                    let socket = socket_path(|name| env.var(name))?;
+                    let put = Request::ContentPut {
+                        bytes: Bytes(bytes),
+                    };
+                    let reply = ask(&socket, &Call::new(None, put))?;
+                    if !reply.answer.is_ok() {
+                        return Ok(reply);
+                    }
+                    content::stored_sound(hash)
+                }
                 Source::File(path) => content::load(kind, Some(path), alt, env)?,
                 Source::Stdin => content::load(kind, None, alt, env)?,
                 Source::Hash(hash) => content::named(kind, hash, alt)?,
@@ -1613,9 +1639,9 @@ fn in_store(on: OnContent, takes: &Takes, words: &Words, env: &Env) -> Result<Re
                     ),
                 )
             })?;
-            let content = match source(takes, words)? {
-                Source::File(path) => content::load(kind, Some(path), None, env)?,
-                Source::Stdin => content::load(kind, None, None, env)?,
+            let bytes = match source(takes, words)? {
+                Source::File(path) => content::load_stored(kind, Some(path), None, env)?,
+                Source::Stdin => content::load_stored(kind, None, None, env)?,
                 Source::Hash(_) => {
                     return Err(refused(
                         takes,
@@ -1624,7 +1650,7 @@ fn in_store(on: OnContent, takes: &Takes, words: &Words, env: &Env) -> Result<Re
                 }
             };
             Request::ContentPut {
-                bytes: Bytes(content.stored()?.into_owned()),
+                bytes: Bytes(bytes),
             }
         }
         OnContent::Has => Request::ContentHas {
@@ -2675,6 +2701,7 @@ mod tests {
                     "guitar scale",
                     "guitar circle",
                     "guitar progression",
+                    "guitar metronome",
                     "guitar quiz",
                     "board new",
                     "board apply",
@@ -3390,6 +3417,94 @@ mod tests {
         assert_eq!(output.line().unwrap(), line);
     }
 
+    /// A WAV written by hand: its RIFF header, then 800 frames of silence, 16-bit PCM in one channel at 8,000 Hz.
+    fn tenth_of_a_second_wav() -> Vec<u8> {
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(&(36u32 + 1600).to_le_bytes());
+        file.extend_from_slice(b"WAVEfmt ");
+        file.extend_from_slice(&16u32.to_le_bytes());
+        file.extend_from_slice(&[1, 0, 1, 0]);
+        file.extend_from_slice(&8000u32.to_le_bytes());
+        file.extend_from_slice(&16_000u32.to_le_bytes());
+        file.extend_from_slice(&[2, 0, 16, 0]);
+        file.extend_from_slice(b"data");
+        file.extend_from_slice(&1600u32.to_le_bytes());
+        file.resize(file.len() + 1600, 0);
+        file
+    }
+
+    #[test]
+    fn item_put_of_a_sound_keeps_its_file_in_the_store_first_and_names_it_by_its_hash() {
+        let dir = TestDir::new("item-put-sound");
+        let socket = dir.join("c.sock");
+        let wav = dir.join("tick.wav");
+        let bytes = tenth_of_a_second_wav();
+        fs::write(&wav, &bytes).unwrap();
+        let hash = ContentHash::of(&bytes).to_string();
+        let kept = format!(r#"{{"ok": true, "result": {{"hash": "{hash}", "size": 1644}}}}"#);
+        let line = r#"{"ok": true, "result": {"board": "plan", "item": "tick", "revision": 2, "replaced": false}}"#;
+        let canvas = crate::known::tests::canvas_by_command(&socket, 2, move |call| {
+            if call["request"]["command"] == "content_put" {
+                kept.clone()
+            } else {
+                line.to_owned()
+            }
+        });
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.clone().into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+
+        let output = run(
+            &args(&[
+                "item",
+                "put",
+                "plan",
+                "tick",
+                "--kind",
+                "sound",
+                "--file",
+                wav.to_str().unwrap(),
+                "--title",
+                "Tick",
+            ]),
+            &env,
+        );
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(calls[0]["request"]["command"], "content_put");
+        assert_eq!(calls[0].get("session"), None, "the store is no session's");
+        assert_eq!(
+            calls[1]["request"],
+            json!({"command": "item_put", "board": "plan",
+                "item": {"id": "tick", "title": "Tick", "content": {"kind": "sound", "hash": hash}}})
+        );
+        assert_eq!(output.line().unwrap(), line);
+
+        // A file whose header does not read as a sound's is refused before any call: no canvas listens now.
+        fs::write(&wav, b"RIFF\0\0\0\0WAVEjunk").unwrap();
+        let refused = run(
+            &args(&[
+                "item",
+                "put",
+                "plan",
+                "tick",
+                "--kind",
+                "sound",
+                "--file",
+                wav.to_str().unwrap(),
+            ]),
+            &env,
+        );
+        let Answer::Failed(failure) = refused.answer() else {
+            panic!("{:?}", refused.answer());
+        };
+        assert_eq!(failure.code, Code::BadContent, "{failure:?}");
+    }
+
     #[test]
     fn an_item_command_line_that_makes_no_request_is_refused_before_any_call() {
         // No canvas: a call would fail with `not_running`.
@@ -3707,7 +3822,7 @@ mod tests {
             .map(|kind| kind["kind"].as_str().unwrap())
             .collect();
         let mut lesser_kinds = vec![
-            "text", "markdown", "image", "styled", "code", "draw", "feed",
+            "text", "markdown", "image", "styled", "code", "draw", "sound", "feed",
         ];
         lesser_kinds.extend(symbios_canvas_protocol::Control::KINDS);
         assert_eq!(names, lesser_kinds);
@@ -4880,6 +4995,7 @@ mod tests {
                 "guitar scale",
                 "guitar circle",
                 "guitar progression",
+                "guitar metronome",
                 "guitar quiz"
             ]
         );
@@ -4888,15 +5004,16 @@ mod tests {
             "canvas guitar scale <board> <root> [<scale>...] [--frets <last>] [--degrees] [--left-handed]",
             "canvas guitar circle <board> [<key>...]",
             "canvas guitar progression <board> (<bars> | --file <path>) [--key <key>] [--tempo <bpm>]",
+            "canvas guitar metronome [--tempo <bpm>] [--beats <n>] [--no-accent] [--board <board>]",
             "canvas guitar quiz <board> [<chord>...] [--ask name|find|key]... [--key <key>]... [--questions <n>]",
         ] {
             assert!(text.contains(takes), "{takes}: {text}");
         }
         assert_eq!(failure(&alone).code, Code::UnknownCommand);
         assert!(
-            failure(&alone)
-                .message
-                .contains("`guitar` needs one of: chord, scale, circle, progression, quiz"),
+            failure(&alone).message.contains(
+                "`guitar` needs one of: chord, scale, circle, progression, metronome, quiz"
+            ),
             "{}",
             failure(&alone).message
         );

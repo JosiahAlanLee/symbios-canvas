@@ -24,8 +24,8 @@ use std::time::Instant;
 use bevy::log::{debug, warn};
 use symbios_canvas_protocol::clock::check_beats;
 use symbios_canvas_protocol::{
-    Action, Id, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, Point, SetTo,
-    State, StateValue,
+    Action, HeldContent, Id, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, Point,
+    SetTo, State, StateValue,
 };
 
 use crate::boards::{Boards, Source};
@@ -63,6 +63,9 @@ pub enum Trigger {
         index: usize,
         /// The beat of the cue it passed.
         at: f64,
+        /// The instant of that beat, as the clock ran then; none when a change of its tempo since leaves it unknown
+        /// (canvas #55). A stop among the actions acts as of it.
+        beat: Option<Instant>,
     },
 }
 
@@ -191,9 +194,11 @@ pub fn perform(
                     .filter_map(|(name, to)| match to {
                         SetTo::Value(value) => Some((name.clone(), value.clone())),
                         SetTo::Expression(expression) => {
-                            let computed = expression.eval_with(&|name| values.get(name), &|clock| {
-                                boards.clock_now(session, board, clock, now)
-                            });
+                            let computed = expression.eval_with(
+                                &|name| values.get(name),
+                                &|clock| boards.clock_now(session, board, clock, now),
+                                &|item| Some(boards.sounds.sounding(session, board, item)),
+                            );
                             if computed.is_none() {
                                 debug!(
                                     "board {session}/{board}: the expression a `set` that {} set off sets `{name}` \
@@ -310,9 +315,11 @@ pub fn perform(
                     transport,
                 } => {
                     let to = seek.as_ref().and_then(|seek| {
-                        let computed = seek.eval_with(&|name| values.get(name), &|clock| {
-                            boards.clock_now(session, board, clock, now)
-                        });
+                        let computed = seek.eval_with(
+                            &|name| values.get(name),
+                            &|clock| boards.clock_now(session, board, clock, now),
+                            &|item| Some(boards.sounds.sounding(session, board, item)),
+                        );
                         match computed {
                             Some(StateValue::Number(beats)) if check_beats("seek", beats).is_ok() => Some(beats),
                             _ => {
@@ -338,6 +345,44 @@ pub fn perform(
                     {
                         // A cue that moved its own clock does not run again where it left it.
                         boards.cue_moved_clock(session, board, clock, *index);
+                    }
+                    continue;
+                }
+                // Played, stopped or flipped as the person allowed sound on the board, or refused before they did
+                // ([`crate::sound::Sounds::ask_at`]). Only a direct press allows it: a `when`'s actions never do,
+                // whatever set the `when` off. An item that is no sound of the board's plays nothing, though no
+                // change leaves an action naming one.
+                Action::Sound { item, transport } => {
+                    let direct = !matches!(run.trigger, Trigger::When(_));
+                    let beat = match run.trigger {
+                        Trigger::Cue { beat, .. } => beat,
+                        _ => None,
+                    };
+                    let held = boards
+                        .find(session, board)
+                        .and_then(|found| found.items.iter().find(|held| held.id == *item))
+                        .filter(|held| matches!(held.content, HeldContent::Sound { .. }))
+                        .cloned();
+                    match held {
+                        Some(held) => {
+                            let asked = boards.sounds.ask_at(
+                                (source, direct),
+                                (session, board),
+                                &held,
+                                *transport,
+                                now,
+                                beat,
+                            );
+                            debug!(
+                                "board {session}/{board}: a `sound` action {} set off on `{item}`: {asked:?}",
+                                source.who()
+                            );
+                        }
+                        None => debug!(
+                            "board {session}/{board}: a `sound` action {} set off names `{item}`, which is no sound \
+                             item of the board now, and plays nothing",
+                            source.who()
+                        ),
                     }
                     continue;
                 }
@@ -943,5 +988,96 @@ mod tests {
         assert_eq!(values(&boards)["note"], json!(near));
         assert!(!boards.take_values(Source::Person, &id("s1"), &id("deck"), copy));
         assert!(said(&mut events).is_empty());
+    }
+
+    #[test]
+    fn a_when_never_allows_sound_whoever_set_it_off_and_a_key_the_board_binds_does() {
+        let dir = crate::control::tests::TestDir::new("actions-sound");
+        let store = crate::store::Store::open(&dir.join("store"), 1 << 20).unwrap();
+        let item: symbios_canvas_protocol::Item = serde_json::from_value(
+            json!({"id": "chime", "content": {"kind": "sound", "tone": {"shape": "click"}}}),
+        )
+        .unwrap();
+        let mut boards = Boards::default();
+        let document = Document {
+            title: "Deck".into(),
+            items: vec![crate::items::keep(&store, &item).unwrap()],
+            layout: None,
+            state: serde_json::from_value(json!({"on": false})).unwrap(),
+            keys: serde_json::from_value(
+                json!({"Space": [{"sound": "chime", "transport": "play"}]}),
+            )
+            .unwrap(),
+            when: serde_json::from_value(
+                json!([{"changes": "on", "do": [{"sound": "chime", "transport": "play"}]}]),
+            )
+            .unwrap(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
+        };
+        boards
+            .apply(&id("s1"), &id("deck"), document, false)
+            .unwrap();
+        let mut events = EventLog::default();
+        let (s1, deck, chime) = (id("s1"), id("deck"), id("chime"));
+        let flip = |on: bool| State::from([(id("on"), StateValue::Bool(on))]);
+
+        // The person's own change of a value sets the `when` off, and so does the stand-in's: it plays nothing on a
+        // board where sound is not allowed yet, and the board asks.
+        for (source, on) in [(Source::Person, true), (Source::StandIn, false)] {
+            crate::ui::take(
+                source,
+                &s1,
+                &deck,
+                (flip(on), Vec::new(), Vec::new()),
+                &mut boards,
+                &mut events,
+            );
+            assert_eq!(values(&boards)["on"], json!(on), "{source:?}");
+            assert!(!boards.sounds.sounding(&s1, &deck, &chime), "{source:?}");
+            assert!(!boards.sounds.allowed(&s1, &deck), "{source:?}");
+            assert!(boards.sounds.asks(&s1, &deck), "{source:?}");
+        }
+
+        // A key the board binds, pressed by the person, allows sound on it, and plays.
+        crate::ui::take(
+            Source::Person,
+            &s1,
+            &deck,
+            (
+                State::new(),
+                Vec::new(),
+                vec![run(
+                    key("Space"),
+                    json!([{"sound": "chime", "transport": "play"}]),
+                )],
+            ),
+            &mut boards,
+            &mut events,
+        );
+        assert!(boards.sounds.allowed(&s1, &deck) && !boards.sounds.asks(&s1, &deck));
+        assert!(boards.sounds.sounding(&s1, &deck, &chime));
+
+        // Once allowed, a `when` plays as any list of actions does.
+        perform_on(
+            &mut boards,
+            &mut events,
+            Source::Person,
+            &run(
+                key("Space"),
+                json!([{"sound": "chime", "transport": "stop"}]),
+            ),
+        );
+        assert!(!boards.sounds.sounding(&s1, &deck, &chime));
+        crate::ui::take(
+            Source::Person,
+            &s1,
+            &deck,
+            (flip(true), Vec::new(), Vec::new()),
+            &mut boards,
+            &mut events,
+        );
+        assert!(boards.sounds.sounding(&s1, &deck, &chime));
     }
 }

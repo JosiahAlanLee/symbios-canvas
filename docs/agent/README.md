@@ -10,9 +10,12 @@ prints what the running canvas has: its kinds of item, the requests it answers a
 **What works today (2026-12-12: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
 scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts and whether
 the person is there, and of M3 drawings, charts, slides and their full view, clocks, tracks, transitions, snapshots at a
-moment, the guitar boards and helpers):** `canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board
+moment, the guitar boards and helpers, and of M4 sound and the metronome):** `canvas help`, `start`, `status`, `stop`,
+`restart`, the
+board commands `board
 new`, `apply`, `patch`, `list`, `get`, `remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG
-or JPEG image, a table (CSV or JSON), or a styled text or a code view (JSON), or a drawing (JSON), from a file or stdin,
+or JPEG image, a table (CSV or JSON), or a styled text or a code view (JSON), or a drawing (JSON), or a WAV or OGG
+sound, from a file or stdin,
 `item remove`, `canvas kinds`, which asks the running canvas what it has, `layout set`, which arranges a board's items
 in rows, columns, pages, scrolling regions and layers, `state get` and `state set`, `clock`, which plays, pauses and
 seeks a board's clocks, and `events` and `watch`, which tell you what the person did. `board apply` makes a whole board
@@ -40,7 +43,8 @@ columns as one. `canvas slides` makes a deck of a Markdown file, with pages that
 that fade in, and F5 shows a deck's page alone, filling the window. A board keeps time by itself: a clock with a tempo
 runs actions on its beats and moves properties along tracks, and `canvas snapshot --at` draws the board as it would
 stand at a moment. `canvas guitar` writes boards for practising guitar: chord boxes, a scale on a fretboard, the circle
-of fifths, and a song's chords that play at a tempo the person sets. `canvas guitar quiz` runs a chord quiz on a helper,
+of fifths, a song's chords that play at a tempo the person sets, and a metronome. `canvas guitar quiz` runs a chord quiz
+on a helper,
 a process of yours that answers a board's events in milliseconds, for logic a board cannot hold, so that no turn of
 yours comes between its questions. `canvas` refuses the commands still to come as `unknown_command`. This page grows
 with every milestone and says what works.
@@ -401,9 +405,39 @@ without moving the board the person sees; a bare `--at 8` names the board's one 
 in place in every moment. No cue runs in a moment. The answer's `frames` say where each frame is in the picture. The
 protocol page's "Clocks", "Tracks and transitions" and "snapshot" have every field and limit.
 
+## Sound
+
+A board can play sound. A `sound` item plays a WAV or an OGG Vorbis, `canvas item put lesson tune --kind sound --file
+tune.ogg`, or a tone the canvas makes from a few numbers, `{"kind": "sound", "tone": {"shape": "sine", "hz": 440,
+"secs": 2}, "label": "A, 440 Hz"}`, where `square` and `triangle` are the other shapes, and `click`, a short tick, needs
+neither number. It shows a button that plays and stops it, its label and its length; `loop` repeats it, and `volume`,
+from 0 to 1, sets how loud it is, also while it plays. Any action list plays one, `{"sound": "tune", "transport":
+"play"}`, or `stop` or `toggle`, from a button, a link, a key, a `when` or a clock's cue; a play while it sounds starts
+it again. `{"sounding": "tune"}` is true while it plays, for a button's live label. A new title or label leaves a
+playing sound playing; a new file, tone or `loop` stops it. A sound item that anything of the board still names cannot
+be taken away: take the names away first.
+
+Nothing sounds on a board until the person allows sound there (the owner's decision of 2026-12-12), by a press of their
+own: the sound's button, a button, a link or a key of the board whose actions play a sound, or "Allow sound here", which
+the board shows under its title, and the full view at its top, once something tried to play. A play before that is not
+heard, and is not kept for later. Once allowed, sound stays allowed on that board until the canvas ends. A `when` never
+allows sound, even one the person's own change set off, and neither do a clock's cue, your `state_set` or any request of
+yours: so put the sound action in the `do` of the button the person presses, not in a `when` it sets off, and tell the
+person what they will hear, "press Play to hear the A". `canvas board get` says in `sound` whether sound is allowed
+there and which items sound, and `canvas status` whether the sound device is open. The person can allow sound on every
+board in their own settings file, `~/.config/symbios-canvas/settings.json`, with `{"sound": "allowed"}`: that file is
+theirs, and you never write or change it.
+
+The canvas opens the sound device when a sound first plays, which takes up to a tenth of a second, and closes it after a
+quiet minute, so an idle canvas holds no stream. A canvas started for tests opens none: its sounds keep their time in
+silence. A sound is at most a day long. A clock's cue that plays a sound is placed on the device a quarter second ahead,
+at its beat's own sample, so that it sounds on the beat whatever the frames do, with the window minimized too; a pause,
+a seek or a new tempo takes back what was placed past it. Any other play, a press's, a key's, a `when`'s or yours,
+starts in the frame it runs. The protocol page's "Sound" has every field and limit.
+
 ## Guitar boards
 
-Four commands each write a whole board for practising guitar, in standard tuning, and their answers say what you need
+Six commands each write a whole board for practising guitar, in standard tuning, and their answers say what you need
 next without reading the board back. `canvas guitar chord song A7 D7 E7 --show` draws a box for each chord, 1 to 24: the
 fingers, a barre, the open and muted strings, the notes under the strings and a tip on each dot, with the chord's notes
 in its caption. A chord is a root, a quality in its usual spellings (m, 7, maj7, m7b5, dim7, sus4, add9 and the rest
@@ -450,6 +484,17 @@ pick does. The answer gives `beats_per_bar`, the `parts` with the beats each goe
 theirs, so that `canvas snapshot blues --out bars.png --at 0 --at 16 --at 32` shows the board at bars 1, 5 and 9 without
 moving what the person sees. The same command again keeps the person's tempo, part and clock: `--tempo` gives a new
 board its tempo, and `state set` changes it on a board in use.
+
+`canvas guitar metronome --tempo 90 --beats 4 --show` writes a metronome on the board `metronome`, or the one `--board`
+names: a dot for each beat of the bar, the bar's first ringed in orange, and a light that steps onto the beat the clock
+is in; Start and Stop; and a slider for the tempo, from 30 to 300 beats a minute, which ArrowUp and ArrowDown step by 1,
+and by 10 with Shift. A bar has 1 to 16 beats. Each beat clicks, the bar's first higher unless `--no-accent`, and the
+canvas places each click on the sound device ahead of its beat, so that the clicks keep time whatever the window does.
+The person's press of Start allows sound on the board, and its click is the first beat's, so nothing sounds twice as it
+starts. Space starts and stops it as well, but makes no click of its own: until sound is allowed on the board, by Start
+or by "Allow sound here", Space only lights the beats and the board asks for sound, so tell the person to press Start.
+`canvas state set metronome bpm=100` sets the tempo, which the clicks follow at once; the same command again starts from
+the tempo it gives, or 90.
 
 `canvas guitar quiz chords G C D Em Am` puts a chord quiz in front of the person and answers it itself, with no turn of
 yours between the questions ([Helpers](#helpers)). Each question is a choice of four, by click or with the keys 1 to 4,

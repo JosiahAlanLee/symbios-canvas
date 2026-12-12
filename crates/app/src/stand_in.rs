@@ -35,6 +35,11 @@
 //! it; F6 opens the window's panel of notes, which the page has not, and so does nothing. None runs a binding of the
 //! board, nor does Escape while the full view shows it. The page itself stays as the normal view draws the board:
 //! only the window draws the full view.
+//!
+//! An `allow` step presses the board's "Allow sound here" (canvas #30), the button under its title that the page shows
+//! once a sound of the board was refused, as the person's press does: sound is allowed on the board until the canvas
+//! ends. A `click` at a sound item presses its play button, which plays or stops it, and allows sound on the board as
+//! well. A canvas started for tests plays its sounds silently, keeping each one's time ([`crate::sound`]).
 
 use std::collections::{HashMap, HashSet, hash_map};
 use std::thread;
@@ -134,6 +139,9 @@ struct Page {
     /// Where each image was drawn in the last pass, its picture's own place, by its item's id, and whether its
     /// picture was there.
     images: HashMap<Id, (Place, bool)>,
+    /// Where the board's "Allow sound here" was drawn in the last pass, when it was, and whether a press at the
+    /// pointer would have reached it (canvas #30).
+    allow: Option<(Place, bool)>,
 }
 
 impl Page {
@@ -164,6 +172,7 @@ impl Page {
             disabled: HashSet::new(),
             no_value: HashSet::new(),
             images: HashMap::new(),
+            allow: None,
         })
     }
 
@@ -232,6 +241,7 @@ impl Pass<'_> {
             items: &found.items,
             layout: found.layout.as_ref(),
             heard: heard.as_ref(),
+            asks_sound: boards.sounds.asks(self.session, self.board),
         };
         let mut controls = Controls::live(
             &found.values,
@@ -242,7 +252,8 @@ impl Pass<'_> {
         .with_keys(&found.keys)
         .in_full_view(full)
         .with_notes(&found.notes.list)
-        .with_feeds(self.session, &found.feeds);
+        .with_feeds(self.session, &found.feeds)
+        .with_sounding(boards.sounds.sounding_on(self.session, self.board));
         if let Some(heard) = &heard {
             controls = controls.with_heard(heard);
         }
@@ -266,6 +277,14 @@ impl Pass<'_> {
         page.disabled = drawn.disabled;
         page.no_value = drawn.no_value;
         page.images = drawn.images;
+        page.allow = drawn.allow;
+        if drawn.allowed {
+            // The stand-in's press allows sound on the board as the person's does (canvas #30).
+            world
+                .resource_mut::<Boards>()
+                .sounds
+                .allow(self.session, self.board);
+        }
         if !said.is_empty() {
             world.resource_scope(|world, mut events: Mut<EventLog>| {
                 for (item, line) in &said {
@@ -508,6 +527,15 @@ impl Pass<'_> {
                 )?;
                 self.canvas_key(world, named, keyboard_free);
             }
+            Step::AllowSound => {
+                let spot = self.allow_now(page, index)?;
+                self.draw(world, page, vec![egui::Event::PointerMoved(spot)])?;
+                if !page.allow.is_some_and(|(_, reached)| reached) {
+                    return Err(self.allow_failure(index, "is covered by what is drawn over it"));
+                }
+                self.draw(world, page, vec![button(spot, true)])?;
+                self.draw(world, page, vec![button(spot, false)])?;
+            }
         }
         // A pass after the step, so that what the step asked for, such as the keyboard focus, has come.
         self.draw(world, page, Vec::new())
@@ -731,6 +759,41 @@ impl Pass<'_> {
                 self.board
             ),
         ))
+    }
+
+    /// The centre of the board's "Allow sound here", as the last pass drew it, for an `allow` step, the `index`th
+    /// (canvas #30); refused when the page shows no such button, as a board shows it only once a sound was refused
+    /// on it while sound is not allowed there, or when it is out of sight.
+    fn allow_now(&self, page: &Page, index: usize) -> Result<egui::Pos2, Failure> {
+        let Some((place, _)) = page.allow else {
+            return Err(self.allow_failure(index, "is not shown"));
+        };
+        let spot = aim(&place, [0.5, 0.5]);
+        if place.seen.contains(spot) {
+            return Ok(spot);
+        }
+        Err(self.allow_failure(index, "is out of sight"))
+    }
+
+    /// The failure of an `allow` step, the `index`th, whose button `is` as it says.
+    fn allow_failure(&self, index: usize, is: &str) -> Failure {
+        let ran = if index > 0 {
+            "; the steps before it ran, and what they changed stays"
+        } else {
+            ""
+        };
+        Failure::new(
+            Code::BadRequest,
+            format!(
+                "input[{index}]: the \"Allow sound here\" of board `{}` {is} on the stand-in's page of {}{ran}",
+                self.board, self.size
+            ),
+            format!(
+                "a board shows it under its title once it refused to play a sound, until sound is allowed on it; \
+                 `canvas board get {}` gives its `sound`",
+                self.board
+            ),
+        )
     }
 
     /// The failure for a step whose `what`, the control or the item `item`, is drawn at `place` but out of sight.
@@ -1094,7 +1157,10 @@ pub fn answer(
                     true
                 }
                 Step::Click { .. } => {
-                    matches!(held.content, HeldContent::Control(_)) || !held.actions.is_empty()
+                    matches!(
+                        held.content,
+                        HeldContent::Control(_) | HeldContent::Sound { .. }
+                    ) || !held.actions.is_empty()
                 }
                 _ => matches!(held.content, HeldContent::Control(_)),
             };
@@ -1112,8 +1178,8 @@ pub fn answer(
                     ),
                     format!(
                         "aim a `click` or a `drag` at a button, a toggle, a choice, a slider, a number or a field, or \
-                         a `click` at an item with a `do`; `canvas board get {board}` lists the board's items with \
-                         their kinds"
+                         a `click` at a sound or an item with a `do`; `canvas board get {board}` lists the board's \
+                         items with their kinds"
                     ),
                 ));
             }
@@ -1203,7 +1269,11 @@ pub fn answer(
                         pass.spot(page, index, item, [0.5, 0.5])?;
                     }
                 }
-                Step::Note { .. } | Step::Type { .. } | Step::Key { .. } | Step::Rate { .. } => {}
+                Step::Note { .. }
+                | Step::Type { .. }
+                | Step::Key { .. }
+                | Step::Rate { .. }
+                | Step::AllowSound => {}
             }
         }
         for (index, step) in input.iter().enumerate() {

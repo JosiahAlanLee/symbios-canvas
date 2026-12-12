@@ -49,22 +49,27 @@ use symbios_canvas_protocol::clock::{
 };
 use symbios_canvas_protocol::control::Shows;
 use symbios_canvas_protocol::expression::{Holder, PastCap, live_failure, past_board_cap};
+use symbios_canvas_protocol::sound::{
+    SoundTransport, actions_sounds, item_sound_failure, item_sounds, layout_sounds,
+    layout_sounds_without, no_such_sound,
+};
 use symbios_canvas_protocol::track::Target;
 use symbios_canvas_protocol::{
-    Board as BoardAnswer, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved,
-    BoardSummary, By, Change, ClockRead, Code, Failure, HeldContent, HeldItem, Id, ItemRemoved,
-    ItemSet, ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_CLOCKS, MAX_KEYS, MAX_NOTES,
-    MAX_STATE_NAMES, MAX_WHENS, Node, NoteList, NoteRemoved, Problem, Span, State, StateRead,
-    StateType, StateValue, StateWritten, Track, Transition, When, check_label, check_marks_kind,
-    check_note, check_say, check_state_change, check_state_len, past_board_marks,
+    Action, Board as BoardAnswer, BoardApplied, BoardCreated, BoardList, BoardPatched,
+    BoardRemoved, BoardSummary, By, Change, ClockRead, Code, Failure, HeldContent, HeldItem, Id,
+    ItemRemoved, ItemSet, ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_CLOCKS, MAX_KEYS,
+    MAX_NOTES, MAX_STATE_NAMES, MAX_WHENS, Node, NoteList, NoteRemoved, Problem, Span, State,
+    StateRead, StateType, StateValue, StateWritten, Track, Transition, When, check_label,
+    check_marks_kind, check_note, check_say, check_state_change, check_state_len, past_board_marks,
 };
 
-use crate::clocks::{Due, Run};
+use crate::clocks::{Due, LOOK_AHEAD, Run, cues_play_sound, plays_sound};
 use crate::control::Waker;
 use crate::controls::ClockShown;
 use crate::feeds::Feeds;
 use crate::notes::{Note, Notes, Spot};
 use crate::persist::{Disk, LAST_NOTE, Saved};
+use crate::sound::{Placing, PlayKey, Sounds};
 
 /// One board: whose it is, its document at its latest revision, and the values of its state now.
 #[derive(Debug, Clone, PartialEq)]
@@ -149,6 +154,7 @@ impl Board {
             clocks: self.clocks.clone(),
             tracks: self.tracks.clone(),
             transitions: self.transitions.clone(),
+            sound: None,
         }
     }
 
@@ -288,6 +294,10 @@ pub struct Boards {
     /// The time a thread waits to wake the canvas at, for values that wait ([`Boards::wake_when_due`]), so that one
     /// waits at a time.
     waking: Option<Instant>,
+    /// The boards' sounds (canvas #30): what plays, and where the person allowed sound ([`Sounds`]). A new revision
+    /// stops the sounds of the items it removes or replaces, and a removed board its sounds ([`Boards::keep`],
+    /// [`Boards::remove`]).
+    pub sounds: Sounds,
 }
 
 /// How long values the disk could not keep wait before they are written again.
@@ -371,6 +381,7 @@ impl Boards {
             next_made,
             retry_at: None,
             waking: None,
+            sounds: Sounds::default(),
         })
     }
 
@@ -522,7 +533,9 @@ impl Boards {
                     )));
                 }
                 (Change::Remove(id), _) => {
-                    draft.remove(id);
+                    if let Err(failure) = draft.remove(id) {
+                        problem(failure);
+                    }
                 }
                 (Change::Set(set), _) => match draft.set(set) {
                     Ok(()) if set.marks.is_some() => mark(index, &set.item),
@@ -677,6 +690,7 @@ impl Boards {
         };
         answer.map(|mut answer| {
             counted(&mut answer.items, &found.feeds);
+            answer.sound = self.sounds.board(session, board, &answer.items);
             answer
         })
     }
@@ -702,6 +716,7 @@ impl Boards {
                 clocks: saved.clocks,
                 tracks: saved.tracks,
                 transitions: saved.transitions,
+                sound: None,
             }),
             Ok(None) => Err(Failure::new(
                 Code::NoSuchRevision,
@@ -765,7 +780,8 @@ impl Boards {
     }
 
     /// Removes an item from the session's board, and from its layout, with any row or column it leaves empty.
-    /// Removing one that is not there is no failure, and makes no revision. It is a patch of one change, `remove`.
+    /// Removing one that is not there is no failure, and makes no revision; a sound item that anything of the board
+    /// names stays ([`Draft::remove`]). It is a patch of one change, `remove`.
     pub fn remove_item(
         &mut self,
         session: &Id,
@@ -776,7 +792,7 @@ impl Boards {
             .find(session, board)
             .ok_or_else(|| no_such_board(board))?;
         let mut draft = Draft::of(found, board);
-        let removed = draft.remove(item);
+        let removed = draft.remove(item)?;
         let (revision, _) = self.keep(session, board, draft, false)?;
         Ok(ItemRemoved {
             board: board.clone(),
@@ -930,6 +946,8 @@ impl Boards {
                 stands.position
             );
             found.clocks_unsaved = true;
+            // What was placed past where it stood is taken back, and placed again from where it stands now.
+            self.settle_sounds(index, now);
         }
         Ok(ClockRead {
             board: board.clone(),
@@ -973,18 +991,134 @@ impl Boards {
         found
     }
 
-    /// When the first of the next cues of every playing clock of every board is due ([`Run::next_cue`]).
+    /// When the first of the next cues of every playing clock of every board is due ([`Run::next_cue`]), or, on a
+    /// board where sound is allowed, the first of the next passes whose plays are to be placed ahead on the sound
+    /// device, [`LOOK_AHEAD`] before it comes ([`Run::next_placing`]), whichever comes first.
     pub fn next_cue(&self) -> Option<Instant> {
         self.boards
             .iter()
             .flat_map(|board| {
-                board
-                    .clocks
-                    .0
-                    .iter()
-                    .filter_map(|(name, clock)| board.runs.get(name)?.next_cue(clock))
+                let allowed = self.sounds.allowed(&board.session, &board.id);
+                board.clocks.0.iter().filter_map(move |(name, clock)| {
+                    let run = board.runs.get(name)?;
+                    let placing = (allowed && cues_play_sound(clock))
+                        .then(|| run.next_placing(clock, LOOK_AHEAD))
+                        .flatten();
+                    run.next_cue(clock).into_iter().chain(placing).min()
+                })
             })
             .min()
+    }
+
+    /// Takes back what was placed ahead on the sound device for the clocks of the board at `index` whose timing
+    /// changed, or which its document declares no more, and has not started by `now` ([`Sounds::settle`]).
+    fn settle_sounds(&mut self, index: usize, now: Instant) {
+        let found = &self.boards[index];
+        self.sounds.settle(
+            (&found.session, &found.id),
+            |clock| found.runs.get(clock).map(Run::marks),
+            now,
+        );
+    }
+
+    /// The instant of the pass at `travel` of a cue of the session's board's clock `clock` in its `epoch`, at the
+    /// clock's tempo now ([`Run::pass_instant`]); none when it is not known.
+    pub fn pass_instant(
+        &self,
+        session: &Id,
+        board: &Id,
+        clock: &Id,
+        epoch: u64,
+        travel: f64,
+    ) -> Option<Instant> {
+        self.find(session, board)?
+            .runs
+            .get(clock)?
+            .pass_instant(epoch, travel)
+    }
+
+    /// Places on the sound device, as of `now`, the plays of the cues that every playing clock of every board where
+    /// sound is allowed passes within [`LOOK_AHEAD`], each at the instant of its beat ([`Run::ahead`],
+    /// [`Sounds::place`]): a cue's actions that play a sound, or flip one that neither plays nor waits to, whose item
+    /// is a sound item of the board (canvas #55). On a board that holds a play placed, or a pass whose play started,
+    /// what its clocks' timing no longer holds is taken back first ([`Sounds::settle`]), and the passes the frames have
+    /// run are forgotten. A board the person has not allowed sound on places nothing: its cues' plays run in their
+    /// frames, and are refused there, as before. A board whose placed plays a stop or a changed item took back places
+    /// its clocks' passes again from where they stand ([`Sounds::take_again`]).
+    pub fn place_ahead(&mut self, now: Instant) {
+        for (session, id) in self.sounds.take_again() {
+            if let Some(board) = self
+                .boards
+                .iter_mut()
+                .find(|board| board.session == session && board.id == id)
+            {
+                board.runs.values_mut().for_each(Run::place_again);
+            }
+        }
+        for board in &mut self.boards {
+            let (session, id) = (&board.session, &board.id);
+            let runs = &board.runs;
+            if self.sounds.holds(session, id) {
+                self.sounds
+                    .settle((session, id), |clock| runs.get(clock).map(Run::marks), now);
+            }
+            if !self.sounds.allowed(session, id) {
+                continue;
+            }
+            for (name, clock) in &board.clocks.0 {
+                let Some(run) = board.runs.get_mut(name) else {
+                    continue;
+                };
+                if !cues_play_sound(clock) || !run.runs() {
+                    continue;
+                }
+                self.sounds
+                    .forget_run((session, id, name), run.epoch(), run.ran_to());
+                let ahead = run.ahead(clock, name, now, LOOK_AHEAD);
+                for (index, beat, travel, at) in ahead.cues {
+                    let Some(cue) = clock.cues.get(index) else {
+                        continue;
+                    };
+                    for (action, done) in cue.actions.iter().enumerate() {
+                        let Action::Sound { item, transport } = done else {
+                            continue;
+                        };
+                        if !plays_sound(done) {
+                            continue;
+                        }
+                        let Some(held) = board.items.iter().find(|held| {
+                            held.id == *item && matches!(held.content, HeldContent::Sound { .. })
+                        }) else {
+                            continue;
+                        };
+                        // A flip plays only a sound that neither plays nor waits to; else its frame flips it.
+                        if *transport == SoundTransport::Toggle
+                            && (self.sounds.sounding(session, id, item)
+                                || self.sounds.placed_of(session, id, item))
+                        {
+                            continue;
+                        }
+                        let key = PlayKey {
+                            session: session.clone(),
+                            board: id.clone(),
+                            clock: name.clone(),
+                            epoch: ahead.marks.epoch,
+                            cue: index,
+                            travel,
+                            action,
+                        };
+                        let placing = self.sounds.place((key, ahead.marks), held, at, now);
+                        if placing == Placing::Placed {
+                            debug!(
+                                "board {session}/{id}: the cue at beat {beat} of the clock `{name}` places `{item}` \
+                                 {:.1} ms ahead",
+                                at.saturating_duration_since(now).as_secs_f64() * 1000.0
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Whether a clock of the session's board runs: it plays, with a tempo ([`Run::runs`]).
@@ -1045,7 +1179,9 @@ impl Boards {
         );
         found.values = next;
         found.unsaved = true;
-        found.follow_tempo(Instant::now());
+        let now = Instant::now();
+        found.follow_tempo(now);
+        self.settle_sounds(index, now);
         Ok(true)
     }
 
@@ -1088,7 +1224,9 @@ impl Boards {
         );
         found.values = next;
         found.unsaved = true;
-        found.follow_tempo(Instant::now());
+        let now = Instant::now();
+        found.follow_tempo(now);
+        self.settle_sounds(index, now);
         true
     }
 
@@ -1154,7 +1292,9 @@ impl Boards {
         let board = &mut self.boards[index];
         board.values = values;
         board.unsaved = false;
-        board.follow_tempo(Instant::now());
+        let now = Instant::now();
+        board.follow_tempo(now);
+        self.settle_sounds(index, now);
         Ok(())
     }
 
@@ -1325,6 +1465,7 @@ impl Boards {
             })?;
         }
         self.boards.remove(index);
+        self.sounds.forget_board(session, board, Instant::now());
         Ok(BoardRemoved {
             board: board.clone(),
             removed: true,
@@ -1736,6 +1877,9 @@ impl Boards {
         next.notes = std::mem::take(&mut self.boards[index].notes);
         next.feeds = std::mem::take(&mut self.boards[index].feeds);
         self.boards[index] = next;
+        self.settle_sounds(index, now);
+        self.sounds
+            .keep_board(session, board, &self.boards[index].items, now);
         Ok((revision, true))
     }
 
@@ -1983,8 +2127,30 @@ impl<'b> Draft<'b> {
     }
 
     /// Puts an item in place of the item of its id, which keeps its place, or at the end; a board that holds
-    /// [`MAX_BOARD_ITEMS`] takes no new item. Answers whether it replaced one.
+    /// [`MAX_BOARD_ITEMS`] takes no new item, and an item of another kind takes the place of a sound item only once
+    /// nothing of the board names the sound ([`Draft::names_sound`]), [`Code::BadDocument`] otherwise. Answers whether
+    /// it replaced one.
     fn put(&mut self, item: HeldItem) -> Result<bool, Failure> {
+        if !matches!(item.content, HeldContent::Sound { .. })
+            && self.kind_of(&item.id) == Some("sound")
+            && let Some(what) = self.names_sound(&item.id, false)
+        {
+            return Err(Failure::new(
+                Code::BadDocument,
+                format!(
+                    "the change puts a {} as `{}`, in place of the sound item of that id, and {what} names it as a \
+                     sound",
+                    item.content.kind(),
+                    item.id
+                ),
+                format!(
+                    "take away what names the sound `{}` first, before this change in a patch, or apply the board's \
+                     document without it; or give the {} another id",
+                    item.id,
+                    item.content.kind()
+                ),
+            ));
+        }
         self.stand_ins.retain(|(stand_in, _)| *stand_in != item.id);
         if let Some(held) = self.items.iter_mut().find(|held| held.id == item.id) {
             *held = item;
@@ -2020,7 +2186,10 @@ impl<'b> Draft<'b> {
     /// the board's document moves ([`Draft::tracked_live`]). The failure comes with its place in the
     /// item: `content.value`, `do`, `links.<name>` or `live.<property>`. A link's actions are checked as a `do`'s.
     /// Every clock it names, by an action, an expression or a transport control, must be one the board declares
-    /// ([`item_clock_failure`]), with its place, such as `content.clock`.
+    /// ([`item_clock_failure`]), with its place, such as `content.clock`; and every sound it names, by a `sound` action
+    /// or a `sounding`, a sound item of the board as the put leaves it, itself among them ([`item_sound_failure`]).
+    /// A change takes a sound item away, or puts another kind in its place, only once nothing names it
+    /// ([`Draft::names_sound`]).
     fn shows(&self, item: &HeldItem) -> Result<(), (String, Failure)> {
         let declared = |name: &Id| self.state.get(name).map(StateValue::type_of);
         if let HeldContent::Control(control) = &item.content
@@ -2062,6 +2231,17 @@ impl<'b> Draft<'b> {
             item_clock_failure(&item.actions, &item.links, &item.live, control, |clock| {
                 self.clocks.has(clock)
             })
+        {
+            return Err(failure);
+        }
+        let is_sound = |id: &Id| {
+            if *id == item.id {
+                matches!(item.content, HeldContent::Sound { .. })
+            } else {
+                self.kind_of(id) == Some("sound")
+            }
+        };
+        if let Some(failure) = item_sound_failure(&item.actions, &item.links, &item.live, is_sound)
         {
             return Err(failure);
         }
@@ -2220,8 +2400,22 @@ impl<'b> Draft<'b> {
     }
 
     /// Removes the item `id`, which leaves the layout, with any row or column it leaves empty, when the draft is done
-    /// ([`Draft::done`]). Answers whether the draft had it: one it does not have is no failure.
-    fn remove(&mut self, id: &Id) -> bool {
+    /// ([`Draft::done`]). Answers whether the draft had it: one it does not have is no failure. A sound item that
+    /// anything of the board names stays, [`Code::BadDocument`] ([`Draft::names_sound`]), as a name of the state that
+    /// anything uses stays declared ([`Draft::declare`]).
+    fn remove(&mut self, id: &Id) -> Result<bool, Failure> {
+        if self.kind_of(id) == Some("sound")
+            && let Some(what) = self.names_sound(id, true)
+        {
+            return Err(Failure::new(
+                Code::BadDocument,
+                format!("the change removes the sound item `{id}`, and {what} names it"),
+                format!(
+                    "take away what names the sound `{id}` first, before this change in a patch, or apply the \
+                     board's document without both"
+                ),
+            ));
+        }
         let before = self.count();
         self.items.retain(|held| held.id != *id);
         self.stand_ins.retain(|(stand_in, _)| stand_in != id);
@@ -2230,7 +2424,54 @@ impl<'b> Draft<'b> {
         if removed {
             self.removed.insert(id.clone());
         }
-        removed
+        Ok(removed)
+    }
+
+    /// What of the draft names the sound item `id`, as a failure says it, the item itself left out: an item's `do`, a
+    /// link of it or a live property; a key's, a `when`'s or a cue's actions, by a `sound` action or a `sounding`; or
+    /// the `shown` of a node of the layout as the changes before left it, but for the nodes that hold nothing other
+    /// than the item when it is `leaving`, which go with it ([`layout_sounds_without`]). None when nothing does.
+    fn names_sound(&self, id: &Id, leaving: bool) -> Option<String> {
+        let named = |found: Vec<(String, &Id)>| {
+            found
+                .into_iter()
+                .find(|(_, sound)| *sound == id)
+                .map(|(at, _)| at)
+        };
+        for held in self.items.iter().filter(|held| held.id != *id) {
+            if let Some(at) = named(item_sounds(&held.actions, &held.links, &held.live)) {
+                return Some(format!("the item `{}`, at {at},", held.id));
+            }
+        }
+        for (key, actions) in &self.keys.0 {
+            if let Some(at) = named(actions_sounds(actions)) {
+                return Some(format!("the key `{key}`, at keys.{key}{at},"));
+            }
+        }
+        for (index, follows) in self.when.iter().enumerate() {
+            if let Some(at) = named(actions_sounds(&follows.actions)) {
+                return Some(format!("the `when` at when[{index}].do{at}"));
+            }
+        }
+        for (name, clock) in &self.clocks.0 {
+            for (index, cue) in clock.cues.iter().enumerate() {
+                if let Some(at) = named(actions_sounds(&cue.actions)) {
+                    return Some(format!("the cue at clocks.{name}.cues[{index}].do{at}"));
+                }
+            }
+        }
+        let layout = self.layout.as_ref().filter(|layout| layout.has_shown())?;
+        let left = if self.removed.is_empty() {
+            Some(layout.clone())
+        } else {
+            layout.clone().without_items(&self.removed)
+        }?;
+        let found = if leaving {
+            layout_sounds_without(&left, id)
+        } else {
+            layout_sounds(&left)
+        };
+        named(found).map(|place| format!("the live `shown` of the node at {place}"))
     }
 
     /// Gives the item that `set` names its new words and marks, once they are checked ([`ItemSet::check`]): the
@@ -2315,6 +2556,12 @@ impl<'b> Draft<'b> {
                 .find(|(_, clock)| !self.clocks.has(clock))
             {
                 return Err(no_such_clock("the layout", clock));
+            }
+            if let Some((_, sound)) = layout_sounds(layout)
+                .into_iter()
+                .find(|(_, sound)| self.kind_of(sound) != Some("sound"))
+            {
+                return Err(no_such_sound("the layout", sound));
             }
             if let Some(node) = self.tracked_shown(layout) {
                 return Err(Failure::new(
@@ -6735,5 +6982,190 @@ mod tests {
         );
         assert!(put.changed);
         assert_eq!(laid.problems[0].code, Code::NoSuchClock);
+    }
+
+    #[test]
+    fn a_sound_item_is_not_taken_away_nor_put_as_another_kind_while_anything_names_it() {
+        let dir = TestDir::new("boards-sound-named");
+        let store = crate::store::Store::open(&dir.join("store"), 1 << 20).unwrap();
+        let keep = |wire: serde_json::Value| -> HeldItem {
+            let item: Item = serde_json::from_value(wire).unwrap();
+            crate::items::keep(&store, &item).unwrap()
+        };
+        let chime =
+            keep(json!({"id": "chime", "content": {"kind": "sound", "tone": {"shape": "click"}}}));
+        let ring = keep(
+            json!({"id": "ring", "content": {"kind": "button", "label": "Ring"},
+                               "do": [{"sound": "chime", "transport": "play"}]}),
+        );
+        let words = keep(json!({"id": "chime", "content": {"kind": "text", "text": "no sound"}}));
+        let (s1, song) = (id("s1"), id("song"));
+        let rung = || Document {
+            items: vec![chime.clone(), ring.clone()],
+            ..document("Song", Vec::new(), None)
+        };
+        let as_words = || {
+            Change::Put(
+                serde_json::from_value(json!({"id": "chime",
+            "content": {"kind": "text", "text": "no sound"}}))
+                .unwrap(),
+            )
+        };
+        let mut boards = Boards::default();
+        boards.apply(&s1, &song, rung(), false).unwrap();
+
+        // While the button's `do` names it: a patch's remove, a patch's put of another kind, an `item_remove` and an
+        // `item_put` of another kind are refused at that change, and say what names it.
+        let removed = boards
+            .patch(&s1, &song, &[Change::Remove(id("chime"))], vec![Ok(None)])
+            .unwrap_err();
+        let replaced = boards
+            .patch(&s1, &song, &[as_words()], vec![Ok(Some(words.clone()))])
+            .unwrap_err();
+        let item_removed = boards.remove_item(&s1, &song, &id("chime")).unwrap_err();
+        let item_put = boards.put_item(&s1, &song, words.clone()).unwrap_err();
+        assert_eq!(places(&removed), [("changes[0]", Code::BadDocument)]);
+        assert_eq!(places(&replaced), [("changes[0]", Code::BadDocument)]);
+        for (failure, says) in [
+            (
+                &removed.problems[0].message,
+                "the change removes the sound item `chime`",
+            ),
+            (
+                &replaced.problems[0].message,
+                "the change puts a text as `chime`",
+            ),
+            (
+                &item_removed.message,
+                "the change removes the sound item `chime`",
+            ),
+            (&item_put.message, "the change puts a text as `chime`"),
+        ] {
+            assert!(failure.contains(says), "{failure}");
+            assert!(
+                failure.contains("the item `ring`, at do[0].sound, names it"),
+                "{failure}"
+            );
+        }
+        assert_eq!(item_removed.code, Code::BadDocument);
+        assert_eq!(item_put.code, Code::BadDocument);
+        assert_eq!(
+            boards.find(&s1, &song).unwrap().revision,
+            1,
+            "nothing changed"
+        );
+
+        // Once nothing names it, each is allowed.
+        let patched = boards
+            .patch(
+                &s1,
+                &song,
+                &[Change::Remove(id("ring")), Change::Remove(id("chime"))],
+                vec![Ok(None), Ok(None)],
+            )
+            .unwrap();
+        assert!(patched.changed);
+        boards.apply(&s1, &song, rung(), false).unwrap();
+        boards
+            .patch(
+                &s1,
+                &song,
+                &[Change::Remove(id("ring")), as_words()],
+                vec![Ok(None), Ok(Some(words.clone()))],
+            )
+            .unwrap();
+        boards.apply(&s1, &song, rung(), false).unwrap();
+        boards.remove_item(&s1, &song, &id("ring")).unwrap();
+        assert!(
+            boards
+                .remove_item(&s1, &song, &id("chime"))
+                .unwrap()
+                .removed
+        );
+        boards.apply(&s1, &song, rung(), false).unwrap();
+        boards.remove_item(&s1, &song, &id("ring")).unwrap();
+        assert!(boards.put_item(&s1, &song, words.clone()).unwrap().replaced);
+
+        // A key's, a `when`'s or a cue's actions, a live `sounding` of another item, and a node's `shown`, name it too.
+        let shown = keep(
+            json!({"id": "lamp", "content": {"kind": "text", "text": "on"},
+                                "live": {"shown": {"sounding": "chime"}}}),
+        );
+        let plain = keep(json!({"id": "lamp", "content": {"kind": "text", "text": "on"}}));
+        let play = json!([{"sound": "chime", "transport": "play"}]);
+        let with = |what: &str| -> Document {
+            let mut document = Document {
+                items: vec![chime.clone(), plain.clone()],
+                state: State::from([(id("on"), StateValue::Bool(false))]),
+                ..document("Song", Vec::new(), None)
+            };
+            match what {
+                "key" => document.keys = serde_json::from_value(json!({"Space": play})).unwrap(),
+                "when" => {
+                    document.when =
+                        serde_json::from_value(json!([{"changes": "on", "do": play}])).unwrap();
+                }
+                "cue" => {
+                    document.clocks =
+                        serde_json::from_value(json!({"song": {"cues": [{"at": 1, "do": play}]}}))
+                            .unwrap();
+                }
+                "live" => document.items[1] = shown.clone(),
+                "layout" => {
+                    document.layout = Some(layout(json!({"column": [{"item": "chime"},
+                        {"item": "lamp", "live": {"shown": {"sounding": "chime"}}}]})));
+                }
+                _ => {}
+            }
+            document
+        };
+        for (what, says) in [
+            ("key", "the key `Space`, at keys.Space[0].sound, names it"),
+            ("when", "the `when` at when[0].do[0].sound names it"),
+            ("cue", "the cue at clocks.song.cues[0].do[0].sound names it"),
+            ("live", "the item `lamp`, at live.shown, names it"),
+            (
+                "layout",
+                "the live `shown` of the node at layout.column[1] names it",
+            ),
+        ] {
+            boards.apply(&s1, &song, with(what), false).unwrap();
+            let refused = boards.remove_item(&s1, &song, &id("chime")).unwrap_err();
+            assert_eq!(refused.code, Code::BadDocument, "{what}");
+            assert!(
+                refused.message.contains(says),
+                "{what}: {}",
+                refused.message
+            );
+            boards.apply(&s1, &song, with("nothing"), false).unwrap();
+            assert!(
+                boards
+                    .remove_item(&s1, &song, &id("chime"))
+                    .unwrap()
+                    .removed,
+                "{what}"
+            );
+        }
+        // A node that holds the sound item alone goes with it, and its `shown` names it no more.
+        boards
+            .apply(
+                &s1,
+                &song,
+                Document {
+                    items: vec![chime.clone()],
+                    layout: Some(layout(json!({"column": [
+                        {"item": "chime", "live": {"shown": {"sounding": "chime"}}}
+                    ]}))),
+                    ..document("Song", Vec::new(), None)
+                },
+                false,
+            )
+            .unwrap();
+        assert!(
+            boards
+                .remove_item(&s1, &song, &id("chime"))
+                .unwrap()
+                .removed
+        );
     }
 }

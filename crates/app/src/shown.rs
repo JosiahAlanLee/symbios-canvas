@@ -238,7 +238,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The hash and the kind of a content to make ready; none for a control, which has none.
+    /// The hash and the kind of a content to make ready; none for a control, a feed and a sound, which show none: a
+    /// sound's file is read as it plays ([`crate::sound`]).
     fn of(content: &HeldContent) -> Option<(&str, Self)> {
         Some(match content {
             HeldContent::Text { hash, .. } => (hash, Self::Text),
@@ -248,7 +249,9 @@ impl Kind {
             HeldContent::Styled { hash, .. } => (hash, Self::Styled),
             HeldContent::Code { hash, .. } => (hash, Self::Code),
             HeldContent::Draw { hash, .. } => (hash, Self::Draw),
-            HeldContent::Control(_) | HeldContent::Feed { .. } => return None,
+            HeldContent::Control(_) | HeldContent::Feed { .. } | HeldContent::Sound { .. } => {
+                return None;
+            }
         })
     }
 }
@@ -1251,6 +1254,10 @@ impl Shown {
                 }));
             }
             HeldContent::Control(control) => controls.draw(ui, item, control),
+            // A sound shows its button, its label and its length (canvas #30).
+            HeldContent::Sound { label, secs, .. } => {
+                controls.sound(ui, item, label.as_deref(), *secs)
+            }
             // A feed takes the room its layout gives the item, what its title left of it.
             HeldContent::Feed { chat, .. } => {
                 let left = room.map(|room| within(ui, room) - (ui.cursor().min.y - top));

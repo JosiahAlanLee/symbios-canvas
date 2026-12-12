@@ -35,10 +35,10 @@ use crate::{
     MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
     MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES,
     MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS, MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES,
-    MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
-    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES,
-    MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node,
-    PROTOCOL_VERSION, Request, Step,
+    MAX_SOUND_SECS, MAX_SOUNDS, MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES,
+    MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
+    MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES,
+    MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
 };
 
 /// The build of the canvas this crate belongs to, as `status` reports a running canvas's in `app`.
@@ -371,6 +371,12 @@ pub fn operator_fields() -> Vec<FieldInfo> {
             "a clock of the board, by its name, which its document declares: true while it runs, false while it \
              stands; not in a clock's `tempo`",
         ),
+        op(
+            "sounding",
+            "id",
+            "a sound item of the board, by its id: true while it plays, from the frame it starts to the frame it ends \
+             or is stopped, false while it is quiet and on a board that may not sound yet; not in a clock's `tempo`",
+        ),
     ]
 }
 
@@ -584,10 +590,10 @@ pub fn layout_fields() -> Vec<FieldInfo> {
 }
 
 /// The keys of a step of a `stand_in`, which only a canvas started for tests takes: `click`, `drag`, `type`, `key`,
-/// `scroll`, `note`, `rate` and `chat`, of which a step has exactly one, and what each takes beside it, such as a
+/// `scroll`, `note`, `rate`, `chat` and `allow`, of which a step has exactly one, and what each takes beside it, such as a
 /// `click`'s `link`.
 pub fn step_fields() -> Vec<FieldInfo> {
-    let one = "a step has exactly one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate` and `chat`";
+    let one = "a step has exactly one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate`, `chat` and `allow`";
     vec![
         field(
             "click",
@@ -723,6 +729,16 @@ pub fn step_fields() -> Vec<FieldInfo> {
             format!(
                 "with `chat`: the words, at most {} bytes, what the field takes",
                 thousands(MAX_CHAT_LINE_BYTES)
+            ),
+        ),
+        field(
+            "allow",
+            "string",
+            false,
+            format!(
+                "`sound`: a press of the board's \"Allow sound here\", the button under its title that shows once a \
+                 sound was refused on it, as the person presses it, which allows sound on the board until the canvas \
+                 ends; {one}"
             ),
         ),
     ]
@@ -1364,10 +1380,10 @@ pub fn event_kinds() -> Vec<EventInfo> {
     ]
 }
 
-/// The keys an action may give, in the order of [`Action::KEYS`](crate::Action::KEYS): `set`, `toggle`, `step`, `send`
-/// and `clock`, of which an action has exactly one, and what each takes beside it.
+/// The keys an action may give, in the order of [`Action::KEYS`](crate::Action::KEYS): `set`, `toggle`, `step`, `send`,
+/// `clock` and `sound`, of which an action has exactly one, and what each takes beside it.
 pub fn action_fields() -> Vec<FieldInfo> {
-    let one = "an action has exactly one of `set`, `toggle`, `step`, `send` and `clock`";
+    let one = "an action has exactly one of `set`, `toggle`, `step`, `send`, `clock` and `sound`";
     vec![
         field(
             "set",
@@ -1450,7 +1466,9 @@ pub fn action_fields() -> Vec<FieldInfo> {
             "transport",
             "string",
             false,
-            "with `clock`: `play`, `pause` or `toggle`, which plays a clock that stands and pauses one that runs",
+            "with `clock`: `play`, `pause` or `toggle`, which plays a clock that stands and pauses one that runs; with \
+             `sound`, which it needs: `play`, which plays the sound from the start, again from the start while it \
+             plays, `stop`, or `toggle`, which plays a quiet sound and stops one that plays",
         ),
         field(
             "seek",
@@ -1460,6 +1478,16 @@ pub fn action_fields() -> Vec<FieldInfo> {
                 "with `clock`: the position it goes to first, in beats, a number within {MAX_BEATS} either side of \
                  0, or an expression that gives one; a seek passes no cue",
                 MAX_BEATS = crate::clock::MAX_BEATS
+            ),
+        ),
+        field(
+            "sound",
+            "id",
+            false,
+            format!(
+                "a sound item of the board, which it plays, stops or flips as `transport` says; nothing sounds on a \
+                 board before the person allows it there, by their own direct press, never by a `when`, and a play \
+                 before that makes no sound and asks them; {one}"
             ),
         ),
     ]
@@ -2064,6 +2092,73 @@ pub fn kinds() -> Vec<KindInfo> {
             ],
         ),
         kind(
+            "sound",
+            "a button that plays the sound and stops it, its label and its length, as m:ss.s, beside it; while it \
+             plays, the button stops it. The person's press plays it from the start and allows sound on the board. \
+             Nothing sounds on a board before the person allows it there, by their own direct press of a sound's \
+             button, of an item whose `do` or link plays one, of a key the board binds to one, or of \"Allow sound \
+             here\", never by a `when`, until the canvas ends, or before the settings file allows every board: a \
+             play before that makes no sound, and the board shows \"This board tried to play a sound.\" under its \
+             title, with that button. A sound stops when its item is removed, put as another kind, or put with \
+             another `hash`, `tone` or `loop`, and when its board is removed; any other change of its item keeps it \
+             playing, and a new `volume` applies as it plays. A sound item that anything of the board names is not \
+             removed, nor put as another kind",
+            vec![
+                field(
+                    "tone",
+                    "object",
+                    true,
+                    format!(
+                        "a tone the canvas makes: `shape`, `sine`, `square`, `triangle` or `click`; `hz`, from {} to \
+                         {}; and `secs`, from {} to {}, which a click may leave out, for {} Hz and {} s, and every \
+                         other shape gives. Its peak, at a `volume` of 1, is half of full scale; it fades in and out \
+                         over 5 ms, and a click rises in 0.5 ms and dies away with no fade at its end; or `hash` in \
+                         its place",
+                        crate::sound::MIN_TONE_HZ,
+                        crate::sound::MAX_TONE_HZ,
+                        crate::sound::MIN_TONE_SECS,
+                        crate::sound::MAX_TONE_SECS,
+                        crate::sound::CLICK_HZ,
+                        crate::sound::CLICK_SECS,
+                    ),
+                ),
+                field(
+                    "hash",
+                    "hash",
+                    false,
+                    "the hash of a WAV, its samples PCM of 8, 16, 24 or 32 bits or 32-bit floats, or of an OGG \
+                     Vorbis, that the canvas's store holds, as `content_put` answers it; read when the item is put, \
+                     its format, length, sample rate and channels, and decoded as it plays; the item gives `hash` or \
+                     `tone`",
+                ),
+                label_field(false, "words beside its button"),
+                field(
+                    "loop",
+                    "boolean",
+                    false,
+                    "whether it plays again from the start each time it ends, until it is stopped; false when left \
+                     out",
+                ),
+                field(
+                    "volume",
+                    "number",
+                    false,
+                    "its gain, from 0, silent, to 1, the sound as it is; 1 when left out",
+                ),
+            ],
+            vec![
+                format!("a file at most {content}, in the store"),
+                format!(
+                    "a file that plays at most {} seconds once, a day",
+                    thousands(u64::from(MAX_SOUND_SECS))
+                ),
+                format!(
+                    "at most {MAX_SOUNDS} sounds at once in the canvas, its boards together: a sound that starts past \
+                     it stops the one that started first"
+                ),
+            ],
+        ),
+        kind(
             "feed",
             "a conversation: the feed's entries, oldest first, each the words of a line as a styled text's spans \
              are drawn, under a quieter line that says who wrote it, \"You\", the stand-in or the agent with its \
@@ -2166,6 +2261,8 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("say_bytes", count(MAX_SAY_BYTES)),
         ("chat_line_bytes", count(MAX_CHAT_LINE_BYTES)),
         ("clocks", count(MAX_CLOCKS)),
+        ("sounds", count(MAX_SOUNDS)),
+        ("sound_secs", u64::from(MAX_SOUND_SECS)),
         ("cues", count(MAX_CUES)),
         ("cues_a_frame", count(MAX_CUES_A_FRAME)),
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -2348,6 +2445,13 @@ mod tests {
                 "shapes": [{"id": "dot", "circle": [50, 30, 8], "fill": "red"}, {"text": "C", "at": [50, 52]}]
             }),
             "feed" => json!({"kind": "feed", "chat": true}),
+            "sound" => json!({
+                "kind": "sound",
+                "tone": {"shape": "sine", "hz": 440, "secs": 0.5},
+                "label": "A",
+                "loop": true,
+                "volume": 0.5
+            }),
             "transport" => json!({
                 "kind": "transport",
                 "label": "Song",
@@ -2878,6 +2982,7 @@ mod tests {
             json!({"note": "Less shine here.", "on": "photo", "at": [0.5, 0.25]}),
             json!({"rate": "not_helpful"}),
             json!({"chat": "chat", "text": "Yes, go ahead."}),
+            json!({"allow": "sound"}),
         ];
         for field in &fields {
             let sample = samples
@@ -2909,12 +3014,14 @@ mod tests {
         );
         for field in &fields {
             if [
-                "click", "drag", "type", "key", "scroll", "note", "rate", "chat",
+                "click", "drag", "type", "key", "scroll", "note", "rate", "chat", "allow",
             ]
             .contains(&field.name.as_str())
             {
                 assert!(
-                    field.means.ends_with("`scroll`, `note`, `rate` and `chat`"),
+                    field
+                        .means
+                        .ends_with("`scroll`, `note`, `rate`, `chat` and `allow`"),
                     "`{}` names every step: {}",
                     field.name,
                     field.means
@@ -3128,7 +3235,9 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 63);
+        assert_eq!(described.limits.len(), 65);
+        assert_eq!(described.limits["sounds"], 32);
+        assert_eq!(described.limits["sound_secs"], 86_400);
         assert_eq!(described.limits["snapshot_moments"], 16);
         assert_eq!(described.limits["page_points"], 10_000);
         assert_eq!(described.moments, moment_fields());
@@ -3451,7 +3560,8 @@ mod tests {
         assert_eq!(described.limits["board_expression_nodes"], 4_096);
         assert_eq!(described.operators, operators);
         let written = serde_json::to_value(&described).unwrap();
-        assert_eq!(written["kinds"][8]["live"][1]["name"], "enabled");
+        assert_eq!(written["kinds"][9]["kind"], "button");
+        assert_eq!(written["kinds"][9]["live"][1]["name"], "enabled");
         let older: KindInfo = serde_json::from_value(json!({"kind": "text"})).unwrap();
         assert!(
             older.live.is_empty(),
@@ -3482,6 +3592,7 @@ mod tests {
             json!({"step": "slide", "by": 1, "min": 0, "max": 2, "wrap": true}),
             json!({"send": "note", "values": ["text"]}),
             json!({"clock": "song", "transport": "play", "seek": 0}),
+            json!({"sound": "chime", "transport": "play"}),
         ];
         for field in &fields {
             let sample = samples

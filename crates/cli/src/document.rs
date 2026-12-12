@@ -21,11 +21,11 @@ use symbios_canvas_protocol::track::{Found, Listed, Track, Transition};
 use symbios_canvas_protocol::{
     Action, Change, Clocks, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind,
     Links, Live, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Mark, Node,
-    Problem, SharedCells, State, StateType, StateValue, When, action_problems,
+    Problem, SharedCells, Sound, SoundSource, State, StateType, StateValue, When, action_problems,
     board_expression_problem, board_marks_problem, check_label, check_layouts_len,
     check_span_links, check_state_change, clock_problems, clock_use_problems, content_cap_failure,
     control_problems, document_problems, doing_problems, live_problems, page_problems,
-    state_problems, track_problems,
+    sound_use_problems, state_problems, track_problems,
 };
 
 use crate::Env;
@@ -85,8 +85,7 @@ impl Named {
         if let Some(held) = &self.held {
             return Ok(held.clone());
         }
-        let read = content::load(&self.kind, Some(&self.path), None, env)
-            .and_then(|content| content.stored().map(std::borrow::Cow::into_owned));
+        let read = content::load_stored(&self.kind, Some(&self.path), None, env);
         let problem = |failure: Failure| Problem::new(&self.at, Some(&self.item), failure);
         let given_once = || {
             std::fs::metadata(&self.path)
@@ -183,11 +182,14 @@ struct Glance {
     content: Option<ContentGlance>,
 }
 
-/// What is read of a content first: whether it gives `file`.
+/// What is read of a content first: whether it gives `file`, and its kind, which tells a sound item among those that
+/// do not read (canvas #30).
 #[derive(Deserialize)]
 struct ContentGlance {
     #[serde(default)]
     file: Option<serde_json::Value>,
+    #[serde(default)]
+    kind: Option<serde_json::Value>,
 }
 
 /// An item whose content names a file.
@@ -212,7 +214,8 @@ struct FileItem {
     live: Live,
 }
 
-/// A content that names a file: its kind, the path, and for an image its words.
+/// A content that names a file: its kind, the path, for an image its words, and for a sound its own fields (canvas
+/// #30).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileContent {
@@ -220,6 +223,12 @@ struct FileContent {
     file: String,
     #[serde(default)]
     alt: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default, rename = "loop")]
+    looped: Option<bool>,
+    #[serde(default)]
+    volume: Option<f64>,
 }
 
 /// What every problem of a document that does not read is told to do.
@@ -500,6 +509,32 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
                 control,
             )
         }),
+        layout.as_ref(),
+        &doing.0,
+        &doing.1,
+        &clocks,
+    ));
+    // The sound items the document puts, whether or not each reads, as the canvas counts them, so that one with a
+    // problem of its own is not told again as the problem of what names it (canvas #30).
+    let sounds: HashSet<Id> = glanced
+        .iter()
+        .filter_map(|(_, glance)| {
+            let glance = glance.as_ref()?;
+            let kind = glance.content.as_ref()?.kind.as_ref()?;
+            (kind == "sound").then(|| glanced_id(Some(glance)))?
+        })
+        .collect();
+    problems.extend(sound_use_problems(
+        read_at.iter().zip(&items).map(|(index, item)| {
+            (
+                *index,
+                &item.id,
+                item.actions.as_slice(),
+                &item.links,
+                &item.live,
+            )
+        }),
+        |id| sounds.contains(id),
         layout.as_ref(),
         &doing.0,
         &doing.1,
@@ -1186,16 +1221,41 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         caption,
         mark,
         marks,
-        content: FileContent { kind, file, alt },
+        content:
+            FileContent {
+                kind,
+                file,
+                alt,
+                label,
+                looped,
+                volume,
+            },
         actions,
         links,
         live,
     } = serde_json::from_str(text).map_err(|error| unread(&error))?;
     // The words first, as the canvas checks them, and before the file is read.
-    for (what, label) in [("title", &title), ("caption", &caption), ("alt", &alt)] {
-        if let Some(label) = label {
-            check_label(what, label)?;
+    for (what, words) in [
+        ("title", &title),
+        ("caption", &caption),
+        ("alt", &alt),
+        ("label", &label),
+    ] {
+        if let Some(words) = words {
+            check_label(what, words)?;
         }
+    }
+    if kind != "sound"
+        && Content::KINDS.contains(&kind.as_str())
+        && (label.is_some() || looped.is_some() || volume.is_some())
+    {
+        return Err(Failure::new(
+            Code::BadDocument,
+            format!(
+                "`label`, `loop` and `volume` beside a `file` are for a sound, and this item is a {kind}"
+            ),
+            "leave them out of its content, or name a sound's file",
+        ));
     }
     // Said as a document says it: `load` would name the flag that `item put` takes.
     if alt.is_some() && kind != "image" && Content::KINDS.contains(&kind.as_str()) {
@@ -1215,8 +1275,16 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
             failure
         }
     };
-    let loaded = content::load(&kind, Some(&file), alt.as_deref(), env).map_err(failed)?;
-    let hash = ContentHash::of(&loaded.stored().map_err(failed)?);
+    // A sound's file is named by its hash as the item's own field, beside the sound's other fields (canvas #30).
+    let (loaded, hash) = if kind == "sound" {
+        let bytes =
+            content::load_stored(&kind, Some(&file), alt.as_deref(), env).map_err(failed)?;
+        (None, ContentHash::of(&bytes))
+    } else {
+        let loaded = content::load(&kind, Some(&file), alt.as_deref(), env).map_err(failed)?;
+        let hash = ContentHash::of(&loaded.stored().map_err(failed)?);
+        (Some(loaded), hash)
+    };
     let named = Kind::named(&kind).ok_or_else(|| {
         Failure::new(
             Code::Internal,
@@ -1230,19 +1298,29 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         caption,
         mark,
         marks,
-        content: Content::Stored {
-            kind: named,
-            hash: hash.clone(),
-            alt,
+        content: if named == Kind::Sound {
+            Content::Sound(Sound {
+                source: SoundSource::Stored(hash.clone()),
+                label,
+                looped: looped.unwrap_or(false),
+                volume,
+            })
+        } else {
+            Content::Stored {
+                kind: named,
+                hash: hash.clone(),
+                alt,
+            }
         },
         actions,
         links,
         live,
     };
+    item.content.check()?;
     item.check_do()?;
     item.check_links()?;
     // The spans of a styled text read from its file name links of the item, as the canvas checks a stored one's.
-    if let Content::Styled { spans } = &loaded {
+    if let Some(Content::Styled { spans }) = &loaded {
         check_span_links(spans, &item.links)?;
     }
     item.check_live()?;

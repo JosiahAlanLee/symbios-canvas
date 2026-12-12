@@ -163,6 +163,12 @@ pub struct Page {
     /// The entries of the board's feeds, which its feeds show as the window does, with the field empty
     /// ([`crate::feeds`]).
     pub feeds: Feeds,
+    /// The board's sound items that played as the picture was asked for, which their buttons show as playing, by their
+    /// ids (canvas #30).
+    pub sounding: Vec<Id>,
+    /// Whether the board asked for sound to be allowed as the picture was asked for: its page shows the line under its
+    /// title, with the button "Allow sound here" (canvas #30).
+    pub asks_sound: bool,
     /// The whole board, or one item of it.
     pub shows: Shows,
     /// The moments the call asked for, in their order, each the values and the clocks its frame is drawn with in
@@ -570,6 +576,11 @@ fn asked(world: &mut World, call: &Call) -> Result<Wanted, Failure> {
         tracks: found.tracks.clone(),
         notes: found.notes.list.clone(),
         feeds: found.feeds.clone(),
+        sounding: world
+            .resource::<Boards>()
+            .sounds
+            .sounding_on(session, board),
+        asks_sound: world.resource::<Boards>().sounds.asks(session, board),
         shows,
     };
     let look = Look::of_window(world);
@@ -869,6 +880,7 @@ fn draw(
                 layout: layout.as_ref(),
                 // A snapshot draws the board as it is, not how it stands with its agent now (canvas #46).
                 heard: None,
+                asks_sound: page.asks_sound,
             },
             &mut taking.shown,
             &taking.loader,
@@ -876,7 +888,8 @@ fn draw(
                 .with_clocks(clocks.clone())
                 .with_tracks(&page.tracks)
                 .with_notes(&page.notes)
-                .with_feeds(&page.session, &page.feeds),
+                .with_feeds(&page.session, &page.feeds)
+                .with_sounding(page.sounding.iter().cloned()),
         ),
         // An item alone takes the room the picture leaves it below its band, not the screen's height, which holds the
         // band too: a feed so fits its picture, and a frame of a strip draws it as a picture of its size does.
@@ -891,7 +904,8 @@ fn draw(
                     .with_clocks(clocks.clone())
                     .with_tracks(&page.tracks)
                     .with_notes(&page.notes)
-                    .with_feeds(&page.session, &page.feeds),
+                    .with_feeds(&page.session, &page.feeds)
+                    .with_sounding(page.sounding.iter().cloned()),
             );
         }
     });
@@ -1777,6 +1791,8 @@ mod tests {
             tracks: Vec::new(),
             notes: Vec::new(),
             feeds: Feeds::default(),
+            sounding: Vec::new(),
+            asks_sound: false,
             shows: Shows::Board {
                 title: "The plan".into(),
                 layout: None,

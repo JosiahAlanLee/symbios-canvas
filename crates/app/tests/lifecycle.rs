@@ -79,7 +79,8 @@ impl Place {
         }
     }
 
-    /// The variables of a command line, and of the canvas it starts: no window, and everything in this place.
+    /// The variables of a command line, and of the canvas it starts: no window, and everything in this place, its
+    /// settings file included.
     fn vars(&self) -> Vec<(&'static str, OsString)> {
         vec![
             ("CANVAS_SOCKET", self.socket().into_os_string()),
@@ -87,6 +88,8 @@ impl Place {
             ("CANVAS_HEADLESS", self.headless.into()),
             ("XDG_STATE_HOME", self.dir.join("state").into_os_string()),
             ("XDG_DATA_HOME", self.dir.join("data").into_os_string()),
+            // Each canvas reads a settings file of its own, never the person's (canvas #30).
+            ("XDG_CONFIG_HOME", self.dir.join("config").into_os_string()),
             ("RUST_LOG", "info".into()),
         ]
     }
@@ -8171,4 +8174,490 @@ fn quiz_pictures_of_each_kind_of_question_before_and_after_an_answer_and_of_a_ro
     let ended = shoot("quiz-ended");
     assert_ne!(ended, round_end);
     eprintln!("quiz: pictures in {:.1} s", started.elapsed().as_secs_f64());
+}
+
+/// What `board get` says of session `s1`'s board `board`'s sound (canvas #30).
+fn board_sound(place: &Place, board: &str) -> Value {
+    result(&place.run(&["board", "get", board, "--session", "s1"]))["sound"].clone()
+}
+
+/// What `board get` says of session `s1`'s board `board`'s sound once `holds` takes it, read every 10 ms for at most
+/// 3 seconds, with how long it took to come.
+fn board_sound_until(
+    place: &Place,
+    board: &str,
+    holds: impl Fn(&Value) -> bool,
+) -> (Value, Duration) {
+    let began = Instant::now();
+    loop {
+        let sound = board_sound(place, board);
+        if holds(&sound) || began.elapsed() > Duration::from_secs(3) {
+            return (sound, began.elapsed());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A WAV written by hand: its RIFF header, then `frames` frames of 16-bit PCM in one channel at `rate`, a quiet saw.
+fn wav_file(rate: u32, frames: u32) -> Vec<u8> {
+    let data = frames * 2;
+    let mut file = b"RIFF".to_vec();
+    file.extend_from_slice(&(36 + data).to_le_bytes());
+    file.extend_from_slice(b"WAVEfmt ");
+    for field in [
+        16u32.to_le_bytes().as_slice(),
+        &1u16.to_le_bytes(),
+        &1u16.to_le_bytes(),
+    ] {
+        file.extend_from_slice(field);
+    }
+    file.extend_from_slice(&rate.to_le_bytes());
+    file.extend_from_slice(&(rate * 2).to_le_bytes());
+    file.extend_from_slice(&2u16.to_le_bytes());
+    file.extend_from_slice(&16u16.to_le_bytes());
+    file.extend_from_slice(b"data");
+    file.extend_from_slice(&data.to_le_bytes());
+    for at in 0..frames {
+        file.extend_from_slice(&(i16::try_from(at % 64).unwrap() * 16).to_le_bytes());
+    }
+    file
+}
+
+#[test]
+fn a_sound_plays_only_once_the_person_allowed_it_on_its_board_and_a_restart_forgets_that() {
+    let place = Place::new("sound");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    let document = place.dir.join("chime.json");
+    fs::write(
+        &document,
+        json!({"title": "Chime", "items": [
+            {"id": "chime", "content": {"kind": "sound", "label": "Chime",
+                                        "tone": {"shape": "sine", "hz": 880, "secs": 0.2}}}
+        ], "clocks": {"bell": {"tempo": 60, "cues": [
+            {"every": 8, "do": [{"sound": "chime", "transport": "play"}]}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let applied = s1(&[
+        "board",
+        "apply",
+        "chime",
+        "--file",
+        document.to_str().unwrap(),
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    assert_eq!(
+        result(&place.run(&["status"]))["sound"],
+        json!({"device": "silent", "settings": "board by board"}),
+        "a canvas started for tests opens no device"
+    );
+    assert_eq!(
+        board_sound(&place, "chime"),
+        json!({"allowed": false, "sounding": []})
+    );
+    let nothing_asked = stand_in_fails(&place, "chime", json!([{"allow": "sound"}]));
+    assert_eq!(nothing_asked.code, Code::BadRequest);
+    assert!(
+        nothing_asked.message.contains("is not shown"),
+        "{}",
+        nothing_asked.message
+    );
+
+    // A clock's cue plays it before the person allowed sound: nothing sounds, and the board asks them.
+    assert!(s1(&["clock", "chime", "bell", "play"]).is_ok());
+    assert!(s1(&["clock", "chime", "bell", "pause"]).is_ok());
+    assert_eq!(
+        board_sound(&place, "chime"),
+        json!({"allowed": false, "sounding": []})
+    );
+
+    // The stand-in's press of its button plays it, and allows sound on the board: the line goes.
+    stand_in(&place, "chime", json!([{"click": "chime"}]));
+    let pressed = Instant::now();
+    assert_eq!(
+        board_sound(&place, "chime"),
+        json!({"allowed": true, "sounding": ["chime"]})
+    );
+    let answered = stand_in_fails(&place, "chime", json!([{"allow": "sound"}]));
+    assert!(
+        answered.message.contains("is not shown"),
+        "{}",
+        answered.message
+    );
+    let (ended, _) = board_sound_until(&place, "chime", |sound| sound["sounding"] == json!([]));
+    let lasted = pressed.elapsed();
+    assert_eq!(
+        ended,
+        json!({"allowed": true, "sounding": []}),
+        "it ends at its time"
+    );
+    eprintln!(
+        "a tone of 0.2 s ended {:.0} ms after the press's answer",
+        lasted.as_secs_f64() * 1000.0
+    );
+    assert!(
+        lasted > Duration::from_millis(100) && lasted < Duration::from_secs(1),
+        "{lasted:?}"
+    );
+
+    // Now a cue plays it.
+    assert!(s1(&["clock", "chime", "bell", "seek", "0"]).is_ok());
+    assert!(s1(&["clock", "chime", "bell", "play"]).is_ok());
+    let (cued, _) = board_sound_until(&place, "chime", |sound| {
+        sound["sounding"] == json!(["chime"])
+    });
+    assert!(s1(&["clock", "chime", "bell", "pause"]).is_ok());
+    assert_eq!(cued, json!({"allowed": true, "sounding": ["chime"]}));
+
+    // A restart forgets the consent: the cue is refused again, until the stand-in presses "Allow sound here".
+    assert!(place.run(&["stop"]).is_ok());
+    assert!(ends(first), "the first canvas ended");
+    let second = pid(result(&place.run(&["start"])));
+    place.watch(second);
+    assert_eq!(
+        board_sound(&place, "chime"),
+        json!({"allowed": false, "sounding": []})
+    );
+    assert!(s1(&["clock", "chime", "bell", "seek", "0"]).is_ok());
+    assert!(s1(&["clock", "chime", "bell", "play"]).is_ok());
+    assert!(s1(&["clock", "chime", "bell", "pause"]).is_ok());
+    assert_eq!(
+        board_sound(&place, "chime"),
+        json!({"allowed": false, "sounding": []})
+    );
+    stand_in(&place, "chime", json!([{"allow": "sound"}]));
+    assert_eq!(
+        board_sound(&place, "chime"),
+        json!({"allowed": true, "sounding": []})
+    );
+    let events = result(&s1(&["events", "--since", "0"]))["events"].clone();
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|event| event["kind"] != "send"),
+        "a sound is no event: {events}"
+    );
+}
+
+/// The plays the silent output of the canvas of `place` was asked for, as its log says them, oldest first: what each
+/// plays, whether it was placed ahead at a beat, and when it starts, in seconds since the output was made.
+fn silent_plays(place: &Place) -> Vec<(String, bool, f64)> {
+    let log = fs::read_to_string(place.state().join("canvas.log")).unwrap_or_default();
+    log.lines()
+        .filter_map(|line| {
+            let said = &line[line.find("silent output: ")? + "silent output: ".len()..];
+            let (what, placed, at) = if let Some((what, at)) = said.split_once(", placed at ") {
+                (what, true, at)
+            } else {
+                let (what, at) = said.split_once(", played at once at ")?;
+                (what, false, at)
+            };
+            Some((
+                what.to_owned(),
+                placed,
+                at.trim_end_matches(" s").parse().ok()?,
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn a_metronome_started_by_the_press_of_start_clicks_once_at_once_and_places_every_beat_after_at_its_instant()
+ {
+    let place = Place::new("metronome");
+    let began = Instant::now();
+    place.watch(pid(result(&place.run(&["start"]))));
+    let written = place.run(&["guitar", "metronome", "--tempo", "208", "--session", "s1"]);
+    let added = result(&written);
+    assert_eq!(
+        (
+            &added["board"],
+            &added["tempo"],
+            &added["beats"],
+            &added["clock"]
+        ),
+        (&json!("metronome"), &json!(208), &json!(4), &json!("beat"))
+    );
+    assert!(
+        added["sound"]
+            .as_str()
+            .unwrap()
+            .contains("when the person presses Start"),
+        "{added}"
+    );
+    assert_eq!(
+        board_sound(&place, "metronome"),
+        json!({"allowed": false, "sounding": []})
+    );
+
+    // The stand-in's press of Start allows sound, plays the first click at once and starts the clock; Stop shows.
+    stand_in(&place, "metronome", json!([{"click": "start"}]));
+    assert_eq!(board_sound(&place, "metronome")["allowed"], true);
+    thread::sleep(Duration::from_millis(2_400));
+    stand_in(&place, "metronome", json!([{"click": "stop"}]));
+    let stopped = Instant::now();
+    let shown = stand_in_fails(&place, "metronome", json!([{"click": "stop"}]));
+    assert!(shown.message.contains("is not drawn"), "{}", shown.message);
+
+    // Eight beats or so passed at 208 beats a minute, a beat every 0.288 s. The log is written off the frame: wait for
+    // the last of them to reach it.
+    let beat = 60.0 / 208.0;
+    let mut plays = silent_plays(&place);
+    while plays.iter().filter(|(_, placed, _)| *placed).count() < 7
+        && stopped.elapsed() < Duration::from_secs(3)
+    {
+        thread::sleep(Duration::from_millis(20));
+        plays = silent_plays(&place);
+    }
+    let at_once: Vec<_> = plays.iter().filter(|(_, placed, _)| !placed).collect();
+    let placed: Vec<_> = plays.iter().filter(|(_, placed, _)| *placed).collect();
+    eprintln!(
+        "the press's click and {} clicks placed after it, at {:?} s",
+        placed.len(),
+        placed.iter().map(|(_, _, at)| *at).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        at_once.len(),
+        1,
+        "the press's click alone plays at once: {plays:?}"
+    );
+    assert!(at_once[0].0.contains("3000 Hz"), "the accent: {plays:?}");
+    assert!(placed.len() >= 7, "{plays:?}");
+    // The first beat is the press's click, not placed again: the first placed is the second beat, a beat after it,
+    // to the nanosecond the log writes, as the silent output records the engine's own instant for the press's click,
+    // the one its clock starts from, whatever the load on the machine.
+    let first = placed[0].2;
+    let after_press = first - at_once[0].2;
+    assert!(
+        (after_press - beat).abs() < 2e-6,
+        "{after_press} s after the press"
+    );
+    // Each beat after is placed at its instant, to the nanosecond the log writes, the bar's first the accent.
+    let mut worst: f64 = 0.0;
+    for (k, (what, _, at)) in placed.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let due = first + k as f64 * beat;
+        worst = worst.max((at - due).abs());
+        assert_eq!(
+            what.contains("3000 Hz"),
+            k % 4 == 3,
+            "beat {}: {what}",
+            k + 2
+        );
+    }
+    eprintln!(
+        "every placed click within {:.0} ns of its beat; the test took {:.1} s",
+        worst * 1e9,
+        began.elapsed().as_secs_f64()
+    );
+    assert!(worst < 2e-6, "{worst} s from the beat");
+}
+
+#[test]
+fn item_put_keeps_a_wav_or_an_ogg_with_its_facts_and_a_document_plays_only_the_sounds_it_has() {
+    let place = Place::new("sound-files");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    let wav = place.dir.join("bell.wav");
+    fs::write(&wav, wav_file(8000, 2000)).unwrap();
+    // Made with `sox -n -r 22050 -c 1 tone.ogg synth 0.5 sine 440`.
+    let ogg = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone-440hz-0.5s.ogg");
+    let junk = place.dir.join("junk.wav");
+    fs::write(&junk, b"RIFF....WAVE but no chunks").unwrap();
+    // A WAV whose header says 8000 samples a second, with a second `fmt ` of rate 0 hidden in its `fact` chunk, which
+    // its decoder reads in place of the first.
+    let hidden = place.dir.join("hidden.wav");
+    let plain = wav_file(8000, 2000);
+    let mut fmt = b"fmt ".to_vec();
+    for field in [
+        16u32.to_le_bytes().as_slice(),
+        &1u16.to_le_bytes(),
+        &1u16.to_le_bytes(),
+        &0u32.to_le_bytes(),
+    ] {
+        fmt.extend_from_slice(field);
+    }
+    for field in [
+        0u32.to_le_bytes().as_slice(),
+        &2u16.to_le_bytes(),
+        &16u16.to_le_bytes(),
+    ] {
+        fmt.extend_from_slice(field);
+    }
+    let mut file = plain[..36].to_vec();
+    file.extend_from_slice(b"fact");
+    file.extend_from_slice(&u32::try_from(4 + fmt.len()).unwrap().to_le_bytes());
+    file.extend_from_slice(&2000u32.to_le_bytes());
+    file.extend_from_slice(&fmt);
+    file.extend_from_slice(&plain[36..]);
+    fs::write(&hidden, file).unwrap();
+    let document = place.dir.join("board.json");
+    fs::write(&document, json!({"title": "Plan"}).to_string()).unwrap();
+    assert!(
+        s1(&[
+            "board",
+            "apply",
+            "plan",
+            "--file",
+            document.to_str().unwrap()
+        ])
+        .is_ok()
+    );
+
+    let put_wav = s1(&[
+        "item",
+        "put",
+        "plan",
+        "bell",
+        "--kind",
+        "sound",
+        "--file",
+        wav.to_str().unwrap(),
+    ]);
+    let put_ogg = s1(&[
+        "item",
+        "put",
+        "plan",
+        "tone",
+        "--kind",
+        "sound",
+        "--file",
+        ogg.to_str().unwrap(),
+    ]);
+    let put_junk = s1(&[
+        "item",
+        "put",
+        "plan",
+        "junk",
+        "--kind",
+        "sound",
+        "--file",
+        junk.to_str().unwrap(),
+    ]);
+    assert!(put_wav.is_ok(), "{:?}", put_wav.answer());
+    assert!(put_ogg.is_ok(), "{:?}", put_ogg.answer());
+    assert_eq!(code(&put_junk), Code::BadContent);
+    let put_hidden = s1(&[
+        "item",
+        "put",
+        "plan",
+        "hidden",
+        "--kind",
+        "sound",
+        "--file",
+        hidden.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code(&put_hidden),
+        Code::BadContent,
+        "{:?}",
+        put_hidden.answer()
+    );
+    assert!(
+        format!("{:?}", put_hidden.answer()).contains("its decoder failed"),
+        "{:?}",
+        put_hidden.answer()
+    );
+    let board = result(&s1(&["board", "get", "plan"])).clone();
+    let bell = &board["items"][0]["content"];
+    let tone = &board["items"][1]["content"];
+    assert_eq!(
+        (
+            &bell["kind"],
+            &bell["format"],
+            &bell["rate"],
+            &bell["channels"]
+        ),
+        (&json!("sound"), &json!("wav"), &json!(8000), &json!(1)),
+        "{bell}"
+    );
+    assert!(
+        (bell["secs"].as_f64().unwrap() - 0.25).abs() < 1e-9,
+        "{bell}"
+    );
+    assert_eq!(
+        (&tone["format"], &tone["rate"]),
+        (&json!("ogg"), &json!(22_050)),
+        "{tone}"
+    );
+    assert!(
+        (tone["secs"].as_f64().unwrap() - 0.5).abs() < 0.01,
+        "{tone}"
+    );
+    assert_eq!(board["sound"], json!({"allowed": false, "sounding": []}));
+
+    // A document names its sound's file as an image's, with the sound's own fields beside it; a `sound` action names
+    // a sound of the document, and nothing else.
+    let wrong = json!({"items": [
+        {"id": "go", "content": {"kind": "button", "label": "Go"}, "do": [{"sound": "bell", "transport": "play"}]},
+        {"id": "bell", "content": {"kind": "text", "text": "no sound"}}
+    ]});
+    fs::write(&document, wrong.to_string()).unwrap();
+    let refused = s1(&[
+        "board",
+        "apply",
+        "plan",
+        "--file",
+        document.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&refused), Code::BadDocument);
+    let good = json!({"items": [
+        {"id": "go", "content": {"kind": "button", "label": "Go"}, "do": [{"sound": "bell", "transport": "toggle"}]},
+        {"id": "bell", "content": {"kind": "sound", "file": wav.to_str().unwrap(), "label": "Bell", "loop": true}}
+    ]});
+    fs::write(&document, good.to_string()).unwrap();
+    let applied = s1(&[
+        "board",
+        "apply",
+        "plan",
+        "--file",
+        document.to_str().unwrap(),
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let bell = result(&s1(&["board", "get", "plan"]))["items"][1]["content"].clone();
+    assert_eq!(
+        (&bell["label"], &bell["loop"]),
+        (&json!("Bell"), &json!(true)),
+        "{bell}"
+    );
+
+    // A button whose `do` plays the sound allows it as the item's own button does; one that loops plays until it is
+    // stopped.
+    stand_in(&place, "plan", json!([{"click": "go"}]));
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        board_sound(&place, "plan"),
+        json!({"allowed": true, "sounding": ["bell"]})
+    );
+    stand_in(&place, "plan", json!([{"click": "bell"}]));
+    assert_eq!(
+        board_sound(&place, "plan"),
+        json!({"allowed": true, "sounding": []})
+    );
+    // A sound item that the button's `do` names is not taken away; once nothing names it, it is. A board that holds no
+    // sound says nothing of it.
+    let named = s1(&["item", "remove", "plan", "bell"]);
+    assert_eq!(code(&named), Code::BadDocument);
+    assert!(
+        format!("{:?}", named.answer()).contains("the item `go`"),
+        "{:?}",
+        named.answer()
+    );
+    assert!(s1(&["item", "remove", "plan", "go"]).is_ok());
+    assert!(s1(&["item", "remove", "plan", "bell"]).is_ok());
+    assert_eq!(board_sound(&place, "plan"), Value::Null);
 }

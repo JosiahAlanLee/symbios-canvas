@@ -7,6 +7,7 @@ use std::io::{self, Cursor};
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 
 use image::{DynamicImage, ImageReader, Limits};
+use symbios_canvas_protocol::sound::SoundSource;
 use symbios_canvas_protocol::span::missing_link;
 use symbios_canvas_protocol::track::{self, Listed, Track, Transition};
 use symbios_canvas_protocol::{
@@ -14,10 +15,11 @@ use symbios_canvas_protocol::{
     Item, Keys, Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node,
     Problem, State, When, action_problems, board_expression_problem, board_marks_problem,
     clock_problems, clock_use_problems, control_problems, document_problems, doing_problems,
-    live_problems, page_problems, read_code, read_draw, read_styled, read_table, span_links,
-    state_problems, track_problems,
+    live_problems, page_problems, read_code, read_draw, read_sound, read_styled, read_table,
+    sound_use_problems, span_links, state_problems, track_problems,
 };
 
+use crate::sound::check_decodes;
 use crate::store::Store;
 
 /// How many images the canvas decodes at once, for puts and for the window together. An image can take hundreds of
@@ -133,6 +135,58 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
         Content::Control(control) => {
             control.check()?;
             (HeldContent::Control(control.clone()), Vec::new())
+        }
+        // A sound's file is read back and checked once for the call, as a content named by its hash is, and the item's
+        // own fields go beside its facts; a tone is held as it was put (canvas #30).
+        Content::Sound(sound) => {
+            sound.check()?;
+            let (label, looped, volume) = (sound.label.clone(), sound.looped, sound.volume);
+            let content = match &sound.source {
+                SoundSource::Stored(hash) => {
+                    let found = read.content(store, Kind::Sound, hash, None)?;
+                    let HeldContent::Sound {
+                        hash,
+                        size,
+                        format,
+                        secs,
+                        rate,
+                        channels,
+                        ..
+                    } = found.content
+                    else {
+                        return Err(Failure::new(
+                            Code::Internal,
+                            "a sound read back from the store is held as another kind",
+                            "this is a bug in the canvas: report it with the command",
+                        ));
+                    };
+                    HeldContent::Sound {
+                        hash,
+                        size,
+                        format,
+                        tone: None,
+                        secs,
+                        rate,
+                        channels,
+                        label,
+                        looped,
+                        volume,
+                    }
+                }
+                SoundSource::Tone(tone) => HeldContent::Sound {
+                    hash: None,
+                    size: None,
+                    format: None,
+                    tone: Some(*tone),
+                    secs: tone.secs(),
+                    rate: None,
+                    channels: None,
+                    label,
+                    looped,
+                    volume,
+                },
+            };
+            (content, Vec::new())
         }
         // A feed holds no content: its entries are kept beside the board (canvas #45), and it is held as it was put.
         Content::Feed(feed) => (
@@ -268,6 +322,30 @@ pub fn keep_document(
                 control,
             )
         }),
+        layout,
+        keys,
+        when,
+        clocks,
+    ));
+    // The sound items the document puts, whether or not each keeps its own rules, so that one with a problem of its own
+    // is not told again as the problem of what names it.
+    let sounds: HashSet<&Id> = items
+        .iter()
+        .filter(|item| matches!(item.content, Content::Sound(_)))
+        .map(|item| &item.id)
+        .collect();
+    problems.extend(sound_use_problems(
+        held_at.iter().map(|index| {
+            let item = &items[*index];
+            (
+                *index,
+                &item.id,
+                item.actions.as_slice(),
+                &item.links,
+                &item.live,
+            )
+        }),
+        |id| sounds.contains(id),
         layout,
         keys,
         when,
@@ -448,6 +526,15 @@ fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure
                 "this is a bug in the canvas: report it with the command",
             ));
         }
+        // None comes here: `keep` reads a sound's file from the store, holds a tone as it was put, and `stored` above
+        // refuses either.
+        Content::Sound(_) => {
+            return Err(Failure::new(
+                Code::Internal,
+                "a sound came to be kept as a content an item carries, and a sound carries none",
+                "this is a bug in the canvas: report it with the command",
+            ));
+        }
         // None comes here: `keep` holds a feed as it was put, and `stored` above refuses one.
         Content::Feed(_) => {
             return Err(Failure::new(
@@ -592,6 +679,24 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Fa
                 shapes: count(drawing.count()),
                 view: drawing.view,
                 drawn: drawing.size,
+            }
+        }
+        // Its facts from its header, then its first sample decoded as the canvas will play it; the item's own fields
+        // go beside them ([`keep_reading`]).
+        Kind::Sound => {
+            let facts = read_sound(&bytes)?;
+            check_decodes(&bytes, &facts)?;
+            HeldContent::Sound {
+                hash: Some(hash_text),
+                size: Some(size),
+                format: Some(facts.format),
+                tone: None,
+                secs: facts.secs,
+                rate: Some(facts.rate),
+                channels: Some(facts.channels),
+                label: None,
+                looped: false,
+                volume: None,
             }
         }
     };

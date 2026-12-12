@@ -10,7 +10,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
     Bytes, Cell, Code, Content, ContentHash, Control, Failure, Kind, MAX_CONTENT_BYTES,
-    MAX_SMALL_LINE_BYTES, Node, StoredTable, describe, read_code, read_draw, read_styled,
+    MAX_SMALL_LINE_BYTES, Node, Sound, SoundSource, StoredTable, describe, read_code, read_draw,
+    read_sound, read_styled,
 };
 
 use crate::Env;
@@ -20,7 +21,7 @@ use crate::known::{self, Described};
 /// the order of [`Content::KINDS`], but the controls and the feed, which no file holds ([`CONTROL_FROM`],
 /// [`FEED_FROM`]). `canvas content put` reads a kind from the same, and `--hash` names one the canvas's store holds in
 /// place of any ([`NAMED`]). The rest of what `canvas kinds` says comes from the protocol crate.
-const KINDS: [(&str, &str, &[&str]); 7] = [
+const KINDS: [(&str, &str, &[&str]); 8] = [
     ("text", "a UTF-8 text file, or stdin", &[]),
     ("markdown", "a UTF-8 Markdown file, or stdin", &[]),
     ("image", "a PNG or JPEG file, or stdin", &["--alt"]),
@@ -44,6 +45,13 @@ const KINDS: [(&str, &str, &[&str]); 7] = [
         "draw",
         "the JSON object {\"view\": [...], \"size\": [...], \"shapes\": [...]}, of which `size` may be left out, as \
          a file or stdin",
+        &[],
+    ),
+    (
+        "sound",
+        "a WAV file (PCM of 8 to 32 bits, or float) or an OGG Vorbis file, or stdin, which `canvas item put` keeps \
+         in the canvas's store first and then names by its hash; a tone needs no file: give its `tone` in an \
+         item's content, in a document or a patch",
         &[],
     ),
 ];
@@ -265,6 +273,36 @@ pub fn load(
     content(kind, read(path, env)?, alt)
 }
 
+/// The bytes of the content of `kind`, read from the file at `path` or from stdin, as the canvas's store keeps them,
+/// checked as the canvas will check them first, so that a content it would refuse is not sent: for a sound (canvas
+/// #30), the file's own bytes, whose header is read as the canvas reads it ([`read_sound`]); for any other kind, its
+/// content's bytes as the store keeps them ([`Content::stored`]).
+pub fn load_stored(
+    kind: &str,
+    path: Option<&str>,
+    alt: Option<&str>,
+    env: &Env,
+) -> Result<Vec<u8>, Failure> {
+    if kind == "sound" {
+        check_kind(kind, alt)?;
+        let bytes = read(path, env)?;
+        read_sound(&bytes)?;
+        return Ok(bytes);
+    }
+    Ok(load(kind, path, alt, env)?.stored()?.into_owned())
+}
+
+/// A sound item's content that plays the file the canvas's store holds as `hash`, with none of a sound's own fields:
+/// `label`, `loop` and `volume` are as when not given.
+pub fn stored_sound(hash: ContentHash) -> Content {
+    Content::Sound(Sound {
+        source: SoundSource::Stored(hash),
+        label: None,
+        looped: false,
+        volume: None,
+    })
+}
+
 /// A table read from a file or stdin ([`load_table`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadTable {
@@ -317,6 +355,9 @@ pub fn named(kind: &str, hash: &str, alt: Option<&str>) -> Result<Content, Failu
             "this is a bug in the command line: report it with the command",
         )
     })?;
+    if kind == Kind::Sound {
+        return Ok(stored_sound(hash));
+    }
     Ok(Content::Stored {
         kind,
         hash,
@@ -376,6 +417,16 @@ fn content(kind: &str, bytes: Vec<u8>, alt: Option<&str>) -> Result<Content, Fai
         })
     };
     let content = match kind {
+        // A sound's file is kept in the store and named by its hash: no content carries its bytes ([`load_stored`]).
+        "sound" => {
+            read_sound(&bytes)?;
+            return Err(Failure::new(
+                Code::Internal,
+                "this command line read a sound's file as a content an item carries, and a sound's file is kept in \
+                 the canvas's store and named by its hash",
+                "this is a bug in the command line: report it with the command",
+            ));
+        }
         "text" => Content::Text { text: text(bytes)? },
         "markdown" => Content::Markdown {
             markdown: text(bytes)?,
@@ -807,7 +858,7 @@ mod tests {
             assert!(kind["from"].is_string(), "{kind}");
             assert_eq!(kind["options"].is_array(), !in_none, "{kind}");
         }
-        let feed = &listed["kinds"][7];
+        let feed = &listed["kinds"][8];
         assert_eq!(feed["kind"], "feed");
         assert_eq!(feed["from"], FEED_FROM);
         assert_eq!(

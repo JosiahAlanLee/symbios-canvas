@@ -878,7 +878,8 @@ pub(crate) mod tests {
                 "the field `hash` of the kind `table`",
                 "the field `hash` of the kind `styled`",
                 "the field `hash` of the kind `code`",
-                "the field `hash` of the kind `draw`"
+                "the field `hash` of the kind `draw`",
+                "the field `hash` of the kind `sound`"
             ]
         );
     }
@@ -915,6 +916,24 @@ pub(crate) mod tests {
                 && only_here.contains(&"the kind `code`".to_owned()),
             "{only_here:?}"
         );
+    }
+
+    #[test]
+    fn a_sound_put_to_a_canvas_from_before_sound_names_the_kind_it_lacks() {
+        let mut before = describe::description();
+        before.build = "0.0.9".into();
+        before.kinds.retain(|info| info.kind != "sound");
+        let sound: Content = serde_json::from_value(serde_json::json!(
+            {"kind": "sound", "label": "Tick", "tone": {"shape": "click"}}
+        ))
+        .unwrap();
+
+        assert_eq!(
+            missing(&put(sound.clone(), None), &before),
+            ["the kind `sound`"]
+        );
+        assert!(missing(&put(sound, None), &describe::description()).is_empty());
+        assert_eq!(known_only_here(&before), ["the kind `sound`"]);
     }
 
     #[test]

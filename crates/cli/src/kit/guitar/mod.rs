@@ -1,8 +1,9 @@
 //! The guitar boards (docs/plan.md, use 1, "Practising guitar"): `canvas guitar chord`, a box for each chord with its
 //! fingering ([`chord`]); `canvas guitar scale`, a scale's notes on a fretboard ([`scale`]); `canvas guitar circle`,
 //! the circle of fifths with a key marked ([`circle`]); and `canvas guitar progression`, a board that plays a song's
-//! chords at a tempo the person sets ([`progression`], the song read by [`song`]); and `canvas guitar quiz`, a chord
-//! quiz that a helper runs, which answers the person's presses itself ([`quiz`]).
+//! chords at a tempo the person sets ([`progression`], the song read by [`song`]); `canvas guitar metronome`, a click
+//! on each beat at a tempo the person sets, with a light for the beat of the bar ([`metronome`]); and `canvas guitar
+//! quiz`, a chord quiz that a helper runs, which answers the person's presses itself ([`quiz`]).
 //!
 //! Everything about music is here, on the command line's side, and the canvas only draws shapes: [`theory`] holds the
 //! notes and how they are spelled, chords, scales and keys; [`voicing`] where a chord's notes sit on the neck; and
@@ -12,6 +13,7 @@
 
 pub mod chord;
 pub mod circle;
+pub mod metronome;
 pub mod picture;
 pub mod progression;
 pub mod quiz;
@@ -186,6 +188,46 @@ pub const PROGRESSION_DOES: &str = "write a board that plays a song's chords at 
 /// An example of `canvas guitar progression`, as a shell takes it.
 pub const PROGRESSION_EXAMPLE: &str = "canvas guitar progression blues \"I7 | IV7 | I7 | I7 | IV7 | IV7 | I7 | I7 | \
                                        V7 | IV7 | I7 | V7\" --key A --tempo 90 --show";
+
+/// What `canvas guitar metronome` takes.
+pub const METRONOME_TAKES: Takes = Takes {
+    name: "guitar metronome",
+    usage: "canvas guitar metronome [--tempo <bpm>] [--beats <n>] [--no-accent] [--board <board>] [--title <title>] \
+            [--show] [--snapshot <path>] [--session <session>]",
+    arguments: &[],
+    values: &["tempo", "beats", "board", "title", SNAPSHOT, SESSION],
+    flags: &["no-accent", "show"],
+    repeats: &[],
+};
+
+/// What `canvas guitar metronome` does, as `canvas help` says it.
+pub const METRONOME_DOES: &str = "write a board that clicks on each beat at a tempo the person sets, the board \
+                                  `metronome` unless --board names another. --tempo is 30 to 300 beats a minute, 90 \
+                                  when not given, and --beats the beats of a bar, 1 to 16, 4 when not given. The \
+                                  board: `light`, a dot for each beat of the bar, the bar's first ringed orange, and \
+                                  a light that steps onto the dot of the beat the clock is in, orange on the bar's \
+                                  first and blue on the others; `start` and `stop`, buttons of which one shows at a \
+                                  time, by whether the clock plays; `tempo`, a slider of the value `bpm`, which the \
+                                  clock's tempo follows; and `tick` and `accent`, two clicks, the accent higher, which \
+                                  do not show. The clock `beat` loops over a bar, with a cue on each beat that plays \
+                                  the accent on the bar's first and the tick on the others; --no-accent plays the \
+                                  tick on every beat, with no accent and no orange. The canvas places each click on \
+                                  the sound device ahead, at its beat's instant, so that the clicks keep the tempo \
+                                  whatever the window does. Nothing sounds until the person allows sound on the \
+                                  board, which their press of Start does: Start plays the clock from the bar's start \
+                                  and the first click itself, which is the first beat's, so nothing sounds twice. \
+                                  Keys: Space starts and stops the clock from the bar's start, with no click of its \
+                                  own, so it does not allow sound; ArrowUp and ArrowDown change the tempo by 1, and \
+                                  with Shift by 10. The board becomes this metronome and nothing else, as `board \
+                                  apply` makes a board what a document says, its `bpm` the tempo given, titled \
+                                  \"Metronome\" unless --title gives a title; --show brings its tab to the front \
+                                  inside the canvas, and with --snapshot <path> the board is drawn to that file once \
+                                  it is applied. An agent sets the tempo with `canvas state set <board> bpm=120`. The \
+                                  answer adds `clock`, `tempo`, `beats`, `accent`, and `sound`, which says that the \
+                                  clicks start with the person's press of Start";
+
+/// An example of `canvas guitar metronome`, as a shell takes it.
+pub const METRONOME_EXAMPLE: &str = "canvas guitar metronome --tempo 120 --beats 3 --show";
 
 /// What `canvas guitar quiz` takes.
 pub const QUIZ_TAKES: Takes = Takes {

@@ -12,6 +12,15 @@
 //! A thread wakes the canvas at the next cue of every playing clock, through the waker calls use, so that cues keep
 //! their time with no frame to draw ([`wake_for_cues`]). A cue's actions run as the person's do, but `by` the clock,
 //! and an event a cue sends says which clock and which beat ran it.
+//!
+//! A cue's own plays of a sound are not left to that frame (canvas #55): at the end of each frame, and of each wake,
+//! the canvas looks [`LOOK_AHEAD`] along every playing clock of every board where sound is allowed, and places each
+//! play of a cue in that time on the sound device, at the instant of its beat ([`place_cues`],
+//! [`Boards::place_ahead`]). The frame that runs the cue later runs its other actions, and passes over the plays
+//! placed for that pass of it. Each pass of a cue is named by the clock's travel at it ([`Due::travels`]) within its
+//! epoch, the clock's coordinates between two moves ([`Run::epoch`]); what was placed and has not started is taken
+//! back as the clock's timing changes, unless the device has committed it, and cut as the clock is played, paused or
+//! sought ([`Marks`]). Placing stops at a cue whose actions move its own clock, as a frame runs no cue after it.
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,10 +30,13 @@ use bevy::prelude::{Res, ResMut, Resource};
 use symbios_canvas_protocol::MAX_CUES_A_FRAME;
 use symbios_canvas_protocol::clock::{Clock, ClockNow, Cue, CueAt, Transport};
 
+use symbios_canvas_protocol::{Action, Id, SoundTransport};
+
 use crate::actions::{self, Budget, Run as Actions, Trigger};
 use crate::boards::{Boards, Source};
 use crate::control::Waker;
 use crate::events::EventLog;
+use crate::sound::PlayKey;
 
 /// One clock of a board as it runs: where it stands, whether it plays, and the cues it has passed.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +58,35 @@ pub struct Run {
     /// The cue, by its place among the clock's cues, whose own actions made its last move, until the clock has run
     /// on from where that move left it: that cue does not run there again ([`Run::landed`]).
     landed_by: Option<usize>,
+    /// How often its coordinates started again from a new base: each play, pause, seek and new declaration. A pass
+    /// of a cue is named by its travel within one epoch (canvas #55).
+    epoch: u64,
+    /// How often its timing changed: each move, and each change of tempo. What was placed on the sound device for
+    /// its cues at an earlier timing, and has not started, is taken back (canvas #55).
+    timing: u64,
+    /// How far from `base` its cues' plays have been placed ahead on the sound device: those before it have been
+    /// looked at, and the one at it has not (canvas #55).
+    placed_to: f64,
+    /// How often it was played, paused or sought: what was placed for its cues before is cut, committed on the device
+    /// or not (canvas #55).
+    cuts: u64,
+    /// Whether placing holds at `placed_to`, the pass of a cue whose actions move the clock, until a frame runs it
+    /// (canvas #55).
+    held: bool,
+}
+
+/// Where a clock's coordinates stand, as the plays placed on the sound device for its cues follow them (canvas #55):
+/// its epoch, in which a pass of a cue is named by its travel ([`Run::epoch`]); its timing, at another of which what is
+/// placed is taken back unless the device has committed it; and its cuts, at another count of which what is placed is
+/// cut.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// Its epoch.
+    pub epoch: u64,
+    /// Its timing.
+    pub timing: u64,
+    /// How often it was played, paused or sought.
+    pub cuts: u64,
 }
 
 /// The cues a playing clock passed since they last ran ([`Run::due`]).
@@ -56,6 +97,22 @@ pub struct Due {
     pub cues: Vec<(usize, f64)>,
     /// How many more it passed, which are passed over.
     pub passed_over: u64,
+    /// The clock's travel from its base at each cue of `cues`, in their order, which names that pass of the cue
+    /// within the clock's epoch (canvas #55).
+    pub travels: Vec<f64>,
+    /// The clock's epoch, in which `travels` count ([`Run::epoch`]).
+    pub epoch: u64,
+}
+
+/// The passes of cues a running clock will make within a while ahead ([`Run::ahead`]), whose plays are placed on the
+/// sound device (canvas #55).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Ahead {
+    /// Each pass, in the order passed: the cue's place among the clock's cues, its beat, the clock's travel at it, and
+    /// the instant it comes at, at the clock's tempo now. At most [`MAX_CUES_A_FRAME`].
+    pub cues: Vec<(usize, f64, f64, Instant)>,
+    /// The clock's marks: its epoch, in which the travels count, and its timing, as of which the instants hold.
+    pub marks: Marks,
 }
 
 impl Run {
@@ -70,7 +127,32 @@ impl Run {
             checked: 0.0,
             moves: 0,
             landed_by: None,
+            epoch: 0,
+            timing: 0,
+            placed_to: 0.0,
+            cuts: 0,
+            held: false,
         }
+    }
+
+    /// Its marks, as the plays placed for its cues follow them.
+    pub fn marks(&self) -> Marks {
+        Marks {
+            epoch: self.epoch,
+            timing: self.timing,
+            cuts: self.cuts,
+        }
+    }
+
+    /// How often its coordinates started again from a new base: a pass of a cue is named by its travel within one
+    /// epoch.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// How far from its base its cues have run: the passes before it have run, or were passed over.
+    pub fn ran_to(&self) -> f64 {
+        self.checked
     }
 
     /// How often it was played, paused or sought.
@@ -117,6 +199,12 @@ impl Run {
         self.travel = self.travel_at(now);
         self.since = now;
         self.tempo = tempo;
+        // The plays placed past where it stands are taken back, and placed again at the new tempo, but for those the
+        // device has committed, which keep their instants; those before have started; all keep their names, as the
+        // travel goes on.
+        self.timing += 1;
+        self.placed_to = self.placed_to.min(self.travel);
+        self.held = false;
         true
     }
 
@@ -128,6 +216,22 @@ impl Run {
         self.checked = 0.0;
         self.since = now;
         self.landed_by = None;
+        self.new_epoch();
+    }
+
+    /// Starts a new epoch, and a new timing: its travel counts from a new base, and no play is placed from it yet.
+    /// Places its passes again from where the frames have run it to, as a stop of a sound, or a change of its item,
+    /// took back what was placed of them (canvas #55): what is still placed answers that it is placed already.
+    pub fn place_again(&mut self) {
+        self.placed_to = 0.0;
+        self.held = false;
+    }
+
+    fn new_epoch(&mut self) {
+        self.epoch += 1;
+        self.timing += 1;
+        self.placed_to = 0.0;
+        self.held = false;
     }
 
     /// Plays it from where it stands at `now`, or pauses it there: as `transport` says, `toggle` turning a playing
@@ -141,6 +245,7 @@ impl Run {
         self.rebase(clock, now);
         self.playing = playing;
         self.moves += 1;
+        self.cuts += 1;
         true
     }
 
@@ -152,7 +257,9 @@ impl Run {
         self.checked = 0.0;
         self.since = now;
         self.moves += 1;
+        self.cuts += 1;
         self.landed_by = None;
+        self.new_epoch();
     }
 
     /// Notes that its last move was made by its own cue `index`, the cue's place among its cues: that cue does not
@@ -178,7 +285,10 @@ impl Run {
         let travel = self.travel_at(now);
         if !self.playing || travel <= self.checked || clock.cues.is_empty() {
             self.checked = self.checked.max(travel);
-            return Due::default();
+            return Due {
+                epoch: self.epoch,
+                ..Due::default()
+            };
         }
         let mut due = passed(
             &clock.cues,
@@ -189,11 +299,97 @@ impl Run {
         );
         if let Some(index) = self.landed_by.take() {
             let landed = place(self.base, self.checked, clock.loop_range());
-            due.cues
-                .retain(|&(cue, at)| cue != index || (at - landed).abs() > LANDED_NEAR);
+            (due.cues, due.travels) = due
+                .cues
+                .iter()
+                .copied()
+                .zip(due.travels.iter().copied())
+                .filter(|&((cue, at), _)| cue != index || (at - landed).abs() > LANDED_NEAR)
+                .unzip();
         }
         self.checked = travel;
+        due.epoch = self.epoch;
         due
+    }
+
+    /// The instant of the pass of a cue at `travel` beats past its base in its `epoch`, at its tempo now: none in
+    /// another epoch, and as [`Run::instant_of`] says.
+    pub fn pass_instant(&self, epoch: u64, travel: f64) -> Option<Instant> {
+        (epoch == self.epoch)
+            .then(|| self.instant_of(travel))
+            .flatten()
+    }
+
+    /// The instant it reaches `travel` beats past its base, at its tempo now: none while it does not run, or for a
+    /// travel before its last change of tempo, which the tempo now does not reach back to.
+    fn instant_of(&self, travel: f64) -> Option<Instant> {
+        let tempo = self.tempo.filter(|_| self.playing)?;
+        if travel < self.travel {
+            return None;
+        }
+        let secs = ((travel - self.travel) * 60.0 / tempo).min(1e9);
+        self.since
+            .checked_add(Duration::try_from_secs_f64(secs).ok()?)
+    }
+
+    /// The passes of `clock`'s cues it makes from where they were last placed, or from where they last ran when that
+    /// is further, up to where it stands `look` after `now`, each with the instant it comes at, at the tempo now: at
+    /// most [`MAX_CUES_A_FRAME`], in the order passed, and none after the first pass of a cue whose actions play,
+    /// pause or seek the clock itself, `name`, as a frame runs no cue after it ([`run_cues`]). From now on those after
+    /// them are placed, or, when the cap left some out, or such a cue ended them, those from the last one given, which
+    /// the plays placed already name, so that none is placed twice; after such a cue, once a frame has run it
+    /// ([`Run::next_placing`]). A clock that does not run passes none.
+    pub fn ahead(&mut self, clock: &Clock, name: &Id, now: Instant, look: Duration) -> Ahead {
+        let mut ahead = Ahead {
+            marks: self.marks(),
+            ..Ahead::default()
+        };
+        if !self.runs() || clock.cues.is_empty() {
+            return ahead;
+        }
+        let from = self.placed_to.max(self.checked);
+        let until = self.travel_at(now.checked_add(look).unwrap_or(now));
+        if until <= from {
+            return ahead;
+        }
+        let mut passed = passed(&clock.cues, self.base, from, until, clock.loop_range());
+        let moving = passed.cues.iter().position(|&(index, _)| {
+            clock
+                .cues
+                .get(index)
+                .is_some_and(|cue| moves_its_clock(cue, name))
+        });
+        if let Some(moving) = moving {
+            passed.cues.truncate(moving + 1);
+            passed.travels.truncate(moving + 1);
+        }
+        self.held = moving.is_some();
+        self.placed_to = match passed.travels.last() {
+            Some(&last) if (passed.passed_over > 0 && last > from) || self.held => last,
+            _ => until,
+        };
+        ahead.cues = passed
+            .cues
+            .iter()
+            .zip(&passed.travels)
+            .filter_map(|(&(index, beat), &travel)| {
+                Some((index, beat, travel, self.instant_of(travel)?))
+            })
+            .collect();
+        ahead
+    }
+
+    /// When the next pass of `clock`'s cues past where their plays were last placed is due to be placed, `look`
+    /// before it comes, at its tempo now: none while it does not run, when no cue lies ahead, or while placing holds
+    /// at a cue that moves the clock, which no frame has run yet: the wake for that cue places on from there.
+    pub fn next_placing(&self, clock: &Clock, look: Duration) -> Option<Instant> {
+        if !self.runs() || (self.held && self.checked <= self.placed_to) {
+            return None;
+        }
+        let from = self.placed_to.max(self.checked);
+        let ahead = ahead(&clock.cues, self.base + from, self.base, clock.loop_range())?;
+        let at = self.instant_of((from + ahead).max(self.travel))?;
+        Some(at.checked_sub(look).unwrap_or(at))
     }
 
     /// When it next passes a cue of `clock`, at its tempo now: none while it does not run, or when no cue lies ahead.
@@ -236,12 +432,13 @@ pub fn place(base: f64, travel: f64, looped: Option<(f64, f64)>) -> f64 {
 fn passed(cues: &[Cue], base: f64, travelled: f64, travel: f64, looped: Option<(f64, f64)>) -> Due {
     let mut due = Due::default();
     let (start, end) = (base + travelled, base + travel);
+    // Before the loop wraps it, a position `p` lies `p - base` past the base.
     let Some((from, to)) = looped else {
-        take(cues, start, end, &mut due);
+        take(cues, (start, end), -base, &mut due);
         return due;
     };
     if start < to {
-        take(cues, start, end.min(to), &mut due);
+        take(cues, (start, end.min(to)), -base, &mut due);
     }
     if end <= to {
         return due;
@@ -269,7 +466,9 @@ fn passed(cues: &[Cue], base: f64, travelled: f64, travel: f64, looped: Option<(
         }
         let at = from + (past_start - pass * span).max(0.0);
         let until = from + (past_end - pass * span).min(span);
-        take(cues, at, until, &mut due);
+        // In this pass, a position `p` of the loop lies `to + pass * span + (p - from)` past where the clock would
+        // be unwrapped, so `p` plus this past the base.
+        take(cues, (at, until), to + pass * span - from - base, &mut due);
         pass += 1.0;
     }
     due
@@ -307,8 +506,9 @@ fn count(cues: &[Cue], start: f64, end: f64) -> u64 {
 }
 
 /// Adds to `due` the cues of `cues` from `start` on, before `end`, in the order passed, ties in the cues' order, as
-/// long as it holds fewer than [`MAX_CUES_A_FRAME`]; the rest are counted.
-fn take(cues: &[Cue], start: f64, end: f64, due: &mut Due) {
+/// long as it holds fewer than [`MAX_CUES_A_FRAME`]; the rest are counted. Each comes with the clock's travel at it,
+/// its position plus `shift`.
+fn take(cues: &[Cue], (start, end): (f64, f64), shift: f64, due: &mut Due) {
     if end <= start {
         return;
     }
@@ -330,6 +530,7 @@ fn take(cues: &[Cue], start: f64, end: f64, due: &mut Due) {
     found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
     found.truncate(room);
     let ran = found.len() as u64;
+    due.travels.extend(found.iter().map(|(at, _)| at + shift));
     due.cues
         .extend(found.into_iter().map(|(at, index)| (index, at)));
     due.passed_over = due.passed_over.saturating_add(total.saturating_sub(ran));
@@ -386,7 +587,7 @@ fn cue(boards: &mut Boards, events: &mut EventLog, now: Instant) {
         let Some(moves) = boards.clock_moves(&session, &board, &clock) else {
             continue;
         };
-        for (index, at) in due.cues {
+        for ((index, at), travel) in due.cues.into_iter().zip(due.travels) {
             if boards.clock_moves(&session, &board, &clock) != Some(moves) {
                 debug!(
                     "board {session}/{board}: a cue of the clock `{clock}` moved it, and the cues after it in the \
@@ -394,20 +595,54 @@ fn cue(boards: &mut Boards, events: &mut EventLog, now: Instant) {
                 );
                 break;
             }
-            let Some(cue) = boards
+            let Some(actions) = boards
                 .find(&session, &board)
                 .and_then(|found| found.clocks.get(&clock))
                 .and_then(|declared| declared.cues.get(index))
+                .map(|cue| cue.actions.clone())
             else {
                 break;
             };
+            // The plays of this pass placed on the sound device ahead of it have been played there, at its beat.
+            let mut placed = 0;
+            let mut cued = Vec::with_capacity(actions.len());
+            for (action, done) in actions.into_iter().enumerate() {
+                if plays_sound(&done) {
+                    let key = PlayKey {
+                        session: session.clone(),
+                        board: board.clone(),
+                        clock: clock.clone(),
+                        epoch: due.epoch,
+                        cue: index,
+                        travel,
+                        action,
+                    };
+                    if boards.sounds.take_placed(&key) {
+                        placed += 1;
+                        continue;
+                    }
+                }
+                cued.push(done);
+            }
+            if placed > 0 {
+                debug!(
+                    "board {session}/{board}: the cue at beat {at} of the clock `{clock}` passes over its {placed} \
+                     plays placed on the sound device ahead of it"
+                );
+            }
+            if cued.is_empty() {
+                continue;
+            }
+            // A stop among its actions acts as of its beat's instant (canvas #55).
+            let beat = boards.pass_instant(&session, &board, &clock, due.epoch, travel);
             let run = Actions {
                 trigger: Trigger::Cue {
                     clock: clock.clone(),
                     index,
                     at,
+                    beat,
                 },
-                actions: cue.actions.clone(),
+                actions: cued,
             };
             let before = actions::before(boards, &session, &board);
             let mut budget = Budget::default();
@@ -435,8 +670,51 @@ fn cue(boards: &mut Boards, events: &mut EventLog, now: Instant) {
     }
 }
 
+/// How far ahead along a playing clock the plays of its cues are placed on the sound device (canvas #55): a quarter of
+/// a second. It is more than the longest a frame of a minimized window, or a wake, came late on the owner's machine,
+/// 41.5 ms (canvas #49), and than the device's own buffer, so that a play reaches the device before its beat even
+/// when the frame before it is late; and it is short enough that a change of tempo, a pause or a seek, which takes
+/// back what was placed past it, takes back at most a beat or so, and that an item changed is heard soon.
+pub const LOOK_AHEAD: Duration = Duration::from_millis(250);
+
+/// Whether `action` plays a sound, as a cue's play placed ahead does: a `sound` action that plays or flips.
+pub fn plays_sound(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Sound {
+            transport: SoundTransport::Play | SoundTransport::Toggle,
+            ..
+        }
+    )
+}
+
+/// Whether `cue`'s actions play, pause or seek the clock `name` they belong to, so that a frame runs no cue after it
+/// ([`run_cues`]), and its clock's plays are placed no further (canvas #55).
+pub fn moves_its_clock(cue: &Cue, name: &Id) -> bool {
+    cue.actions.iter().any(|action| {
+        matches!(action, Action::Clock { clock, seek, transport }
+            if clock == name && (seek.is_some() || transport.is_some()))
+    })
+}
+
+/// Whether a cue of `clock` plays a sound ([`plays_sound`]), so that its plays are placed ahead.
+pub fn cues_play_sound(clock: &Clock) -> bool {
+    clock
+        .cues
+        .iter()
+        .any(|cue| cue.actions.iter().any(plays_sound))
+}
+
+/// Places on the sound device, at the end of each frame and of each wake, the plays of the cues every playing clock
+/// of every board where sound is allowed passes within [`LOOK_AHEAD`], each at its beat's instant
+/// ([`Boards::place_ahead`]).
+pub fn place_cues(mut boards: ResMut<Boards>) {
+    boards.place_ahead(Instant::now());
+}
+
 /// Wakes the canvas, at the end of each frame, through `waker`, at the next cue of every playing clock of every
-/// board, as an idle canvas draws no frame of its own: a thread sleeps until then, and at least [`SOONEST_WAKE`].
+/// board, or [`LOOK_AHEAD`] before the next whose plays are to be placed on the sound device, whichever comes first,
+/// as an idle canvas draws no frame of its own: a thread sleeps until then, and at least [`SOONEST_WAKE`].
 /// One at a time: none starts while one that wakes the canvas by then still sleeps, and the frame it wakes looks
 /// again.
 pub fn wake_for_cues(boards: Res<Boards>, mut cueing: ResMut<Cueing>, waker: Res<Waker>) {
@@ -469,7 +747,7 @@ pub fn wake_for_cues(boards: Res<Boards>, mut cueing: ResMut<Cueing>, waker: Res
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use symbios_canvas_protocol::Id;
+    use symbios_canvas_protocol::{Id, State, StateValue};
 
     use super::*;
 
@@ -587,7 +865,13 @@ mod tests {
         ]}));
         let mut run = playing(&short, 0.0, start);
         let due = run.due(&short, secs(start, 3.0 * 24.0 * 3600.0));
-        assert_eq!(due, Due::default());
+        assert_eq!(
+            due,
+            Due {
+                epoch: run.epoch(),
+                ..Due::default()
+            }
+        );
         assert_eq!(run.next_cue(&short), None);
         // With a cue in it, the passes past the 32 that run are counted, not walked.
         let cued = clock(json!({"tempo": 1000, "loop": [0, 0.015625], "cues": [
@@ -869,6 +1153,776 @@ mod tests {
         cue(&mut boards, &mut events, secs(start, 5.0));
         assert_eq!(events.page(&s1, 0, None).events.len(), 4);
         assert_eq!(boards.next_cue(), None);
+    }
+
+    /// The pieces of a board that sounds: the session `s1`'s board `song`, with the sound items `tick`, a click, and
+    /// `accent`, a click at 3,000 Hz, the clock `song` of `wire`, whose tempo may follow the value `bpm`, which starts
+    /// at `bpm`, its sounds played by `output`, sound allowed on it by the settings when `allowed`.
+    mod sounding {
+        use std::time::{Duration, Instant};
+
+        use serde_json::json;
+        use symbios_canvas_protocol::{HeldItem, Id, Item, Keys, SoundSettings, State, StateValue};
+
+        use crate::boards::{Boards, Document};
+        use crate::control::tests::TestDir;
+        use crate::events::EventLog;
+        use crate::items;
+        use crate::sound::{Output, Sounds};
+        use crate::store::Store;
+
+        pub fn id(name: &str) -> Id {
+            Id::new(name).unwrap()
+        }
+
+        /// The sound item `name`: a click at `hz`.
+        fn click(store: &Store, name: &str, hz: f64) -> HeldItem {
+            let item: Item = serde_json::from_value(json!({"id": name, "content": {
+                "kind": "sound", "tone": {"shape": "click", "hz": hz}
+            }}))
+            .unwrap();
+            items::keep(store, &item).unwrap()
+        }
+
+        /// The document of the board, with the clock `wire`.
+        pub fn document(dir: &TestDir, wire: serde_json::Value, bpm: f64) -> Document {
+            let store = Store::open(&dir.join("store"), 1 << 20).unwrap();
+            Document {
+                title: "Song".into(),
+                items: vec![
+                    click(&store, "tick", 2000.0),
+                    click(&store, "accent", 3000.0),
+                ],
+                layout: None,
+                state: State::from([(id("bpm"), StateValue::Number(bpm))]),
+                keys: Keys::default(),
+                when: Vec::new(),
+                clocks: serde_json::from_value(json!({"song": wire})).unwrap(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
+            }
+        }
+
+        pub fn board(
+            dir: &TestDir,
+            wire: serde_json::Value,
+            bpm: f64,
+            output: Box<dyn Output>,
+            allowed: bool,
+        ) -> (Boards, EventLog) {
+            let mut boards = Boards::default();
+            let settings = if allowed {
+                SoundSettings::Allowed
+            } else {
+                SoundSettings::BoardByBoard
+            };
+            boards.sounds = Sounds::new(output, settings);
+            boards
+                .apply(&id("s1"), &id("song"), document(dir, wire, bpm), false)
+                .unwrap();
+            (boards, EventLog::default())
+        }
+
+        /// How the frames come: every `Some` apart, with a few milliseconds more now and then, as a window in front
+        /// draws them; or, with `None`, only at each wake the canvas asks for, each `late` after it, as while the
+        /// window is minimized.
+        pub struct Frames {
+            pub every: Option<Duration>,
+            pub late: Duration,
+        }
+
+        impl Frames {
+            /// The frame after one at `at`, for `boards`.
+            pub fn after(&self, at: Instant, boards: &Boards, seed: &mut u64) -> Instant {
+                *seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let wobble = Duration::from_micros((*seed >> 33) % 4_000);
+                match self.every {
+                    Some(every) => at + every + wobble,
+                    None => {
+                        let woken = [boards.next_cue(), boards.sounds.next_wake()]
+                            .into_iter()
+                            .flatten()
+                            .min()
+                            .unwrap_or(at + Duration::from_secs(3600));
+                        (woken + self.late).max(at + Duration::from_millis(1))
+                    }
+                }
+            }
+        }
+    }
+
+    /// An output that keeps the instant of each play it was asked to place, and counts those it was asked to play at
+    /// once.
+    #[derive(Clone, Default)]
+    struct Placings {
+        placed: std::sync::Arc<std::sync::Mutex<Vec<(Instant, crate::sound::Handle)>>>,
+        played: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::sound::Output for Placings {
+        fn play(&mut self, _: crate::sound::Playable, _: crate::sound::Handle, _: Instant) {
+            self.played
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn place(
+            &mut self,
+            _: crate::sound::Playable,
+            handle: crate::sound::Handle,
+            placement: crate::sound::Placement,
+        ) {
+            self.placed.lock().unwrap().push((placement.at, handle));
+        }
+
+        fn horizon(&self, now: Instant) -> Option<Instant> {
+            crate::sound::silent_horizon(now)
+        }
+
+        fn close(&mut self) {}
+
+        fn device(&self) -> symbios_canvas_protocol::SoundDevice {
+            symbios_canvas_protocol::SoundDevice::Open
+        }
+    }
+
+    impl Placings {
+        fn instants(&self) -> Vec<Instant> {
+            self.placed
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(at, _)| *at)
+                .collect()
+        }
+
+        fn handle(&self, at: usize) -> crate::sound::Handle {
+            self.placed.lock().unwrap()[at].1.clone()
+        }
+
+        fn played(&self) -> usize {
+            self.played.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    /// One frame of the canvas at `at`, as its systems run in it: the sounds' tick and the cues due first, and the
+    /// placing ahead at its end.
+    fn frame(boards: &mut Boards, events: &mut EventLog, at: Instant) {
+        boards.sounds.tick(at);
+        cue(boards, events, at);
+        boards.place_ahead(at);
+    }
+
+    /// How far apart two instants are, in nanoseconds.
+    fn apart_ns(one: Instant, other: Instant) -> u128 {
+        one.checked_duration_since(other)
+            .or_else(|| other.checked_duration_since(one))
+            .unwrap_or_default()
+            .as_nanos()
+    }
+
+    #[test]
+    fn a_cues_plays_are_placed_at_their_beats_instants_whatever_the_frames_and_none_starts_in_a_frame()
+     {
+        use crate::control::tests::TestDir;
+        use sounding::{Frames, board, id};
+
+        let dir = TestDir::new("clocks-placed");
+        // A bar of four that loops, its first beat's cue apart from the others'.
+        let wire = json!({"tempo": {"value": "bpm"}, "loop": [0, 4], "cues": [
+            {"at": 0, "do": [{"sound": "accent", "transport": "play"}]},
+            {"every": 1, "from": 1, "do": [{"sound": "tick", "transport": "toggle"}, {"send": "beat"}]}
+        ]});
+        for bpm in [60.0, 120.0, 208.0] {
+            for (how, frames) in [
+                (
+                    "in front",
+                    Frames {
+                        every: Some(Duration::from_micros(16_667)),
+                        late: Duration::ZERO,
+                    },
+                ),
+                (
+                    "minimized",
+                    Frames {
+                        every: None,
+                        late: Duration::from_micros(41_500),
+                    },
+                ),
+            ] {
+                let output = Placings::default();
+                let (mut boards, mut events) =
+                    board(&dir, wire.clone(), bpm, Box::new(output.clone()), true);
+                let start = Instant::now();
+                boards
+                    .move_clock(
+                        &id("s1"),
+                        &id("song"),
+                        &id("song"),
+                        None,
+                        Some(Transport::Play),
+                        start,
+                    )
+                    .unwrap();
+                boards.place_ahead(start);
+                let (mut at, mut seed, mut least_ahead) = (start, 11, Duration::MAX);
+                let until = start + Duration::from_secs(6);
+                while at < until {
+                    let before = output.instants().len();
+                    let next = frames.after(at, &boards, &mut seed);
+                    at = next;
+                    frame(&mut boards, &mut events, at);
+                    for placed in &output.instants()[before..] {
+                        least_ahead = least_ahead.min(placed.saturating_duration_since(at));
+                    }
+                }
+                let beat = 60.0 / bpm;
+                let placed = output.instants();
+                let mut worst = 0;
+                for (k, placed) in placed.iter().enumerate() {
+                    #[allow(clippy::cast_precision_loss)]
+                    let due = start + Duration::from_secs_f64(k as f64 * beat);
+                    worst = worst.max(apart_ns(*placed, due));
+                }
+                eprintln!(
+                    "{bpm} beats a minute, {how}: {} plays placed, each within {worst} ns of its beat, the least \
+                     {:.1} ms ahead of it",
+                    placed.len(),
+                    least_ahead.as_secs_f64() * 1000.0
+                );
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let beats = (6.0 / beat) as usize;
+                assert!(
+                    placed.len() > beats,
+                    "{bpm} {how}: every beat placed, in its order"
+                );
+                assert!(worst <= 1_000, "{bpm} {how}: {worst} ns from the beat");
+                assert_eq!(
+                    output.played(),
+                    0,
+                    "{bpm} {how}: no cue's play starts in its frame"
+                );
+                // Every pass ran its other actions in its frame: a `send` a beat but the bar's first.
+                let sends = events.page(&id("s1"), 0, None).events.len();
+                assert!(sends + 2 >= beats * 3 / 4, "{bpm} {how}: {sends} sends");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pause_a_seek_a_change_of_tempo_or_of_loop_takes_back_what_was_placed_past_it() {
+        use crate::control::tests::TestDir;
+        use sounding::{board, document, id};
+
+        let dir = TestDir::new("clocks-taken-back");
+        let (s1, song) = (id("s1"), id("song"));
+        // At 60 beats a minute, a cue each 0.2 beats: two passes, at 0 and 0.2 s, within the look ahead.
+        let wire = json!({"tempo": {"value": "bpm"}, "loop": [0, 16], "cues": [
+            {"every": 0.2, "do": [{"sound": "tick", "transport": "play"}]}
+        ]});
+        let output = Placings::default();
+        let (mut boards, _) = board(&dir, wire.clone(), 60.0, Box::new(output.clone()), true);
+        let start = Instant::now();
+        let at = |secs: f64| start + Duration::from_secs_f64(secs);
+        let play = |boards: &mut Boards, when: Instant| {
+            boards
+                .move_clock(&s1, &song, &song, None, Some(Transport::Play), when)
+                .unwrap();
+            boards.place_ahead(when);
+        };
+
+        play(&mut boards, start);
+        assert_eq!(output.instants(), [start, at(0.2)]);
+        // A pause at 0.1 s takes back the pass at 0.2 s; the one at 0 has started.
+        boards
+            .move_clock(&s1, &song, &song, None, Some(Transport::Pause), at(0.1))
+            .unwrap();
+        assert!(!output.handle(0).stopped());
+        assert!(output.handle(1).stopped());
+        boards.place_ahead(at(0.11));
+        assert_eq!(output.instants().len(), 2, "a paused clock places nothing");
+
+        // Played again from 0.1 at 1 s: the pass at 0.2 at 1.1 s; a seek to 10 at 1.05 s takes it back, and places
+        // from 10 at once.
+        play(&mut boards, at(1.0));
+        assert_eq!(output.instants()[2], at(1.1));
+        boards
+            .move_clock(&s1, &song, &song, Some(10.0), None, at(1.05))
+            .unwrap();
+        assert!(output.handle(2).stopped());
+        boards.place_ahead(at(1.05));
+        assert_eq!(output.instants()[3..], [at(1.05), at(1.25)]);
+
+        // A stop of the tick at 1.1 s, as the first has started, stops it and takes back the pass at 1.25 s, which the
+        // end of the frame places again: a stop ends what plays, not the beats to come.
+        boards.sounds.tick(at(1.06));
+        let tick = boards.find(&s1, &song).unwrap().items[0].clone();
+        assert_eq!(tick.id, id("tick"));
+        boards.sounds.ask(
+            (Source::Agent, false),
+            (&s1, &song),
+            &tick,
+            SoundTransport::Stop,
+            at(1.1),
+        );
+        assert!(output.handle(3).stopped() && output.handle(4).stopped());
+        boards.place_ahead(at(1.1));
+        assert_eq!(output.instants()[5..], [at(1.25)]);
+
+        // A change of tempo, made now, takes back what is placed past now, and places it again at the new tempo.
+        let now = Instant::now();
+        boards
+            .move_clock(&s1, &song, &song, Some(0.0), None, now)
+            .unwrap();
+        boards.place_ahead(now);
+        let placed = output.instants().len();
+        assert_eq!(
+            output.instants()[placed - 2..],
+            [now, now + Duration::from_millis(200)]
+        );
+        let values = State::from([(id("bpm"), StateValue::Number(30.0))]);
+        boards.set_state(&s1, &song, &values).unwrap();
+        let changed = Instant::now();
+        assert!(
+            changed < now + Duration::from_millis(200),
+            "the test ran in time"
+        );
+        assert!(
+            output.handle(placed - 1).stopped(),
+            "taken back at the change"
+        );
+        assert!(!output.handle(placed - 2).stopped());
+        boards.place_ahead(changed + Duration::from_millis(300));
+        // The clock ran at 60 beats a minute from `now` to the change, and at 30 from there: the pass at 0.2 comes
+        // 0.4 s after `now`, less the time to the change.
+        let again = output.instants()[placed];
+        let due = now + Duration::from_millis(400) - (changed - now);
+        assert!(
+            apart_ns(again, due) <= 1_000 + (changed - now).as_nanos(),
+            "the pass at 0.2 beats again, at 30 beats a minute: {:?} from {:?}",
+            again - now,
+            due - now
+        );
+
+        // A new loop, as a document declares the clock anew, takes back what is placed.
+        let placed = output.instants().len();
+        let mut looped = wire.clone();
+        looped["loop"] = json!([0, 8]);
+        boards
+            .apply(&s1, &song, document(&dir, looped, 30.0), false)
+            .unwrap();
+        assert!(output.handle(placed - 1).stopped());
+    }
+
+    #[test]
+    fn a_board_not_allowed_places_nothing_its_cues_ask_in_their_frames_and_nothing_wakes_it_early()
+    {
+        use crate::control::tests::TestDir;
+        use sounding::{board, id};
+
+        let dir = TestDir::new("clocks-not-allowed");
+        let (s1, song) = (id("s1"), id("song"));
+        let wire = json!({"tempo": 60, "cues": [{"every": 1, "do": [{"sound": "tick", "transport": "play"}]}]});
+        let output = Placings::default();
+        let (mut boards, mut events) = board(&dir, wire, 60.0, Box::new(output.clone()), false);
+        let start = Instant::now();
+        boards
+            .move_clock(&s1, &song, &song, None, Some(Transport::Play), start)
+            .unwrap();
+        boards.place_ahead(start);
+        assert_eq!(
+            boards.next_cue(),
+            Some(start),
+            "the cue at 0, not a placing"
+        );
+        for at in [0.01, 1.01, 2.01] {
+            frame(
+                &mut boards,
+                &mut events,
+                start + Duration::from_secs_f64(at),
+            );
+        }
+        assert!(output.instants().is_empty());
+        assert_eq!(output.played(), 0, "refused in its frame");
+        assert!(boards.sounds.asks(&s1, &song));
+        assert_eq!(
+            boards.next_cue(),
+            Some(start + Duration::from_secs(3)),
+            "the next cue wakes it, and nothing before"
+        );
+    }
+
+    #[test]
+    fn a_press_that_plays_a_click_and_starts_its_clock_allows_sound_and_sounds_once_as_it_starts() {
+        use crate::actions::{self, Budget};
+        use crate::control::tests::TestDir;
+        use crate::sound::Silent;
+        use sounding::{board, id};
+
+        let dir = TestDir::new("clocks-start");
+        let (s1, song) = (id("s1"), id("song"));
+        // A metronome at 120 beats a minute, four beats a bar, as `canvas guitar metronome` writes it.
+        let wire = json!({"tempo": {"value": "bpm"}, "loop": [0, 4], "cues": [
+            {"at": 0, "do": [{"sound": "accent", "transport": "play"}]},
+            {"every": 1, "from": 1, "do": [{"sound": "tick", "transport": "play"}]}
+        ]});
+        let silent = Silent::default();
+        let (mut boards, mut events) = board(&dir, wire, 120.0, Box::new(silent.clone()), false);
+        let start: Vec<actions::Run> = vec![actions::Run {
+            trigger: Trigger::Item {
+                item: id("start"),
+                label: Some("Start".into()),
+                point: None,
+                shape: None,
+                link: None,
+            },
+            actions: serde_json::from_value(json!([
+                {"clock": "song", "seek": 0, "transport": "play"},
+                {"sound": "accent", "transport": "play"}
+            ]))
+            .unwrap(),
+        }];
+        let pressed = Instant::now();
+        actions::perform(
+            Source::StandIn,
+            &s1,
+            &song,
+            &start,
+            &mut Budget::default(),
+            &mut boards,
+            &mut events,
+        );
+        assert!(boards.sounds.allowed(&s1, &song), "the press allows sound");
+        let mut at = Instant::now();
+        boards.place_ahead(at);
+        let until = at + Duration::from_millis(4_200);
+        while at < until {
+            at += Duration::from_micros(16_667);
+            frame(&mut boards, &mut events, at);
+        }
+
+        let heard = silent.heard();
+        let accent = |what: &crate::sound::Played| what.to_string().contains("3000 Hz");
+        let at_once: Vec<_> = heard.iter().filter(|heard| !heard.placed).collect();
+        assert_eq!(
+            at_once.len(),
+            1,
+            "the press's click alone plays at once: {heard:?}"
+        );
+        assert!(accent(&at_once[0].what));
+        let placed: Vec<_> = heard.iter().filter(|heard| heard.placed).collect();
+        // Beats 1 to 8: the first beat is the press's click, and is not placed again.
+        let first_tick = placed[0].at;
+        let beat0 = first_tick - Duration::from_millis(500);
+        assert!(at_once[0].at >= beat0 && at_once[0].at < pressed + Duration::from_millis(100));
+        let beats: Vec<(u128, bool)> = placed
+            .iter()
+            .map(|heard| {
+                (
+                    heard.at.duration_since(beat0).as_nanos(),
+                    accent(&heard.what),
+                )
+            })
+            .collect();
+        assert_eq!(
+            beats[..8],
+            [
+                (500_000_000, false),
+                (1_000_000_000, false),
+                (1_500_000_000, false),
+                (2_000_000_000, true),
+                (2_500_000_000, false),
+                (3_000_000_000, false),
+                (3_500_000_000, false),
+                (4_000_000_000, true),
+            ]
+        );
+    }
+
+    /// A board whose clock plays `tick` at each beat at 120 beats a minute from 1 s before `now` and `ahead`, so that
+    /// its third beat, at 1 s, comes `ahead` after `now`, and the frame at `now` has placed it: the board, its output,
+    /// and that beat's instant.
+    fn beat_ahead(
+        dir: &crate::control::tests::TestDir,
+        wire: &serde_json::Value,
+        ahead: Duration,
+        now: Instant,
+    ) -> (Boards, EventLog, Placings, Instant) {
+        use sounding::{board, id};
+
+        let output = Placings::default();
+        let (mut boards, mut events) =
+            board(dir, wire.clone(), 120.0, Box::new(output.clone()), true);
+        let start = now + ahead - Duration::from_secs(1);
+        boards
+            .move_clock(
+                &id("s1"),
+                &id("song"),
+                &id("song"),
+                None,
+                Some(Transport::Play),
+                start,
+            )
+            .unwrap();
+        frame(&mut boards, &mut events, now);
+        let beat = start + Duration::from_secs(1);
+        assert_eq!(output.instants(), [beat], "the third beat placed");
+        (boards, events, output, beat)
+    }
+
+    /// How often the beat placed first sounds, as the device plays it: once when it is kept, or when it was cut once
+    /// the device had computed it, as it was in its buffer, `committed`; and once more for each play placed after it.
+    fn sounded(output: &Placings, committed: bool) -> usize {
+        usize::from(!output.handle(0).stopped() || committed) + output.instants().len() - 1
+    }
+
+    #[test]
+    fn what_the_device_computed_is_committed_a_change_of_tempo_or_a_stop_near_a_beat_sounds_it_once()
+     {
+        use crate::control::tests::TestDir;
+        use crate::sound::SILENT_REQUEST;
+        use sounding::{document, id};
+
+        let dir = TestDir::new("clocks-committed");
+        let (s1, song) = (id("s1"), id("song"));
+        let wire = json!({"tempo": {"value": "bpm"}, "cues": [{"every": 1, "do": [{"sound": "tick", "transport": "play"}]}]});
+        for ms in (0..=60).step_by(5) {
+            let ahead = Duration::from_millis(ms);
+
+            // A change of tempo, `ahead` before the beat: as the board's values change at once, in real time.
+            let (mut boards, _, output, beat) = beat_ahead(&dir, &wire, ahead, Instant::now());
+            let changed = Instant::now();
+            let values = State::from([(id("bpm"), StateValue::Number(130.0))]);
+            boards.set_state(&s1, &song, &values).unwrap();
+            boards.place_ahead(Instant::now());
+            let committed = beat < changed + SILENT_REQUEST;
+            assert!(
+                !committed || !output.handle(0).stopped(),
+                "{ms} ms: a change of tempo never cuts what the device computed"
+            );
+            assert_eq!(sounded(&output, committed), 1, "{ms} ms: a change of tempo");
+
+            // A stop of the item by the agent, `ahead` before the beat.
+            let now = Instant::now();
+            let (mut boards, _, output, beat) = beat_ahead(&dir, &wire, ahead, now);
+            let tick = boards.find(&s1, &song).unwrap().items[0].clone();
+            boards.sounds.ask(
+                (Source::Agent, false),
+                (&s1, &song),
+                &tick,
+                SoundTransport::Stop,
+                now,
+            );
+            boards.place_ahead(now);
+            let committed = beat < now + SILENT_REQUEST;
+            assert!(
+                !committed || beat <= now || !output.handle(0).stopped(),
+                "{ms} ms: a stop before the beat never cuts what the device computed"
+            );
+            assert_eq!(sounded(&output, committed), 1, "{ms} ms: a stop");
+
+            // The clock declared anew, as a new loop does, in real time: its new epoch places the beat no second time,
+            // and its frame does not play it.
+            let (mut boards, mut events, output, beat) =
+                beat_ahead(&dir, &wire, ahead, Instant::now());
+            let changed = Instant::now();
+            let mut looped = wire.clone();
+            looped["loop"] = json!([0, 64]);
+            boards
+                .apply(&s1, &song, document(&dir, looped, 120.0), false)
+                .unwrap();
+            boards.place_ahead(Instant::now());
+            let committed = beat < changed + SILENT_REQUEST;
+            let played = output.played();
+            frame(&mut boards, &mut events, beat + Duration::from_millis(10));
+            assert!(
+                !committed || !output.handle(0).stopped(),
+                "{ms} ms: a clock declared anew never cuts what the device computed"
+            );
+            assert_eq!(
+                sounded(&output, committed),
+                1,
+                "{ms} ms: a clock declared anew"
+            );
+            assert_eq!(output.played(), played, "{ms} ms: its frame passes over it");
+        }
+
+        // A pause inside the horizon cuts the beat, and nothing is placed again.
+        let now = Instant::now();
+        let (mut boards, _, output, _) = beat_ahead(&dir, &wire, Duration::from_millis(20), now);
+        boards
+            .move_clock(&s1, &song, &song, None, Some(Transport::Pause), now)
+            .unwrap();
+        boards.place_ahead(now);
+        assert!(output.handle(0).stopped());
+        assert_eq!(output.instants().len(), 1);
+    }
+
+    #[test]
+    fn placing_stops_at_the_first_pass_of_a_cue_that_moves_its_own_clock() {
+        use crate::control::tests::TestDir;
+        use sounding::{board, id};
+
+        let dir = TestDir::new("clocks-moving-cue");
+        let (s1, song) = (id("s1"), id("song"));
+        let start = Instant::now();
+        let at = |secs: f64| start + Duration::from_secs_f64(secs);
+        let frames = |boards: &mut Boards, events: &mut EventLog, until: f64| {
+            let mut secs = 0.0;
+            while secs < until {
+                secs += 1.0 / 60.0;
+                frame(boards, events, at(secs.min(until)));
+            }
+        };
+        let play = |boards: &mut Boards| {
+            boards
+                .move_clock(&s1, &song, &song, None, Some(Transport::Play), start)
+                .unwrap();
+            boards.place_ahead(start);
+        };
+
+        // A cue at beat 4 that seeks to 0, before a cue each beat that plays: nothing is placed past beat 4.
+        let seeks = json!({"tempo": 60, "cues": [
+            {"at": 4, "do": [{"clock": "song", "seek": 0}]},
+            {"every": 1, "do": [{"sound": "tick", "transport": "play"}]}
+        ]});
+        let output = Placings::default();
+        let (mut boards, mut events) = board(&dir, seeks, 60.0, Box::new(output.clone()), true);
+        play(&mut boards);
+        frames(&mut boards, &mut events, 3.99);
+        assert_eq!(output.instants(), [at(0.0), at(1.0), at(2.0), at(3.0)]);
+        assert_eq!(
+            boards.next_cue(),
+            Some(at(4.0)),
+            "the seek's own cue wakes it, and no placing before"
+        );
+        assert_eq!(output.played(), 0);
+
+        // A cue that pauses at beat 8, and a sound at 8.25: none is placed at 8.25.
+        let pauses = json!({"tempo": 60, "cues": [
+            {"at": 8, "do": [{"clock": "song", "transport": "pause"}]},
+            {"at": 8.25, "do": [{"sound": "tick", "transport": "play"}]}
+        ]});
+        let output = Placings::default();
+        let (mut boards, mut events) = board(&dir, pauses, 60.0, Box::new(output.clone()), true);
+        play(&mut boards);
+        frames(&mut boards, &mut events, 7.99);
+        assert_eq!(boards.next_cue(), Some(at(8.0)));
+        frames(&mut boards, &mut events, 9.0);
+        assert!(output.instants().is_empty());
+        assert_eq!(output.played(), 0);
+    }
+
+    #[test]
+    fn a_stop_a_cue_runs_acts_as_of_its_beat_and_leaves_the_play_placed_on_it() {
+        use crate::control::tests::TestDir;
+        use sounding::{board, id};
+
+        let dir = TestDir::new("clocks-cue-stop");
+        let (s1, song) = (id("s1"), id("song"));
+        let tick = id("tick");
+        for (how, wire, late) in [
+            (
+                "[stop, play] in one cue",
+                json!({"tempo": 60, "cues": [
+                    {"every": 1, "do": [{"sound": "tick", "transport": "stop"}, {"sound": "tick", "transport": "play"}]}
+                ]}),
+                Duration::from_millis(10),
+            ),
+            (
+                "a stop's cue before a play's on one beat, run late in its frame",
+                json!({"tempo": 60, "cues": [
+                    {"every": 1, "do": [{"sound": "tick", "transport": "stop"}]},
+                    {"every": 1, "do": [{"sound": "tick", "transport": "play"}]}
+                ]}),
+                Duration::from_millis(25),
+            ),
+        ] {
+            let output = Placings::default();
+            let (mut boards, mut events) = board(&dir, wire, 60.0, Box::new(output.clone()), true);
+            let start = Instant::now();
+            boards
+                .move_clock(&s1, &song, &song, None, Some(Transport::Play), start)
+                .unwrap();
+            boards.place_ahead(start);
+            for beat in 0..3u32 {
+                let on = start + Duration::from_secs(beat.into());
+                if beat > 0 {
+                    frame(&mut boards, &mut events, on - Duration::from_millis(200));
+                }
+                frame(&mut boards, &mut events, on + late);
+                assert!(
+                    boards.sounds.sounding(&s1, &song, &tick),
+                    "{how}: beat {beat} sounds"
+                );
+                let index = usize::try_from(beat).unwrap();
+                assert!(
+                    !output.handle(index).stopped(),
+                    "{how}: beat {beat} is not stopped"
+                );
+                assert_eq!(
+                    output.instants().len(),
+                    index + 1,
+                    "{how}: beat {beat} placed once"
+                );
+            }
+            assert_eq!(output.played(), 0, "{how}: nothing plays again in a frame");
+        }
+    }
+
+    #[test]
+    fn a_stop_just_after_or_before_a_beat_leaves_it_sounding_at_most_once_and_the_next_beats_on_time()
+     {
+        use crate::control::tests::TestDir;
+        use sounding::{board, id};
+
+        let dir = TestDir::new("clocks-stop-near");
+        let (s1, song) = (id("s1"), id("song"));
+        let wire = json!({"tempo": 60, "cues": [{"every": 1, "do": [{"sound": "tick", "transport": "play"}]}]});
+        for stop in [1.01, 0.97] {
+            let output = Placings::default();
+            let (mut boards, mut events) =
+                board(&dir, wire.clone(), 60.0, Box::new(output.clone()), true);
+            let start = Instant::now();
+            let at = |secs: f64| start + Duration::from_secs_f64(secs);
+            boards
+                .move_clock(&s1, &song, &song, None, Some(Transport::Play), start)
+                .unwrap();
+            boards.place_ahead(start);
+            frame(&mut boards, &mut events, at(0.8));
+            assert_eq!(output.instants(), [at(0.0), at(1.0)]);
+            // The agent stops the tick, before a frame looks.
+            let tick = boards.find(&s1, &song).unwrap().items[0].clone();
+            boards.sounds.ask(
+                (Source::Agent, false),
+                (&s1, &song),
+                &tick,
+                SoundTransport::Stop,
+                at(stop),
+            );
+            boards.place_ahead(at(stop));
+            assert_eq!(
+                output.handle(1).stopped(),
+                stop > 1.0,
+                "a stop at {stop} s stops the beat only once it sounds"
+            );
+            let mut secs = stop;
+            while secs < 3.1 {
+                secs += 1.0 / 60.0;
+                frame(&mut boards, &mut events, at(secs));
+            }
+            assert_eq!(
+                output.instants(),
+                [at(0.0), at(1.0), at(2.0), at(3.0)],
+                "a stop at {stop} s: the beat at 1 s placed once, the next on time"
+            );
+            assert_eq!(
+                output.played(),
+                0,
+                "a stop at {stop} s: no frame plays it again"
+            );
+        }
     }
 
     #[test]
