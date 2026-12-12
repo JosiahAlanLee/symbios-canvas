@@ -1,6 +1,7 @@
 //! The words of a command line after the command's name: the arguments a command takes in order, its options with
 //! a value (`--title T` or `--title=T`), and its flags (`--all`). A command names what it takes, and anything else
-//! is refused with a hint at how to run it, so that a misspelt option never passes unnoticed.
+//! is refused with a hint at how to run it, so that a misspelt option never passes unnoticed. An option is given once,
+//! unless the command names it among those it takes again and again, such as `--mark` of `canvas code`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +20,9 @@ pub struct Takes {
     pub values: &'static [&'static str],
     /// The flags it takes, without their `--`.
     pub flags: &'static [&'static str],
+    /// The options of `values` it takes more than once, each time with a value of its own, such as `--mark 3
+    /// --mark 7-9`; every other option is refused when it is given twice.
+    pub repeats: &'static [&'static str],
 }
 
 /// The words read by what a command takes.
@@ -26,16 +30,17 @@ pub struct Takes {
 pub struct Words {
     arguments: Vec<String>,
     values: BTreeMap<&'static str, String>,
+    repeated: BTreeMap<&'static str, Vec<String>>,
     flags: BTreeSet<&'static str>,
     help: bool,
 }
 
 impl Words {
-    /// Reads `words` by what `takes` says. An option or flag the command does not take, an option without its value,
-    /// an option or a flag given twice, and an argument too many or too few are each refused with
-    /// [`Code::BadArguments`]. `-h` or `--help` where an option may stand asks for the command's help, whatever
-    /// else the line holds ([`Words::asks_help`]). No argument begins with `-`: a word that does is an option. No id
-    /// does, and a file whose name does is named `./-name`.
+    /// Reads `words` by what `takes` says. An option or flag the command does not take, an option without its value, a
+    /// flag or an option it does not take more than once ([`Takes::repeats`]) given twice, and an argument too many or
+    /// too few are each refused with [`Code::BadArguments`]. `-h` or `--help` where an option may stand asks for the
+    /// command's help, whatever else the line holds ([`Words::asks_help`]). No argument begins with `-`: a word that
+    /// does is an option. No id does, and a file whose name does is named `./-name`.
     pub fn read(takes: &Takes, words: &[String]) -> Result<Self, Failure> {
         let mut read = Self::default();
         let mut words = words.iter();
@@ -68,7 +73,9 @@ impl Words {
                         .cloned()
                         .ok_or_else(|| refused(takes, format!("`--{name}` needs a value")))?,
                 };
-                if read.values.insert(known, value).is_some() {
+                if takes.repeats.contains(known) {
+                    read.repeated.entry(known).or_default().push(value);
+                } else if read.values.insert(known, value).is_some() {
                     return Err(refused(takes, format!("`--{name}` is given twice")));
                 }
             } else if let Some(known) = takes.flags.iter().find(|known| **known == name) {
@@ -135,6 +142,12 @@ impl Words {
         self.values.get(name).map(String::as_str)
     }
 
+    /// The values of an option the command takes more than once ([`Takes::repeats`]), in the order they were given;
+    /// none when it was not given.
+    pub fn values(&self, name: &str) -> &[String] {
+        self.repeated.get(name).map_or(&[], Vec::as_slice)
+    }
+
     /// Whether a flag was given.
     pub fn flag(&self, name: &str) -> bool {
         self.flags.contains(name)
@@ -174,6 +187,7 @@ mod tests {
         arguments: &["<board>"],
         values: &["revision", "session"],
         flags: &["all"],
+        repeats: &[],
     };
 
     fn words(line: &[&str]) -> Vec<String> {
@@ -234,6 +248,7 @@ mod tests {
             arguments: &["<hash>..."],
             values: &[],
             flags: &[],
+            repeats: &[],
         };
 
         let read = Words::read(&HAS, &words(&["a", "b", "c"])).unwrap();
@@ -252,6 +267,7 @@ mod tests {
             arguments: &["<board>", "[<name>...]"],
             values: &[],
             flags: &[],
+            repeats: &[],
         };
 
         let all = Words::read(&GET_STATE, &words(&["song"])).unwrap();
@@ -261,6 +277,37 @@ mod tests {
         assert_eq!(all.arguments_from(1), Vec::<String>::new());
         assert_eq!(some.arguments_from(1), words(&["bpm", "key"]));
         assert!(none.message.contains("needs <board>"), "{}", none.message);
+    }
+
+    #[test]
+    fn an_option_the_command_takes_again_and_again_keeps_each_value_in_its_order() {
+        const CODE: Takes = Takes {
+            name: "code",
+            usage: "canvas code <file> [--mark <n>]...",
+            arguments: &["<file>"],
+            values: &["mark", "board"],
+            flags: &[],
+            repeats: &["mark"],
+        };
+
+        let read = Words::read(
+            &CODE,
+            &words(&["a.rs", "--mark", "3", "--mark=7-9", "--board", "b"]),
+        )
+        .unwrap();
+        let none = Words::read(&CODE, &words(&["a.rs"])).unwrap();
+        let twice =
+            Words::read(&CODE, &words(&["a.rs", "--board", "b", "--board", "c"])).unwrap_err();
+
+        assert_eq!(read.values("mark"), words(&["3", "7-9"]));
+        assert_eq!(read.value("mark"), None);
+        assert_eq!(read.value("board"), Some("b"));
+        assert!(none.values("mark").is_empty());
+        assert!(
+            twice.message.contains("`--board` is given twice"),
+            "{}",
+            twice.message
+        );
     }
 
     #[test]

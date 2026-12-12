@@ -10,7 +10,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
     Bytes, Cell, Code, Content, ContentHash, Control, Failure, Kind, MAX_CONTENT_BYTES,
-    MAX_SMALL_LINE_BYTES, Node, StoredTable, describe,
+    MAX_SMALL_LINE_BYTES, Node, StoredTable, describe, read_code, read_styled,
 };
 
 use crate::Env;
@@ -20,13 +20,24 @@ use crate::known::{self, Described};
 /// in the order of [`Content::KINDS`], but the controls, which no file holds ([`CONTROL_FROM`]). `canvas content
 /// put` reads a kind from the same, and `--hash` names one the canvas's store holds in place of any ([`NAMED`]).
 /// The rest of what `canvas kinds` says comes from the protocol crate.
-const KINDS: [(&str, &str, &[&str]); 4] = [
+const KINDS: [(&str, &str, &[&str]); 6] = [
     ("text", "a UTF-8 text file, or stdin", &[]),
     ("markdown", "a UTF-8 Markdown file, or stdin", &[]),
     ("image", "a PNG or JPEG file, or stdin", &["--alt"]),
     (
         "table",
         "CSV with a header row, or the JSON object {\"columns\": [...], \"rows\": [[...], ...]}, as a file or stdin",
+        &[],
+    ),
+    (
+        "styled",
+        "the JSON object {\"spans\": [...]}, as a file or stdin",
+        &[],
+    ),
+    (
+        "code",
+        "the JSON object {\"lines\": [...], \"first\": ..., \"diff\": ..., \"marks\": [...]}, of which only `lines` \
+         is needed, as a file or stdin",
         &[],
     ),
 ];
@@ -308,6 +319,11 @@ fn content(kind: &str, bytes: Vec<u8>, alt: Option<&str>) -> Result<Content, Fai
             alt: alt.map(str::to_owned),
         },
         "table" => table(&text(bytes)?)?,
+        // Read as the canvas reads one its store holds, its spans and lines counted as they are read.
+        "styled" => Content::Styled {
+            spans: read_styled(without_bom(&bytes))?,
+        },
+        "code" => Content::Code(read_code(without_bom(&bytes))?),
         other => {
             return Err(Failure::new(
                 Code::Internal,
@@ -318,6 +334,11 @@ fn content(kind: &str, bytes: Vec<u8>, alt: Option<&str>) -> Result<Content, Fai
     };
     content.check()?;
     Ok(content)
+}
+
+/// `bytes` without the byte order mark at their start, which some editors write.
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix("\u{feff}".as_bytes()).unwrap_or(bytes)
 }
 
 /// A table from the JSON object of its columns and rows, or else from CSV whose first record names the columns.
@@ -538,6 +559,73 @@ mod tests {
             ),
         ] {
             let failure = content(kind, bytes.to_vec(), alt).unwrap_err();
+            assert_eq!(failure.code, code, "{kind}: {}", failure.message);
+            assert!(
+                failure.message.contains(says),
+                "{kind}: {}",
+                failure.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_styled_text_and_a_code_view_are_read_from_their_json_and_kept_as_the_canvas_keeps_them() {
+        let styled = content(
+            "styled",
+            br#"{"spans": [{"text": "fn", "color": "purple", "strong": true}, {"text": " x"}]}"#
+                .to_vec(),
+            None,
+        )
+        .unwrap();
+        let code = content(
+            "code",
+            br#"{"diff": true, "lines": [{"text": "a", "change": "removed"}, "b"], "first": 1}"#
+                .to_vec(),
+            None,
+        )
+        .unwrap();
+
+        // Kept as a call that carries the same content keeps it, so that both sides name it by one hash.
+        for (read, carried) in [
+            (
+                &styled,
+                json!({"kind": "styled", "spans": [{"text": "fn", "color": "purple", "strong": true}, {"text": " x"}]}),
+            ),
+            (
+                &code,
+                json!({"kind": "code", "lines": [{"text": "a", "change": "removed"}, "b"], "diff": true}),
+            ),
+        ] {
+            let carried: Content = serde_json::from_value(carried).unwrap();
+            assert_eq!(read, &carried);
+            assert_eq!(read.stored().unwrap(), carried.stored().unwrap());
+        }
+        assert_eq!(
+            std::str::from_utf8(&code.stored().unwrap()).unwrap(),
+            r#"{"lines":[{"text":"a","change":"removed"},"b"],"diff":true}"#
+        );
+        for (kind, bytes, code, says) in [
+            (
+                "styled",
+                &b"red,blue"[..],
+                Code::BadContent,
+                "not a styled text",
+            ),
+            (
+                "styled",
+                br#"{"spans": [{"text": "a", "size": 9}]}"#,
+                Code::BadContent,
+                "`spans[0].size`",
+            ),
+            ("code", br#"{"lines": []}"#, Code::BadContent, "no lines"),
+            (
+                "code",
+                br#"{"lines": ["a"], "marks": [{"lines": [3, 1]}]}"#,
+                Code::BadContent,
+                "`marks[0]`",
+            ),
+        ] {
+            let failure = content(kind, bytes.to_vec(), None).unwrap_err();
             assert_eq!(failure.code, code, "{kind}: {}", failure.message);
             assert!(
                 failure.message.contains(says),

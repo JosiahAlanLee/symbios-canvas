@@ -8,9 +8,13 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::action::check_actions;
 use crate::control::{Button, ChoiceOption, ChoiceStyle, Control, Field, Number, Slider, Toggle};
+use crate::span::{
+    self, CodeLine, CodeMark, CodeView, Span, StoredStyled, WireLines, capped_marks, capped_spans,
+    check_styled, wire_lines,
+};
 use crate::{
     Action, Bytes, Code, ContentHash, Failure, Id, Live, MAX_BOARD_MARKS, MAX_CONTENT_BYTES,
-    MAX_LABEL_BYTES, MAX_MARKS, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, Problem,
+    MAX_LABEL_BYTES, MAX_LINKS, MAX_MARKS, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, Problem,
 };
 
 /// An item as an agent puts it on a board: `item_put`. A put on an id the board already has replaces that item in
@@ -31,17 +35,24 @@ pub struct Item {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mark: bool,
     /// Regions of an image that the agent marks, in its pixels, each drawn over the image with its words ([`Mark`]):
-    /// on an image only, at most [`MAX_MARKS`] ([`Item::check_marks`]). None when not given.
+    /// on an image only, at most [`MAX_MARKS`] ([`Item::check_marks`]); a code view's marks are in its content
+    /// ([`CodeView::marks`]). None when not given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<Mark>,
     /// What the item shows.
     pub content: Content,
     /// What the item does by itself, `do` on the wire: the actions a press of a button runs in place of its `press`
     /// event, those a field runs as the person presses the key that sends (Enter in a field of one line, Ctrl+Enter
-    /// in one of several), and those a text, a Markdown, an image or a table runs as the person clicks it. None when
-    /// not given; a toggle, a choice, a slider and a number take none ([`Item::check_do`]).
+    /// in one of several), and those a text, a Markdown, an image, a table, a styled text or a code view runs as the
+    /// person clicks it. None when not given; a toggle, a choice, a slider and a number take none
+    /// ([`Item::check_do`]).
     #[serde(rename = "do", default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// A styled text's links, each a name with the actions a click on a span that names it runs, in place of the
+    /// item's `do` ([`Links`]): on a styled text only, at most [`MAX_LINKS`] ([`Item::check_links`]). None when not
+    /// given.
+    #[serde(default, skip_serializing_if = "Links::is_empty")]
+    pub links: Links,
     /// Its live properties, `live` on the wire: each property it gives as an expression the board's values decide as
     /// the board is drawn, in place of what the item says without it ([`Live`]). None when not given.
     #[serde(default, skip_serializing_if = "Live::is_empty")]
@@ -57,11 +68,25 @@ impl Item {
     }
 
     /// Whether its `do` keeps its rules, whatever the board declares: only a kind that takes one has it, a button,
-    /// a field, a text, a Markdown, an image or a table; a button has `value`, `do` or both; and the list holds at
+    /// a field, a text, a Markdown, an image, a table, a styled text or a code view ([`KINDS_WITH_DO`]); a button has
+    /// `value`, `do` or both; and the list holds at
     /// most [`MAX_ACTIONS`](crate::MAX_ACTIONS) actions, each as [`Action::check`] checks it. Whether the board
     /// declares the values its actions name, the board checks ([`action_problems`](crate::action_problems)).
     pub fn check_do(&self) -> Result<(), Failure> {
         check_do(self.content.kind(), &self.content, &self.actions)
+    }
+
+    /// Whether its `links` keep their rules, whatever the board declares, after its `do`: only a styled text has them,
+    /// at most [`MAX_LINKS`], each name given once and each list as a `do`'s ([`check_actions`]); and whether each
+    /// span of a styled text it carries names a link it has ([`check_span_links`](crate::check_span_links)). A
+    /// content named by its hash the canvas checks so, as it reads it from its store. Whether the board declares the
+    /// values the actions name, the board checks ([`action_problems`](crate::action_problems)).
+    pub fn check_links(&self) -> Result<(), Failure> {
+        self.links.check(self.content.kind())?;
+        if let Content::Styled { spans } = &self.content {
+            span::check_span_links(spans, &self.links)?;
+        }
+        Ok(())
     }
 
     /// Whether its `marks` keep their rules, after its `live`: only an image has them ([`check_marks_kind`]), at
@@ -96,7 +121,9 @@ impl Item {
 
 /// The kinds whose item takes a `do`: those the person presses, clicks or sends from. A toggle, a choice, a slider
 /// and a number change a value, which a `when` follows in their place.
-pub const KINDS_WITH_DO: [&str; 6] = ["button", "field", "text", "markdown", "image", "table"];
+pub const KINDS_WITH_DO: [&str; 8] = [
+    "button", "field", "text", "markdown", "image", "table", "styled", "code",
+];
 
 /// Whether an item of `kind`, showing `content`, can have `actions` as its `do` ([`Item::check_do`]).
 fn check_do(kind: &str, content: &Content, actions: &[Action]) -> Result<(), Failure> {
@@ -130,6 +157,110 @@ fn check_do(kind: &str, content: &Content, actions: &[Action]) -> Result<(), Fai
         ));
     }
     check_actions("do", actions)
+}
+
+/// A styled text's links, `links` beside its item's `do`: each a name, an id, with the list of actions a click on a
+/// span that names it runs, in place of the item's `do`. On the wire an object, in its order: `{"<name>": [<action>,
+/// ...], ...}`. It is read with every name as written, one given twice twice, so that the check tells it
+/// ([`Links::check`]).
+///
+/// ```json
+/// {"links": {"open": [{"send": "open"}], "next": [{"step": "page"}]}}
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Links(pub Vec<(Id, Vec<Action>)>);
+
+impl Links {
+    /// Whether it has no link.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The actions of the link named `name`; none when it has no such link.
+    pub fn get(&self, name: &str) -> Option<&[Action]> {
+        self.0
+            .iter()
+            .find(|(link, _)| link.as_str() == name)
+            .map(|(_, actions)| actions.as_slice())
+    }
+
+    /// Whether it has a link named `name`.
+    pub fn has(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    /// Whether the links of an item of `kind` keep their rules, whatever the board declares: none on a kind other
+    /// than a styled text, [`Code::BadContent`]; at most [`MAX_LINKS`], [`Code::TooLarge`]; each name given once,
+    /// [`Code::BadContent`]; and each list of actions as a `do`'s ([`check_actions`]), at `links.<name>`.
+    pub fn check(&self, kind: &str) -> Result<(), Failure> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        if kind != "styled" {
+            return Err(Failure::new(
+                Code::BadContent,
+                format!("a {kind} takes no `links`: only a styled text's spans name links"),
+                "leave `links` out of the item, or give it a `do`, which runs as the person clicks it; a styled \
+                 text's span names one of its item's links with `link`",
+            ));
+        }
+        if self.0.len() > MAX_LINKS {
+            return Err(Failure::new(
+                Code::TooLarge,
+                format!(
+                    "the item has {} links, past the {MAX_LINKS} an item has",
+                    self.0.len()
+                ),
+                "give the item fewer links: spans may name one link, and a link's `send` carries its name",
+            ));
+        }
+        for (index, (name, actions)) in self.0.iter().enumerate() {
+            if self.0[..index].iter().any(|(before, _)| before == name) {
+                return Err(Failure::new(
+                    Code::BadContent,
+                    format!("the link `{name}` is given twice in `links`"),
+                    "give each link once, with every action it runs in its one list",
+                ));
+            }
+            check_actions(&format!("links.{name}"), actions)?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for Links {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, actions) in &self.0 {
+            map.serialize_entry(name, actions)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Links {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LinksVisitor;
+
+        impl<'de> Visitor<'de> for LinksVisitor {
+            type Value = Links;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object of links, each an id with the list of actions it runs")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Links, A::Error> {
+                let mut links = Vec::new();
+                while let Some(name) = map.next_key::<Id>()? {
+                    links.push((name, map.next_value::<Vec<Action>>()?));
+                }
+                Ok(Links(links))
+            }
+        }
+
+        deserializer.deserialize_map(LinksVisitor)
+    }
 }
 
 /// Whether a title, a caption or an image's words, which `what` names, keep to [`MAX_LABEL_BYTES`].
@@ -228,15 +359,22 @@ pub fn check_marks(marks: &[Mark]) -> Result<(), Failure> {
 }
 
 /// Whether an item of the kind `kind` can have `marks`: only an image has regions to mark, [`Code::BadContent`]
-/// otherwise. No marks fit every kind.
+/// otherwise, whose hint for a code view says that its marks go inside its content ([`CodeView::marks`]). No marks
+/// fit every kind.
 pub fn check_marks_kind(kind: &str, marks: &[Mark]) -> Result<(), Failure> {
     if marks.is_empty() || kind == "image" {
         return Ok(());
     }
+    let hint = if kind == "code" {
+        "a code view's marks go inside its content, as `marks` beside its `lines`, each {\"line\": n} or \
+         {\"lines\": [first, last]}; frame the whole item with `mark`: true"
+    } else {
+        "leave `marks` out, and frame the whole item with `mark`: true"
+    };
     Err(Failure::new(
         Code::BadContent,
         format!("a {kind} takes no `marks`: they are regions of an image, in its pixels"),
-        "leave `marks` out, and frame the whole item with `mark`: true",
+        hint,
     ))
 }
 
@@ -297,8 +435,9 @@ pub fn board_marks_problem<'a>(
 ///
 /// It is read through a flat shape of every kind's fields, so that serde reads a large table straight into place
 /// rather than copying it into a tree first, as it does for an enum whose tag decides its shape. A table's columns
-/// and cells are counted as they are read, and reading stops past [`MAX_TABLE_COLUMNS`] or [`MAX_TABLE_CELLS`]. It
-/// is written as the same flat object: `kind`, and the fields it has.
+/// and cells are counted as they are read, and reading stops past [`MAX_TABLE_COLUMNS`] or [`MAX_TABLE_CELLS`]; a
+/// styled text's spans and a code view's lines and spans so too, past [`MAX_SPANS`](crate::MAX_SPANS) and
+/// [`MAX_CODE_LINES`](crate::MAX_CODE_LINES). It is written as the same flat object: `kind`, and the fields it has.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "ContentWire")]
 pub enum Content {
@@ -327,10 +466,17 @@ pub enum Content {
         /// The rows, top to bottom, each with one cell per column.
         rows: Vec<Vec<Cell>>,
     },
+    /// A styled text: spans in colours, drawn as one wrapped flow ([`Span`]).
+    Styled {
+        /// The spans, in their order.
+        spans: Vec<Span>,
+    },
+    /// A code view: lines numbered, marked, and in a diff added and removed ([`CodeView`]).
+    Code(CodeView),
     /// A content the canvas's store holds already, named by its hash in place of the kind's own field, so that it
     /// travels once: `content_put` keeps one and answers its hash. Its bytes are what [`Content::stored`] gives for
-    /// the kind: a text's UTF-8, an image's file, a table as the JSON object of its columns and rows. The canvas
-    /// checks them as the kind when an item names them.
+    /// the kind: a text's UTF-8, an image's file, a table as the JSON object of its columns and rows, a styled text
+    /// or a code view as the JSON object of its fields. The canvas checks them as the kind when an item names them.
     Stored {
         /// The kind it shows as.
         kind: Kind,
@@ -361,6 +507,13 @@ impl Serialize for Content {
                 flat.columns = Some(columns);
                 flat.rows = Some(rows);
             }
+            Self::Styled { spans } => flat.spans = Some(spans),
+            Self::Code(view) => {
+                flat.lines = Some(&view.lines);
+                flat.first = (view.first != 1).then_some(view.first);
+                flat.diff = view.diff.then_some(true);
+                flat.marks = (!view.marks.is_empty()).then_some(&view.marks);
+            }
             Self::Stored { hash, alt, .. } => {
                 flat.hash = Some(hash);
                 flat.alt = alt.as_deref();
@@ -386,6 +539,16 @@ struct ContentOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     rows: Option<&'a [Vec<Cell>]>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    spans: Option<&'a [Span]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lines: Option<&'a [CodeLine]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    marks: Option<&'a [CodeMark]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     hash: Option<&'a ContentHash>,
     #[serde(skip_serializing_if = "Option::is_none")]
     alt: Option<&'a str>,
@@ -403,6 +566,10 @@ pub enum Kind {
     Image,
     /// A table.
     Table,
+    /// A styled text.
+    Styled,
+    /// A code view.
+    Code,
     /// A button, a control.
     Button,
     /// A toggle, a control.
@@ -419,11 +586,13 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, in the order of [`Content::KINDS`].
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Text,
         Self::Markdown,
         Self::Image,
         Self::Table,
+        Self::Styled,
+        Self::Code,
         Self::Button,
         Self::Toggle,
         Self::Choice,
@@ -439,6 +608,8 @@ impl Kind {
             Self::Markdown => "markdown",
             Self::Image => "image",
             Self::Table => "table",
+            Self::Styled => "styled",
+            Self::Code => "code",
             Self::Button => "button",
             Self::Toggle => "toggle",
             Self::Choice => "choice",
@@ -461,10 +632,10 @@ impl Kind {
 }
 
 impl Content {
-    /// Every kind's name, as `kind` carries it: the four kinds of content, then the controls ([`Control::KINDS`]).
-    pub const KINDS: [&'static str; 10] = [
-        "text", "markdown", "image", "table", "button", "toggle", "choice", "slider", "number",
-        "field",
+    /// Every kind's name, as `kind` carries it: the six kinds of content, then the controls ([`Control::KINDS`]).
+    pub const KINDS: [&'static str; 12] = [
+        "text", "markdown", "image", "table", "styled", "code", "button", "toggle", "choice",
+        "slider", "number", "field",
     ];
 
     /// The kind's name, as `kind` carries it.
@@ -474,14 +645,17 @@ impl Content {
             Self::Markdown { .. } => "markdown",
             Self::Image { .. } => "image",
             Self::Table { .. } => "table",
+            Self::Styled { .. } => "styled",
+            Self::Code(_) => "code",
             Self::Stored { kind, .. } => kind.name(),
             Self::Control(control) => control.kind(),
         }
     }
 
     /// Whether the canvas can show this: no content past [`MAX_CONTENT_BYTES`], an image in a format it reads, a
-    /// table whose rows and columns agree and that keeps to [`MAX_TABLE_COLUMNS`] and [`MAX_TABLE_CELLS`], a control
-    /// as [`Control::check`] checks it. A content named by its hash is checked by the canvas, from its store, when an
+    /// table whose rows and columns agree and that keeps to [`MAX_TABLE_COLUMNS`] and [`MAX_TABLE_CELLS`], a styled
+    /// text as [`check_styled`] checks it, a code view as [`CodeView::check`] checks it, a control as
+    /// [`Control::check`] checks it. A content named by its hash is checked by the canvas, from its store, when an
     /// item names it.
     pub fn check(&self) -> Result<(), Failure> {
         match self {
@@ -492,9 +666,11 @@ impl Content {
     }
 
     /// The content as the canvas keeps it, once [checked](Content::check): the bytes a held item's `hash` names
-    /// and its `size` counts. A text's or a Markdown source's UTF-8, an image's file, and a table as the JSON object
-    /// of its `columns` and `rows` ([`StoredTable`]). A content named by its hash carries no bytes: the store holds
-    /// them, and asking for them here is a bug; and so is asking for a control's, which has none.
+    /// and its `size` counts. A text's or a Markdown source's UTF-8, an image's file, a table as the JSON object of
+    /// its `columns` and `rows` ([`StoredTable`]), a styled text as the JSON object of its `spans` ([`StoredStyled`]),
+    /// and a code view as the JSON object of its fields ([`CodeView`]). A content named by its hash carries no
+    /// bytes: the store holds them, and asking for them here is a bug; and so is asking for a control's, which has
+    /// none.
     pub fn stored(&self) -> Result<Cow<'_, [u8]>, Failure> {
         let stored = match self {
             Self::Text { text } => Cow::Borrowed(text.as_bytes()),
@@ -511,15 +687,15 @@ impl Content {
             }
             Self::Table { columns, rows } => {
                 check_table(columns, rows)?;
-                Cow::Owned(
-                    serde_json::to_vec(&StoredTable { columns, rows }).map_err(|error| {
-                        Failure::new(
-                            Code::Internal,
-                            format!("the table could not be written as JSON: {error}"),
-                            "this is a bug in the canvas: report it with the table",
-                        )
-                    })?,
-                )
+                Cow::Owned(as_json(&StoredTable { columns, rows }, "table")?)
+            }
+            Self::Styled { spans } => {
+                check_styled(spans)?;
+                Cow::Owned(as_json(&StoredStyled { spans }, "styled text")?)
+            }
+            Self::Code(view) => {
+                view.check()?;
+                Cow::Owned(as_json(view, "code view")?)
             }
             Self::Stored { hash, .. } => {
                 return Err(Failure::new(
@@ -546,7 +722,11 @@ impl Content {
                 Code::TooLarge,
                 format!(
                     "the {} holds {} bytes, past the cap of {MAX_CONTENT_BYTES}",
-                    self.kind(),
+                    match self.kind() {
+                        "styled" => "styled text",
+                        "code" => "code view",
+                        kind => kind,
+                    },
                     stored.len()
                 ),
                 "show less at once: scale an image down, or split a text or a table over several items",
@@ -554,6 +734,17 @@ impl Content {
         }
         Ok(stored)
     }
+}
+
+/// `content`, a `what` as the store keeps it, written as JSON.
+fn as_json(content: &impl Serialize, what: &str) -> Result<Vec<u8>, Failure> {
+    serde_json::to_vec(content).map_err(|error| {
+        Failure::new(
+            Code::Internal,
+            format!("the {what} could not be written as JSON: {error}"),
+            format!("this is a bug in the canvas: report it with the {what}"),
+        )
+    })
 }
 
 /// A table as the canvas keeps it, and reads it back: `{"columns": [...], "rows": [[...], ...]}`.
@@ -631,20 +822,27 @@ thread_local! {
 
 /// While it lives, the tables read on this thread take their cells from one budget of [`MAX_TABLE_CELLS`], so that
 /// the tables of one call hold no more together than one table may: the canvas reads a `board_apply` or a
-/// `board_patch` so, which may carry many, and a client reads a document or a patch so before it sends one. A table read past what is left is refused as
-/// one past its caps is ([`table_cap_failure`]). It belongs to the thread it began on.
+/// `board_patch` so, which may carry many, and a client reads a document or a patch so before it sends one. A table
+/// read past what is left is refused as one past its caps is ([`content_cap_failure`]). The styled texts and code
+/// views a call carries take their spans from one budget of [`MAX_SPANS`](crate::MAX_SPANS) the same way; one read
+/// from a file's or the store's bytes ([`read_styled`](crate::read_styled), [`read_code`](crate::read_code)) travels
+/// by its hash and keeps a budget of its own. It belongs to the thread it began on.
 pub struct SharedCells {
     /// What was left when it began, given back when it ends.
     before: Option<usize>,
+    /// What was left of the spans' budget when it began, given back when it ends.
+    spans_before: Option<usize>,
     /// Not sent to another thread, whose budget it is not.
     _here: std::marker::PhantomData<*const ()>,
 }
 
 impl SharedCells {
-    /// Begins one budget for the tables read on this thread from now on.
+    /// Begins one budget for the tables read on this thread from now on, and one for the styled texts and code
+    /// views.
     pub fn begin() -> Self {
         Self {
             before: SHARED_CELLS.replace(Some(MAX_TABLE_CELLS)),
+            spans_before: span::begin_shared(),
             _here: std::marker::PhantomData,
         }
     }
@@ -653,6 +851,7 @@ impl SharedCells {
 impl Drop for SharedCells {
     fn drop(&mut self) {
         SHARED_CELLS.set(self.before);
+        span::end_shared(self.spans_before);
     }
 }
 
@@ -661,7 +860,7 @@ impl Drop for SharedCells {
 /// as a table is read so, as nothing but its hash says what the bytes are.
 pub fn read_table(bytes: &[u8]) -> Result<StoredTable, Failure> {
     let read: CappedTable = serde_json::from_slice(bytes).map_err(|error| {
-        table_cap_failure(&error).unwrap_or_else(|| {
+        content_cap_failure(&error).unwrap_or_else(|| {
             Failure::new(
                 Code::BadContent,
                 format!("the content is not a table as the canvas keeps one: {error}"),
@@ -688,16 +887,21 @@ struct CappedTable {
     rows: Option<Vec<Vec<Cell>>>,
 }
 
-/// The failure for a read that stopped where a table passed its caps, when `error` is that; `None` for any other
-/// fault, which is one of shape. The caps are the one fault reading finds that is not a shape, and they keep the
-/// code [`Code::TooLarge`] that [`Content::check`] gives them, wherever an item is read: in a call, or in a
+/// The failure for a read that stopped where a content passed its caps, when `error` is that; `None` for any other
+/// fault, which is one of shape. A table's columns and cells, a styled text's spans, and a code view's lines, spans
+/// and marks are counted as they are read; the caps are the one fault reading finds that is not a shape, and they
+/// keep the code [`Code::TooLarge`] that [`Content::check`] gives them, wherever an item is read: in a call, or in a
 /// document a client reads.
-pub fn table_cap_failure(error: &serde_json::Error) -> Option<Failure> {
+pub fn content_cap_failure(error: &serde_json::Error) -> Option<Failure> {
     let message = error.to_string();
     [table_too_large(), tables_too_large()]
         .into_iter()
         .find(|failure| message.starts_with(&failure.message))
-        .map(|failure| Failure { message, ..failure })
+        .map(|failure| Failure {
+            message: message.clone(),
+            ..failure
+        })
+        .or_else(|| span::cap_failure(error))
 }
 
 /// The flat shape [`Content`] is read through: the kind, and every kind's fields, of which the kind's own must be
@@ -718,6 +922,14 @@ struct ContentWire {
     columns: Option<Vec<String>>,
     #[serde(default, deserialize_with = "capped_rows")]
     rows: Option<Vec<Vec<Cell>>>,
+    #[serde(default, deserialize_with = "capped_spans")]
+    spans: Option<Vec<Span>>,
+    #[serde(default)]
+    first: Option<u64>,
+    #[serde(default)]
+    diff: Option<bool>,
+    #[serde(default, deserialize_with = "capped_marks")]
+    marks: Option<Vec<CodeMark>>,
     #[serde(default)]
     hash: Option<ContentHash>,
     #[serde(default)]
@@ -734,8 +946,9 @@ struct ContentWire {
     max: Option<f64>,
     #[serde(default)]
     step: Option<f64>,
-    #[serde(default)]
-    lines: Option<u32>,
+    /// A text field's number of lines, or a code view's lines.
+    #[serde(default, deserialize_with = "wire_lines")]
+    lines: Option<WireLines>,
     #[serde(default)]
     placeholder: Option<String>,
 }
@@ -751,6 +964,10 @@ impl TryFrom<ContentWire> for Content {
             ("image", wire.image.is_some()),
             ("columns", wire.columns.is_some()),
             ("rows", wire.rows.is_some()),
+            ("spans", wire.spans.is_some()),
+            ("first", wire.first.is_some()),
+            ("diff", wire.diff.is_some()),
+            ("marks", wire.marks.is_some()),
             ("hash", wire.hash.is_some()),
             ("alt", wire.alt.is_some()),
             ("label", wire.label.is_some()),
@@ -770,6 +987,11 @@ impl TryFrom<ContentWire> for Content {
             Kind::Markdown => (&["markdown"], &["markdown", "hash"]),
             Kind::Image => (&["image"], &["image", "hash", "alt"]),
             Kind::Table => (&["columns", "rows"], &["columns", "rows", "hash"]),
+            Kind::Styled => (&["spans"], &["spans", "hash"]),
+            Kind::Code => (
+                &["lines", "first", "diff", "marks"],
+                &["lines", "first", "diff", "marks", "hash"],
+            ),
             Kind::Button | Kind::Toggle => (&[], &["label", "value"]),
             Kind::Choice => (&[], &["label", "value", "options", "style"]),
             Kind::Slider | Kind::Number => (&[], &["label", "value", "min", "max", "step"]),
@@ -790,11 +1012,7 @@ impl TryFrom<ContentWire> for Content {
         let carried = carry
             .iter()
             .any(|field| present.iter().any(|(given, here)| given == field && *here));
-        let carries = carry
-            .iter()
-            .map(|field| format!("`{field}`"))
-            .collect::<Vec<_>>()
-            .join(" and ");
+        let carries = listed(carry);
         if let Some(hash) = wire.hash {
             if carried {
                 let place = if carry.len() == 1 { "its" } else { "their" };
@@ -809,8 +1027,14 @@ impl TryFrom<ContentWire> for Content {
             });
         }
         if !carried {
+            // A code view needs its lines; the rest of what it carries may be left out.
+            let needs = if wire.kind == Kind::Code {
+                listed(&["lines"])
+            } else {
+                carries
+            };
             return Err(format!(
-                "a {name} item needs {carries}, or `hash` for a content the canvas's store holds"
+                "a {name} item needs {needs}, or `hash` for a content the canvas's store holds"
             ));
         }
         let missing = |field: &str| format!("a {name} item needs `{field}`");
@@ -829,6 +1053,26 @@ impl TryFrom<ContentWire> for Content {
                 columns: wire.columns.ok_or_else(|| missing("columns"))?,
                 rows: wire.rows.ok_or_else(|| missing("rows"))?,
             },
+            Kind::Styled => Self::Styled {
+                spans: wire.spans.ok_or_else(|| missing("spans"))?,
+            },
+            Kind::Code => {
+                let lines = match wire.lines {
+                    Some(WireLines::Code(lines)) => lines,
+                    Some(WireLines::Count(_)) => {
+                        return Err(format!(
+                            "a {name} item's `lines` is a list of lines, each a string, a list of spans or an object"
+                        ));
+                    }
+                    None => return Err(missing("lines")),
+                };
+                Self::Code(CodeView {
+                    lines,
+                    first: wire.first.unwrap_or(1),
+                    diff: wire.diff.unwrap_or(false),
+                    marks: wire.marks.unwrap_or_default(),
+                })
+            }
             // Read above, as a control.
             Kind::Button
             | Kind::Toggle
@@ -839,6 +1083,15 @@ impl TryFrom<ContentWire> for Content {
                 return Err(format!("a {name} item is a control, and has no content"));
             }
         })
+    }
+}
+
+/// The fields `fields`, each in backticks, as a sentence lists them: "`a`, `b` and `c`".
+fn listed(fields: &[&str]) -> String {
+    let named: Vec<String> = fields.iter().map(|field| format!("`{field}`")).collect();
+    match named.split_last() {
+        Some((last, before)) if !before.is_empty() => format!("{} and {last}", before.join(", ")),
+        _ => named.join(""),
     }
 }
 
@@ -881,10 +1134,18 @@ fn control(wire: ContentWire) -> Result<Control, String> {
         Kind::Field => Control::Field(Field {
             label,
             value,
-            lines: wire.lines,
+            lines: match wire.lines {
+                None => None,
+                Some(WireLines::Count(lines)) => Some(lines),
+                Some(WireLines::Code(_)) => {
+                    return Err(format!(
+                        "a {name} item's `lines` is how many lines its box shows, a number, not a list of lines"
+                    ));
+                }
+            },
             placeholder: wire.placeholder,
         }),
-        Kind::Text | Kind::Markdown | Kind::Image | Kind::Table => {
+        Kind::Text | Kind::Markdown | Kind::Image | Kind::Table | Kind::Styled | Kind::Code => {
             return Err(format!("a {name} item is no control"));
         }
     })
@@ -1113,6 +1374,9 @@ pub struct HeldItem {
     /// What it does by itself, `do` on the wire, as it was put ([`Item::actions`]).
     #[serde(rename = "do", default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
+    /// A styled text's links, as they were put ([`Item::links`]).
+    #[serde(default, skip_serializing_if = "Links::is_empty")]
+    pub links: Links,
     /// Its live properties, `live` on the wire, as they were put ([`Item::live`]).
     #[serde(default, skip_serializing_if = "Live::is_empty")]
     pub live: Live,
@@ -1164,6 +1428,30 @@ pub enum HeldContent {
         /// How many rows it has.
         rows: u64,
     },
+    /// A styled text.
+    Styled {
+        /// The name of the canvas's copy: a hash of the styled text.
+        hash: String,
+        /// The styled text's length in bytes, written as JSON.
+        size: u64,
+        /// How many spans it has.
+        spans: u64,
+        /// The names of the links its spans name, sorted, each once ([`span_links`](crate::span_links)): what a
+        /// check of its item's `links` needs without reading the content again. None when no span names one.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        links: Vec<String>,
+    },
+    /// A code view.
+    Code {
+        /// The name of the canvas's copy: a hash of the code view.
+        hash: String,
+        /// The code view's length in bytes, written as JSON.
+        size: u64,
+        /// How many lines it has.
+        lines: u64,
+        /// Whether it is a diff.
+        diff: bool,
+    },
     /// A control, held as it was put, its `kind` its own: read when the content is of none of the kinds above.
     #[serde(untagged)]
     Control(Control),
@@ -1177,6 +1465,8 @@ impl HeldContent {
             Self::Markdown { .. } => "markdown",
             Self::Image { .. } => "image",
             Self::Table { .. } => "table",
+            Self::Styled { .. } => "styled",
+            Self::Code { .. } => "code",
             Self::Control(control) => control.kind(),
         }
     }
@@ -1207,6 +1497,7 @@ mod tests {
     fn every_kind_is_one_tagged_object_and_reads_back_the_same() {
         round_trip(
             &Item {
+                links: Default::default(),
                 mark: false,
                 marks: Vec::new(),
                 actions: Vec::new(),
@@ -1222,6 +1513,7 @@ mod tests {
         );
         round_trip(
             &Item {
+                links: Default::default(),
                 mark: false,
                 marks: Vec::new(),
                 actions: Vec::new(),
@@ -1237,6 +1529,7 @@ mod tests {
         );
         round_trip(
             &Item {
+                links: Default::default(),
                 mark: false,
                 marks: Vec::new(),
                 actions: Vec::new(),
@@ -1257,6 +1550,7 @@ mod tests {
         );
         round_trip(
             &Item {
+                links: Default::default(),
                 mark: false,
                 marks: Vec::new(),
                 actions: Vec::new(),
@@ -1420,6 +1714,7 @@ mod tests {
             assert_eq!(content.stored().unwrap_err().code, Code::Internal);
         }
         let stored_alt = Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -1725,6 +2020,7 @@ mod tests {
     #[test]
     fn a_title_caption_or_alt_past_its_cap_is_refused_and_one_at_the_cap_is_not() {
         let item = |title: usize, caption: usize, alt: usize| Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -1782,6 +2078,8 @@ mod tests {
                 columns: vec![],
                 rows: vec![],
             },
+            Content::Styled { spans: vec![] },
+            Content::Code(CodeView::default()),
         ]
         .into_iter()
         .chain(
@@ -1836,8 +2134,27 @@ mod tests {
                 },
                 json!({ "kind": "table", "hash": "77ab", "size": 96, "columns": ["build", "seconds"], "rows": 2 }),
             ),
+            (
+                HeldContent::Styled {
+                    links: Vec::new(),
+                    hash: "31cd".into(),
+                    size: 40,
+                    spans: 3,
+                },
+                json!({ "kind": "styled", "hash": "31cd", "size": 40, "spans": 3 }),
+            ),
+            (
+                HeldContent::Code {
+                    hash: "8e01".into(),
+                    size: 120,
+                    lines: 7,
+                    diff: false,
+                },
+                json!({ "kind": "code", "hash": "8e01", "size": 120, "lines": 7, "diff": false }),
+            ),
         ] {
             let held = HeldItem {
+                links: Default::default(),
                 mark: false,
                 marks: Vec::new(),
                 actions: Vec::new(),

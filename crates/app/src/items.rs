@@ -7,11 +7,13 @@ use std::io::{self, Cursor};
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 
 use image::{DynamicImage, ImageReader, Limits};
+use symbios_canvas_protocol::span::missing_link;
 use symbios_canvas_protocol::{
     Change, Code, Content, ContentHash, Failure, HeldContent, HeldItem, ImageFormat, Item, Keys,
     Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node, State, When,
     action_problems, board_expression_problem, board_marks_problem, control_problems,
-    document_problems, doing_problems, live_problems, page_problems, read_table, state_problems,
+    document_problems, doing_problems, live_problems, page_problems, read_code, read_styled,
+    read_table, span_links, state_problems,
 };
 
 use crate::store::Store;
@@ -63,20 +65,31 @@ impl Drop for Turn {
 
 /// What reading contents back from the store found for the items of one call, by kind and hash, so that a call that
 /// names one content for many items reads it and checks it once: a 16 MiB text that a thousand items name is read
-/// once, not a thousand times. A content the store lacked is looked for again, as an item after it may carry it.
+/// once, not a thousand times. A content the store lacked is looked for again, as an item after it may carry it. A
+/// styled text comes with the place of the first span that names each of its links, for the check of its item's
+/// `links` ([`Found`]).
 #[derive(Default)]
-struct ReadBack(HashMap<(Kind, ContentHash), Result<HeldContent, Failure>>);
+struct ReadBack(HashMap<(Kind, ContentHash), Result<Found, Failure>>);
+
+/// A content read back from the store, as the board will hold it, and for a styled text each link its spans name, with
+/// the index of the first span that names it, sorted by name.
+#[derive(Clone)]
+struct Found {
+    content: HeldContent,
+    links: Vec<(String, usize)>,
+}
 
 impl ReadBack {
     /// The content under `hash` as the board will hold it as `kind`, with the words `alt` for an image, read back
-    /// from the store the first time the call asks for it ([`from_store`]).
+    /// from the store the first time the call asks for it ([`from_store`]); and, for a styled text, each link its
+    /// spans name with the index of the first span that names it.
     fn content(
         &mut self,
         store: &Store,
         kind: Kind,
         hash: &ContentHash,
         alt: Option<&str>,
-    ) -> Result<HeldContent, Failure> {
+    ) -> Result<Found, Failure> {
         let key = (kind, hash.clone());
         let found = if let Some(found) = self.0.get(&key) {
             found.clone()
@@ -87,11 +100,11 @@ impl ReadBack {
             }
             found
         };
-        let mut content = found?;
-        if let HeldContent::Image { alt: words, .. } = &mut content {
+        let mut found = found?;
+        if let HeldContent::Image { alt: words, .. } = &mut found.content {
             *words = alt.map(str::to_owned);
         }
-        Ok(content)
+        Ok(found)
     }
 }
 
@@ -104,19 +117,34 @@ pub fn keep(store: &Store, item: &Item) -> Result<HeldItem, Failure> {
 }
 
 /// Keeps an item's content as [`keep`] does, a content named by its hash read back once for all the items of the
-/// call that name it ([`ReadBack`]). Its words are checked first, then its content, then its `do`, then its `live`, as
-/// the command line checks them, so that an item with more than one fault is refused with the same one on both sides.
+/// call that name it ([`ReadBack`]). Its words are checked first, then its content, then its `do`, then its `links`
+/// with the links a styled text's spans name, then its `live`, as the command line checks them, so that an item with
+/// more than one fault is refused with the same one on both sides. A styled text named by its hash is checked against
+/// its item's `links` as it is read back, at the first span that names a link the item lacks.
 fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldItem, Failure> {
     item.check_labels()?;
-    let content = match &item.content {
-        Content::Stored { kind, hash, alt } => read.content(store, *kind, hash, alt.as_deref())?,
+    let (content, named) = match &item.content {
+        Content::Stored { kind, hash, alt } => {
+            let found = read.content(store, *kind, hash, alt.as_deref())?;
+            (found.content, found.links)
+        }
         Content::Control(control) => {
             control.check()?;
-            HeldContent::Control(control.clone())
+            (HeldContent::Control(control.clone()), Vec::new())
         }
-        carried => keep_carried(store, carried)?,
+        carried => (keep_carried(store, carried)?, Vec::new()),
     };
     item.check_do()?;
+    // A carried styled text's spans are checked against the links here too ([`Item::check_links`]); one named by its
+    // hash, against the links its spans name as it was read: the first span that names a missing link, as inline.
+    item.check_links()?;
+    if let Some((name, index)) = named
+        .iter()
+        .filter(|(name, _)| !item.links.has(name))
+        .min_by_key(|(_, index)| *index)
+    {
+        return Err(missing_link(&format!("content.spans[{index}].link"), name));
+    }
     item.check_live()?;
     item.check_marks()?;
     Ok(HeldItem {
@@ -127,6 +155,7 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
         marks: item.marks.clone(),
         content,
         actions: item.actions.clone(),
+        links: item.links.clone(),
         live: item.live.clone(),
     })
 }
@@ -195,9 +224,10 @@ pub fn keep_document(
     }
     problems.extend(doing_problems(keys, when));
     problems.extend(action_problems(
-        held_at
-            .iter()
-            .map(|index| (*index, &items[*index].id, items[*index].actions.as_slice())),
+        held_at.iter().map(|index| {
+            let item = &items[*index];
+            (*index, &item.id, item.actions.as_slice(), &item.links)
+        }),
         keys,
         when,
         declared,
@@ -215,7 +245,13 @@ pub fn keep_document(
     problems.extend(board_expression_problem(
         held_at.iter().map(|index| {
             let item = &items[*index];
-            (*index, &item.id, item.actions.as_slice(), &item.live)
+            (
+                *index,
+                &item.id,
+                item.actions.as_slice(),
+                &item.links,
+                &item.live,
+            )
         }),
         layout,
         keys,
@@ -289,6 +325,18 @@ fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure
             columns: columns.clone(),
             rows: count(rows.len()),
         },
+        Content::Styled { spans } => HeldContent::Styled {
+            hash: store.put(&stored)?.into(),
+            size,
+            spans: count(spans.len()),
+            links: span_links(spans),
+        },
+        Content::Code(view) => HeldContent::Code {
+            hash: store.put(&stored)?.into(),
+            size,
+            lines: count(view.lines.len()),
+            diff: view.diff,
+        },
         // None comes here: `keep` holds a control as it was put, and `stored` above refuses one.
         Content::Control(control) => {
             return Err(Failure::new(
@@ -314,10 +362,11 @@ fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure
 }
 
 /// Describes a content the store holds, named by its hash, as the board will hold it as `kind`, once its bytes are
-/// read back and checked as a put of the kind checks them: a text's UTF-8, an image decoded whole, a table read with
-/// its caps. An image has no words yet: they are the item's ([`ReadBack::content`]). Nothing is written: a put keeps
-/// nothing it has not checked, but `content_put` keeps bytes of any kind, and only the item says what they are.
-fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<HeldContent, Failure> {
+/// read back and checked as a put of the kind checks them: a text's UTF-8, an image decoded whole, a table, a styled
+/// text or a code view read with its caps and checked. An image has no words yet: they are the item's
+/// ([`ReadBack::content`]). Nothing is written: a put keeps nothing it has not checked, but `content_put` keeps bytes
+/// of any kind, and only the item says what they are.
+fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Failure> {
     let bytes = store
         .get(hash.as_str())
         .map_err(|error| not_in_store(hash, &error))?;
@@ -333,7 +382,7 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<HeldConte
         ));
     }
     let hash_text = hash.to_string();
-    Ok(match kind {
+    let content = match kind {
         // None comes here: a control has no `hash` to name a content by, as it holds none.
         Kind::Button | Kind::Toggle | Kind::Choice | Kind::Slider | Kind::Number | Kind::Field => {
             return Err(Failure::new(
@@ -388,6 +437,42 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<HeldConte
                 rows: count(table.rows.len()),
             }
         }
+        Kind::Styled => {
+            let spans = read_styled(&bytes)?;
+            // The first span that names each link, by the link's name, for the check of the item's `links`.
+            let mut first = std::collections::BTreeMap::new();
+            for (index, span) in spans.iter().enumerate() {
+                if let Some(name) = &span.link {
+                    first.entry(name.as_str()).or_insert(index);
+                }
+            }
+            let links: Vec<(String, usize)> = first
+                .into_iter()
+                .map(|(name, index)| (name.to_owned(), index))
+                .collect();
+            return Ok(Found {
+                content: HeldContent::Styled {
+                    hash: hash_text,
+                    size,
+                    spans: count(spans.len()),
+                    links: links.iter().map(|(name, _)| name.clone()).collect(),
+                },
+                links,
+            });
+        }
+        Kind::Code => {
+            let view = read_code(&bytes)?;
+            HeldContent::Code {
+                hash: hash_text,
+                size,
+                lines: count(view.lines.len()),
+                diff: view.diff,
+            }
+        }
+    };
+    Ok(Found {
+        content,
+        links: Vec::new(),
     })
 }
 
@@ -533,7 +618,7 @@ pub(crate) mod tests {
     use crate::control::tests::TestDir;
     use image::{ImageEncoder, Rgba, RgbaImage};
     use symbios_canvas_protocol::{
-        Bytes, Cell, Id, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, StateValue,
+        Bytes, Cell, Id, Links, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, Span, StateValue,
     };
 
     /// A PNG file of `width` by `height` pixels.
@@ -569,6 +654,7 @@ pub(crate) mod tests {
 
     fn item(id: &str, content: Content) -> Item {
         Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -870,6 +956,129 @@ pub(crate) mod tests {
             "{}",
             not_a_table.message
         );
+    }
+
+    #[test]
+    fn a_styled_texts_spans_name_links_its_item_has_inline_and_by_hash_and_its_held_content_keeps_their_names()
+     {
+        let dir = TestDir::new("keep-links");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let spans: Vec<Span> = serde_json::from_value(serde_json::json!([
+            {"text": "see "}, {"text": "the plan", "link": "plan"}, {"text": " and "},
+            {"text": "the notes", "link": "notes"}, {"text": "again", "link": "plan"}
+        ]))
+        .unwrap();
+        let hash = store
+            .put(
+                &Content::Styled {
+                    spans: spans.clone(),
+                }
+                .stored()
+                .unwrap(),
+            )
+            .unwrap();
+        let links: Links = serde_json::from_value(serde_json::json!({
+            "plan": [{"send": "plan"}], "notes": []
+        }))
+        .unwrap();
+        let with_links = |mut item: Item, links: &Links| {
+            item.links = links.clone();
+            item
+        };
+        let only_plan: Links = serde_json::from_value(serde_json::json!({"plan": []})).unwrap();
+
+        let inline = keep(
+            &store,
+            &with_links(
+                item(
+                    "a",
+                    Content::Styled {
+                        spans: spans.clone(),
+                    },
+                ),
+                &links,
+            ),
+        )
+        .unwrap();
+        let named = keep(
+            &store,
+            &with_links(by_hash(Kind::Styled, &hash, None), &links),
+        )
+        .unwrap();
+        // A put of the same item without the link `notes`, as a patch that takes it away would put it.
+        let lacking_inline = keep(
+            &store,
+            &with_links(item("a", Content::Styled { spans }), &only_plan),
+        )
+        .unwrap_err();
+        let lacking_named = keep(
+            &store,
+            &with_links(by_hash(Kind::Styled, &hash, None), &only_plan),
+        )
+        .unwrap_err();
+        let on_text = keep(
+            &store,
+            &with_links(item("t", Content::Text { text: "a".into() }), &only_plan),
+        )
+        .unwrap_err();
+
+        for held in [&inline, &named] {
+            let HeldContent::Styled { links: names, .. } = &held.content else {
+                panic!("{:?}", held.content);
+            };
+            assert_eq!(names, &["notes".to_owned(), "plan".to_owned()]);
+            assert_eq!(held.links, links);
+        }
+        for refused in [lacking_inline, lacking_named] {
+            assert_eq!(refused.code, Code::BadContent);
+            assert!(
+                refused
+                    .message
+                    .starts_with("`content.spans[3].link` names the link `notes`"),
+                "{}",
+                refused.message
+            );
+        }
+        assert_eq!(on_text.code, Code::BadContent);
+        assert!(
+            on_text.message.contains("takes no `links`"),
+            "{}",
+            on_text.message
+        );
+    }
+
+    #[test]
+    fn of_two_missing_links_inline_and_by_hash_both_name_the_first_span_whatever_the_names_order() {
+        let dir = TestDir::new("keep-links-order");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        // The first span names the link that sorts last.
+        let spans: Vec<Span> = serde_json::from_value(serde_json::json!([
+            {"text": "x", "link": "zeta"}, {"text": "y", "link": "alpha"}
+        ]))
+        .unwrap();
+        let hash = store
+            .put(
+                &Content::Styled {
+                    spans: spans.clone(),
+                }
+                .stored()
+                .unwrap(),
+            )
+            .unwrap();
+
+        let inline = keep(&store, &item("a", Content::Styled { spans })).unwrap_err();
+        let named = keep(&store, &by_hash(Kind::Styled, &hash, None)).unwrap_err();
+
+        for refused in [inline, named] {
+            assert_eq!(refused.code, Code::BadContent);
+            assert!(
+                refused
+                    .message
+                    .starts_with("`content.spans[0].link` names the link `zeta`"),
+                "{}",
+                refused.message
+            );
+        }
     }
 
     #[test]

@@ -13,9 +13,10 @@
 //!
 //! Actions come in lists, run in their order, each meeting the state as the actions before it left it. Four things
 //! run a list: an item's `do` ([`Item::actions`](crate::Item::actions)), as the person presses a button, presses the
-//! key that sends in a field, or clicks a text, a Markdown, an image or a table; a key the document binds while its
-//! board is in front ([`Keys`]); and a value that changes, whoever changed it, which a `when` of the document follows
-//! ([`When`]). A change that the actions of a `when` make sets off no `when`, so that no loop can form.
+//! key that sends in a field, or clicks a text, a Markdown, an image, a table, a styled text or a code view; a key the
+//! document binds while its board is in front ([`Keys`]); and a value that changes, whoever changed it, which a
+//! `when` of the document follows ([`When`]). A change that the actions of a `when` make sets off no `when`, so that
+//! no loop can form.
 //!
 //! A document is checked as a whole: the shape of its keys and whens ([`doing_problems`]), and the values every
 //! action and every `when` names, which its state must declare, of the type each needs, and the expressions a `set`
@@ -28,8 +29,8 @@ use std::fmt;
 use crate::control::write_some_number;
 use crate::expression::set_failure;
 use crate::{
-    Code, Expression, Failure, Id, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_KEYS, MAX_WHENS, Problem,
-    StateType, StateValue,
+    Code, Expression, Failure, Id, Links, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_KEYS, MAX_LINKS,
+    MAX_WHENS, Problem, StateType, StateValue,
 };
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -969,13 +970,14 @@ fn not_empty(at: &str, actions: &[Action]) -> Result<(), Failure> {
 /// follows, of any type; and each expression a `set` sets a declared name to must give the name's type, naming values
 /// the state declares, of the types its operators take ([`set_failure`]), told at the name it sets, unless it breaks
 /// its own rules, which is a problem of its own. `items` are the document's items that have no problem of their own,
-/// each with its place among the document's items, its id and its `do`; `declared` gives the type of a name's starting value, `None` for
+/// each with its place among the document's items, its id, its `do` and its `links`, each link's actions checked as a
+/// `do`'s, at `items[2].links.<name>`; `declared` gives the type of a name's starting value, `None` for
 /// a name the state does not declare, and `Some(None)` for one it declares with a starting value that does not read,
 /// which is a problem of its own already. Each problem is at its action's place and the name's place in it, such as
 /// `items[2].do[0].step`, `keys.ArrowRight[1].set.mode` or `when[0].changes`. Keys and whens past their caps, and lists
 /// past [`MAX_ACTIONS`], are problems of their own ([`doing_problems`]) and are not read for their names.
 pub fn action_problems<'a>(
-    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Action])>,
+    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Action], &'a Links)>,
     keys: &Keys,
     when: &[When],
     declared: impl Fn(&Id) -> Option<Option<StateType>>,
@@ -1014,13 +1016,24 @@ pub fn action_problems<'a>(
             }
         }
     };
-    for (index, id, actions) in items {
+    for (index, id, actions, links) in items {
         check(
             &mut problems,
             format!("items[{index}].do"),
             Some(id),
             actions,
         );
+        // Links past their cap are a problem of their own, and are not read for their names.
+        if links.0.len() <= MAX_LINKS {
+            for (name, actions) in &links.0 {
+                check(
+                    &mut problems,
+                    format!("items[{index}].links.{name}"),
+                    Some(id),
+                    actions,
+                );
+            }
+        }
     }
     if keys.0.len() <= MAX_KEYS {
         for (key, actions) in &keys.0 {
@@ -1215,7 +1228,7 @@ mod tests {
         let button = id("go");
 
         let problems = action_problems(
-            [(1, &button, go.as_slice())],
+            [(1, &button, go.as_slice(), &Links::default())],
             &Keys::default(),
             &[],
             declared,
@@ -1590,7 +1603,18 @@ mod tests {
         };
         let button = id("go");
 
-        let problems = action_problems([(3, &button, go.as_slice())], &keys, &when, declared);
+        // A link's actions are checked as the `do`'s are, at the link's place.
+        let links: Links = serde_json::from_value(json!({
+            "open": [{"toggle": "lost"}, {"send": "open", "values": ["mode"]}],
+            "next": [{"set": {"count": 1}}]
+        }))
+        .unwrap();
+        let problems = action_problems(
+            [(3, &button, go.as_slice(), &links)],
+            &keys,
+            &when,
+            declared,
+        );
 
         assert_eq!(
             told(&problems),
@@ -1599,6 +1623,11 @@ mod tests {
                 ("items[3].do[1].toggle", Some("go"), Code::BadDocument),
                 ("items[3].do[2].step", Some("go"), Code::BadDocument),
                 ("items[3].do[3].values", Some("go"), Code::NoSuchState),
+                (
+                    "items[3].links.open[0].toggle",
+                    Some("go"),
+                    Code::NoSuchState
+                ),
                 ("keys.N[0].toggle", None, Code::NoSuchState),
                 ("when[0].changes", None, Code::NoSuchState),
             ]
@@ -1618,9 +1647,16 @@ mod tests {
             problems[1].message
         );
         assert!(
-            problems[5].message.starts_with("a `when` follows `gone`"),
+            problems[4]
+                .message
+                .starts_with("the `toggle` names `lost`, which the board's state does not declare"),
             "{}",
-            problems[5].message
+            problems[4].message
+        );
+        assert!(
+            problems[6].message.starts_with("a `when` follows `gone`"),
+            "{}",
+            problems[6].message
         );
         let failure =
             check_uses("do", &go, |name| state.get(name).map(StateValue::type_of)).unwrap_err();

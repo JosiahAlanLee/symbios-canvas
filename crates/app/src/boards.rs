@@ -28,6 +28,9 @@
 //! were, so that the one a change brings past the cap is told at that change ([`Draft::past_cap`]); and so do its
 //! images' marks, told at the change that gave an item the marks that take them past their cap
 //! ([`Draft::past_marks`]).
+//!
+//! A board's notes (canvas #19) are no revision either ([`crate::notes`]): a revision carries them over as they are,
+//! those on items it drops among them, and a note is kept on disk before the board takes it ([`Boards::add_note`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -44,13 +47,15 @@ use symbios_canvas_protocol::expression::{Holder, PastCap, live_failure, past_bo
 use symbios_canvas_protocol::{
     Board as BoardAnswer, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved,
     BoardSummary, By, Change, Code, Failure, HeldContent, HeldItem, Id, ItemRemoved, ItemSet,
-    ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_KEYS, MAX_STATE_NAMES, MAX_WHENS, Node,
-    Problem, State, StateRead, StateType, StateValue, StateWritten, When, check_label,
-    check_marks_kind, check_state_change, check_state_len, past_board_marks,
+    ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_KEYS, MAX_NOTES, MAX_STATE_NAMES,
+    MAX_WHENS, Node, NoteList, NoteRemoved, Problem, State, StateRead, StateType, StateValue,
+    StateWritten, When, check_label, check_marks_kind, check_note, check_state_change,
+    check_state_len, past_board_marks,
 };
 
 use crate::control::Waker;
-use crate::persist::{Disk, Saved};
+use crate::notes::{Note, Notes, Spot};
+use crate::persist::{Disk, LAST_NOTE, Saved};
 
 /// One board: whose it is, its document at its latest revision, and the values of its state now.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +89,12 @@ pub struct Board {
     /// When its values were last written at the end of a frame, for the person's changes or a retry: the person's
     /// changes wait until [`WRITE_EVERY`] after it to be written again ([`Boards::save_values`]).
     pub written: Option<Instant>,
+    /// Its notes, oldest first, which no revision holds: kept on disk beside its revisions ([`Boards::add_note`]).
+    pub notes: Notes,
+    /// The last pick of the pair in the window's tab bar for this revision, `true` for Helpful, which the stand-in's
+    /// `rate` step makes as well ([`Boards::rate`]): kept in memory only, so that the next revision, and the board read
+    /// back after a restart, start with none (canvas #20).
+    pub rated: Option<bool>,
 }
 
 impl Board {
@@ -149,6 +160,8 @@ impl From<Saved> for Board {
             when: saved.when,
             unsaved: false,
             written: None,
+            notes: Notes::default(),
+            rated: None,
         }
     }
 }
@@ -202,7 +215,8 @@ pub enum Source {
     Person,
     /// The stand-in, in place of the person, for tests.
     StandIn,
-    /// An agent, whose `state_set` changed a value a `when` follows.
+    /// An agent, whose `state_set` changed a value a `when` follows; or, for a note, the agent of the board's session,
+    /// which wrote it with `note_add`.
     Agent,
 }
 
@@ -229,12 +243,15 @@ impl Source {
 impl Boards {
     /// The boards that `disk` keeps, each at its latest revision that reads, with the values of its state that the
     /// disk keeps for the names that revision declares, each of its type; any other name starts from its starting
-    /// value. Every revision made from now on, and every value set, is kept there.
+    /// value; and with its notes. Every revision made from now on, every value set and every note is kept there.
     pub fn open(disk: Disk) -> Result<Self, String> {
         let mut boards: Vec<Board> = disk.load()?.into_iter().map(Board::from).collect();
         for board in &mut boards {
             if let Some(values) = disk.load_values(&board.session, &board.id)? {
                 board.values = keep_or_start(&board.state, &values, false);
+            }
+            if let Some(notes) = disk.load_notes(&board.session, &board.id)? {
+                board.notes = notes;
             }
         }
         let next_made = boards
@@ -478,6 +495,8 @@ impl Boards {
             when,
             unsaved: false,
             written: None,
+            notes: Notes::default(),
+            rated: None,
         };
         if let Some(disk) = &self.disk {
             // A board made anew starts with no revisions on disk. A directory a board of its id left, whose
@@ -1010,6 +1029,175 @@ impl Boards {
         })
     }
 
+    /// Writes a note by `by` on the session's board, with `text`, at `spot`, or answering the board's note `to`, whose
+    /// place it takes (canvas #19). It is checked in this order: its own shape ([`check_note`]); the board; what it
+    /// names, a `to` that names no note of the board ([`Code::NoSuchNote`]), an item the board lacks
+    /// ([`Code::NoSuchItem`]), and a point on an item that is no image or past its pixels ([`Code::BadContent`]); and
+    /// last the board's cap of [`MAX_NOTES`] notes ([`Code::TooLarge`]), and of the numbers a note takes, up to
+    /// [`LAST_NOTE`], which no board reaches by use. It takes the board's next number, and is kept
+    /// on disk, with every note of the board, before the board takes it: one the disk cannot keep changes nothing, and
+    /// fails. A note makes no revision. Answers the note as the board keeps it.
+    pub fn add_note(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        by: Source,
+        text: String,
+        spot: Spot,
+        to: Option<u64>,
+    ) -> Result<Note, Failure> {
+        check_note(&text, spot.item.as_ref(), spot.point, to)?;
+        let index = self
+            .position(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        let found = &self.boards[index];
+        let spot = match to {
+            Some(to) => found
+                .notes
+                .list
+                .iter()
+                .find(|note| note.note == to)
+                .map(Note::spot)
+                .ok_or_else(|| no_such_note(board, to))?,
+            None => {
+                if let Some(item) = &spot.item {
+                    let held = found
+                        .items
+                        .iter()
+                        .find(|held| held.id == *item)
+                        .ok_or_else(|| no_such_item(board, item))?;
+                    if let Some(point) = spot.point {
+                        check_point(board, held, point)?;
+                    }
+                }
+                spot
+            }
+        };
+        if found.notes.list.len() >= MAX_NOTES {
+            return Err(Failure::new(
+                Code::TooLarge,
+                format!("board `{board}` holds {MAX_NOTES} notes, as many as a board keeps"),
+                format!(
+                    "remove a note of yours with `canvas note remove {board} <n>`, or ask the person to remove one \
+                     of theirs in the window; `canvas note list {board}` lists them"
+                ),
+            ));
+        }
+        if found.notes.next > LAST_NOTE {
+            return Err(Failure::new(
+                Code::TooLarge,
+                format!("board `{board}` has numbered {LAST_NOTE} notes, the most a board numbers"),
+                "write further notes on a board of another id",
+            ));
+        }
+        let notes = &mut self.boards[index].notes;
+        let note = Note {
+            note: notes.next,
+            by,
+            time: crate::events::now(),
+            item: spot.item,
+            point: spot.point,
+            to,
+            text,
+        };
+        notes.list.push(note.clone());
+        notes.next += 1;
+        if let Some(disk) = &self.disk
+            && let Err(error) = disk.save_notes(session, board, notes)
+        {
+            notes.next -= 1;
+            notes.list.pop();
+            return Err(notes_not_kept(board, "the note", &error));
+        }
+        Ok(note)
+    }
+
+    /// Picks Helpful, when `helpful`, or Not helpful for the session's board at its latest revision, as the pair in the
+    /// window's tab bar and the stand-in's `rate` step do (canvas #20). Answers that revision when the pick is new,
+    /// which is then the board's, and `None` when it is the board's pick at that revision already, which changes
+    /// nothing. The pick is kept in memory only.
+    pub fn rate(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        helpful: bool,
+    ) -> Result<Option<u64>, Failure> {
+        let index = self
+            .position(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        let found = &mut self.boards[index];
+        if found.rated == Some(helpful) {
+            return Ok(None);
+        }
+        found.rated = Some(helpful);
+        Ok(Some(found.revision))
+    }
+
+    /// Every note of the session's board, oldest first, as `note_list` answers them.
+    pub fn note_list(&self, session: &Id, board: &Id) -> Result<NoteList, Failure> {
+        let found = self
+            .find(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        Ok(NoteList {
+            board: board.clone(),
+            notes: found.notes.list.iter().map(Note::wire).collect(),
+        })
+    }
+
+    /// Removes the session's board's note `note`, for `by`: the person in the window removes any, and the agent only
+    /// an agent's, as the person's words are theirs, and so are the stand-in's, which wrote in the person's place. A
+    /// note that is not there is no failure. The notes left are kept on disk before the board lets the note go: a
+    /// removal the disk cannot keep changes nothing, and fails. Its number is not given again.
+    pub fn remove_note(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        note: u64,
+        by: Source,
+    ) -> Result<NoteRemoved, Failure> {
+        let index = self
+            .position(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        let removed = |removed| NoteRemoved {
+            board: board.clone(),
+            note,
+            removed,
+        };
+        let notes = &mut self.boards[index].notes;
+        let Some(at) = notes.list.iter().position(|held| held.note == note) else {
+            return Ok(removed(false));
+        };
+        let whose = notes.list[at].by;
+        if by == Source::Agent && whose != Source::Agent {
+            let written = match whose {
+                Source::StandIn => "the stand-in's, written in the person's place",
+                _ => "the person's",
+            };
+            return Err(Failure::new(
+                Code::BadRequest,
+                format!(
+                    "note {note} of board `{board}` is {written}: the person's words are theirs, and only the \
+                     person removes them, in the window"
+                ),
+                format!(
+                    "answer it with a note of your own, with `canvas note add {board} --to {note}`"
+                ),
+            ));
+        }
+        let gone = notes.list.remove(at);
+        if let Some(disk) = &self.disk
+            && let Err(error) = disk.save_notes(session, board, notes)
+        {
+            notes.list.insert(at, gone);
+            return Err(notes_not_kept(
+                board,
+                &format!("the removal of note {note}"),
+                &error,
+            ));
+        }
+        Ok(removed(true))
+    }
+
     /// The session's board of that id.
     pub fn find(&self, session: &Id, board: &Id) -> Option<&Board> {
         self.boards.iter().find(|held| held.is(session, board))
@@ -1105,6 +1293,10 @@ impl Boards {
             values,
             unsaved: found.unsaved && !changes_values,
             written: found.written,
+            // Its notes are carried over once the revision is kept, below: no revision holds them.
+            notes: Notes::default(),
+            // A pick of the pair is of the revision it was made at: the next one starts with none.
+            rated: None,
         };
         if let Some(disk) = &self.disk {
             let prepared = if changes_values {
@@ -1130,6 +1322,7 @@ impl Boards {
             }
         }
         let revision = next.revision;
+        next.notes = std::mem::take(&mut self.boards[index].notes);
         self.boards[index] = next;
         Ok((revision, true))
     }
@@ -1350,7 +1543,7 @@ impl<'b> Draft<'b> {
     /// the control's type ([`Shows::check`]); every value its `do` names, of the type each action needs, and the type
     /// of each expression a `set` sets ([`check_uses`]); and every value its live properties' expressions read, of the
     /// types they need, each giving its property's type ([`live_failure`]). The failure comes with its place in the
-    /// item: `content.value`, `do` or `live.<property>`.
+    /// item: `content.value`, `do`, `links.<name>` or `live.<property>`. A link's actions are checked as a `do`'s.
     fn shows(&self, item: &HeldItem) -> Result<(), (String, Failure)> {
         let declared = |name: &Id| self.state.get(name).map(StateValue::type_of);
         if let HeldContent::Control(control) = &item.content
@@ -1361,6 +1554,10 @@ impl<'b> Draft<'b> {
                 .map_err(|failure| ("content.value".to_owned(), failure))?;
         }
         check_uses("do", &item.actions, declared).map_err(|failure| ("do".to_owned(), failure))?;
+        for (name, actions) in &item.links.0 {
+            let at = format!("links.{name}");
+            check_uses(&at, actions, declared).map_err(|failure| (at.clone(), failure))?;
+        }
         let types = |name: &Id| declared(name).map(Some);
         for (property, expression) in item.live.given() {
             if let Some(failure) = live_failure(property, expression, &types) {
@@ -1371,8 +1568,8 @@ impl<'b> Draft<'b> {
     }
 
     /// Every value the board's actions, whens and items' live properties name, as the draft has them, each with what
-    /// names it, as a failure says it: the actions of each item's `do`, of each key, and of each `when`, the values
-    /// the expressions their `set`s set read, the value each `when` follows, and the values each item's live
+    /// names it, as a failure says it: the actions of each item's `do` and links, of each key, and of each `when`, the
+    /// values the expressions their `set`s set read, the value each `when` follows, and the values each item's live
     /// properties read. The layout's are the layout's ([`Draft::keeps_layout`]).
     fn used(&self) -> Vec<(String, Use<'_>)> {
         fn of(what: String, actions: &[symbios_canvas_protocol::Action]) -> Vec<(String, Use<'_>)> {
@@ -1407,6 +1604,15 @@ impl<'b> Draft<'b> {
                 format!("the `do` of the item `{}`, at do", held.id),
                 &held.actions,
             ));
+            for (name, actions) in &held.links.0 {
+                used.extend(of(
+                    format!(
+                        "the link `{name}` of the item `{}`, at links.{name}",
+                        held.id
+                    ),
+                    actions,
+                ));
+            }
             for (property, expression) in held.live.given() {
                 used.extend(expression.names().into_iter().map(|name| {
                     (
@@ -1694,7 +1900,7 @@ impl Draft<'_> {
             .items
             .iter()
             .filter(|held| !items_brought.contains(&held.id))
-            .map(|held| Holder::Item(&held.actions, &held.live))
+            .map(|held| Holder::Item(&held.actions, &held.links, &held.live))
             .collect();
         if !layout_brought && let Some(layout) = layout {
             kept.push(Holder::Layout(layout));
@@ -1723,7 +1929,7 @@ impl Draft<'_> {
             match what {
                 Brought::Item(id) => {
                     if let Some(&held) = by_id.get(id) {
-                        holders.push(Holder::Item(&held.actions, &held.live));
+                        holders.push(Holder::Item(&held.actions, &held.links, &held.live));
                         whose.push((*index, Some(&held.id)));
                     }
                 }
@@ -1999,6 +2205,62 @@ pub fn no_such_board(board: &Id) -> Failure {
     )
 }
 
+/// The failure for a note `to` answers that the board does not have.
+fn no_such_note(board: &Id, to: u64) -> Failure {
+    Failure::new(
+        Code::NoSuchNote,
+        format!("board `{board}` has no note {to}"),
+        format!("`canvas note list {board}` lists the board's notes with their numbers"),
+    )
+}
+
+/// The failure for an item a note names that the board does not have.
+fn no_such_item(board: &Id, item: &Id) -> Failure {
+    Failure::new(
+        Code::NoSuchItem,
+        format!("board `{board}` has no item `{item}`"),
+        format!("`canvas board get {board}` lists the board's items"),
+    )
+}
+
+/// Checks that `point` is a pixel of `held`, an image item of `board`, as a note at a point must be.
+fn check_point(board: &Id, held: &HeldItem, [x, y]: [u32; 2]) -> Result<(), Failure> {
+    let item = &held.id;
+    match &held.content {
+        HeldContent::Image { width, height, .. } if x < *width && y < *height => Ok(()),
+        HeldContent::Image { width, height, .. } => Err(Failure::new(
+            Code::BadContent,
+            format!(
+                "point [{x}, {y}] is past the pixels of item `{item}` of board `{board}`, an image of {width} by \
+                 {height} pixels"
+            ),
+            format!(
+                "give a pixel from [0, 0] to [{}, {}], counted from the image's top left in its own pixels, or leave \
+                 `--point` out for a note on the whole item",
+                width.saturating_sub(1),
+                height.saturating_sub(1)
+            ),
+        )),
+        other => Err(Failure::new(
+            Code::BadContent,
+            format!(
+                "item `{item}` of board `{board}` is a {}, and a note's `point` is a pixel of an image",
+                other.kind()
+            ),
+            "leave `--point` out for a note on the whole item",
+        )),
+    }
+}
+
+/// The failure for notes the disk could not keep, as `what`, a note written or removed, left them.
+fn notes_not_kept(board: &Id, what: &str, error: &io::Error) -> Failure {
+    Failure::new(
+        Code::Io,
+        format!("the canvas could not keep {what} of board `{board}` on disk: {error}"),
+        "the board's notes are as they were; check that the disk has room, and the canvas's log",
+    )
+}
+
 /// The failure for values of a board's state the disk could not keep.
 fn values_not_kept(board: &Id, error: &io::Error) -> Failure {
     Failure::new(
@@ -2139,6 +2401,7 @@ mod tests {
 
     fn held(item: &str, text: &str) -> HeldItem {
         HeldItem {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -2540,6 +2803,7 @@ mod tests {
     /// An image as a board holds it, whose words a `set` can change.
     fn picture(item: &str) -> HeldItem {
         HeldItem {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -2571,6 +2835,7 @@ mod tests {
 
     fn put(item: &str) -> Change {
         Change::Put(Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -4096,6 +4361,7 @@ mod tests {
     /// An item that is the control `wire` describes, as the board holds it.
     fn control(item: &str, wire: serde_json::Value) -> HeldItem {
         HeldItem {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -4113,6 +4379,7 @@ mod tests {
         wire: serde_json::Value,
     ) -> (Change, Result<Option<HeldItem>, Failure>) {
         let put = Change::Put(Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -4719,5 +4986,399 @@ mod tests {
         let file = path.join("s1").join("song").join("state.json");
         let kept: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
         assert_eq!(kept["values"], json!({"bpm": 110}));
+    }
+
+    /// A note of `by` with `text` at `spot`, of the item `item` and the pixel `point`, answering `to`.
+    fn note_at(
+        boards: &mut Boards,
+        by: Source,
+        (item, point): (Option<&str>, Option<[u32; 2]>),
+        to: Option<u64>,
+    ) -> Result<Note, Failure> {
+        boards.add_note(
+            &id("s1"),
+            &id("review"),
+            by,
+            "Less shine here.".into(),
+            Spot {
+                item: item.map(id),
+                point,
+            },
+            to,
+        )
+    }
+
+    /// A board `review` of a text `intro` and an image `photo` of 320 by 200 pixels.
+    fn review(boards: &mut Boards) {
+        let mut photo = picture("photo");
+        if let HeldContent::Image { width, height, .. } = &mut photo.content {
+            (*width, *height) = (320, 200);
+        }
+        boards
+            .apply(
+                &id("s1"),
+                &id("review"),
+                document("Review", vec![held("intro", "a"), photo], None),
+                false,
+            )
+            .unwrap();
+    }
+
+    /// A note as a test reads it: its number, its writer, and its place, item and point.
+    type Noted = (u64, Source, Option<String>, Option<[u32; 2]>);
+
+    /// The numbers, the writers and the places of the review board's notes, oldest first.
+    fn noted(boards: &Boards) -> Vec<Noted> {
+        boards
+            .find(&id("s1"), &id("review"))
+            .unwrap()
+            .notes
+            .list
+            .iter()
+            .map(|note| {
+                (
+                    note.note,
+                    note.by,
+                    note.item.as_ref().map(ToString::to_string),
+                    note.point,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn notes_are_numbered_from_1_kept_across_a_restart_and_a_number_removed_is_never_given_again() {
+        let dir = TestDir::new("boards-notes");
+        let path = dir.join("boards");
+        {
+            let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+            review(&mut boards);
+            let first = note_at(
+                &mut boards,
+                Source::Person,
+                (Some("photo"), Some([240, 160])),
+                None,
+            )
+            .unwrap();
+            let second = note_at(&mut boards, Source::Agent, (None, None), Some(1)).unwrap();
+            let third = note_at(&mut boards, Source::Agent, (Some("intro"), None), None).unwrap();
+            assert_eq!((first.note, second.note, third.note), (1, 2, 3));
+            assert_eq!(
+                second.spot(),
+                first.spot(),
+                "an answer takes the place of the note it answers"
+            );
+            let removed = boards
+                .remove_note(&id("s1"), &id("review"), 3, Source::Agent)
+                .unwrap();
+            assert!(removed.removed);
+            assert_eq!(
+                boards.find(&id("s1"), &id("review")).unwrap().revision,
+                1,
+                "a note makes no revision"
+            );
+        }
+
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let next = note_at(&mut boards, Source::StandIn, (Some("intro"), None), None).unwrap();
+        let listed = boards.note_list(&id("s1"), &id("review")).unwrap();
+
+        assert_eq!(next.note, 4, "3 was removed, and is not given again");
+        assert_eq!(
+            noted(&boards),
+            [
+                (1, Source::Person, Some("photo".into()), Some([240, 160])),
+                (2, Source::Agent, Some("photo".into()), Some([240, 160])),
+                (4, Source::StandIn, Some("intro".into()), None),
+            ],
+            "kept across the restart, oldest first"
+        );
+        let wire = serde_json::to_value(&listed).unwrap();
+        assert_eq!(wire["notes"][1]["to"], 1);
+        assert_eq!(wire["notes"][0]["by"], "person");
+        assert_eq!(wire["notes"][2]["by"], "stand_in");
+    }
+
+    #[test]
+    fn a_notes_own_shape_is_checked_before_its_board() {
+        let mut boards = Boards::default();
+        let on = |boards: &mut Boards, text: &str, spot: (Option<&str>, Option<[u32; 2]>), to| {
+            boards
+                .add_note(
+                    &id("s1"),
+                    &id("missing"),
+                    Source::Agent,
+                    text.into(),
+                    Spot {
+                        item: spot.0.map(id),
+                        point: spot.1,
+                    },
+                    to,
+                )
+                .unwrap_err()
+        };
+
+        let blank = on(&mut boards, " \n\t", (None, Some([1, 1])), Some(1));
+        let long = on(
+            &mut boards,
+            &"a".repeat(symbios_canvas_protocol::MAX_NOTE_BYTES + 1),
+            (None, Some([1, 1])),
+            None,
+        );
+        let unplaced = on(&mut boards, "a", (None, Some([1, 1])), None);
+        let answer_placed = on(&mut boards, "a", (Some("photo"), None), Some(1));
+        let at_the_cap = on(
+            &mut boards,
+            &"é".repeat(symbios_canvas_protocol::MAX_NOTE_BYTES / 2),
+            (None, None),
+            Some(9),
+        );
+
+        assert_eq!(blank.code, Code::BadContent, "blank, before all else");
+        assert_eq!(long.code, Code::TooLarge, "{}", long.message);
+        assert_eq!(unplaced.code, Code::BadRequest, "a point without an item");
+        assert_eq!(
+            answer_placed.code,
+            Code::BadRequest,
+            "an answer with a place of its own"
+        );
+        assert_eq!(
+            at_the_cap.code,
+            Code::NoSuchBoard,
+            "4,096 bytes are within the cap, and the board comes next"
+        );
+    }
+
+    #[test]
+    fn what_a_note_names_is_checked_before_the_boards_cap_and_a_full_board_takes_no_more() {
+        let mut boards = Boards::default();
+        review(&mut boards);
+        for _ in 0..MAX_NOTES {
+            note_at(&mut boards, Source::Agent, (None, None), None).unwrap();
+        }
+
+        let answers_none =
+            note_at(&mut boards, Source::Agent, (None, None), Some(999)).unwrap_err();
+        let no_item = note_at(&mut boards, Source::Agent, (Some("gone"), None), None).unwrap_err();
+        let not_image = note_at(
+            &mut boards,
+            Source::Agent,
+            (Some("intro"), Some([0, 0])),
+            None,
+        )
+        .unwrap_err();
+        let past = note_at(
+            &mut boards,
+            Source::Agent,
+            (Some("photo"), Some([320, 10])),
+            None,
+        )
+        .unwrap_err();
+        let full = note_at(
+            &mut boards,
+            Source::Agent,
+            (Some("photo"), Some([319, 199])),
+            None,
+        )
+        .unwrap_err();
+        let full_answer = note_at(&mut boards, Source::Agent, (None, None), Some(1)).unwrap_err();
+
+        assert_eq!(
+            (answers_none.code, answers_none.message.as_str()),
+            (Code::NoSuchNote, "board `review` has no note 999")
+        );
+        assert_eq!(no_item.code, Code::NoSuchItem);
+        assert_eq!(not_image.code, Code::BadContent, "{}", not_image.message);
+        assert!(
+            not_image.message.contains("is a text"),
+            "{}",
+            not_image.message
+        );
+        assert_eq!(past.code, Code::BadContent);
+        assert!(
+            past.message.contains("an image of 320 by 200 pixels")
+                && past.hint.contains("[319, 199]"),
+            "{past:?}"
+        );
+        assert_eq!(
+            full.code,
+            Code::TooLarge,
+            "the last pixel is in, and the cap comes last"
+        );
+        assert_eq!(full_answer.code, Code::TooLarge);
+        assert_eq!(noted(&boards).len(), MAX_NOTES);
+    }
+
+    #[test]
+    fn a_board_that_gave_the_last_number_a_note_takes_takes_no_more() {
+        let mut boards = Boards::default();
+        review(&mut boards);
+        boards.boards[0].notes.next = LAST_NOTE;
+
+        let last = note_at(&mut boards, Source::Agent, (None, None), None).unwrap();
+        let past = note_at(&mut boards, Source::Agent, (None, None), None).unwrap_err();
+
+        assert_eq!(last.note, LAST_NOTE);
+        assert_eq!(past.code, Code::TooLarge, "{}", past.message);
+        assert_eq!(noted(&boards).len(), 1, "nothing is taken past it");
+    }
+
+    #[test]
+    fn a_document_that_drops_an_item_leaves_its_notes_which_are_on_it_again_when_it_comes_back() {
+        let mut boards = Boards::default();
+        review(&mut boards);
+        note_at(
+            &mut boards,
+            Source::Person,
+            (Some("photo"), Some([10, 20])),
+            None,
+        )
+        .unwrap();
+        note_at(&mut boards, Source::Person, (None, None), None).unwrap();
+        let before = noted(&boards);
+
+        let dropped = boards
+            .apply(
+                &id("s1"),
+                &id("review"),
+                document("Review", vec![held("intro", "a")], None),
+                false,
+            )
+            .unwrap();
+        let after_drop = noted(&boards);
+        let changes = [put("other")];
+        let patched = boards
+            .patch(&id("s1"), &id("review"), &changes, kept(&changes))
+            .unwrap();
+        review(&mut boards);
+
+        assert!(dropped.changed && patched.changed, "both make revisions");
+        assert_eq!(after_drop, before, "the note on the dropped item stays");
+        assert_eq!(noted(&boards), before);
+        let board = boards.find(&id("s1"), &id("review")).unwrap();
+        assert!(
+            board.items.iter().any(|held| held.id == id("photo")),
+            "the item is back"
+        );
+        assert_eq!(board.revision, 4);
+    }
+
+    #[test]
+    fn removing_a_board_removes_its_notes_and_a_board_made_anew_numbers_from_1() {
+        let dir = TestDir::new("boards-notes-remove");
+        let path = dir.join("boards");
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        review(&mut boards);
+        note_at(&mut boards, Source::Person, (None, None), None).unwrap();
+        note_at(&mut boards, Source::Person, (None, None), None).unwrap();
+
+        boards.remove(&id("s1"), &id("review")).unwrap();
+        review(&mut boards);
+        let anew = note_at(&mut boards, Source::Agent, (None, None), None).unwrap();
+
+        assert_eq!(anew.note, 1);
+        drop(boards);
+        let reopened = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        assert_eq!(noted(&reopened), [(1, Source::Agent, None, None)]);
+    }
+
+    #[test]
+    fn the_agent_removes_only_its_own_notes_and_the_person_any() {
+        let mut boards = Boards::default();
+        review(&mut boards);
+        note_at(&mut boards, Source::Person, (None, None), None).unwrap();
+        note_at(&mut boards, Source::StandIn, (None, None), None).unwrap();
+        note_at(&mut boards, Source::Agent, (None, None), Some(1)).unwrap();
+        let remove =
+            |boards: &mut Boards, note, by| boards.remove_note(&id("s1"), &id("review"), note, by);
+
+        let persons = remove(&mut boards, 1, Source::Agent).unwrap_err();
+        let stand_ins = remove(&mut boards, 2, Source::Agent).unwrap_err();
+        let gone = remove(&mut boards, 9, Source::Agent).unwrap();
+        let own = remove(&mut boards, 3, Source::Agent).unwrap();
+        let by_the_person = remove(&mut boards, 2, Source::Person).unwrap();
+
+        assert_eq!(persons.code, Code::BadRequest);
+        assert_eq!(
+            persons.message,
+            "note 1 of board `review` is the person's: the person's words are theirs, and only the person removes \
+             them, in the window"
+        );
+        assert_eq!(
+            persons.hint,
+            "answer it with a note of your own, with `canvas note add review --to 1`"
+        );
+        assert_eq!(stand_ins.code, Code::BadRequest);
+        assert!(!gone.removed, "a note that is not there is no failure");
+        assert!(own.removed && by_the_person.removed);
+        assert_eq!(noted(&boards), [(1, Source::Person, None, None)]);
+        let missing = boards.note_list(&id("s1"), &id("other")).unwrap_err();
+        assert_eq!(missing.code, Code::NoSuchBoard);
+    }
+
+    #[test]
+    fn a_note_the_disk_cannot_keep_changes_nothing_and_fails() {
+        let dir = TestDir::new("boards-notes-full");
+        let path = dir.join("boards");
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        review(&mut boards);
+        note_at(&mut boards, Source::Agent, (None, None), None).unwrap();
+        // A file where the board's directory belongs: no note can be written there.
+        let board_dir = path.join("s1").join("review");
+        fs::remove_dir_all(&board_dir).unwrap();
+        fs::write(&board_dir, b"in the way").unwrap();
+
+        let written = note_at(&mut boards, Source::Person, (None, None), None).unwrap_err();
+        let removed = boards
+            .remove_note(&id("s1"), &id("review"), 1, Source::Agent)
+            .unwrap_err();
+
+        assert_eq!((written.code, removed.code), (Code::Io, Code::Io));
+        assert_eq!(
+            noted(&boards),
+            [(1, Source::Agent, None, None)],
+            "as they were"
+        );
+        assert_eq!(boards.find(&id("s1"), &id("review")).unwrap().notes.next, 2);
+    }
+
+    #[test]
+    fn a_pick_of_the_pair_holds_for_its_revision_and_a_new_revision_a_restart_or_a_board_made_anew_has_none()
+     {
+        let dir = TestDir::new("boards-rated");
+        let path = dir.join("boards");
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let (s1, plan) = (id("s1"), id("plan"));
+        boards.make(&s1, &plan, "The plan").unwrap();
+
+        let first = boards.rate(&s1, &plan, true).unwrap();
+        let again = boards.rate(&s1, &plan, true).unwrap();
+        let changed = boards.rate(&s1, &plan, false).unwrap();
+        let held = boards.find(&s1, &plan).unwrap().rated;
+        boards.make(&s1, &plan, "The plan, v2").unwrap();
+        let next = boards.find(&s1, &plan).unwrap().rated;
+        let at_two = boards.rate(&s1, &plan, false).unwrap();
+        drop(boards);
+        let mut reopened = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let restarted = reopened.find(&s1, &plan).unwrap().rated;
+        reopened.rate(&s1, &plan, true).unwrap();
+        reopened.remove(&s1, &plan).unwrap();
+        reopened.make(&s1, &plan, "The plan").unwrap();
+        let remade = reopened.find(&s1, &plan).unwrap().rated;
+        let missing = reopened.rate(&s1, &id("other"), true).unwrap_err();
+
+        assert_eq!(
+            (first, again, changed),
+            (Some(1), None, Some(1)),
+            "the same pick again changes nothing, the other one does"
+        );
+        assert_eq!(held, Some(false));
+        assert_eq!((next, at_two), (None, Some(2)), "a new revision has none");
+        assert_eq!(
+            (restarted, remade),
+            (None, None),
+            "nor does a restart, or a board made anew"
+        );
+        assert_eq!(missing.code, Code::NoSuchBoard);
     }
 }

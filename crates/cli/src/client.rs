@@ -412,6 +412,7 @@ pub(crate) mod tests {
             Request::ItemPut {
                 board: Id::new("b").unwrap(),
                 item: Item {
+                    links: Default::default(),
                     mark: false,
                     marks: Vec::new(),
                     actions: Vec::new(),
@@ -446,6 +447,7 @@ pub(crate) mod tests {
             Request::ItemPut {
                 board: Id::new("b").unwrap(),
                 item: Item {
+                    links: Default::default(),
                     mark: false,
                     marks: Vec::new(),
                     actions: Vec::new(),

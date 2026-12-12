@@ -32,7 +32,8 @@ use crate::events::{EventLog, Happened};
 /// What set a list of actions off, as the events its `send`s record say it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Trigger {
-    /// An item's `do`: the item, the words the person saw on it, and where on an image the click fell.
+    /// An item's `do`, or a link of it: the item, the words the person saw on it, where on an image the click fell, and
+    /// the link whose span was clicked.
     Item {
         /// The item.
         item: Id,
@@ -41,6 +42,9 @@ pub enum Trigger {
         /// Where a click on an image fell, `[x, y]` in the stored image's own pixels from its top left; none for a
         /// click beside the image, and for every other item.
         point: Option<[u32; 2]>,
+        /// The link of a styled text whose span was clicked, which runs its actions in place of the item's `do`; none
+        /// for the `do`. Its words are `label`.
+        link: Option<Id>,
     },
     /// A key the board binds, as the document binds it.
     Key(String),
@@ -52,6 +56,11 @@ impl Trigger {
     /// What it is, as the log says it.
     fn said(&self) -> String {
         match self {
+            Self::Item {
+                item,
+                link: Some(link),
+                ..
+            } => format!("the link `{link}` of item `{item}`"),
             Self::Item { item, .. } => format!("the `do` of item `{item}`"),
             Self::Key(key) => format!("the key `{key}`"),
             Self::When(name) => format!("the `when` on `{name}`"),
@@ -210,12 +219,22 @@ pub fn perform(
                         spend(budget, source, session, board, &run.trigger, &cap);
                         break 'runs;
                     }
-                    let (item, label, point, key, when) = match &run.trigger {
-                        Trigger::Item { item, label, point } => {
-                            (Some(item.clone()), label.clone(), *point, None, None)
-                        }
-                        Trigger::Key(key) => (None, None, None, Some(key.clone()), None),
-                        Trigger::When(name) => (None, None, None, None, Some(name.clone())),
+                    let (item, label, point, link, key, when) = match &run.trigger {
+                        Trigger::Item {
+                            item,
+                            label,
+                            point,
+                            link,
+                        } => (
+                            Some(item.clone()),
+                            label.clone(),
+                            *point,
+                            link.clone(),
+                            None,
+                            None,
+                        ),
+                        Trigger::Key(key) => (None, None, None, None, Some(key.clone()), None),
+                        Trigger::When(name) => (None, None, None, None, None, Some(name.clone())),
                     };
                     events.append(
                         session,
@@ -227,6 +246,7 @@ pub fn perform(
                             item,
                             label,
                             point,
+                            link,
                             key,
                             when,
                         },
@@ -529,6 +549,7 @@ mod tests {
         let (mut boards, mut events) = board(json!({"text": "hello", "count": 0}), json!([]));
         let note = run(
             Trigger::Item {
+                link: None,
                 item: id("box"),
                 label: Some("Note".into()),
                 point: Some([12, 34]),
@@ -554,6 +575,7 @@ mod tests {
         assert_eq!(
             page.events[0].what,
             EventKind::Send {
+                link: None,
                 what: id("note"),
                 values: serde_json::from_value(json!({"text": "hello", "count": 1})).unwrap(),
                 item: Some(id("box")),

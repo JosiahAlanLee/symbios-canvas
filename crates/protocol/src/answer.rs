@@ -188,6 +188,8 @@ pub enum Code {
     NoSuchBoard,
     /// The board has no item of that id.
     NoSuchItem,
+    /// The board has no note of that number: a `note_add`'s `to` names no note of its board.
+    NoSuchNote,
     /// The board has no revision of that number.
     NoSuchRevision,
     /// The board's document declares no value of that name in its `state`.
@@ -196,13 +198,16 @@ pub enum Code {
     /// which mends a spoiled copy too.
     NoSuchContent,
     /// Content the canvas cannot show: an image that is neither PNG nor JPEG, a table whose rows and columns
-    /// disagree, a snapshot size out of range.
+    /// disagree, a snapshot size out of range; or a note whose text is blank, or whose `point` is on an item that is no
+    /// image, or past its pixels.
     BadContent,
     /// A layout the board cannot take: an empty row or column, a weight that is not a positive number, weights in
     /// one row or column that add up past what a number can hold, an item named twice or not on the board.
     BadLayout,
     /// Content past [`MAX_CONTENT_BYTES`](crate::MAX_CONTENT_BYTES), a table past its caps, a call line past
-    /// its cap, or a `watch` past the [`MAX_WATCHES`](crate::MAX_WATCHES) open at once.
+    /// its cap, a `watch` past the [`MAX_WATCHES`](crate::MAX_WATCHES) open at once, a note's text past
+    /// [`MAX_NOTE_BYTES`](crate::MAX_NOTE_BYTES), or a note on a board that holds
+    /// [`MAX_NOTES`](crate::MAX_NOTES) already.
     TooLarge,
     /// A document with problems, such as a `board_apply` or a `board_patch` call, a `state_set` whose values have
     /// problems, or an `item_put` whose control shows a value its board's state does not declare, or one of another
@@ -226,7 +231,7 @@ pub enum Code {
 
 impl Code {
     /// Every code a failure carries, from the canvas or from the command line: all but [`Code::Unknown`].
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::UnknownCommand,
         Self::BadArguments,
         Self::BadRequest,
@@ -237,6 +242,7 @@ impl Code {
         Self::BadId,
         Self::NoSuchBoard,
         Self::NoSuchItem,
+        Self::NoSuchNote,
         Self::NoSuchRevision,
         Self::NoSuchState,
         Self::NoSuchContent,
@@ -263,6 +269,7 @@ impl Code {
             Self::BadId => "bad_id",
             Self::NoSuchBoard => "no_such_board",
             Self::NoSuchItem => "no_such_item",
+            Self::NoSuchNote => "no_such_note",
             Self::NoSuchRevision => "no_such_revision",
             Self::NoSuchState => "no_such_state",
             Self::NoSuchContent => "no_such_content",
@@ -445,6 +452,7 @@ mod tests {
             (Code::BadId, "bad_id"),
             (Code::NoSuchBoard, "no_such_board"),
             (Code::NoSuchItem, "no_such_item"),
+            (Code::NoSuchNote, "no_such_note"),
             (Code::NoSuchRevision, "no_such_revision"),
             (Code::NoSuchState, "no_such_state"),
             (Code::NoSuchContent, "no_such_content"),

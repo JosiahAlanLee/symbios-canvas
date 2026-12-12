@@ -10,7 +10,8 @@
 //! field of one line and Ctrl+Enter in one of several; and another item's as the person clicks it
 //! ([`Controls::clickable`]), with, on an image, the pixel of the stored image the click fell on ([`pixel_at`],
 //! canvas #18). So are the actions of the keys the board binds, pressed while no widget has the keyboard
-//! ([`Controls::press_keys`]).
+//! ([`Controls::press_keys`]), and those of a styled text's link, as the person clicks a span that names it, in place
+//! of the item's `do` ([`Controls::links`], canvas #44).
 //!
 //! An item's live properties (canvas #42) are read here as well, with the values as the pass has them: whether an
 //! item or a layout's node is drawn ([`Controls::shows`]), its title and caption, whether it is marked
@@ -23,6 +24,10 @@
 //! A slider shows its value within its range without changing it, and a move sets a value within the range, on the
 //! step counted from `min`; a number keeps to its range and step as well ([`Range`]), and takes a number typed into it
 //! whole, as Enter is pressed or the box is left, never a part of it typed so far.
+//!
+//! The board's notes (canvas #19) are read here too, by the item they are on, for the page to draw their pins and
+//! badges ([`Controls::with_notes`]); and while the person picks a spot for a note in the window, a click on an item
+//! picks it, and runs nothing ([`Controls::pickable`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -37,7 +42,9 @@ use symbios_canvas_protocol::{
 };
 
 use crate::actions::{Run, Trigger};
+use crate::notes::{Note, Spot};
 use crate::shown::{SHOWN_LABEL_CHARS, cut};
+use crate::styled::Linked;
 
 /// The room a slider leaves beside it for its value, in points.
 const VALUE_ROOM: f32 = 72.0;
@@ -71,8 +78,12 @@ pub struct Controls<'v> {
     places: HashMap<Id, Place>,
     /// Where each item was drawn in the pass, controls and the rest alike, by its id.
     items: HashMap<Id, Place>,
+    /// Where each link of a styled text was drawn in the pass, by its item's id and its name ([`Controls::links`]).
+    links: HashMap<(Id, Id), Place>,
     /// The controls a press at the pointer would reach in the pass, by their items' ids ([`reaches`]).
     pointed: HashSet<Id>,
+    /// The links a press at the pointer would reach in the pass, by their items' ids and their names.
+    pointed_links: HashSet<(Id, Id)>,
     /// The items not drawn in the pass, as their `shown`, or a node's they are in, is false or gives no value, by
     /// their ids.
     hidden: HashSet<Id>,
@@ -81,6 +92,15 @@ pub struct Controls<'v> {
     disabled: HashSet<Id>,
     /// The items of `hidden` and `disabled` whose `shown` or `enabled`, or a node's `shown`, gave no value.
     no_value: HashSet<Id>,
+    /// The board's notes on items, by the item they are on, oldest first; none on a page drawn without them.
+    notes: HashMap<&'v Id, Vec<&'v Note>>,
+    /// Whether the person is picking a spot for a note, in the window: a click on an item picks it.
+    picking: bool,
+    /// The spot the person picked in the pass, or the place of a note's pin or badge the person clicked.
+    picked: Option<Spot>,
+    /// Where each image was drawn in the pass, its picture's own place with its size in pixels, by its item's id, and
+    /// whether its picture was there.
+    images: HashMap<Id, (Place, bool)>,
 }
 
 /// What a guard, a live `shown`, `enabled` or `mark`, gives in a pass ([`Controls::shows`]).
@@ -157,9 +177,14 @@ pub struct Drawn {
     pub places: HashMap<Id, Place>,
     /// Where each item of the page was drawn, controls and the rest alike, by its id.
     pub items: HashMap<Id, Place>,
+    /// Where each link of a styled text was drawn, by its item's id and its name: the first character in sight of the
+    /// spans that name it, so that the stand-in clicks it as the person would ([`Controls::links`]).
+    pub links: HashMap<(Id, Id), Place>,
     /// The controls a press at the pointer would reach, by their items' ids: those the pointer is over with nothing
     /// drawn over them that a press would reach in their place ([`reaches`]).
     pub pointed: HashSet<Id>,
+    /// The links a press at the pointer would reach, by their items' ids and their names, as for `pointed`.
+    pub pointed_links: HashSet<(Id, Id)>,
     /// The items not drawn, as their `shown`, or that of a layout's node they are in, is false or gives no value, by
     /// their ids.
     pub hidden: HashSet<Id>,
@@ -169,6 +194,12 @@ pub struct Drawn {
     /// The items of `hidden` and `disabled` that are so as their `shown` or `enabled`, or a node's `shown`, gave no
     /// value rather than false ([`Guard::NoValue`]).
     pub no_value: HashSet<Id>,
+    /// The spot the person picked for a note: an item, or a pixel of an image, clicked while picking
+    /// ([`Controls::pickable`]), or the place of a note's pin or badge clicked.
+    pub picked: Option<Spot>,
+    /// Where each image was drawn, its picture's own place with its size in pixels ([`Place::pixels`]), by its item's
+    /// id, and whether its picture was there, for the stand-in's note at a spot of it.
+    pub images: HashMap<Id, (Place, bool)>,
 }
 
 impl<'v> Controls<'v> {
@@ -185,10 +216,16 @@ impl<'v> Controls<'v> {
             runs: Vec::new(),
             places: HashMap::new(),
             items: HashMap::new(),
+            links: HashMap::new(),
             pointed: HashSet::new(),
+            pointed_links: HashSet::new(),
             hidden: HashSet::new(),
             disabled: HashSet::new(),
             no_value: HashSet::new(),
+            notes: HashMap::new(),
+            picking: false,
+            picked: None,
+            images: HashMap::new(),
         }
     }
 
@@ -209,6 +246,25 @@ impl<'v> Controls<'v> {
         }
     }
 
+    /// The controls, which show the board's `notes` on its items, as pins and badges, as the page draws them.
+    pub fn with_notes(self, notes: &'v [Note]) -> Self {
+        let mut by_item: HashMap<&'v Id, Vec<&'v Note>> = HashMap::new();
+        for note in notes {
+            if let Some(item) = &note.item {
+                by_item.entry(item).or_default().push(note);
+            }
+        }
+        Self {
+            notes: by_item,
+            ..self
+        }
+    }
+
+    /// The controls, while the person is picking a spot for a note in the window, or not ([`Controls::pickable`]).
+    pub fn picking(self, picking: bool) -> Self {
+        Self { picking, ..self }
+    }
+
     /// What the controls changed in the pass, and where each was drawn.
     pub fn finish(self) -> Drawn {
         Drawn {
@@ -217,11 +273,46 @@ impl<'v> Controls<'v> {
             runs: self.runs,
             places: self.places,
             items: self.items,
+            links: self.links,
             pointed: self.pointed,
+            pointed_links: self.pointed_links,
             hidden: self.hidden,
             disabled: self.disabled,
             no_value: self.no_value,
+            picked: self.picked,
+            images: self.images,
         }
+    }
+
+    /// Whether the page takes input: the window's and the stand-in's, not a snapshot's.
+    pub fn takes_input(&self) -> bool {
+        self.live
+    }
+
+    /// The board's notes on `item`, oldest first.
+    pub fn notes_on(&self, item: &Id) -> &[&'v Note] {
+        self.notes.get(item).map_or(&[], Vec::as_slice)
+    }
+
+    /// Notes the spot the person picked, or the place of a note's pin or badge the person clicked.
+    pub fn pick(&mut self, spot: Spot) {
+        self.picked = Some(spot);
+    }
+
+    /// Notes where the image item `item` was drawn in the pass: its picture's own place `place`, of `size` pixels, in a
+    /// `ui` whose clip is `clip`, and whether its picture was there.
+    pub fn imaged(
+        &mut self,
+        item: &Id,
+        (place, clip): (egui::Rect, egui::Rect),
+        size: [u32; 2],
+        ready: bool,
+    ) {
+        let place = Place {
+            pixels: Some(size),
+            ..Place::of(place, clip)
+        };
+        self.images.insert(item.clone(), (place, ready));
     }
 
     /// What sets the board's widgets apart from those of other boards in the same egui context.
@@ -416,19 +507,10 @@ impl<'v> Controls<'v> {
         if reaches(&response) {
             self.pointed.insert(item.id.clone());
         }
-        // Where the press that is down on the item fell, kept from the pass of the press to the pass of the release.
         let pressed = self.salt.with(("do", item.id.as_str(), "pressed"));
-        if response.is_pointer_button_down_on()
-            && let Some(origin) = ui.input(|input| input.pointer.press_origin())
-        {
-            ui.data_mut(|data| data.insert_temp(pressed, origin));
-        }
+        keep_press(ui, &response, pressed);
         if response.clicked() {
-            let press = match ui.input(click_press) {
-                ClickPress::InPass(at) => Some(at),
-                ClickPress::Before => ui.data_mut(|data| data.remove_temp::<egui::Pos2>(pressed)),
-                ClickPress::None => None,
-            };
+            let press = press_of_click(ui, pressed);
             let point = match (size, image, press) {
                 (Some(size), Some((place, true)), Some(at)) if ui.clip_rect().contains(at) => {
                     pixel_at(place, size, at)
@@ -436,6 +518,126 @@ impl<'v> Controls<'v> {
                 _ => None,
             };
             self.ran(item, self.title_of(item), point);
+        }
+    }
+
+    /// Lets the person click the links of `item`, a styled text, whose words it drew as `linked` says, over the click
+    /// its `do` takes ([`Controls::clickable`]): on a page whose controls are live, and not while the person picks a
+    /// spot for a note. The words of each span that names one of its links, row by row of the wrapped text, take a
+    /// click there, with the pointing hand over them, and a click runs the link's actions in place of the item's `do`,
+    /// with the span's words as the words the person saw, cut to [`MAX_LABEL_BYTES`] where a character ends, and the
+    /// link's name ([`Trigger::Item`]). Only the rows in sight are looked at, so that a long text costs a pass what a
+    /// screenful does. Each link is noted where it was drawn, at its first character in sight, so that the stand-in
+    /// clicks it as the person would ([`Drawn::links`]). A span is found from the laid-out text: each row's glyphs are
+    /// its characters, one each, and the runs that name a link say which characters are theirs.
+    pub fn links(&mut self, ui: &mut egui::Ui, item: &HeldItem, linked: &Linked) {
+        if !self.live || self.picking || item.links.is_empty() || linked.runs.is_empty() {
+            return;
+        }
+        let clip = ui.clip_rect();
+        let mut start = 0;
+        for (row_index, row) in linked.galley.rows.iter().enumerate() {
+            let row_start = start;
+            let row_end = row_start + row.glyphs.len();
+            start += row.char_count_including_newline().0;
+            if row.glyphs.is_empty() || !row.rect().translate(linked.at.to_vec2()).intersects(clip)
+            {
+                continue;
+            }
+            let offset = linked.at.to_vec2() + row.pos.to_vec2();
+            let first = linked
+                .runs
+                .partition_point(|run| run.chars.end <= row_start);
+            for (run_index, run) in linked.runs.iter().enumerate().skip(first) {
+                if run.chars.start >= row_end {
+                    break;
+                }
+                let Some((name, actions)) = item
+                    .links
+                    .0
+                    .iter()
+                    .find(|(name, _)| name.as_str() == run.link)
+                else {
+                    continue;
+                };
+                let glyphs = &row.glyphs[run.chars.start.max(row_start) - row_start
+                    ..run.chars.end.min(row_end) - row_start];
+                let rect = glyphs.iter().fold(egui::Rect::NOTHING, |rect, glyph| {
+                    rect.union(glyph.logical_rect().translate(offset))
+                });
+                let key = (item.id.clone(), name.clone());
+                let place = Place::of(glyphs[0].logical_rect().translate(offset), clip);
+                match self.links.get(&key) {
+                    Some(noted) if noted.seen.is_positive() || !place.seen.is_positive() => {}
+                    _ => {
+                        self.links.insert(key.clone(), place);
+                    }
+                }
+                let response = ui
+                    .interact(
+                        rect,
+                        self.salt
+                            .with(("link", item.id.as_str(), run_index, row_index)),
+                        egui::Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if reaches(&response) {
+                    self.pointed_links.insert(key);
+                }
+                if response.clicked() {
+                    let words = &run.words[..run.words.floor_char_boundary(MAX_LABEL_BYTES)];
+                    self.runs.push(Run {
+                        trigger: Trigger::Item {
+                            item: item.id.clone(),
+                            label: Some(words.to_owned()),
+                            point: None,
+                            link: Some(name.clone()),
+                        },
+                        actions: actions.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Lets the person pick `item`, drawn at `rect`, as the spot of a note, while the person is picking one in the
+    /// window ([`Controls::picking`]): drawn over the item and all it holds, it takes the press and the drag, so that
+    /// no control of the item and no `do` runs, and it shows a crosshair. A click picks the item, or, on an image drawn
+    /// at `image` while its picture is there, the pixel of the stored image that the click's press fell on, as a click
+    /// that runs a `do` tells it ([`pixel_at`]).
+    pub fn pickable(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        rect: egui::Rect,
+        image: Option<(egui::Rect, bool)>,
+    ) {
+        if !(self.live && self.picking) {
+            return;
+        }
+        let response = ui
+            .interact(
+                rect,
+                self.salt.with(("pick", item.id.as_str())),
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::Crosshair);
+        let pressed = self.salt.with(("pick", item.id.as_str(), "pressed"));
+        keep_press(ui, &response, pressed);
+        if response.clicked() {
+            let press = press_of_click(ui, pressed);
+            let point = match (&item.content, image, press) {
+                (HeldContent::Image { width, height, .. }, Some((place, true)), Some(at))
+                    if ui.clip_rect().contains(at) =>
+                {
+                    pixel_at(place, [*width, *height], at)
+                }
+                _ => None,
+            };
+            self.picked = Some(Spot {
+                item: Some(item.id.clone()),
+                point,
+            });
         }
     }
 
@@ -488,6 +690,7 @@ impl<'v> Controls<'v> {
                     item: item.id.clone(),
                     label,
                     point,
+                    link: None,
                 },
                 actions: item.actions.clone(),
             });
@@ -790,6 +993,26 @@ enum ClickPress {
     Before,
     /// Nowhere: the pass lets go of no primary button, as for a click by the keyboard.
     None,
+}
+
+/// Keeps where the press that is down on the widget that answered `response` fell, under `kept`, from the pass of the
+/// press to the pass of the release ([`press_of_click`]).
+fn keep_press(ui: &egui::Ui, response: &egui::Response, kept: egui::Id) {
+    if response.is_pointer_button_down_on()
+        && let Some(origin) = ui.input(|input| input.pointer.press_origin())
+    {
+        ui.data_mut(|data| data.insert_temp(kept, origin));
+    }
+}
+
+/// Where the press fell of the click a widget took in the pass: in the pass, or in an earlier one, as
+/// [`keep_press`] kept it under `kept`; none for a click by the keyboard.
+fn press_of_click(ui: &egui::Ui, kept: egui::Id) -> Option<egui::Pos2> {
+    match ui.input(click_press) {
+        ClickPress::InPass(at) => Some(at),
+        ClickPress::Before => ui.data_mut(|data| data.remove_temp::<egui::Pos2>(kept)),
+        ClickPress::None => None,
+    }
 }
 
 /// Where the press fell of the click that `input`, a pass's, ends: the last press of the primary button before its

@@ -6,19 +6,21 @@
 //! which the store keeps, so a revision is small. The values of the board's state are no revision: they are one file
 //! beside the revisions, `state.json`, written in place of the one before whenever they change ([`Disk::save_values`]),
 //! and read back for the names the latest revision declares ([`Disk::load_values`]); values that change with a revision
-//! are written beside their place before it, and moved there once it is kept ([`Disk::prepare_values`]). Ids name the
-//! directories, which is why an id leaves no room for a path; the file system must tell case apart, as ids do, or two
-//! boards whose ids differ only in case would share a directory. Everything is private to its owner, and a file is
+//! are written beside their place before it, and moved there once it is kept ([`Disk::prepare_values`]). Nor are the
+//! board's notes (canvas #19): they are one file beside the revisions too, `notes.json`, written whole in place of the
+//! one before with each note written or removed, with the number the next note takes ([`Disk::save_notes`]). Ids name
+//! the directories, which is why an id leaves no room for a path; the file system must tell case apart, as ids do, or
+//! two boards whose ids differ only in case would share a directory. Everything is private to its owner, and a file is
 //! written beside its place and moved there, so that a canvas that stops while it writes leaves no half revision under
 //! a number.
 //!
 //! A revision is not synced to the disk on its own, so that making one costs a frame next to nothing: a power cut
 //! can take the last seconds of changes with it, but never a content that a kept revision names, as the store syncs
 //! each content before a revision names it. Nothing the canvas cannot read is written over or deleted unasked: a
-//! board goes on after revisions that do not read rather than over them ([`Disk::load`]), values that do not read are
-//! set aside in the board's directory ([`Disk::load_values`]), and the directory left by a board of the same id is
-//! set aside when a board is made anew ([`Disk::set_aside`]). Only `board remove` deletes a board, its values with
-//! it.
+//! board goes on after revisions that do not read rather than over them ([`Disk::load`]), values and notes that do not
+//! read are set aside in the board's directory ([`Disk::load_values`], [`Disk::load_notes`]), and the directory left
+//! by a board of the same id is set aside when a board is made anew ([`Disk::set_aside`]). Only `board remove` deletes
+//! a board, its values and its notes with it.
 //!
 //! One canvas keeps its boards in a directory at a time: it holds the lock beside it ([`Disk::open`]).
 
@@ -35,6 +37,8 @@ use std::{process, thread};
 use bevy::log::warn;
 use serde::{Deserialize, Serialize};
 use symbios_canvas_protocol::{HeldItem, Id, Keys, Node, State, When, lock_holder};
+
+use crate::notes::{Note, Notes};
 
 /// How the name of a file that is still being written begins. Any found as the boards load is one that a canvas
 /// which stopped while it wrote left behind, and it is removed.
@@ -54,15 +58,25 @@ const SET_ASIDE: &str = ".unread-";
 /// it, as a revision's is a number.
 const VALUES: &str = "state.json";
 
+/// The name of the file that holds a board's notes, in the board's directory. No revision's name is it either.
+const NOTES: &str = "notes.json";
+
 /// The highest revision number the canvas reads. A file numbered past it was not written by a canvas, and is left
 /// alone; up to it, a number stays exact as a JSON number in any client.
 const LAST_REVISION: u64 = 1 << 53;
+
+/// The highest number a note takes, as for revisions: up to it, a number stays exact as a JSON number in any client.
+/// A file of notes that numbers one past it, or gives the next note a number past one more, does not read.
+pub const LAST_NOTE: u64 = 1 << 53;
 
 /// Tells apart the directories one canvas moves aside.
 static MOVED_ASIDE: AtomicU64 = AtomicU64::new(0);
 
 /// Tells apart the files of values one canvas writes, beside their place, before each is moved there.
 static VALUES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Tells apart the files of notes one canvas writes, beside their place, before each is moved there.
+static NOTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// How often the lock is tried while another canvas holds it.
 const LOCK_POLL: Duration = Duration::from_millis(50);
@@ -113,6 +127,25 @@ struct ValuesIn {
     session: Id,
     board: Id,
     values: State,
+}
+
+/// A board's notes as their file holds them, with whose they are and the number the next note takes.
+#[derive(Serialize)]
+struct NotesOut<'a> {
+    session: &'a Id,
+    board: &'a Id,
+    next: u64,
+    notes: &'a [Note],
+}
+
+/// A board's file of notes as it is read back.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotesIn {
+    session: Id,
+    board: Id,
+    next: u64,
+    notes: Vec<Note>,
 }
 
 /// The boards' directory, and the lock that makes this canvas the only one that keeps boards there.
@@ -383,6 +416,112 @@ impl Disk {
         Ok(None)
     }
 
+    /// Writes a board's notes, all of them, with the number the next note takes, in place of those written before,
+    /// beside its revisions: as its values are, written beside their place and moved there, private to its owner and
+    /// not synced on its own.
+    pub fn save_notes(&self, session: &Id, board: &Id, notes: &Notes) -> io::Result<()> {
+        let dir = self.board_dir(session, board);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let json = serde_json::to_vec(&NotesOut {
+            session,
+            board,
+            next: notes.next,
+            notes: &notes.list,
+        })
+        .map_err(io::Error::other)?;
+        let writing = dir.join(format!(
+            "{WRITING}{}-notes-{}",
+            process::id(),
+            NOTES_WRITTEN.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written =
+            write_new(&writing, &json).and_then(|()| fs::rename(&writing, dir.join(NOTES)));
+        if written.is_err() {
+            // INTENTIONAL: best effort; one left is removed at the next start.
+            let _ = fs::remove_file(&writing);
+        }
+        written
+    }
+
+    /// The notes of a board that the disk keeps, oldest first, or `None` when it keeps none, as for a board no note
+    /// was ever written on, or one a build before notes kept. The number the next note takes is one past every note
+    /// read, whatever the file says. A file of notes that does not read, such as one a later build wrote, or one that
+    /// numbers a note past [`LAST_NOTE`], is set aside under a name of its own in the board's directory, as values that
+    /// do not read are ([`Disk::load_values`]), and the log says so: the board starts with no notes, and nothing that
+    /// was there is written over. The numbers it gave out stay given, as far as it still shows them
+    /// ([`numbered_past`]), so that a `note` event an agent holds never names a note written after it. One that cannot
+    /// be set aside fails the load.
+    pub fn load_notes(&self, session: &Id, board: &Id) -> Result<Option<Notes>, String> {
+        let dir = self.board_dir(session, board);
+        let path = dir.join(NOTES);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
+        let read = bytes.as_deref().map_err(Clone::clone).and_then(|bytes| {
+            let saved =
+                serde_json::from_slice::<NotesIn>(bytes).map_err(|error| error.to_string())?;
+            if saved.session != *session || saved.board != *board {
+                return Err(format!(
+                    "it holds the notes of {}/{}",
+                    saved.session, saved.board
+                ));
+            }
+            if saved.next > LAST_NOTE + 1
+                || saved
+                    .notes
+                    .iter()
+                    .any(|note| !(1..=LAST_NOTE).contains(&note.note))
+            {
+                return Err(format!(
+                    "it numbers a note outside 1 to {LAST_NOTE}, the numbers a note takes"
+                ));
+            }
+            Ok(saved)
+        });
+        let error = match read {
+            Ok(saved) => {
+                let mut list = saved.notes;
+                list.sort_by_key(|note| note.note);
+                let past = list.last().map_or(1, |note| note.note + 1);
+                return Ok(Some(Notes {
+                    list,
+                    next: saved.next.max(past),
+                }));
+            }
+            Err(error) => error,
+        };
+        let next = bytes.as_deref().map_or(1, numbered_past);
+        let since = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let aside = dir.join(format!(
+            "{SET_ASIDE}notes-{since}-{}.json",
+            MOVED_ASIDE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::rename(&path, &aside).map_err(|set_aside| {
+            format!(
+                "board {session}/{board}: its notes at {} do not read ({error}), and could not be set aside, so as \
+                 not to be written over: {set_aside}",
+                path.display()
+            )
+        })?;
+        warn!(
+            "board {session}/{board}: its notes do not read, and the board starts with none, its next note numbered \
+             {next}; what was there is kept at {}: {error}",
+            aside.display()
+        );
+        Ok((next > 1).then(|| Notes {
+            list: Vec::new(),
+            next,
+        }))
+    }
+
     /// Removes a board and every revision of it. Its directory is first moved aside under a name that is no id, in
     /// one step, so that the board is gone whatever happens next, and then deleted; anything left of it is deleted
     /// as the boards next load.
@@ -489,6 +628,31 @@ fn ids_in(dir: &Path) -> io::Result<Vec<(Id, PathBuf)>> {
     Ok(found)
 }
 
+/// The number the next note takes after a file of notes that does not read, read loosely as any JSON: one past the
+/// highest number it still shows, its `next` less one or a note's `note`, each counted only as a whole number from
+/// 1 to [`LAST_NOTE`]; 1 when it shows none, as when it is no JSON at all. So a file that a later build wrote, with
+/// fields this one does not know, still keeps the numbers it gave out from being given again.
+fn numbered_past(bytes: &[u8]) -> u64 {
+    let Ok(file) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return 1;
+    };
+    let next = file
+        .get("next")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|next| (1..=LAST_NOTE + 1).contains(next))
+        .unwrap_or(1);
+    let past_notes = file
+        .get("notes")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|note| note.get("note").and_then(serde_json::Value::as_u64))
+        .filter(|number| (1..=LAST_NOTE).contains(number))
+        .max()
+        .map_or(1, |number| number + 1);
+    next.max(past_notes)
+}
+
 /// Writes `bytes` to a new file at `path`, private to its owner.
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::OpenOptions::new()
@@ -522,6 +686,7 @@ mod tests {
             revision,
             layout: None,
             items: vec![HeldItem {
+                links: Default::default(),
                 mark: false,
                 marks: Vec::new(),
                 actions: Vec::new(),
@@ -685,6 +850,148 @@ mod tests {
             disk.load_values(&id("s1"), &id("plan")).unwrap(),
             Some(State::new())
         );
+    }
+
+    fn note(number: u64, by: crate::boards::Source, text: &str) -> Note {
+        Note {
+            note: number,
+            by,
+            time: 1_765_400_000.125,
+            item: Some(id("photo")),
+            point: Some([240, 160]),
+            to: None,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn a_boards_notes_are_one_file_beside_its_revisions_written_whole_with_the_next_number() {
+        use crate::boards::Source;
+
+        let dir = TestDir::new("persist-notes");
+        let boards = dir.join("boards");
+        let (s1, plan) = (id("s1"), id("plan"));
+        let notes = Notes {
+            list: vec![
+                note(1, Source::Person, "Less shine here."),
+                note(3, Source::Agent, "Done."),
+            ],
+            next: 5,
+        };
+        {
+            let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+            assert_eq!(disk.load_notes(&s1, &plan).unwrap(), None, "none yet");
+            disk.save(&saved("s1", "plan", 1, 1)).unwrap();
+            disk.save_notes(&s1, &plan, &Notes::default()).unwrap();
+            disk.save_notes(&s1, &plan, &notes).unwrap();
+        }
+
+        let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+
+        assert_eq!(disk.load().unwrap().len(), 1, "notes.json is no revision");
+        assert_eq!(disk.load_notes(&s1, &plan).unwrap(), Some(notes.clone()));
+        let board_dir = boards.join("s1").join("plan");
+        assert_eq!(mode(&board_dir.join(NOTES)), 0o600);
+        let names: BTreeSet<String> = fs::read_dir(&board_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            BTreeSet::from(["1.json".to_owned(), NOTES.to_owned()]),
+            "nothing is left beside them"
+        );
+        // A file whose next number is behind its notes, as one put together by hand: the next is past them all.
+        let behind = Notes {
+            next: 2,
+            ..notes.clone()
+        };
+        disk.save_notes(&s1, &plan, &behind).unwrap();
+        assert_eq!(disk.load_notes(&s1, &plan).unwrap().unwrap().next, 4);
+        // Removing the board removes its notes.
+        disk.remove(&s1, &plan).unwrap();
+        assert_eq!(disk.load_notes(&s1, &plan).unwrap(), None);
+    }
+
+    #[test]
+    fn notes_that_do_not_read_are_set_aside_and_the_board_starts_with_none_numbering_past_them() {
+        let dir = TestDir::new("persist-notes-broken");
+        let boards = dir.join("boards");
+        let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+        disk.save(&saved("s1", "plan", 1, 1)).unwrap();
+        let plan = boards.join("s1").join("plan");
+        // A field a later build may write, on a file whose notes 1 to 6 were given and 3 to 6 removed.
+        fs::write(
+            plan.join(NOTES),
+            br#"{"session":"s1","board":"plan","next":7,"notes":[{"note":2,"pinned":true}],"pinned":[]}"#,
+        )
+        .unwrap();
+
+        let read = disk.load_notes(&id("s1"), &id("plan")).unwrap();
+
+        assert_eq!(
+            read,
+            Some(Notes {
+                list: Vec::new(),
+                next: 7
+            }),
+            "no number it gave is given again"
+        );
+        assert!(!plan.join(NOTES).exists());
+        let aside: Vec<PathBuf> = fs::read_dir(&plan)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{SET_ASIDE}notes-"))
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert!(
+            fs::read_to_string(&aside[0]).unwrap().contains("pinned"),
+            "kept as it was"
+        );
+        assert_eq!(disk.load().unwrap().len(), 1, "the board loads as it did");
+    }
+
+    #[test]
+    fn notes_numbered_past_the_last_number_are_set_aside_and_numbering_goes_on_past_what_still_holds()
+     {
+        let dir = TestDir::new("persist-notes-past");
+        let boards = dir.join("boards");
+        let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+        disk.save(&saved("s1", "plan", 1, 1)).unwrap();
+        let (s1, plan) = (id("s1"), id("plan"));
+        let none_past = |next| {
+            Some(Notes {
+                list: Vec::new(),
+                next,
+            })
+        };
+        // A next past the last number, as a file edited by hand may give: it counts for nothing.
+        let mut notes = Notes {
+            list: vec![note(4, crate::boards::Source::Person, "Here.")],
+            next: u64::MAX,
+        };
+        disk.save_notes(&s1, &plan, &notes).unwrap();
+        assert_eq!(disk.load_notes(&s1, &plan).unwrap(), none_past(5));
+        // A note numbered past it: the next number still holds.
+        notes.next = 9;
+        notes.list[0].note = LAST_NOTE + 1;
+        disk.save_notes(&s1, &plan, &notes).unwrap();
+        assert_eq!(disk.load_notes(&s1, &plan).unwrap(), none_past(9));
+        // The last number itself reads, and the next note would take one past it.
+        notes.list[0].note = LAST_NOTE;
+        disk.save_notes(&s1, &plan, &notes).unwrap();
+        assert_eq!(
+            disk.load_notes(&s1, &plan).unwrap().unwrap().next,
+            LAST_NOTE + 1
+        );
+        // No JSON at all shows no number to go past.
+        fs::write(boards.join("s1").join("plan").join(NOTES), b"not json").unwrap();
+        assert_eq!(disk.load_notes(&s1, &plan).unwrap(), None);
     }
 
     #[test]

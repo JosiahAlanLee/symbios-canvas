@@ -1,8 +1,8 @@
 # Craft: what helps a person see something
 
 A living page. When a board helped, or did not, add what you learned: one rule, why, and the board and the date it
-came from. From milestone M2 each board offers the person a "helpful" and "not helpful" pair (issue #20), and what
-they press feeds this page.
+came from. Each board offers the person a pair, Helpful and Not helpful, at the right of the tab bar; a press reaches
+the board's agent as a `rating` event, and what they press feeds this page.
 
 ## Rules
 
@@ -11,6 +11,9 @@ they press feeds this page.
 - **Before | after under one camera.** Two pictures to compare share the camera, the light, the size and the crop,
   and stand side by side in one row: `{"row": [{"item": "before"}, {"item": "after"}]}`. A difference in framing
   reads as a difference in the thing.
+- **The lines, not the file.** Code on a board is read, not searched: show the function in question with
+  `canvas code --lines`, mark the lines you talk about with `--mark`, and show a change as `canvas diff` with its
+  context rather than as two whole files.
 - **One question per board.** A board that asks one thing gets an answer; one that asks five gets an answer to the
   question the person happened to read.
 - **Look before you show.** Snapshot the board and read the picture before you tell the person it is there. What

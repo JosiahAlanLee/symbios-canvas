@@ -32,8 +32,8 @@ pub struct Event {
     pub what: EventKind,
 }
 
-/// What set an event off, as an event says it in `by`. Only [`By::Person`] is the person's own; more causes come
-/// with later builds, such as a board's clock.
+/// What set an event off, as an event says it in `by`, or who wrote a note ([`Note`](crate::Note)). Only
+/// [`By::Person`] is the person's own; more causes come with later builds, such as a board's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum By {
@@ -42,6 +42,7 @@ pub enum By {
     /// The stand-in, which a canvas started for tests takes in the person's place (`stand_in`).
     StandIn,
     /// An agent's request: a `state_set` that changed a value a `when` of the board follows, whose actions sent the
+    /// event; or, for a note, the agent of the board's session, which wrote it with `note_add`. An agent's note is no
     /// event.
     Agent,
 }
@@ -60,26 +61,36 @@ impl By {
     }
 }
 
-/// What happened, by `kind`, with the kind's `payload`. The canvas of this build sends `press` and `send`; the others
-/// are the protocol's for the channels of milestone M2 still to come (docs/plan.md), and may grow before the first
-/// release.
+/// What happened, by `kind`, with the kind's `payload`. The canvas of this build sends every kind: `press`, `send`,
+/// `note` and `rating`. A question the agent puts with `canvas ask` is a board like any other, and its answer a
+/// `send`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum EventKind {
-    /// The person wrote a note, on an item or on the board.
+    /// The person wrote a note ([`Note`](crate::Note)): on the board, on an item, or at a pixel of an image item. It is
+    /// recorded once the note is kept. An agent's own note is no event, and neither is a note removed.
     Note {
-        /// The item it is on; the board when not given.
+        /// The note's number on its board, as `note_list` gives it, and a note that answers it gives as `to`.
+        note: u64,
+        /// The item it is on; on the board when not given.
         #[serde(skip_serializing_if = "Option::is_none")]
         item: Option<Id>,
+        /// With `item`, an image: the pixel it is at, `[x, y]` in the stored image's own pixels from its top left, as a
+        /// `send`'s `point` gives one, however the image is drawn.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        point: Option<[u32; 2]>,
         /// What the person wrote.
         text: String,
     },
-    /// The person answered a question an agent put.
-    Answer {
-        /// The question's id.
-        question: Id,
-        /// The choice the person made, or the words the person wrote.
-        answer: String,
+    /// The person rated the board: pressed "Helpful" or "Not helpful" in the tab bar of the canvas's window, beside
+    /// the board's notes. It is recorded once per pick: pressing the pick that shows again records nothing, and
+    /// pressing the other one records the change. The pick holds for the board's revision it was made at, and only in
+    /// the window's memory: a new revision or a restart of the canvas shows the board unrated again.
+    Rating {
+        /// Whether the person found the board helpful.
+        helpful: bool,
+        /// The board's revision the person rated.
+        revision: u64,
     },
     /// A button was pressed: each press is one, as a button is how the person tells the agent something. Its
     /// count goes up in the board's state as well. A button whose item has `do` runs its actions in its place.
@@ -100,7 +111,8 @@ pub enum EventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         item: Option<Id>,
         /// The words the person saw on that item: a button's or a field's label, or a text's, a Markdown's, an image's
-        /// or a table's title; none when it shows none.
+        /// or a table's title, or the words of the span of a link clicked, cut to
+        /// [`MAX_LABEL_BYTES`](crate::MAX_LABEL_BYTES); none when it shows none.
         #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
         /// Where the click on an image that ran it fell: `[x, y]` in the stored image's own pixels from its top left,
@@ -109,6 +121,11 @@ pub enum EventKind {
         /// click on an image.
         #[serde(skip_serializing_if = "Option::is_none")]
         point: Option<[u32; 2]>,
+        /// The link of a styled text whose actions ran it, as the person clicked a span that names it, in place of the
+        /// item's `do`: the link's name, with `item`, and the span's words as `label`. None for anything but a click on
+        /// a link.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        link: Option<Id>,
         /// The key whose actions ran it, as the document binds it, such as `Ctrl+S`.
         #[serde(skip_serializing_if = "Option::is_none")]
         key: Option<String>,
@@ -145,20 +162,53 @@ mod tests {
             (
                 3,
                 EventKind::Note {
+                    note: 1,
                     item: None,
+                    point: None,
                     text: "Less shine, please.".into(),
                 },
                 "note",
-                json!({ "text": "Less shine, please." }),
+                json!({ "note": 1, "text": "Less shine, please." }),
+            ),
+            (
+                3,
+                EventKind::Note {
+                    note: 2,
+                    item: Some(item("photo")),
+                    point: None,
+                    text: "Less shine, please.".into(),
+                },
+                "note",
+                json!({ "note": 2, "item": "photo", "text": "Less shine, please." }),
+            ),
+            (
+                3,
+                EventKind::Note {
+                    note: 7,
+                    item: Some(item("photo")),
+                    point: Some([240, 160]),
+                    text: "Here.".into(),
+                },
+                "note",
+                json!({ "note": 7, "item": "photo", "point": [240, 160], "text": "Here." }),
             ),
             (
                 4,
-                EventKind::Answer {
-                    question: item("which"),
-                    answer: "after".into(),
+                EventKind::Rating {
+                    helpful: true,
+                    revision: 3,
                 },
-                "answer",
-                json!({ "question": "which", "answer": "after" }),
+                "rating",
+                json!({ "helpful": true, "revision": 3 }),
+            ),
+            (
+                4,
+                EventKind::Rating {
+                    helpful: false,
+                    revision: 12,
+                },
+                "rating",
+                json!({ "helpful": false, "revision": 12 }),
             ),
             (
                 5,
@@ -177,6 +227,7 @@ mod tests {
                     item: Some(item("box")),
                     label: Some("Note".into()),
                     point: None,
+                    link: None,
                     key: None,
                     when: None,
                 },
@@ -191,6 +242,7 @@ mod tests {
                     item: None,
                     label: None,
                     point: None,
+                    link: None,
                     key: Some("Ctrl+N".into()),
                     when: None,
                 },
@@ -205,6 +257,7 @@ mod tests {
                     item: Some(item("b")),
                     label: Some("Bridge".into()),
                     point: Some([412, 96]),
+                    link: None,
                     key: None,
                     when: None,
                 },
@@ -215,6 +268,27 @@ mod tests {
                     "item": "b",
                     "label": "Bridge",
                     "point": [412, 96]
+                }),
+            ),
+            (
+                9,
+                EventKind::Send {
+                    what: item("open"),
+                    values: State::new(),
+                    item: Some(item("intro")),
+                    label: Some("the plan".into()),
+                    point: None,
+                    link: Some(item("open-plan")),
+                    key: None,
+                    when: None,
+                },
+                "send",
+                json!({
+                    "what": "open",
+                    "values": {},
+                    "item": "intro",
+                    "label": "the plan",
+                    "link": "open-plan"
                 }),
             ),
         ] {

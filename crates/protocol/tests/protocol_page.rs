@@ -4,7 +4,8 @@
 //! field for field; a `watch`'s events may follow its answer, and a last line that fails with `fell_behind` may end
 //! them. Events must be ones the crate writes, and layout nodes must read as layouts. A call in a `text`
 //! block may be refused, and then the answer below it must be the very failure the crate gives. A `json printed`
-//! block holds what the command line prints in place of an answer. Every request must have an example, the tables
+//! block holds what the command line prints in place of an answer. Notes, which serialize only as events do, are
+//! rebuilt from their fields. Every request must have an example, the tables
 //! of codes, kinds and limits must say what the crate says, and each kind's fields must be those the crate describes.
 //! A description shows the crate's limits and requests, and each field and kind it shows as the crate describes it.
 
@@ -14,19 +15,23 @@ use std::fmt::Display;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use symbios_canvas_protocol::span::{
+    ColorName, MAX_LINE_NUMBER, MAX_SPAN_SIZE, MIN_SPAN_SIZE, Span,
+};
 use symbios_canvas_protocol::{
     Answer, Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
     By, Code, Content, ContentKept, ContentLacking, Event, EventKind, EventPage, Id, ItemRemoved,
     ItemWritten, LayoutWritten, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS,
-    MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CONTENT_BYTES,
-    MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES,
-    MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS,
-    MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_MARKS,
-    MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES, MAX_STATE_BYTES,
-    MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
-    MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE,
-    MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Size, SnapshotSaved, SnapshotTaken,
-    StateRead, StateWritten, Status, Watching, describe, read_call,
+    MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CODE_LINES,
+    MAX_CONTENT_BYTES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
+    MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_IMAGE_PIXELS,
+    MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES,
+    MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES,
+    MAX_SOCKET_PATH_BYTES, MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES,
+    MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
+    MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES,
+    MAX_WHENS, Node, Note, NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION, Request, Size,
+    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching, describe, read_call,
 };
 
 const PAGE: &str = include_str!("../../../docs/protocol.md");
@@ -108,6 +113,22 @@ fn check_result(command: &str, result: &Value) {
         "snapshot" => fits::<SnapshotTaken>(result),
         "stand_in" => fits::<StateRead>(result),
         "watch" => fits::<Watching>(result),
+        "note_add" => fits::<NoteAdded>(result),
+        "note_remove" => fits::<NoteRemoved>(result),
+        "note_list" => {
+            let notes = result["notes"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{result} has no list of notes"))
+                .iter()
+                .map(rebuild_note)
+                .collect();
+            let list = NoteList {
+                board: id(&result["board"]),
+                notes,
+            };
+            let back = serde_json::to_value(&list).unwrap();
+            assert!(same(&back, result), "{result} is written {back}");
+        }
         "events" => {
             let events = result["events"]
                 .as_array()
@@ -221,18 +242,26 @@ fn rebuild_event(event: &Value) -> Event {
     let payload = &event["payload"];
     let what = match event["kind"].as_str() {
         Some("note") => EventKind::Note {
+            note: whole(&payload["note"]),
             item: payload.get("item").map(id),
+            point: payload.get("point").map(|point| {
+                serde_json::from_value(point.clone())
+                    .unwrap_or_else(|error| panic!("{event}: {error}"))
+            }),
             text: text(&payload["text"]),
         },
-        Some("answer") => EventKind::Answer {
-            question: id(&payload["question"]),
-            answer: text(&payload["answer"]),
+        Some("rating") => EventKind::Rating {
+            helpful: payload["helpful"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("{event}: `helpful` is not a boolean")),
+            revision: whole(&payload["revision"]),
         },
         Some("press") => EventKind::Press {
             item: id(&payload["item"]),
             label: text(&payload["label"]),
         },
         Some("send") => EventKind::Send {
+            link: payload.get("link").map(id),
             what: id(&payload["what"]),
             values: serde_json::from_value(payload["values"].clone())
                 .unwrap_or_else(|error| panic!("{event}: {error}")),
@@ -261,6 +290,28 @@ fn rebuild_event(event: &Value) -> Event {
     };
     let back = serde_json::to_value(&rebuilt).unwrap();
     assert!(same(&back, event), "{event} is written {back}");
+    rebuilt
+}
+
+/// Notes only serialize, as events do, so a note on the page is rebuilt from its fields and written back.
+fn rebuild_note(note: &Value) -> Note {
+    let by = By::ALL
+        .into_iter()
+        .find(|by| note["by"] == by.name())
+        .unwrap_or_else(|| panic!("a note by no one the crate names: {note}"));
+    let rebuilt = Note {
+        note: whole(&note["note"]),
+        by,
+        time: number(&note["time"]),
+        item: note.get("item").map(id),
+        point: note.get("point").map(|point| {
+            serde_json::from_value(point.clone()).unwrap_or_else(|error| panic!("{note}: {error}"))
+        }),
+        to: note.get("to").map(whole),
+        text: text(&note["text"]),
+    };
+    let back = serde_json::to_value(&rebuilt).unwrap();
+    assert!(same(&back, note), "{note} is written {back}");
     rebuilt
 }
 
@@ -293,18 +344,21 @@ fn event_kinds() -> Vec<String> {
     let item = Id::new("a").unwrap();
     let every = [
         EventKind::Note {
+            note: 1,
             item: None,
+            point: None,
             text: String::new(),
         },
-        EventKind::Answer {
-            question: item.clone(),
-            answer: String::new(),
+        EventKind::Rating {
+            helpful: true,
+            revision: 1,
         },
         EventKind::Press {
             item: item.clone(),
             label: String::new(),
         },
         EventKind::Send {
+            link: None,
             what: item,
             values: Default::default(),
             item: None,
@@ -318,7 +372,7 @@ fn event_kinds() -> Vec<String> {
         // No wildcard: a kind added to the crate stops this compiling until the list above has it.
         match kind {
             EventKind::Note { .. }
-            | EventKind::Answer { .. }
+            | EventKind::Rating { .. }
             | EventKind::Press { .. }
             | EventKind::Send { .. } => {}
         }
@@ -533,12 +587,57 @@ fn the_codes_and_kinds_on_the_page_are_the_crates() {
 }
 
 #[test]
+fn the_page_says_what_a_span_and_a_code_view_take_as_the_crate_reads_them() {
+    let section = PAGE
+        .split_once("### Styled text and code")
+        .and_then(|(_, after)| after.split_once("\n## "))
+        .expect("the page has a section on styled text and code")
+        .0
+        .replace('\n', " ");
+    for name in ColorName::ALL {
+        assert!(
+            section.contains(&format!("`{}`", name.name())),
+            "the page does not name the colour `{}`",
+            name.name()
+        );
+    }
+    for said in [
+        format!("`size` is {MIN_SPAN_SIZE} to {MAX_SPAN_SIZE} times the body size"),
+        format!("from 0 to {}", thousands(MAX_LINE_NUMBER)),
+        format!("`marks`, at most {MAX_MARKS}"),
+        format!("at most {} bytes", thousands(MAX_LABEL_BYTES)),
+        format!("on a styled text only, at most {MAX_LINKS}"),
+        "never the item's `do`".to_owned(),
+        "never in a snapshot, and not while the person picks a spot for a note".to_owned(),
+        "such as `content.spans[4].link`".to_owned(),
+    ] {
+        assert!(section.contains(&said), "the page does not say {said:?}");
+    }
+    // Every field a span reads is named there, as serde lists them when it meets one it does not know.
+    let error = serde_json::from_value::<Span>(serde_json::json!({"text": "", "undescribed": 1}))
+        .unwrap_err()
+        .to_string();
+    let (_, listed) = error
+        .split_once("expected one of ")
+        .expect("serde lists a span's fields");
+    for field in listed.split(", ") {
+        let field = field.trim().trim_matches('`');
+        assert!(
+            section.contains(&format!("`{field}`")) || section.contains(&format!("\"{field}\"")),
+            "{field}"
+        );
+    }
+}
+
+#[test]
 fn the_limits_on_the_page_are_the_crates() {
     let mib = |bytes: usize| format!("{} MiB", bytes / (1024 * 1024));
     let expected = [
         ("One piece of content", mib(MAX_CONTENT_BYTES)),
         ("A table's columns", thousands(MAX_TABLE_COLUMNS)),
         ("A table's cells", thousands(MAX_TABLE_CELLS)),
+        ("A styled text's spans", thousands(MAX_SPANS)),
+        ("A code view's lines", thousands(MAX_CODE_LINES)),
         (
             "An image",
             format!(
@@ -635,6 +734,11 @@ fn the_limits_on_the_page_are_the_crates() {
             format!("{} events", thousands(MAX_WATCH_QUEUE)),
         ),
         ("Watches open at once", thousands(MAX_WATCHES)),
+        ("A board's notes", thousands(MAX_NOTES)),
+        (
+            "A note's text",
+            format!("{} bytes", thousands(MAX_NOTE_BYTES)),
+        ),
         (
             "The socket's path",
             format!("{MAX_SOCKET_PATH_BYTES} bytes"),

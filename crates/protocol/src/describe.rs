@@ -21,15 +21,17 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::action::KEY_NAMES;
+use crate::span::{ColorName, MAX_LINE_NUMBER, MAX_SPAN_SIZE, MIN_SPAN_SIZE};
 use crate::{
     By, Id, Live, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_EXPRESSION_NODES,
-    MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CONTENT_BYTES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES,
-    MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
-    MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
-    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_MARKS, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES,
-    MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS,
-    MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS,
-    MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
+    MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CODE_LINES, MAX_CONTENT_BYTES, MAX_EVENTS_KEPT,
+    MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH,
+    MAX_EXPRESSION_NODES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES,
+    MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES,
+    MAX_NOTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_SPANS, MAX_STATE_BYTES,
+    MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
+    MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE,
+    MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
 };
 
 /// The build of the canvas this crate belongs to, as `status` reports a running canvas's in `app`.
@@ -41,11 +43,9 @@ pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 pub const NOT_YET: &[(&str, &str)] = &[];
 
 /// The kinds of event the protocol has that the canvas of this build does not send yet, each with the issues that
-/// bring it. Its description lists the kinds it sends ([`event_kinds`]), and leaves these out.
-pub const EVENTS_LATER: &[(&str, &str)] = &[
-    ("note", "the person's notes, canvas #19"),
-    ("answer", "the person's answers, canvas #20"),
-];
+/// bring it. Its description lists the kinds it sends ([`event_kinds`]), and leaves these out. This build sends every
+/// kind the protocol has.
+pub const EVENTS_LATER: &[(&str, &str)] = &[];
 
 /// The requests that only a canvas started for tests answers: `stand_in`, input in the person's place. A canvas
 /// started for tests lists them among the requests it answers; a canvas with a window refuses them, as the person's
@@ -95,8 +95,10 @@ pub struct FieldInfo {
     /// hexadecimal digits; `base64`, a string of a file's bytes; `number`; `boolean`, `true` or `false`;
     /// `string[]`, an array of strings; `cell[][]`, an array of rows, each an array of cells; `node[]`, an array of a
     /// layout's nodes; `item[]`, an array of items; `option[]`, an array of a choice's options, each a number, a
-    /// string or an object; `mark[]`, an array of an image's marked regions, each an object; `expression`, a literal
-    /// or an object of one operator; `expression[]`, an array of them; `array`, an array of anything; or `object`.
+    /// string or an object; `mark[]`, an array of marks, each an object, an image's regions or a code view's lines;
+    /// `span[]`, an array of spans, each an object; `line[]`, an array of a code view's lines, each a string, an
+    /// array of spans or an object; `expression`, a literal or an object of one operator; `expression[]`, an array of
+    /// them; `array`, an array of anything; or `object`.
     #[serde(default)]
     pub r#type: String,
     /// Whether a put must give it. A kind's content is required, though `hash` may stand in its place, as the
@@ -383,7 +385,8 @@ pub fn item_fields() -> Vec<FieldInfo> {
                  images together, each drawn over the image as it is scaled, cut at its edges: `at`, [x, y] in the \
                  image's pixels from its top left, each at least 0; `size`, [width, height] in pixels, each above 0, \
                  for a rectangle, or left out for a ring round `at`; and `label`, words drawn beside it on one line, \
-                 cut to fit, and whole while the pointer is over the mark, at most {} bytes",
+                 cut to fit, and whole while the pointer is over the mark, at most {} bytes. A code view's marks go \
+                 inside its content",
                 thousands(MAX_BOARD_MARKS),
                 thousands(MAX_LABEL_BYTES)
             ),
@@ -401,9 +404,19 @@ pub fn item_fields() -> Vec<FieldInfo> {
             format!(
                 "what the item does by itself, a list of at most {MAX_ACTIONS} actions run in their order: a button's \
                  as it is pressed, in place of its `press` event; a field's as the person presses Enter in a field of \
-                 one line or Ctrl+Enter in one of several; a text's, a Markdown's, an image's or a table's as the \
-                 person clicks it. A toggle, a choice, a slider and a number take none: a `when` on their value does \
+                 one line or Ctrl+Enter in one of several; a text's, a Markdown's, an image's, a table's, a styled \
+                 text's or a code view's as the person clicks it. A toggle, a choice, a slider and a number take none: a `when` on their value does \
                  what one would"
+            ),
+        ),
+        field(
+            "links",
+            "object",
+            false,
+            format!(
+                "on a styled text only: its links, at most {MAX_LINKS}, an object of names, each an id with a list \
+                 of at most {MAX_ACTIONS} actions, which a click on a span whose `link` names it runs in place of the \
+                 item's `do`; checked and counted as a `do` is. Every link a span names must be one of these"
             ),
         ),
         field(
@@ -529,10 +542,12 @@ pub fn layout_fields() -> Vec<FieldInfo> {
     ]
 }
 
-/// The keys of a step of a `stand_in`, which only a canvas started for tests takes: `click`, `drag`, `type`, `key`
-/// and `scroll`, of which a step has exactly one, and what each takes beside it.
+/// The keys of a step of a `stand_in`, which only a canvas started for tests takes: `click`, `drag`, `type`, `key`,
+/// `scroll`, `note` and `rate`, of which a step has exactly one, and what each takes beside it, such as a `click`'s
+/// `link`.
 pub fn step_fields() -> Vec<FieldInfo> {
-    let one = "a step has exactly one of `click`, `drag`, `type`, `key` and `scroll`";
+    let one =
+        "a step has exactly one of `click`, `drag`, `type`, `key`, `scroll`, `note` and `rate`";
     vec![
         field(
             "click",
@@ -548,7 +563,16 @@ pub fn step_fields() -> Vec<FieldInfo> {
             false,
             "with `click`: the spot, two fractions of the control's width and height from its top left corner, each \
              from 0 to 1, of an image with a `do` the image's as it is drawn, so that a spot names a pixel; the \
-             centre when not given",
+             centre when not given. With `note` and `on`, an image: the spot of the image as it is drawn whose pixel \
+             the note is at, read as a click's",
+        ),
+        field(
+            "link",
+            "id",
+            false,
+            "with `click`, a styled text, and without `at`: the name of one of its item's links, clicked as the \
+             person clicks it, at the middle of the first character in sight of the spans that name it, which runs \
+             the link's actions in place of the item's `do`",
         ),
         field(
             "drag",
@@ -611,6 +635,34 @@ pub fn step_fields() -> Vec<FieldInfo> {
                  a positive dy brings what is further down into sight; every region scrolls up and down only, so dx \
                  moves nothing yet",
                 most = thousands(Step::MOST_SCROLL)
+            ),
+        ),
+        field(
+            "note",
+            "string",
+            false,
+            format!(
+                "a note written as the person writes one in the window's panel of notes, by `stand_in`, which is a \
+                 `note` event as the person's is: its text, from 1 to {} bytes, not blank; on the board, or with \
+                 `on` and `at` where they say; {one}",
+                thousands(MAX_NOTE_BYTES)
+            ),
+        ),
+        field(
+            "on",
+            "id",
+            false,
+            "with `note`: the item the note is on, and with `at`, an image, the one whose pixel it is at, once its \
+             picture is there; on the board when not given",
+        ),
+        field(
+            "rate",
+            "string",
+            false,
+            format!(
+                "the board rated as the person rates it with the pair in the window's tab bar, by `stand_in`: \
+                 `helpful` or `not_helpful`, at the board's latest revision, which is a `rating` event as the \
+                 person's is; the same pick as the last one at that revision records nothing; {one}"
             ),
         ),
     ]
@@ -779,7 +831,8 @@ pub fn event_fields() -> Vec<FieldInfo> {
             "seq",
             "number",
             true,
-            "the event's number in its session's log, from 1, one more for each event, across restarts; pass the              last one seen as `since`",
+            "the event's number in its session's log, from 1, one more for each event, across restarts; pass the \
+             last one seen as `since`",
         ),
         field(
             "time",
@@ -801,7 +854,8 @@ pub fn event_fields() -> Vec<FieldInfo> {
             format!(
                 "what set it off, one of {}: `person`, the person in the canvas's window, whose alone it is; \
                  `stand_in`, input in the person's place on a canvas started for tests; or `agent`, an agent's \
-                 `state_set` that changed a value a `when` of the board follows",
+                 `state_set` that changed a value a `when` of the board follows. A note says who wrote it with the \
+                 same names, `agent` for the agent of the board's session",
                 causes.join(", ")
             ),
         ),
@@ -872,6 +926,13 @@ pub fn event_kinds() -> Vec<EventInfo> {
                      however the image is drawn; left out for a click beside the image, on its title or its caption",
                 ),
                 field(
+                    "link",
+                    "id",
+                    false,
+                    "with `item`, a styled text, when a click on a span that names a link ran it: the link's name, and \
+                     `label` is the span's words",
+                ),
+                field(
                     "key",
                     "string",
                     false,
@@ -883,6 +944,55 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     false,
                     "the value whose change a `when` follows, whose actions ran it",
                 ),
+            ],
+        },
+        EventInfo {
+            kind: "note".to_owned(),
+            means: "the person wrote a note, on the board, on an item or at a pixel of an image item, once it is \
+                    kept; `note_list` lists it with the rest. An agent's own note is no event, and neither is a note \
+                    removed"
+                .to_owned(),
+            since: FIRST.to_owned(),
+            payload: vec![
+                field(
+                    "note",
+                    "number",
+                    true,
+                    "the note's number on its board, from 1, never given again while the board lasts, which a note \
+                     that answers it gives as `to`",
+                ),
+                field(
+                    "item",
+                    "id",
+                    false,
+                    "the item it is on; left out for a note on the board",
+                ),
+                field(
+                    "point",
+                    "number[]",
+                    false,
+                    "with `item`, an image: [x, y], the pixel it is at, in the stored image's own pixels from its top \
+                     left, as a `send`'s `point`; left out for a note on the item as a whole",
+                ),
+                field("text", "string", true, "what the person wrote"),
+            ],
+        },
+        EventInfo {
+            kind: "rating".to_owned(),
+            means: "the person rated the board with the pair in the tab bar of the canvas's window, \"Helpful\" or \
+                    \"Not helpful\": once per pick, as pressing the pick that shows again records nothing and the \
+                    other one records the change. The pick holds for the revision it was made at, and only while the \
+                    canvas runs"
+                .to_owned(),
+            since: FIRST.to_owned(),
+            payload: vec![
+                field(
+                    "helpful",
+                    "boolean",
+                    true,
+                    "whether the person found the board helpful",
+                ),
+                field("revision", "number", true, "the board's revision the person rated"),
             ],
         },
     ]
@@ -973,8 +1083,9 @@ pub fn trigger_fields() -> Vec<FieldInfo> {
             "action[]",
             false,
             "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one \
-             of several, or clicks a text, a Markdown, an image or a table; a button with `do` records no `press`, \
-             and may leave out `value`",
+             of several, or clicks a text, a Markdown, an image, a table, a styled text or a code view; a button \
+             with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that names \
+             one of its item's `links` runs that link's actions in its place",
         ),
         field(
             "keys",
@@ -1198,7 +1309,7 @@ impl FieldInfo {
     }
 }
 
-/// Every kind an item can be, in the order of [`Content::KINDS`](crate::Content::KINDS): the four that show what the
+/// Every kind an item can be, in the order of [`Content::KINDS`](crate::Content::KINDS): the six that show what the
 /// agent puts, and the controls the person operates.
 pub fn kinds() -> Vec<KindInfo> {
     let content = bytes(MAX_CONTENT_BYTES);
@@ -1210,6 +1321,18 @@ pub fn kinds() -> Vec<KindInfo> {
          and each other control character in six",
         thousands(MAX_LINE_BYTES)
     );
+    let spans_together = format!(
+        "the styled texts and code views one `board_apply` or `board_patch` carries in the call hold at most {} \
+         spans together, counted as each counts its own; one named by its hash is not counted",
+        thousands(MAX_SPANS)
+    );
+    let colors = {
+        let names: Vec<&str> = ColorName::ALL.iter().map(|name| name.name()).collect();
+        format!(
+            "a name the canvas shades for its theme, one of {}, or #rrggbb, drawn as given",
+            names.join(", ")
+        )
+    };
     vec![
         kind(
             "text",
@@ -1233,7 +1356,7 @@ pub fn kinds() -> Vec<KindInfo> {
                 ),
                 hash_field("`markdown`", "a UTF-8 Markdown source"),
             ],
-            vec![format!("at most {content} of UTF-8"), call],
+            vec![format!("at most {content} of UTF-8"), call.clone()],
         ),
         kind(
             "image",
@@ -1308,6 +1431,110 @@ pub fn kinds() -> Vec<KindInfo> {
                 ),
             ],
         ),
+        kind(
+            "styled",
+            "the spans as one wrapped flow, each in its colour and over its background, strong, slanted, \
+             monospaced or larger as it says, in the body font; a line end in a span breaks the line; a very long \
+             styled text shows its beginning",
+            vec![
+                field(
+                    "spans",
+                    "span[]",
+                    true,
+                    format!(
+                        "the runs of words, in their order, each an object: `text`, its words, which may be empty; \
+                         and, each optional, `color`, {colors}, the theme's text colour when left out; \
+                         `background`, a colour of the same kinds, a name drawn as a faint tint of its hue; `strong`, \
+                         true for the theme's strong text colour, which a `color` overrides; `italic`, true for \
+                         slanted words; `mono`, true for the monospaced font; `size`, {MIN_SPAN_SIZE} to \
+                         {MAX_SPAN_SIZE} times the body size, 1 when left out; and `link`, the name of one of the \
+                         item's `links`, drawn underlined in the theme's link colour or its own `color`, a click on \
+                         which runs the link's actions in place of the item's `do`; or `hash` in place of `spans`",
+                    ),
+                ),
+                hash_field("`spans`", "a styled text, the JSON object of its spans,"),
+            ],
+            vec![
+                format!("at most {} spans", thousands(MAX_SPANS)),
+                format!("at most {MAX_LINKS} links on its item"),
+                format!("at most {content} as the JSON object of its spans"),
+                spans_together.clone(),
+                call.clone(),
+            ],
+        ),
+        kind(
+            "code",
+            "the lines in the monospaced font, one row each, never wrapped, beside their numbers, on the theme's code \
+             background; a diff's added lines tinted green and its removed lines red, with the old file's number, \
+             the new file's and a sign; a marked line tinted in the accent colour, with its mark's words after the \
+             first line it marks; a rule above a line whose numbers jump; a view wider than the board scrolls \
+             sideways",
+            vec![
+                field(
+                    "lines",
+                    "line[]",
+                    true,
+                    format!(
+                        "1 to {} lines, top to bottom, none holding a line end, each a string; an array of spans, \
+                         each `text` with `color`, `background`, `strong` and `italic` as a styled text's take them; \
+                         or an object of `text` or `spans`, exactly one, with, in a diff only, `change`, `added` or \
+                         `removed`, and `old` and `new`, the numbers the line has in the old file and in the new one, \
+                         from which the lines after it count on; or `hash` in place of `lines`, `first`, `diff` and \
+                         `marks`",
+                        thousands(MAX_CODE_LINES)
+                    ),
+                ),
+                field(
+                    "first",
+                    "number",
+                    false,
+                    format!(
+                        "the number of the first line, a whole number from 0 to {}, 1 when left out; the lines count \
+                         on from it, one a line; in a diff, the first number of both files",
+                        thousands(MAX_LINE_NUMBER)
+                    ),
+                ),
+                field(
+                    "diff",
+                    "boolean",
+                    false,
+                    "whether the view is a diff, false when left out: each line has two numbers, the old file's and \
+                     the new one's; an added line counts the new one only, a removed line the old one only, and \
+                     every other line both",
+                ),
+                field(
+                    "marks",
+                    "mark[]",
+                    false,
+                    format!(
+                        "marked lines, at most {MAX_MARKS}, each `line`, a line's number, or `lines`, [first, last], \
+                         in the view's numbers, the new file's in a diff, covering the lines between, a diff's \
+                         removed lines too; and `label`, optional, words drawn after the first line it marks, cut \
+                         to 40 characters and whole while the pointer is over that line, at most {} bytes. A mark of \
+                         lines the view lacks shows nothing",
+                        thousands(MAX_LABEL_BYTES)
+                    ),
+                ),
+                hash_field(
+                    "`lines`, `first`, `diff` and `marks`",
+                    "a code view, the JSON object of its fields,",
+                ),
+            ],
+            vec![
+                format!(
+                    "1 to {} lines, and at most {} spans, each line given as a string or as no spans counting as one",
+                    thousands(MAX_CODE_LINES),
+                    thousands(MAX_SPANS)
+                ),
+                format!(
+                    "at most {MAX_MARKS} marks, the words of each at most {} bytes",
+                    thousands(MAX_LABEL_BYTES)
+                ),
+                format!("at most {content} as the JSON object of its fields"),
+                spans_together,
+                call,
+            ],
+        ),
     ]
     .into_iter()
     .chain(control_kinds())
@@ -1327,6 +1554,8 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("small_line_bytes", count(MAX_SMALL_LINE_BYTES)),
         ("table_columns", count(MAX_TABLE_COLUMNS)),
         ("table_cells", count(MAX_TABLE_CELLS)),
+        ("spans", count(MAX_SPANS)),
+        ("code_lines", count(MAX_CODE_LINES)),
         ("label_bytes", count(MAX_LABEL_BYTES)),
         ("marks", count(MAX_MARKS)),
         ("board_marks", count(MAX_BOARD_MARKS)),
@@ -1347,6 +1576,7 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("answer_secs", u64::from(MAX_ANSWER_SECS)),
         ("id_bytes", count(Id::MAX_LEN)),
         ("actions", count(MAX_ACTIONS)),
+        ("links", count(MAX_LINKS)),
         ("keys", count(MAX_KEYS)),
         ("whens", count(MAX_WHENS)),
         ("action_names", count(MAX_ACTION_NAMES)),
@@ -1356,6 +1586,8 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("expression_nodes", count(MAX_EXPRESSION_NODES)),
         ("expression_depth", count(MAX_EXPRESSION_DEPTH)),
         ("board_expression_nodes", count(MAX_BOARD_EXPRESSION_NODES)),
+        ("notes", count(MAX_NOTES)),
+        ("note_bytes", count(MAX_NOTE_BYTES)),
     ]
     .into_iter()
     .map(|(name, cap)| (name.to_owned(), cap))
@@ -1466,6 +1698,17 @@ mod tests {
             "table" => {
                 json!({"kind": "table", "columns": ["build", "seconds"], "rows": [["0.26.2", 41]]})
             }
+            "styled" => json!({
+                "kind": "styled",
+                "spans": [{"text": "fn", "color": "purple", "strong": true}, {"text": " main", "size": 1.5, "link": "open"}]
+            }),
+            "code" => json!({
+                "kind": "code",
+                "lines": ["fn main() {", [{"text": "    run", "color": "blue"}], {"text": "}", "change": "added"}],
+                "first": 10,
+                "diff": true,
+                "marks": [{"line": 11, "label": "the call"}]
+            }),
             "button" => json!({"kind": "button", "label": "Start", "value": "presses"}),
             "toggle" => json!({"kind": "toggle", "label": "Loop", "value": "looping"}),
             "choice" => json!({
@@ -1528,9 +1771,14 @@ mod tests {
             "cell[][]" => value
                 .as_array()
                 .is_some_and(|rows| rows.iter().all(Value::is_array)),
-            "action[]" | "when[]" | "mark[]" => value
+            "action[]" | "when[]" | "mark[]" | "span[]" => value
                 .as_array()
                 .is_some_and(|list| list.iter().all(Value::is_object)),
+            "line[]" => value.as_array().is_some_and(|lines| {
+                lines
+                    .iter()
+                    .all(|line| line.is_string() || line.is_array() || line.is_object())
+            }),
             "expression" => !value.is_null() && !value.is_array(),
             "expression[]" => value
                 .as_array()
@@ -1753,9 +2001,64 @@ mod tests {
             "marks": [{"at": [120, 80], "size": [64, 48], "label": "the crack"}, {"at": [410, 96]}],
             "content": every_field("image"),
             "do": [{"toggle": "open"}],
+            "links": {"open": [{"send": "open"}]},
             "live": {"shown": {"value": "open"}}
         });
         check_fields::<Item>("an item", &full, &[], &item_fields());
+    }
+
+    #[test]
+    fn a_styled_texts_links_a_spans_link_a_sends_link_and_a_stand_ins_link_click_are_described() {
+        let described = description_when(true);
+        let named = |fields: &[FieldInfo], name: &str| {
+            fields
+                .iter()
+                .find(|field| field.name == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("no `{name}` in {fields:?}"))
+        };
+        let links = named(&described.item, "links");
+        assert_eq!((links.r#type.as_str(), links.required), ("object", false));
+        assert!(
+            links.means.starts_with("on a styled text only") && links.means.contains("at most 100"),
+            "{}",
+            links.means
+        );
+        assert_eq!(described.limits["links"], 100);
+        let styled = described
+            .kinds
+            .iter()
+            .find(|info| info.kind == "styled")
+            .unwrap();
+        let spans = named(&styled.fields, "spans");
+        assert!(
+            spans
+                .means
+                .contains("`link`, the name of one of the item's `links`"),
+            "{}",
+            spans.means
+        );
+        assert!(
+            styled
+                .limits
+                .iter()
+                .any(|limit| limit == "at most 100 links on its item"),
+            "{:?}",
+            styled.limits
+        );
+        let send = described
+            .events
+            .iter()
+            .find(|info| info.kind == "send")
+            .unwrap();
+        let link = named(&send.payload, "link");
+        assert_eq!((link.r#type.as_str(), link.required), ("id", false));
+        let step = named(&described.steps, "link");
+        assert_eq!((step.r#type.as_str(), step.required), ("id", false));
+        assert!(step.means.starts_with("with `click`"), "{}", step.means);
+        for field in [links, link, step] {
+            assert_eq!(field.since, FIRST, "{field:?}");
+        }
     }
 
     #[test]
@@ -1953,10 +2256,13 @@ mod tests {
         assert_eq!(names, crate::Step::KEYS);
         let samples = [
             json!({"click": "a", "at": [0.5, 0.5]}),
+            json!({"click": "intro", "link": "open"}),
             json!({"drag": "a", "from": [0, 0], "to": [1, 1]}),
             json!({"type": "words"}),
             json!({"key": "Enter", "ctrl": true, "shift": true}),
             json!({"scroll": "feed", "by": [0, 400]}),
+            json!({"note": "Less shine here.", "on": "photo", "at": [0.5, 0.25]}),
+            json!({"rate": "not_helpful"}),
         ];
         for field in &fields {
             let sample = samples
@@ -1980,6 +2286,24 @@ mod tests {
         }
         let scroll = fields.iter().find(|field| field.name == "by").unwrap();
         assert!(scroll.means.contains("100,000"), "{}", scroll.means);
+        let rate = fields.iter().find(|field| field.name == "rate").unwrap();
+        assert!(
+            rate.means.contains("`helpful` or `not_helpful`"),
+            "{}",
+            rate.means
+        );
+        for field in &fields {
+            if ["click", "drag", "type", "key", "scroll", "note", "rate"]
+                .contains(&field.name.as_str())
+            {
+                assert!(
+                    field.means.ends_with("`scroll`, `note` and `rate`"),
+                    "`{}` names every step: {}",
+                    field.name,
+                    field.means
+                );
+            }
+        }
     }
 
     #[test]
@@ -2132,7 +2456,18 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 37);
+        assert_eq!(described.limits.len(), 42);
+        assert_eq!(described.limits["notes"], 200);
+        assert_eq!(described.limits["note_bytes"], 4_096);
+        for command in ["note_add", "note_list", "note_remove"] {
+            assert!(
+                described
+                    .requests
+                    .iter()
+                    .any(|answered| answered == command),
+                "a canvas lists `{command}` among the requests it answers"
+            );
+        }
         assert_eq!(described.operators, operator_fields());
         assert_eq!(described.limits["trigger_actions"], 256);
         assert_eq!(described.limits["trigger_sends"], 8);
@@ -2192,12 +2527,14 @@ mod tests {
         let item = Id::new("play").unwrap();
         let every = vec![
             EventKind::Note {
+                note: 3,
                 item: Some(item.clone()),
+                point: Some([5, 6]),
                 text: "louder".into(),
             },
-            EventKind::Answer {
-                question: item.clone(),
-                answer: "yes".into(),
+            EventKind::Rating {
+                helpful: false,
+                revision: 7,
             },
             EventKind::Press {
                 item: item.clone(),
@@ -2205,6 +2542,7 @@ mod tests {
             },
             // Every field given, so that the payload shows each.
             EventKind::Send {
+                link: Some(Id::new("open").unwrap()),
                 what: Id::new("note").unwrap(),
                 values: crate::State::from([(
                     Id::new("text").unwrap(),
@@ -2221,7 +2559,7 @@ mod tests {
             // No wildcard: a kind added to the crate stops this compiling until the list above has it.
             match kind {
                 EventKind::Note { .. }
-                | EventKind::Answer { .. }
+                | EventKind::Rating { .. }
                 | EventKind::Press { .. }
                 | EventKind::Send { .. } => {}
             }
@@ -2282,7 +2620,38 @@ mod tests {
                 .iter()
                 .map(|info| info.kind.as_str())
                 .collect::<Vec<_>>(),
-            ["press", "send"]
+            ["press", "send", "note", "rating"]
+        );
+        // This build sends every kind, and a question's answer is a `send`: no list has a kind `answer` any more.
+        assert_eq!(listed.len(), described.len(), "{EVENTS_LATER:?}");
+        assert!(
+            !names.contains(&"answer") && EVENTS_LATER.iter().all(|(kind, _)| *kind != "answer"),
+            "{names:?}"
+        );
+        let rating = described.iter().find(|info| info.kind == "rating").unwrap();
+        let required: Vec<(&str, &str, bool)> = rating
+            .payload
+            .iter()
+            .map(|field| (field.name.as_str(), field.r#type.as_str(), field.required))
+            .collect();
+        assert_eq!(
+            required,
+            [("helpful", "boolean", true), ("revision", "number", true)]
+        );
+        let note = described.iter().find(|info| info.kind == "note").unwrap();
+        let required: Vec<(&str, bool)> = note
+            .payload
+            .iter()
+            .map(|field| (field.name.as_str(), field.required))
+            .collect();
+        assert_eq!(
+            required,
+            [
+                ("note", true),
+                ("item", false),
+                ("point", false),
+                ("text", true)
+            ]
         );
     }
 
@@ -2377,7 +2746,7 @@ mod tests {
         assert_eq!(described.limits["board_expression_nodes"], 4_096);
         assert_eq!(described.operators, operators);
         let written = serde_json::to_value(&described).unwrap();
-        assert_eq!(written["kinds"][4]["live"][1]["name"], "enabled");
+        assert_eq!(written["kinds"][6]["live"][1]["name"], "enabled");
         let older: KindInfo = serde_json::from_value(json!({"kind": "text"})).unwrap();
         assert!(
             older.live.is_empty(),

@@ -18,12 +18,12 @@ use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use symbios_canvas_protocol::{
-    Action, Change, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind, Live,
-    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Mark, Node, Problem,
-    SharedCells, State, StateType, StateValue, When, action_problems, board_expression_problem,
-    board_marks_problem, check_label, check_layouts_len, check_state_change, control_problems,
-    document_problems, doing_problems, live_problems, page_problems, state_problems,
-    table_cap_failure,
+    Action, Change, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind, Links,
+    Live, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Mark, Node,
+    Problem, SharedCells, State, StateType, StateValue, When, action_problems,
+    board_expression_problem, board_marks_problem, check_label, check_layouts_len,
+    check_span_links, check_state_change, content_cap_failure, control_problems, document_problems,
+    doing_problems, live_problems, page_problems, state_problems,
 };
 
 use crate::Env;
@@ -49,26 +49,33 @@ pub struct Document {
     pub files: Vec<Named>,
 }
 
-/// A file an item names, and the content read from it.
+/// A file an item names, and the content read from it; or a content a kit command wrote, which the command holds
+/// ([`Named::held`], [`by_hash`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Named {
     /// The hash of the content as the store keeps it, which the item names.
     pub hash: ContentHash,
     /// The kind the file is read as.
     pub kind: String,
-    /// The path, as the document gives it.
+    /// The path, as the document gives it; empty for a content the command holds.
     pub path: String,
     /// Where the document first names it, for a problem with it later.
     pub at: String,
     /// The item that first names it.
     pub item: Id,
+    /// The content's bytes as the store keeps them, for a content no file holds, which the command wrote; `None` for
+    /// a file's, which is read again for its put.
+    pub held: Option<Vec<u8>>,
 }
 
 impl Named {
-    /// The content's bytes as the store keeps them, read again, for a put; or, for a file that changed since it was
-    /// read first, the problem at its place, as the item names what it held then. A pipe gives its bytes once, so
-    /// that one read again gives none or others: its problem says so.
+    /// The content's bytes as the store keeps them, for a put: those it holds, or those of its file, read again; or,
+    /// for a file that changed since it was read first, the problem at its place, as the item names what it held then.
+    /// A pipe gives its bytes once, so that one read again gives none or others: its problem says so.
     pub fn stored(&self, env: &Env) -> Result<Vec<u8>, Problem> {
+        if let Some(held) = &self.held {
+            return Ok(held.clone());
+        }
         let read = content::load(&self.kind, Some(&self.path), None, env)
             .and_then(|content| content.stored().map(std::borrow::Cow::into_owned));
         let problem = |failure: Failure| Problem::new(&self.at, Some(&self.item), failure);
@@ -185,6 +192,8 @@ struct FileItem {
     #[serde(default, rename = "do")]
     actions: Vec<Action>,
     #[serde(default)]
+    links: Links,
+    #[serde(default)]
     live: Live,
 }
 
@@ -280,6 +289,39 @@ pub fn read(path: Option<&str>, env: &Env) -> Result<Document, Failure> {
     read_text(&text_of(path, env, Failure::document)?, env)
 }
 
+/// Each styled text and code view `document` carries in its items, named by its hash in its item's place, and held
+/// among its files ([`Named::held`]), so that it is sent only when the canvas's store lacks it, as a file is: what a
+/// kit command wrote, such as the code view of `canvas code`, travels once, and the same command again sends none.
+/// The document was read and checked, so each one keeps its rules; one the store cannot hold fails, as it would at
+/// its put.
+pub fn by_hash(document: &mut Document) -> Result<(), Failure> {
+    for (index, item) in document.items.iter_mut().enumerate() {
+        let kind = match &item.content {
+            Content::Styled { .. } => Kind::Styled,
+            Content::Code(_) => Kind::Code,
+            _ => continue,
+        };
+        let bytes = item.content.stored()?.into_owned();
+        let hash = ContentHash::of(&bytes);
+        item.content = Content::Stored {
+            kind,
+            hash: hash.clone(),
+            alt: None,
+        };
+        if document.files.iter().all(|file| file.hash != hash) {
+            document.files.push(Named {
+                hash,
+                kind: kind.name().to_owned(),
+                path: String::new(),
+                at: format!("items[{index}]"),
+                item: item.id.clone(),
+                held: Some(bytes),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The document `text`, read and checked as [`read`] reads the text of a file: one a kit command wrote
 /// ([`crate::kit`]), for one.
 pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
@@ -347,6 +389,7 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
                     path,
                     at: format!("items[{index}]"),
                     item: item.id.clone(),
+                    held: None,
                 });
             }
             items.push(item);
@@ -393,7 +436,7 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
             read_at
                 .iter()
                 .zip(&items)
-                .map(|(index, item)| (*index, &item.id, item.actions.as_slice())),
+                .map(|(index, item)| (*index, &item.id, item.actions.as_slice(), &item.links)),
             &doing.0,
             &doing.1,
             declared,
@@ -418,10 +461,15 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
             .map(|(index, item)| (*index, &item.id, item.marks.as_slice())),
     ));
     problems.extend(board_expression_problem(
-        read_at
-            .iter()
-            .zip(&items)
-            .map(|(index, item)| (*index, &item.id, item.actions.as_slice(), &item.live)),
+        read_at.iter().zip(&items).map(|(index, item)| {
+            (
+                *index,
+                &item.id,
+                item.actions.as_slice(),
+                &item.links,
+                &item.live,
+            )
+        }),
         layout.as_ref(),
         &doing.0,
         &doing.1,
@@ -742,6 +790,7 @@ pub fn read_patch(path: Option<&str>, env: &Env) -> Result<Patch, Failure> {
                         path,
                         at,
                         item: item.id.clone(),
+                        held: None,
                     });
                 }
                 changes.push(change);
@@ -908,7 +957,7 @@ fn glanced_id(glance: Option<&Glance>) -> Option<Id> {
 /// kind and the path.
 fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Failure> {
     let unread = |error: &serde_json::Error| {
-        table_cap_failure(error).unwrap_or_else(|| {
+        content_cap_failure(error).unwrap_or_else(|| {
             Failure::new(
                 Code::BadDocument,
                 format!("the item does not read: {}", without_place(error)),
@@ -924,6 +973,7 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         item.check_labels()?;
         item.content.check()?;
         item.check_do()?;
+        item.check_links()?;
         item.check_live()?;
         item.check_marks()?;
         return Ok(ItemRead { item, file: None });
@@ -943,6 +993,7 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         marks,
         content: FileContent { kind, file, alt },
         actions,
+        links,
         live,
     } = serde_json::from_str(text).map_err(|error| unread(&error))?;
     // The words first, as the canvas checks them, and before the file is read.
@@ -990,9 +1041,15 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
             alt,
         },
         actions,
+        links,
         live,
     };
     item.check_do()?;
+    item.check_links()?;
+    // The spans of a styled text read from its file name links of the item, as the canvas checks a stored one's.
+    if let Content::Styled { spans } = &loaded {
+        check_span_links(spans, &item.links)?;
+    }
     item.check_live()?;
     item.check_marks()?;
     Ok(ItemRead {
@@ -1029,6 +1086,114 @@ mod tests {
         let path = dir.join("board.json");
         std::fs::write(&path, json).unwrap();
         read(Some(path.to_str().unwrap()), &env())
+    }
+
+    #[test]
+    fn a_styled_texts_links_are_checked_inline_and_from_a_file_and_refused_on_other_kinds() {
+        let dir = TestDir::new("document-links");
+        let spans = dir.join("spans.json");
+        std::fs::write(
+            &spans,
+            r#"{"spans": [{"text": "see "}, {"text": "the plan", "link": "plan"}]}"#,
+        )
+        .unwrap();
+        let spans = spans.display();
+        let good = format!(
+            r#"{{"state": {{"seen": false}}, "items": [
+                {{"id": "inline", "links": {{"plan": [{{"set": {{"seen": true}}}}, {{"send": "plan"}}]}},
+                  "content": {{"kind": "styled", "spans": [{{"text": "the plan", "link": "plan"}}]}}}},
+                {{"id": "filed", "links": {{"plan": []}}, "content": {{"kind": "styled", "file": "{spans}"}}}}
+            ]}}"#
+        );
+        let bad = format!(
+            r#"{{"state": {{"seen": false}}, "items": [
+                {{"id": "filed", "content": {{"kind": "styled", "file": "{spans}"}}}},
+                {{"id": "text", "links": {{"plan": []}}, "content": {{"kind": "text", "text": "a"}}}},
+                {{"id": "unset", "links": {{"plan": [{{"toggle": "gone"}}]}},
+                  "content": {{"kind": "styled", "spans": [{{"text": "a", "link": "plan"}}]}}}}
+            ]}}"#
+        );
+
+        let read = read_in(&dir, &good).unwrap();
+        let refused = read_in(&dir, &bad).unwrap_err();
+
+        assert_eq!(
+            read.items[0].links.get("plan").map(<[Action]>::len),
+            Some(2)
+        );
+        assert!(read.items[1].links.has("plan"));
+        let told: Vec<(&str, Code, &str)> = refused
+            .problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code, problem.message.as_str()))
+            .collect();
+        assert_eq!(told.len(), 3, "{told:?}");
+        assert_eq!((told[0].0, told[0].1), ("items[0]", Code::BadContent));
+        assert!(
+            told[0]
+                .2
+                .contains("`content.spans[1].link` names the link `plan`"),
+            "{}",
+            told[0].2
+        );
+        assert_eq!((told[1].0, told[1].1), ("items[1]", Code::BadContent));
+        assert!(
+            told[1].2.contains("a text takes no `links`"),
+            "{}",
+            told[1].2
+        );
+        assert_eq!(told[2].1, Code::NoSuchState);
+        assert!(
+            told[2].0.starts_with("items[2].links.plan[0]"),
+            "{}",
+            told[2].0
+        );
+    }
+
+    #[test]
+    fn by_hash_names_each_styled_text_and_code_view_by_its_hash_and_holds_its_bytes_once() {
+        let mut document = read_text(
+            r#"{"items": [
+                {"id": "a", "content": {"kind": "code", "lines": ["fn main() {}"]}},
+                {"id": "b", "content": {"kind": "code", "lines": ["fn main() {}"]}},
+                {"id": "c", "links": {"go": []}, "content": {"kind": "styled", "spans": [{"text": "go", "link": "go"}]}},
+                {"id": "d", "content": {"kind": "text", "text": "stays"}}
+            ]}"#,
+            &env(),
+        )
+        .unwrap();
+
+        by_hash(&mut document).unwrap();
+
+        let code = br#"{"lines":["fn main() {}"]}"#;
+        let styled = br#"{"spans":[{"text":"go","link":"go"}]}"#;
+        let hashes: Vec<Option<(Kind, ContentHash)>> = document
+            .items
+            .iter()
+            .map(|item| match &item.content {
+                Content::Stored { kind, hash, .. } => Some((*kind, hash.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            hashes,
+            [
+                Some((Kind::Code, ContentHash::of(code))),
+                Some((Kind::Code, ContentHash::of(code))),
+                Some((Kind::Styled, ContentHash::of(styled))),
+                None
+            ]
+        );
+        assert_eq!(document.files.len(), 2, "the same view is held once");
+        assert_eq!(document.files[0].stored(&env()).unwrap(), code);
+        assert_eq!(document.files[1].stored(&env()).unwrap(), styled);
+        assert_eq!(
+            (
+                document.files[1].at.as_str(),
+                document.files[1].item.as_str()
+            ),
+            ("items[2]", "c")
+        );
     }
 
     #[test]
@@ -1094,6 +1259,204 @@ mod tests {
     }
 
     #[test]
+    fn a_documents_styled_texts_and_code_views_are_checked_as_the_canvas_checks_them_inline_or_from_a_file()
+     {
+        let dir = TestDir::new("document-styled");
+        let view = dir.join("view.json");
+        // A code view as a file holds it, with a byte order mark and its defaults written out.
+        std::fs::write(
+            &view,
+            "\u{feff}{\"lines\": [\"fn main() {\", {\"text\": \"}\"}], \"first\": 1, \"diff\": false, \"marks\": [{\"line\": 2}]}",
+        )
+        .unwrap();
+        let words = dir.join("words.json");
+        std::fs::write(&words, r#"{"spans": [{"text": "red", "color": "red"}]}"#).unwrap();
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, r#"{"lines": ["a\nb"]}"#).unwrap();
+        let json = format!(
+            r#"{{"items": [
+                {{"id": "words", "content": {{"kind": "styled", "spans": [{{"text": "a", "color": "teal"}}]}}}},
+                {{"id": "view", "content": {{"kind": "code", "file": "{view}"}}, "do": [{{"send": "looked"}}]}},
+                {{"id": "said", "content": {{"kind": "styled", "file": "{words}"}}}},
+                {{"id": "diff", "content": {{"kind": "code", "diff": true, "lines": [{{"text": "x", "change": "added"}}]}}}}
+            ]}}"#,
+            view = view.display(),
+            words = words.display(),
+        );
+        let wrong = format!(
+            r#"{{"items": [
+                {{"id": "colour", "content": {{"kind": "styled", "spans": [{{"text": "a", "color": "rouge"}}]}}}},
+                {{"id": "ends", "content": {{"kind": "code", "file": "{bad}"}}}},
+                {{"id": "outside", "content": {{"kind": "code", "lines": [{{"text": "x", "old": 3}}]}}}},
+                {{"id": "marked", "marks": [{{"at": [1, 1]}}], "content": {{"kind": "code", "lines": ["x"]}}}},
+                {{"id": "linked", "content": {{"kind": "styled", "spans": [{{"text": "a", "link": "go"}}]}}}},
+                {{"id": "unread", "content": {{"kind": "styled", "spans": [{{"text": "a", "colour": "red"}}]}}}},
+                {{"id": "long", "content": {{"kind": "code", "lines": [{lines}]}}}}
+            ]}}"#,
+            bad = bad.display(),
+            lines = vec![r#""x""#; symbios_canvas_protocol::MAX_CODE_LINES + 1].join(","),
+        );
+
+        let document = read_in(&dir, &json).unwrap();
+        let refused = read_in(&dir, &wrong).unwrap_err();
+
+        assert_eq!(document.items.len(), 4);
+        assert!(
+            matches!(&document.items[0].content, Content::Styled { spans } if spans.len() == 1)
+        );
+        // A file is read as its kind and named by the hash of the bytes the canvas keeps: its defaults left out, as a
+        // view read in a call is kept, so that the two name it alike.
+        let inline: Content = serde_json::from_value(serde_json::json!({
+            "kind": "code", "lines": ["fn main() {", "}"], "marks": [{"line": 2}]
+        }))
+        .unwrap();
+        let kept = inline.stored().unwrap();
+        assert_eq!(
+            std::str::from_utf8(&kept).unwrap(),
+            r#"{"lines":["fn main() {","}"],"marks":[{"line":2}]}"#
+        );
+        let Content::Stored { kind, hash, .. } = &document.items[1].content else {
+            panic!("{:?}", document.items[1])
+        };
+        assert_eq!((*kind, hash), (Kind::Code, &ContentHash::of(&kept)));
+        assert_eq!(document.files[0].stored(&env()).unwrap(), kept.into_owned());
+        assert_eq!(document.files[1].kind, "styled");
+        let told: Vec<(&str, Code)> = refused
+            .problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("items[0]", Code::BadContent),
+                ("items[1]", Code::BadContent),
+                ("items[2]", Code::BadContent),
+                ("items[3]", Code::BadContent),
+                ("items[4]", Code::BadContent),
+                ("items[5]", Code::BadDocument),
+                ("items[6]", Code::TooLarge),
+            ]
+        );
+        let said: Vec<&str> = refused
+            .problems
+            .iter()
+            .map(|problem| problem.message.as_str())
+            .collect();
+        assert!(
+            said[0].contains("`spans[0].color` is \"rouge\""),
+            "{}",
+            said[0]
+        );
+        assert!(
+            said[1].contains("`lines[0]` holds a line end"),
+            "{}",
+            said[1]
+        );
+        assert!(said[2].contains("only a diff's lines have"), "{}", said[2]);
+        assert!(
+            refused.problems[3].hint.contains("go inside its content"),
+            "{}",
+            refused.problems[3].hint
+        );
+        assert!(
+            said[4].contains(
+                "`content.spans[0].link` names the link `go`, and the item's `links` have none"
+            ),
+            "{}",
+            said[4]
+        );
+        assert!(said[5].contains("colour"), "{}", said[5]);
+        assert!(said[6].contains("at most 20000 lines"), "{}", said[6]);
+    }
+
+    #[test]
+    fn styled_texts_and_code_views_from_files_travel_by_their_hashes_and_take_nothing_of_the_calls_spans()
+     {
+        let dir = TestDir::new("document-spans");
+        let more_than_half = symbios_canvas_protocol::MAX_SPANS / 2 + 1;
+        let spans =
+            |words: &str| vec![format!(r#"{{"text":"{words}"}}"#); more_than_half].join(",");
+        let first = dir.join("first.json");
+        std::fs::write(&first, format!(r#"{{"lines": [[{}]]}}"#, spans("a"))).unwrap();
+        let second = dir.join("second.json");
+        std::fs::write(&second, format!(r#"{{"lines": [[{}]]}}"#, spans("b"))).unwrap();
+        let words = dir.join("words.json");
+        std::fs::write(&words, format!(r#"{{"spans": [{}]}}"#, spans("c"))).unwrap();
+        let inline = |id: &str| {
+            format!(
+                r#"{{"id": "{id}", "content": {{"kind": "styled", "spans": [{}]}}}}"#,
+                spans("d")
+            )
+        };
+        let from_files = format!(
+            r#"{{"id": "first", "content": {{"kind": "code", "file": "{}"}}}},
+                {{"id": "second", "content": {{"kind": "code", "file": "{}"}}}},
+                {{"id": "words", "content": {{"kind": "styled", "file": "{}"}}}}"#,
+            first.display(),
+            second.display(),
+            words.display(),
+        );
+
+        // Three files of more than half the cap each, and one inline of as many: the call's budget is the inline's.
+        let fits = read_in(
+            &dir,
+            &format!(r#"{{"items": [{from_files}, {}]}}"#, inline("one")),
+        );
+        // Two inline past the cap together are still refused, at the second.
+        let past = read_in(
+            &dir,
+            &format!(
+                r#"{{"items": [{from_files}, {}, {}]}}"#,
+                inline("one"),
+                inline("two")
+            ),
+        )
+        .unwrap_err();
+        // A patch's puts alike.
+        let put = |id: &str, kind: &str, path: &std::path::Path| {
+            format!(
+                r#"{{"put": {{"id": "{id}", "content": {{"kind": "{kind}", "file": "{}"}}}}}}"#,
+                path.display()
+            )
+        };
+        let patch = patch_in(
+            &dir,
+            &format!(
+                "[{}, {}, {}]",
+                put("first", "code", &first),
+                put("second", "code", &second),
+                put("words", "styled", &words)
+            ),
+        );
+
+        let fits = fits.unwrap();
+        assert_eq!(fits.files.len(), 3);
+        assert!(
+            fits.items[..3]
+                .iter()
+                .all(|item| matches!(item.content, Content::Stored { .. })),
+            "{:?}",
+            fits.files
+        );
+        assert_eq!(
+            past.problems
+                .iter()
+                .map(|problem| (problem.at.as_str(), problem.code))
+                .collect::<Vec<_>>(),
+            [("items[4]", Code::TooLarge)]
+        );
+        assert!(
+            past.problems[0]
+                .message
+                .starts_with("the styled texts and code views one call carries hold at most"),
+            "{}",
+            past.problems[0].message
+        );
+        assert_eq!(patch.unwrap().files.len(), 3);
+    }
+
+    #[test]
     fn a_file_not_on_disk_read_again_to_be_sent_is_said_to_give_its_content_once() {
         let named = |kind: &str, path: &str| Named {
             hash: ContentHash::of(b"what it gave first"),
@@ -1101,6 +1464,7 @@ mod tests {
             path: path.into(),
             at: "items[0]".into(),
             item: Id::new("piped").unwrap(),
+            held: None,
         };
         let dir = TestDir::new("document-once");
         let changed = dir.join("changed.txt");
@@ -1937,6 +2301,7 @@ mod tests {
         assert_eq!(
             patch.changes[0],
             Change::Put(Item {
+                links: Default::default(),
                 mark: false,
                 marks: Vec::new(),
                 actions: Vec::new(),

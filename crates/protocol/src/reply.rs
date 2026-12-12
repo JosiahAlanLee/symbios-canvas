@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Bytes, ContentHash, Event, HeldItem, Id, Keys, Node, State, When};
+use crate::{Bytes, ContentHash, Event, HeldItem, Id, Keys, Node, Note, State, When};
 
 /// What `status` answers. `app` and `protocol` keep their names and meanings in every version, since `status` is
 /// answered whatever the version. The other fields may change in a later version: they read as 0 when a canvas
@@ -256,10 +256,39 @@ pub struct EventPage {
     pub dropped: u64,
 }
 
+/// What `note_add` answers: the number the board gave the agent's note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAdded {
+    /// The board.
+    pub board: Id,
+    /// The note's number on the board, which `note_remove` takes, and a later note's `to`.
+    pub note: u64,
+}
+
+/// What `note_list` answers. Like a [`Note`], it serializes and never deserializes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NoteList {
+    /// The board.
+    pub board: Id,
+    /// Every note of the board, oldest first: the person's, the stand-in's and the agents'.
+    pub notes: Vec<Note>,
+}
+
+/// What `note_remove` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteRemoved {
+    /// The board.
+    pub board: Id,
+    /// The note's number.
+    pub note: u64,
+    /// Whether there was such a note to remove.
+    pub removed: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Answer, HeldContent, Part, StateValue};
+    use crate::{Answer, By, HeldContent, Part, StateValue};
     use serde_json::json;
 
     fn id(name: &str) -> Id {
@@ -334,6 +363,7 @@ mod tests {
                 revision: 4,
                 layout: Some(Node::new(Part::Item(id("intro")))),
                 items: vec![HeldItem {
+                    links: Default::default(),
                     mark: false,
                     marks: Vec::new(),
                     actions: Vec::new(),
@@ -444,6 +474,57 @@ mod tests {
                 revision: 7,
             },
             json!({ "path": "/home/me/plan.png", "width": 640, "height": 400, "revision": 7 }),
+        );
+        round_trip(
+            &NoteAdded {
+                board: id("plan"),
+                note: 4,
+            },
+            json!({ "board": "plan", "note": 4 }),
+        );
+        round_trip(
+            &NoteRemoved {
+                board: id("plan"),
+                note: 4,
+                removed: false,
+            },
+            json!({ "board": "plan", "note": 4, "removed": false }),
+        );
+    }
+
+    #[test]
+    fn a_note_list_holds_every_note_as_a_note_is_written() {
+        let list = NoteList {
+            board: id("plan"),
+            notes: vec![
+                Note {
+                    note: 1,
+                    by: By::Person,
+                    time: 1_765_400_000.125,
+                    item: Some(id("photo")),
+                    point: Some([240, 160]),
+                    to: None,
+                    text: "Less shine here.".into(),
+                },
+                Note {
+                    note: 2,
+                    by: By::Agent,
+                    time: 1_765_400_001.5,
+                    item: Some(id("photo")),
+                    point: Some([240, 160]),
+                    to: Some(1),
+                    text: "Toned down.".into(),
+                },
+            ],
+        };
+        assert_eq!(
+            serde_json::to_value(&list).unwrap(),
+            json!({"board": "plan", "notes": [
+                {"note": 1, "by": "person", "time": 1_765_400_000.125, "item": "photo", "point": [240, 160],
+                 "text": "Less shine here."},
+                {"note": 2, "by": "agent", "time": 1_765_400_001.5, "item": "photo", "point": [240, 160], "to": 1,
+                 "text": "Toned down."}
+            ]})
         );
     }
 

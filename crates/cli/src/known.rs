@@ -552,6 +552,7 @@ pub(crate) mod tests {
             Request::ItemPut {
                 board: Id::new("plan").unwrap(),
                 item: Item {
+                    links: Default::default(),
                     mark: false,
                     marks: Vec::new(),
                     actions: Vec::new(),
@@ -790,14 +791,51 @@ pub(crate) mod tests {
                 "the field `hash` of the kind `text`",
                 "the field `hash` of the kind `markdown`",
                 "the field `hash` of the kind `image`",
-                "the field `hash` of the kind `table`"
+                "the field `hash` of the kind `table`",
+                "the field `hash` of the kind `styled`",
+                "the field `hash` of the kind `code`"
             ]
+        );
+    }
+
+    #[test]
+    fn a_styled_text_or_a_code_view_put_to_a_canvas_from_before_them_names_the_kind_it_lacks() {
+        let mut before = describe::description();
+        before.build = "0.0.9".into();
+        before
+            .kinds
+            .retain(|info| !["styled", "code"].contains(&info.kind.as_str()));
+        let styled: Content = serde_json::from_value(serde_json::json!({
+            "kind": "styled", "spans": [{"text": "a", "color": "red"}]
+        }))
+        .unwrap();
+        let code: Content =
+            serde_json::from_value(serde_json::json!({"kind": "code", "lines": ["a"], "first": 3}))
+                .unwrap();
+
+        assert_eq!(
+            missing(&put(styled.clone(), None), &before),
+            ["the kind `styled`"]
+        );
+        assert_eq!(
+            missing(&put(code.clone(), None), &before),
+            ["the kind `code`"]
+        );
+        let own = describe::description();
+        assert!(missing(&put(styled, None), &own).is_empty());
+        assert!(missing(&put(code, None), &own).is_empty());
+        let only_here = known_only_here(&before);
+        assert!(
+            only_here.contains(&"the kind `styled`".to_owned())
+                && only_here.contains(&"the kind `code`".to_owned()),
+            "{only_here:?}"
         );
     }
 
     #[test]
     fn a_document_names_once_what_its_items_and_its_layout_use_that_the_canvas_lacks() {
         let table = |id: &str| Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -811,6 +849,7 @@ pub(crate) mod tests {
             },
         };
         let image = Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -1068,6 +1107,7 @@ pub(crate) mod tests {
             info.live.retain(|field| field.name != "mark");
         }
         let noted = Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),

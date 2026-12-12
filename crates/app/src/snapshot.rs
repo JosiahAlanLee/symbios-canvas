@@ -48,6 +48,7 @@ use symbios_canvas_protocol::{
 use crate::boards::{Boards, no_such_board};
 use crate::control::Waker;
 use crate::controls::Controls;
+use crate::notes::Note;
 use crate::shown::{Loader, Shown};
 use crate::store::Store;
 use crate::{tabs, ui};
@@ -104,6 +105,8 @@ pub struct Page {
     pub revision: u64,
     /// The values of the board's state, which its controls show as they stood.
     pub values: State,
+    /// The board's notes, which its items show as pins and badges, as the window does ([`crate::notes`]).
+    pub notes: Vec<Note>,
     /// The whole board, or one item of it.
     pub shows: Shows,
 }
@@ -282,6 +285,7 @@ fn asked(world: &mut World, call: &Call) -> Result<(Page, Size, Look), Failure> 
         board: board.clone(),
         revision: found.revision,
         values: found.values.clone(),
+        notes: found.notes.list.clone(),
         shows,
     };
     let look = Look::of_window(world);
@@ -503,7 +507,7 @@ fn draw(
             },
             &mut taking.shown,
             &taking.loader,
-            &mut Controls::still(&page.values),
+            &mut Controls::still(&page.values).with_notes(&page.notes),
         ),
         Shows::Item(item) => {
             taking.shown.draw(
@@ -511,7 +515,7 @@ fn draw(
                 std::slice::from_ref(item),
                 None,
                 &taking.loader,
-                &mut Controls::still(&page.values),
+                &mut Controls::still(&page.values).with_notes(&page.notes),
             );
         }
     });
@@ -819,6 +823,7 @@ mod tests {
             items::keep(
                 &store,
                 &Item {
+                    links: Default::default(),
                     mark: false,
                     marks: Vec::new(),
                     actions: Vec::new(),

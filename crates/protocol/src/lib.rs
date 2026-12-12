@@ -46,8 +46,18 @@
 //!   board's images have at most [`MAX_BOARD_MARKS`] marks together ([`board_marks_problem`]). A click on an image
 //!   whose `do` runs gives the pixel it fell on to each `send` event its actions record, so that the agent hears
 //!   which spot the person picked.
+//! - A styled text is spans of words in colours, drawn as one wrapped flow, and a code view lines numbered in a
+//!   monospaced font, with marked lines, and in a diff with lines added and removed ([`span`]): a [`Span`]'s colour is
+//!   a name the canvas shades for its theme or `#rrggbb` ([`Color`]). The canvas knows no languages: the colours are
+//!   the agent's. A styled text's item may have `links` ([`Links`]), lists of actions that a click on a span naming
+//!   one runs in place of the item's `do`.
+//! - A board holds notes beside it, never in a revision: remarks fixed to the board, to one of its items or to a pixel
+//!   of an image item, each a [`Note`], by the person in the canvas's window or by the session's agent, which
+//!   writes one with `note_add` and reads them all with `note_list` ([`NoteList`]). A note of the person's reaches the
+//!   agent as a `note` event, and only the person removes it; `note_remove` removes one of the agent's.
+//!   [`check_note`] checks a note's own shape, for the canvas and the command line alike.
 //! - A canvas started for tests takes input in the person's place, `stand_in`, each a [`Step`]: a click, a drag, text
-//!   typed, a key or a turn of the mouse wheel. No other canvas takes it.
+//!   typed, a key, a turn of the mouse wheel or a note written. No other canvas takes it.
 //! - An [`Event`] is something that happened on a board that its session's agent should hear about, such as a
 //!   button pressed, numbered in the session's log, with what set it off ([`By`]). `events` reads the log a page at
 //!   a time ([`EventPage`]), and waits for the next event when there is none. `watch` keeps its connection open
@@ -71,10 +81,12 @@ mod id;
 mod item;
 mod layout;
 mod line;
+mod note;
 mod patch;
 mod place;
 mod reply;
 mod request;
+pub mod span;
 mod stand_in;
 mod state;
 
@@ -88,20 +100,26 @@ pub use expression::{Expression, Live, Operator, board_expression_problem, live_
 pub use hash::{ContentHash, HashError};
 pub use id::{Id, IdError};
 pub use item::{
-    Cell, Content, HeldContent, HeldItem, ImageFormat, Item, KINDS_WITH_DO, Kind, Mark,
+    Cell, Content, HeldContent, HeldItem, ImageFormat, Item, KINDS_WITH_DO, Kind, Links, Mark,
     SharedCells, StoredTable, board_marks_problem, check_label, check_marks, check_marks_kind,
-    past_board_marks, read_table, table_cap_failure,
+    content_cap_failure, past_board_marks, read_table,
 };
 pub use layout::{Node, Part, page_failure, page_problems};
 pub use line::read_line;
+pub use note::{Note, check_note};
 pub use patch::{Change, ItemSet, check_layouts_len};
 pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_path, state_dir};
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
     BoardSummary, ContentKept, ContentLacking, EventPage, ItemRemoved, ItemWritten, LayoutWritten,
-    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching,
+    NoteAdded, NoteList, NoteRemoved, SnapshotSaved, SnapshotTaken, StateRead, StateWritten,
+    Status, Watching,
 };
 pub use request::{Call, Request, Size, read_call};
+pub use span::{
+    CodeLine, CodeMark, CodeView, Color, ColorName, LineChange, LineWords, Span, check_span_links,
+    check_styled, read_code, read_styled, span_links,
+};
 pub use stand_in::Step;
 pub use state::{
     State, StateType, StateValue, check_state_change, check_state_len, state_problems,
@@ -130,8 +148,9 @@ pub const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// The longest call line the canvas reads: an `item_put`, a `content_put`, a `board_apply` or a `board_patch`
 /// carrying an image at [`MAX_CONTENT_BYTES`] in base64, with a mebibyte to spare for the rest of it, or a
 /// `state_set` of as long a line. An answer has no cap of its own: a board's answer describes its items, a snapshot's
-/// PNG keeps to [`MAX_CONTENT_BYTES`], and a board's state to [`MAX_STATE_NAMES`] values of [`MAX_STATE_BYTES`] of
-/// text.
+/// PNG keeps to [`MAX_CONTENT_BYTES`], a board's state to [`MAX_STATE_NAMES`] values of [`MAX_STATE_BYTES`] of
+/// text, and a `note_list` to [`MAX_NOTES`] notes of [`MAX_NOTE_BYTES`] each, some 5 MB written with every byte
+/// escaped. A client reads an answer's line up to this cap.
 pub const MAX_LINE_BYTES: usize = MAX_CONTENT_BYTES.div_ceil(3) * 4 + 1024 * 1024;
 
 /// The longest line of any call but `item_put`, `content_put`, `board_apply`, `board_patch` and `state_set`, which
@@ -147,14 +166,23 @@ pub const MAX_TABLE_COLUMNS: usize = 1_000;
 /// it takes to read. Reading stops where a table passes it.
 pub const MAX_TABLE_CELLS: usize = 250_000;
 
+/// The most spans a styled text holds, and a code view's lines together, a line given as a string or as no spans
+/// counting as one; and the most the styled texts and code views of one `board_apply` or `board_patch` hold together
+/// in the call, as [`MAX_TABLE_CELLS`] holds its tables'. Reading stops where a content passes it, with
+/// [`Code::TooLarge`].
+pub const MAX_SPANS: usize = 250_000;
+
+/// The most lines a code view holds ([`CodeView`]). Reading stops where one passes it, with [`Code::TooLarge`].
+pub const MAX_CODE_LINES: usize = 20_000;
+
 /// The most bytes of an item's title, its caption, an image's words (`alt`), or a board's title: words read at a
 /// glance, which every revision of the board keeps. Past it, a put or a `board_new` is refused with
 /// [`Code::TooLarge`].
 pub const MAX_LABEL_BYTES: usize = 4_096;
 
 /// The most regions one image's `marks` holds ([`Mark`]), each drawn over the image whenever it is in sight, with
-/// its words, which keep to [`MAX_LABEL_BYTES`]. Past it, the document, the put or the patch is refused with
-/// [`Code::TooLarge`].
+/// its words, which keep to [`MAX_LABEL_BYTES`]; and the most marks of lines a code view holds ([`CodeMark`]). Past
+/// it, the document, the put or the patch is refused with [`Code::TooLarge`].
 pub const MAX_MARKS: usize = 100;
 
 /// The most regions a board's images mark together: the `marks` of all its items, each image's at most
@@ -201,6 +229,10 @@ pub const MAX_STATE_BYTES: usize = 1_048_576;
 /// refused with [`Code::TooLarge`].
 pub const MAX_ACTIONS: usize = 32;
 
+/// The most links one styled text's item has ([`Links`]), each a list of actions that a click on a span naming it
+/// runs. Past it, the document or the put is refused with [`Code::TooLarge`].
+pub const MAX_LINKS: usize = 100;
+
 /// The most keys one board's document binds ([`Keys`]). Past it, the document is refused with [`Code::TooLarge`].
 pub const MAX_KEYS: usize = 100;
 
@@ -238,6 +270,15 @@ pub const MAX_EXPRESSION_DEPTH: usize = 16;
 /// as many as its layout's nodes, so that evaluating them all as a board is drawn costs little. Past it, the document
 /// or the patch is refused with [`Code::TooLarge`], at the expression that takes them past it.
 pub const MAX_BOARD_EXPRESSION_NODES: usize = 4_096;
+
+/// The most bytes of a note's text ([`Note`]): a remark, as the person writes one in the one line of the window's
+/// panel of notes, which takes at most 1,000 characters, or as an agent writes one with `note_add`. Past it,
+/// `note_add` is refused with [`Code::TooLarge`]; a text that is blank, with [`Code::BadContent`] ([`check_note`]).
+pub const MAX_NOTE_BYTES: usize = 4_096;
+
+/// The most notes one board holds, the person's and the agents' together ([`Note`]). Past it, `note_add` is refused
+/// with [`Code::TooLarge`], and the window's field for a note is disabled until a note is removed.
+pub const MAX_NOTES: usize = 200;
 
 /// The longest an `events` request waits for something to happen, in seconds: under the two minutes after which an
 /// agent harness typically gives up on a command.

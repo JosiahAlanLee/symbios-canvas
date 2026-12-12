@@ -4,8 +4,11 @@
 //! An event is a button pressed, whoever pressed it: the person in the window, or the stand-in in the person's place
 //! on a canvas started for tests, which the event says in `by` ([`Source`]); or a `send` that a board's actions ran
 //! (canvas #42), set off by the person, the stand-in, or an agent's `state_set` that changed a value a `when` follows
-//! ([`crate::actions`]). A toggle, a choice, a slider, a number or a field the person changes is state, which the
-//! agent reads, and no event (docs/plan.md, "Model").
+//! ([`crate::actions`]); or a note the person, or the stand-in, wrote, once it is kept (canvas #19,
+//! [`crate::boards::Boards::add_note`]); or the person's, or the stand-in's, Helpful or Not helpful for a board's
+//! revision (canvas #20, [`crate::rating`]). A toggle, a choice, a slider, a number or a field the person changes is
+//! state, which the agent reads, and no event (docs/plan.md, "Model"); nor is an agent's own note, or a note
+//! removed.
 //!
 //! Each session has a log of its own, `events/<session>.jsonl` in the canvas's state directory, which is
 //! `$XDG_STATE_HOME/symbios-canvas`, private to its owner, one event a line in a form of the app's own ([`Record`]):
@@ -120,6 +123,7 @@ impl Record {
                     item,
                     label,
                     point,
+                    link,
                     key,
                     when,
                 } => EventKind::Send {
@@ -128,8 +132,24 @@ impl Record {
                     item: item.clone(),
                     label: label.clone(),
                     point: *point,
+                    link: link.clone(),
                     key: key.clone(),
                     when: when.clone(),
+                },
+                Happened::Note {
+                    note,
+                    item,
+                    point,
+                    text,
+                } => EventKind::Note {
+                    note: *note,
+                    item: item.clone(),
+                    point: *point,
+                    text: text.clone(),
+                },
+                Happened::Rating { helpful, revision } => EventKind::Rating {
+                    helpful: *helpful,
+                    revision: *revision,
                 },
             },
         }
@@ -170,12 +190,35 @@ pub enum Happened {
         /// Where on the image the click that ran it fell, in the stored image's pixels.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<[u32; 2]>,
+        /// The link of a styled text whose actions ran it, as a span that names it was clicked.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<Id>,
         /// The key whose actions ran it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
         /// The value whose `when` ran it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         when: Option<Id>,
+    },
+    /// A note was written, and kept on disk beside its board.
+    Note {
+        /// Its number on its board.
+        note: u64,
+        /// The item it is on; none for a note on the board.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<Id>,
+        /// The pixel of the item's image it is at, in the stored image's pixels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[u32; 2]>,
+        /// What it says.
+        text: String,
+    },
+    /// The board was rated, Helpful or Not helpful, at one of its revisions.
+    Rating {
+        /// Whether it was rated helpful.
+        helpful: bool,
+        /// The revision rated.
+        revision: u64,
     },
 }
 
@@ -459,8 +502,8 @@ fn make_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-/// The time now in seconds since the Unix epoch, to the millisecond.
-fn now() -> f64 {
+/// The time now in seconds since the Unix epoch, to the millisecond: an event's `time`, and a note's.
+pub(crate) fn now() -> f64 {
     let millis = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -866,6 +909,122 @@ mod tests {
                 .lines()
                 .count(),
             3
+        );
+    }
+
+    #[test]
+    fn a_notes_event_is_kept_with_its_place_and_reads_back_after_a_restart() {
+        let dir = TestDir::new("events-notes");
+        let events = dir.join("state").join("events");
+        let mut log = EventLog::open(events.clone(), Duration::ZERO).unwrap();
+        let note = |note, item: Option<&str>, point| Happened::Note {
+            note,
+            item: item.map(id),
+            point,
+            text: "Less shine here.".into(),
+        };
+
+        log.append(
+            &id("s1"),
+            &id("review"),
+            Source::Person,
+            note(1, None, None),
+        );
+        log.append(
+            &id("s1"),
+            &id("review"),
+            Source::StandIn,
+            note(2, Some("photo"), Some([240, 160])),
+        );
+        let page = log.page(&id("s1"), 0);
+        drop(log);
+        let back = EventLog::open(events.clone(), Duration::ZERO)
+            .unwrap()
+            .page(&id("s1"), 0);
+
+        assert_eq!(
+            page.events[1].what,
+            EventKind::Note {
+                note: 2,
+                item: Some(id("photo")),
+                point: Some([240, 160]),
+                text: "Less shine here.".into()
+            }
+        );
+        assert_eq!(
+            (page.events[0].by, page.events[1].by),
+            (By::Person, By::StandIn)
+        );
+        assert_eq!(back, page, "read back as it was written");
+        let line = fs::read_to_string(events.join("s1.jsonl")).unwrap();
+        assert!(
+            line.lines()
+                .next()
+                .unwrap()
+                .contains(r#""what":{"note":{"note":1,"text":"Less shine here."}}"#),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_rating_is_kept_with_its_revision_and_reads_back_after_a_restart() {
+        let dir = TestDir::new("events-ratings");
+        let events = dir.join("state").join("events");
+        let mut log = EventLog::open(events.clone(), Duration::ZERO).unwrap();
+
+        log.append(
+            &id("s1"),
+            &id("plan"),
+            Source::Person,
+            Happened::Rating {
+                helpful: true,
+                revision: 3,
+            },
+        );
+        log.append(
+            &id("s1"),
+            &id("plan"),
+            Source::StandIn,
+            Happened::Rating {
+                helpful: false,
+                revision: 4,
+            },
+        );
+        let page = log.page(&id("s1"), 0);
+        drop(log);
+        let back = EventLog::open(events.clone(), Duration::ZERO)
+            .unwrap()
+            .page(&id("s1"), 0);
+
+        let seen: Vec<(By, EventKind)> = page
+            .events
+            .iter()
+            .map(|event| (event.by, event.what.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    By::Person,
+                    EventKind::Rating {
+                        helpful: true,
+                        revision: 3
+                    }
+                ),
+                (
+                    By::StandIn,
+                    EventKind::Rating {
+                        helpful: false,
+                        revision: 4
+                    }
+                )
+            ]
+        );
+        assert_eq!(back, page, "read back as it was written");
+        let line = fs::read_to_string(events.join("s1.jsonl")).unwrap();
+        assert!(
+            line.contains(r#""what":{"rating":{"helpful":true,"revision":3}}"#),
+            "{line}"
         );
     }
 

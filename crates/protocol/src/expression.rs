@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::control::shown;
 use crate::{
-    Action, Code, Failure, Id, Keys, MAX_ACTIONS, MAX_BOARD_EXPRESSION_NODES, MAX_EXPRESSION_DEPTH,
-    MAX_EXPRESSION_NODES, MAX_KEYS, MAX_LAYOUT_NODES, MAX_STATE_TEXT_BYTES, MAX_WHENS, Node,
-    Problem, StateType, StateValue, When,
+    Action, Code, Failure, Id, Keys, Links, MAX_ACTIONS, MAX_BOARD_EXPRESSION_NODES,
+    MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_KEYS, MAX_LAYOUT_NODES, MAX_LINKS,
+    MAX_STATE_TEXT_BYTES, MAX_WHENS, Node, Problem, StateType, StateValue, When,
 };
 
 /// What every expression that does not read is told it is.
@@ -1090,12 +1090,13 @@ pub(crate) fn node_failure(place: &str, failure: Failure) -> Failure {
     }
 }
 
-/// What holds expressions on a board, as [`past_board_cap`] counts them: an item, with the `set`s of its `do` and its
-/// live properties; the layout, with its nodes' `shown`; or the `set`s of the actions of a key or of a `when`.
+/// What holds expressions on a board, as [`past_board_cap`] counts them: an item, with the `set`s of its `do`, of its
+/// links' actions and its live properties; the layout, with its nodes' `shown`; or the `set`s of the actions of a key
+/// or of a `when`.
 #[derive(Debug, Clone, Copy)]
 pub enum Holder<'a> {
-    /// An item's `do` and its `live`.
-    Item(&'a [Action], &'a Live),
+    /// An item's `do`, its `links` and its `live`.
+    Item(&'a [Action], &'a Links, &'a Live),
     /// A board's layout.
     Layout(&'a Node),
     /// The actions of a key or of a `when`.
@@ -1104,9 +1105,10 @@ pub enum Holder<'a> {
 
 impl<'a> Holder<'a> {
     /// Meets each expression it holds that keeps its own rules, in its order, with what makes its place in it: as
-    /// `do[0].set.count`, then as `live.title`, in an item; the node's place, as `layout.column[2]`, in a layout; as
-    /// `[0].set.count` in a list of actions. A list of actions past [`MAX_ACTIONS`] holds none here, nor a layout past
-    /// [`MAX_LAYOUT_NODES`], nor does an expression that breaks its own rules: each is a problem of its own.
+    /// `do[0].set.count`, then as `links.open[0].set.count`, then as `live.title`, in an item; the node's place, as
+    /// `layout.column[2]`, in a layout; as `[0].set.count` in a list of actions. A list of actions past
+    /// [`MAX_ACTIONS`] holds none here, nor a layout past [`MAX_LAYOUT_NODES`], nor does an expression that breaks its
+    /// own rules: each is a problem of its own.
     fn each(self, found: &mut dyn FnMut(&dyn Fn() -> String, &'a Expression)) {
         type Found<'f, 'a> = &'f mut dyn FnMut(&dyn Fn() -> String, &'a Expression);
         fn sets<'a>(at: &str, actions: &'a [Action], found: Found<'_, 'a>) {
@@ -1122,8 +1124,13 @@ impl<'a> Holder<'a> {
             }
         }
         match self {
-            Self::Item(actions, live) => {
+            Self::Item(actions, links, live) => {
                 sets("do", actions, found);
+                if links.0.len() <= MAX_LINKS {
+                    for (name, actions) in &links.0 {
+                        sets(&format!("links.{name}"), actions, found);
+                    }
+                }
                 for (property, expression) in live.given() {
                     if expression.check().is_ok() {
                         found(&|| format!("live.{property}"), expression);
@@ -1215,15 +1222,15 @@ pub fn past_board_cap(before: usize, holders: &[Holder<'_>]) -> Option<PastCap> 
 }
 
 /// The problem of a document whose expressions pass [`MAX_BOARD_EXPRESSION_NODES`] together ([`past_board_cap`]),
-/// counted in the document's order: each item's `do` and `live`, the layout's nodes, each key's actions and each
-/// `when`'s. It is told at the place of the expression that takes them past it, such as `items[3].live.title`,
+/// counted in the document's order: each item's `do`, `links` and `live`, the layout's nodes, each key's actions and
+/// each `when`'s. It is told at the place of the expression that takes them past it, such as `items[3].live.title`,
 /// `keys.Enter[0].set.total` or `when[1].do[0].set.sum`, and at `layout` for a node's, whose place its message says.
-/// `items` are the document's items that have no problem of their own, each with its place among the document's
-/// items, its id, its `do` and its `live`; keys and whens past their caps are problems of their own
+/// `items` are the document's items that have no problem of their own, each with its place among the document's items,
+/// its id, its `do`, its `links` and its `live`; keys and whens past their caps are problems of their own
 /// ([`doing_problems`](crate::doing_problems)), and are not counted. The canvas and the command line check a document
 /// with it last, after [`live_problems`], so that both tell the same problems in the same order.
 pub fn board_expression_problem<'a>(
-    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Action], &'a Live)>,
+    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Action], &'a Links, &'a Live)>,
     layout: Option<&'a Node>,
     keys: &'a Keys,
     when: &'a [When],
@@ -1237,8 +1244,8 @@ pub fn board_expression_problem<'a>(
     }
     let mut holders = Vec::new();
     let mut whose = Vec::new();
-    for (index, id, actions, live) in items {
-        holders.push(Holder::Item(actions, live));
+    for (index, id, actions, links, live) in items {
+        holders.push(Holder::Item(actions, links, live));
         whose.push(Whose::Item(index, id));
     }
     if let Some(layout) = layout {
@@ -1700,17 +1707,24 @@ mod tests {
         let set: Action = serde_json::from_value(json!({"set": {"on": {"not": true}}})).unwrap();
         let sets = [set];
         let none: &[Action] = &[];
+        let (no_links, linked) = (Links::default(), Links(vec![(id("open"), sets.to_vec())]));
         let items = |last: &'static str| {
             let lives = &lives;
             let ids = &ids;
             let sets = &sets;
+            let (no_links, linked) = (&no_links, &linked);
             (0..=full).map(move |index| {
                 let actions = if index == full && last == "do" {
                     &sets[..]
                 } else {
                     none
                 };
-                (index, &ids[index], actions, &lives[index])
+                let links = if index == full && last == "links" {
+                    linked
+                } else {
+                    no_links
+                };
+                (index, &ids[index], actions, links, &lives[index])
             })
         };
         let (keys, when) = (Keys::default(), Vec::new());
@@ -1738,6 +1752,11 @@ mod tests {
                 Some("i16".to_owned()),
                 past(4098, 2)
             )
+        );
+        // A link's `set`s count as those of a `do`, told at the link's place.
+        assert_eq!(
+            told(board_expression_problem(items("links"), None, &keys, &when)).0,
+            "items[16].links.open[0].set.on"
         );
         let layout: Node = serde_json::from_value(json!({"column": [
             {"item": "i0"},

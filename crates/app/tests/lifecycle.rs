@@ -3119,3 +3119,1114 @@ fn a_click_on_an_image_tells_the_agent_which_pixel_was_picked_and_marks_show_the
         "the faulty board was not made: {boards}"
     );
 }
+
+/// How many pixels of `picture` within `reach` of `centre`, across and down, show the accent colour.
+fn accent_near(picture: &image::RgbImage, centre: (u32, u32), reach: u32) -> usize {
+    (centre.1 - reach..=centre.1 + reach)
+        .flat_map(|y| (centre.0 - reach..=centre.0 + reach).map(move |x| (x, y)))
+        .filter(|&(x, y)| accent(picture.get_pixel(x, y)))
+        .count()
+}
+
+/// A board's notes as `note list` answers them, each without its `time`, which is checked to be one.
+fn untimed(notes: &Value) -> Vec<Value> {
+    notes
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|note| {
+            let mut note = note.clone();
+            let time = note.as_object_mut().unwrap().remove("time");
+            assert!(time.as_ref().is_some_and(Value::is_f64), "{note}");
+            note
+        })
+        .collect()
+}
+
+#[test]
+fn a_note_the_stand_in_pins_on_an_image_reaches_the_agent_who_answers_it_and_it_outlives_a_restart_as_a_pin()
+ {
+    let place = Place::rendering("notes");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    let (width, height) = (160, 100);
+    let photo = noise(width, height, 40);
+    fs::write(file("photo.png"), png_of(&photo)).unwrap();
+    let document = json!({
+        "title": "Review",
+        "items": [
+            {"id": "photo", "title": "Photo", "content": {"kind": "image", "file": path("photo.png"), "alt": "noise"}}
+        ]
+    });
+    fs::write(file("review.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "review",
+        "--file",
+        &path("review.json"),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+    let list =
+        || result(&place.run(&["note", "list", "review", "--session", "s1"]))["notes"].clone();
+    let before = board_shot(&place, "review", "before.png");
+
+    // 1. The stand-in's note at a spot inside the picture: of an image, `at`, [x / (width - 1), y / (height - 1)],
+    // names the middle of the pixel [x, y], as a click's does.
+    let values = stand_in(
+        &place,
+        "review",
+        json!([{"note": "Less shine here.", "on": "photo", "at": [120.0 / 159.0, 33.0 / 99.0]}]),
+    );
+    // 2. The agent hears of it; 3. and lists it.
+    let page =
+        result(&place.run(&["events", "--since", "0", "--wait", "10", "--session", "s1"])).clone();
+    let listed = list();
+    // 4. The agent answers it, in its place.
+    let answered = place.run_with_input(
+        &[
+            "note",
+            "add",
+            "review",
+            "--to",
+            "1",
+            "--stdin",
+            "--session",
+            "s1",
+        ],
+        b"Toned it down.\n",
+    );
+    let both = list();
+    // 5. The stand-in's note is the person's to remove; the agent's own goes, once.
+    let refused = place.run(&["note", "remove", "review", "1", "--session", "s1"]);
+    let removed = place.run(&["note", "remove", "review", "2", "--session", "s1"]);
+    let again = place.run(&["note", "remove", "review", "2", "--session", "s1"]);
+    let next = page["next"].as_u64().unwrap().to_string();
+    let quiet = place.run(&["events", "--since", &next, "--session", "s1"]);
+    // 6. A restart.
+    assert!(place.run(&["stop"]).is_ok());
+    assert!(ends(first), "the first canvas ended");
+    let second = pid(result(&place.run(&["start"])));
+    place.watch(second);
+    let kept = list();
+    let third = place.run_with_input(
+        &["note", "add", "review", "--stdin", "--session", "s1"],
+        b"Better now.",
+    );
+    let after = list();
+    // 7. The pin, in the picture of the board.
+    let noted = board_shot(&place, "review", "noted.png");
+
+    assert_eq!(values, json!({}));
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{page}");
+    let event = &events[0];
+    assert_eq!(
+        (
+            &event["session"],
+            &event["board"],
+            &event["by"],
+            &event["kind"]
+        ),
+        (
+            &json!("s1"),
+            &json!("review"),
+            &json!("stand_in"),
+            &json!("note")
+        )
+    );
+    let pinned =
+        json!({"note": 1, "item": "photo", "point": [120, 33], "text": "Less shine here."});
+    assert_eq!(
+        event["payload"], pinned,
+        "the pixel of the stored image the spot names"
+    );
+    let mut first_note = pinned.clone();
+    first_note["by"] = json!("stand_in");
+    assert_eq!(untimed(&listed), [first_note.clone()]);
+    assert_eq!(result(&answered), &json!({"board": "review", "note": 2}));
+    assert_eq!(
+        untimed(&both),
+        [
+            first_note.clone(),
+            json!({
+                "note": 2, "by": "agent", "item": "photo", "point": [120, 33], "to": 1, "text": "Toned it down.\n"
+            })
+        ],
+        "the answer takes the place of the note it answers, and its text is as written"
+    );
+    let not_the_agents = match refused.answer() {
+        Answer::Failed(failure) => failure.clone(),
+        Answer::Done(result) => panic!("removed: {result}"),
+    };
+    assert_eq!(not_the_agents.code, Code::BadRequest);
+    assert!(
+        not_the_agents
+            .message
+            .contains("the person's words are theirs")
+            && not_the_agents
+                .hint
+                .contains("canvas note add review --to 1"),
+        "{not_the_agents:?}"
+    );
+    assert_eq!(
+        (result(&removed), result(&again)),
+        (
+            &json!({"board": "review", "note": 2, "removed": true}),
+            &json!({"board": "review", "note": 2, "removed": false})
+        )
+    );
+    assert_eq!(
+        result(&quiet),
+        &json!({"events": [], "next": 1, "dropped": 0}),
+        "the agent's note and a removal are no event"
+    );
+    assert_ne!(first, second);
+    assert_eq!(kept, listed, "note 1 came back with the restart, as it was");
+    assert_eq!(
+        result(&third),
+        &json!({"board": "review", "note": 3}),
+        "2 is not given again"
+    );
+    assert_eq!(
+        untimed(&after),
+        [
+            first_note,
+            json!({"note": 3, "by": "agent", "text": "Better now."})
+        ]
+    );
+
+    // The pin of note 1 over the pixel [120, 33] of the image, as large at any scale, and nothing else changed: the
+    // note on the board shows in the panel and the toggle's count only.
+    let found = find(&before, &photo);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (x, y) = (found[0].0, found[0].1);
+    let centre = (x + 120, y + 33);
+    assert!(
+        find(&noted, &photo).is_empty(),
+        "the pin is drawn over the image"
+    );
+    let (was, is) = (
+        accent_near(&before, centre, 7),
+        accent_near(&noted, centre, 7),
+    );
+    eprintln!(
+        "the image at ({x}, {y}); accent pixels round the pin's centre: {was} before, {is} with the pin"
+    );
+    assert!(
+        was < 10 && is > 40,
+        "{was} accent pixels before, {is} with the pin"
+    );
+    let [left, top, right, bottom] = differing_box(&before, &noted).expect("the pin shows");
+    eprintln!(
+        "the pin: ({left}, {top}) to ({right}, {bottom}), round ({}, {})",
+        centre.0, centre.1
+    );
+    assert!(
+        left + 11 >= centre.0
+            && right <= centre.0 + 11
+            && top + 11 >= centre.1
+            && bottom <= centre.1 + 11,
+        "only the pin changed: ({left}, {top}) to ({right}, {bottom}), round {centre:?}"
+    );
+}
+
+/// Writes the question `question` to the file `name` in the test's place, and gives its path.
+fn question_file(place: &Place, name: &str, question: &Value) -> String {
+    let path = place.dir.join(name);
+    fs::write(&path, question.to_string()).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+/// `canvas ask` with `line` after it, for session `s1`, on a thread of its own, as an agent's harness runs it while
+/// the person answers.
+fn ask_on_a_thread(place: &Place, line: &[&str]) -> thread::JoinHandle<Output> {
+    let vars = place.vars();
+    let line: Vec<String> = ["ask"]
+        .iter()
+        .chain(line)
+        .chain(&["--session", "s1"])
+        .map(|word| (*word).to_owned())
+        .collect();
+    thread::spawn(move || run(&line, &Env::new(vars, None)))
+}
+
+/// Waits until session `s1` has the board `board`, as a command on another thread applies it.
+fn board_comes(place: &Place, board: &str) {
+    let until = Instant::now() + Duration::from_secs(20);
+    while !place
+        .run(&["board", "get", board, "--session", "s1"])
+        .is_ok()
+    {
+        assert!(Instant::now() < until, "board `{board}` was not applied");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The token of the ask that `canvas ask` answered with `asked`: its `question.asked`, 16 lowercase hex digits.
+fn token(asked: &Value) -> String {
+    let token = asked["question"]["asked"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no token in {asked}"))
+        .to_owned();
+    assert!(
+        token.len() == 16
+            && token
+                .chars()
+                .all(|digit| matches!(digit, '0'..='9' | 'a'..='f')),
+        "{token}"
+    );
+    token
+}
+
+#[test]
+fn a_question_of_choices_is_answered_with_a_click_that_a_wait_returns_and_without_a_wait_comes_as_an_event()
+ {
+    let place = Place::new("ask-choices");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let question = question_file(
+        &place,
+        "go.json",
+        &json!({
+            "question": "Ship the release today?",
+            "detail": "The **tests** pass, and the notes are written.",
+            "choices": ["Yes", {"value": "later", "label": "Not now"}, "No"]
+        }),
+    );
+
+    // With a wait: the click, the stand-in's in the person's place, answers while the command waits.
+    let asking = ask_on_a_thread(&place, &["go", "--file", &question, "--wait", "20"]);
+    board_comes(&place, "go");
+    let clicked = stand_in(&place, "go", json!([{"click": "choice-2"}]));
+    let waited = asking.join().unwrap();
+    let board = result(&place.run(&["board", "get", "go", "--session", "s1"])).clone();
+
+    // Without a wait: the question is put at once, and its answer comes as an event, here to `canvas events --wait`.
+    let end = result(&place.run(&["events", "--session", "s1"]))["next"]
+        .as_u64()
+        .unwrap();
+    let asked = place.run(&["ask", "go", "--file", &question, "--session", "s1"]);
+    let after_asking = result(&place.run(&["state", "get", "go", "--session", "s1"])).clone();
+    let vars = place.vars();
+    let watcher = thread::spawn(move || {
+        let line: Vec<String> = [
+            "events",
+            "--since",
+            &end.to_string(),
+            "--wait",
+            "20",
+            "--session",
+            "s1",
+        ]
+        .map(String::from)
+        .to_vec();
+        run(&line, &Env::new(vars, None))
+    });
+    // Waiting by now; were it not, the click would answer it at once all the same.
+    thread::sleep(Duration::from_millis(300));
+    let again = stand_in(&place, "go", json!([{"click": "choice-1"}]));
+    let page = result(&watcher.join().unwrap()).clone();
+
+    let with_wait = result(&waited);
+    let first = token(with_wait);
+    assert_eq!(clicked, json!({"answer": "later", "asked": first}));
+    assert_eq!(
+        with_wait["question"],
+        json!({"asked": first, "choices": [
+            {"item": "choice-1", "value": "Yes", "label": "Yes"},
+            {"item": "choice-2", "value": "later", "label": "Not now"},
+            {"item": "choice-3", "value": "No", "label": "No"}
+        ]})
+    );
+    let answer = &with_wait["answer"];
+    assert_eq!(
+        (&answer["board"], &answer["by"], &answer["kind"]),
+        (&json!("go"), &json!("stand_in"), &json!("send")),
+        "{answer}"
+    );
+    assert_eq!(
+        answer["payload"],
+        json!({"what": "answer", "values": {"answer": "later", "asked": first}, "item": "choice-2",
+               "label": "Not now"}),
+        "the second choice's value, the ask's token, and the words the person saw on it"
+    );
+    assert_eq!(board["title"], "Ship the release today?");
+    let ids: Vec<&str> = board["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["question", "choice-1", "choice-2", "choice-3"]);
+
+    assert!(asked.is_ok(), "{:?}", asked.answer());
+    assert_eq!(result(&asked).get("answer"), None, "no wait, no answer");
+    let asked_again = token(result(&asked));
+    assert_ne!(asked_again, first, "each ask has a token of its own");
+    assert_eq!(
+        after_asking["state"],
+        json!({"answer": "", "asked": asked_again}),
+        "asked again, the answer starts again empty, and the token is the new ask's"
+    );
+    assert_eq!(again, json!({"answer": "Yes", "asked": asked_again}));
+    let events = page["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{page}");
+    assert_eq!(
+        events[0]["payload"],
+        json!({"what": "answer", "values": {"answer": "Yes", "asked": asked_again}, "item": "choice-1",
+               "label": "Yes"})
+    );
+}
+
+#[test]
+fn a_question_with_a_field_takes_the_words_written_and_a_wait_that_runs_out_answers_null_and_the_question_stays()
+ {
+    let place = Place::new("ask-field");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let question = question_file(
+        &place,
+        "missing.json",
+        &json!({"question": "What is missing from the plan?", "field": {"label": "Your words"}}),
+    );
+
+    let asking = ask_on_a_thread(&place, &["missing", "--file", &question, "--wait", "20"]);
+    board_comes(&place, "missing");
+    let typed = stand_in(
+        &place,
+        "missing",
+        json!([{"click": "field"}, {"type": "A date for the review."}, {"key": "Enter"}]),
+    );
+    let answered = asking.join().unwrap();
+
+    // Nobody answers this one: the wait runs out, and the question stays for the person.
+    let started = Instant::now();
+    let unanswered = place.run(&[
+        "ask",
+        "later",
+        "--file",
+        &question,
+        "--wait",
+        "1",
+        "--session",
+        "s1",
+    ]);
+    let took = started.elapsed();
+    let still = place.run(&["board", "get", "later", "--session", "s1"]);
+
+    let with_wait = result(&answered);
+    let asked = token(with_wait);
+    assert_eq!(
+        typed,
+        json!({"answer": "A date for the review.", "sent": "A date for the review.", "asked": asked}),
+        "the words, and the words sent, which the Send button's caption follows"
+    );
+    assert_eq!(
+        with_wait["question"],
+        json!({"asked": asked, "field": {"item": "field", "lines": 1, "label": "Your words"}, "send": "send"})
+    );
+    let answer = &with_wait["answer"];
+    assert_eq!(answer["by"], "stand_in", "{answer}");
+    assert_eq!(
+        answer["payload"],
+        json!({
+            "what": "answer",
+            "values": {"answer": "A date for the review.", "asked": asked},
+            "item": "field",
+            "label": "Your words"
+        })
+    );
+    let unanswered = result(&unanswered);
+    assert_eq!(unanswered.get("answer"), Some(&Value::Null), "{unanswered}");
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    assert!(still.is_ok(), "the question stays: {:?}", still.answer());
+}
+
+#[test]
+fn a_rate_step_rates_the_boards_latest_revision_by_the_stand_in_once_per_pick() {
+    let place = Place::new("ask-rate");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let first = question_file(
+        &place,
+        "one.json",
+        &json!({"question": "One?", "choices": ["Yes"]}),
+    );
+    let second = question_file(
+        &place,
+        "two.json",
+        &json!({"question": "Two?", "choices": ["Yes", "No"]}),
+    );
+
+    let asked = place.run(&["ask", "q", "--file", &first, "--session", "s1"]);
+    let asked_again = place.run(&["ask", "q", "--file", &second, "--session", "s1"]);
+    let values = stand_in(
+        &place,
+        "q",
+        json!([{"rate": "helpful"}, {"rate": "helpful"}, {"rate": "not_helpful"}]),
+    );
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+
+    assert_eq!(
+        (
+            result(&asked)["revision"].clone(),
+            result(&asked_again)["revision"].clone()
+        ),
+        (json!(1), json!(2))
+    );
+    assert_eq!(
+        values,
+        json!({"answer": "", "asked": token(result(&asked_again))}),
+        "a rating is no value of the board's"
+    );
+    let seen: Vec<(Value, Value, Value, Value)> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| {
+            (
+                event["board"].clone(),
+                event["by"].clone(),
+                event["kind"].clone(),
+                event["payload"].clone(),
+            )
+        })
+        .collect();
+    let rating = |helpful: bool| {
+        (
+            json!("q"),
+            json!("stand_in"),
+            json!("rating"),
+            json!({"helpful": helpful, "revision": 2}),
+        )
+    };
+    assert_eq!(
+        seen,
+        [rating(true), rating(false)],
+        "the same pick again records nothing"
+    );
+}
+
+#[test]
+fn a_question_asked_again_starts_with_no_answer_so_that_no_choice_is_framed() {
+    let place = Place::rendering("ask-again");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let question = question_file(
+        &place,
+        "pick.json",
+        &json!({"question": "Which one?", "choices": ["One", "Two", "Three"]}),
+    );
+    let ask = || place.run(&["ask", "pick", "--file", &question, "--session", "s1"]);
+
+    let asked = ask();
+    let unanswered = board_shot(&place, "pick", "unanswered.png");
+    let clicked = stand_in(&place, "pick", json!([{"click": "choice-2"}]));
+    let answered = board_shot(&place, "pick", "answered.png");
+    let asked_again = ask();
+    let again = board_shot(&place, "pick", "again.png");
+    let values = result(&place.run(&["state", "get", "pick", "--session", "s1"])).clone();
+
+    assert!(
+        asked.is_ok() && asked_again.is_ok(),
+        "{:?} {:?}",
+        asked.answer(),
+        asked_again.answer()
+    );
+    assert_eq!(
+        clicked,
+        json!({"answer": "Two", "asked": token(result(&asked))})
+    );
+    let framed = |picture: &image::RgbImage| picture.pixels().filter(|pixel| accent(pixel)).count();
+    let (before, picked, after) = (framed(&unanswered), framed(&answered), framed(&again));
+    eprintln!("accent pixels: {before} unanswered, {picked} answered, {after} asked again");
+    assert!(before < 5, "no choice is framed before an answer");
+    assert!(picked > 100, "the choice picked is framed");
+    assert_eq!(
+        values["state"],
+        json!({"answer": "", "asked": token(result(&asked_again))}),
+        "{values}"
+    );
+    assert!(after < 5, "asked again, no choice is framed");
+    // Asked again, with a token of its own, the board is a new revision, which the header above it names: under the
+    // header, it looks as it did before the answer.
+    let header = 60;
+    let changed = differing_box(&unanswered, &again);
+    assert!(
+        changed.is_none_or(|[_, _, _, bottom]| bottom < header),
+        "only the header changed: {changed:?}"
+    );
+    assert!(
+        differ(&below(&unanswered, header), &below(&again, header)) < 10,
+        "the board looks as it did before the answer"
+    );
+}
+
+#[test]
+fn an_answer_to_an_earlier_ask_of_the_board_already_in_the_log_is_no_answer_to_the_next_ask() {
+    let place = Place::new("ask-earlier");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let question = question_file(
+        &place,
+        "go.json",
+        &json!({"question": "Ship it?", "choices": ["Yes", "No"]}),
+    );
+
+    let first = place.run(&["ask", "go", "--file", &question, "--session", "s1"]);
+    let clicked = stand_in(&place, "go", json!([{"click": "choice-1"}]));
+    // Asked again, waiting with no `--since`: the log is read from its start, where the first ask's answer is.
+    let started = Instant::now();
+    let second = place.run(&[
+        "ask",
+        "go",
+        "--file",
+        &question,
+        "--wait",
+        "2",
+        "--session",
+        "s1",
+    ]);
+    let took = started.elapsed();
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+
+    let (first, second) = (token(result(&first)), result(&second));
+    assert_eq!(clicked, json!({"answer": "Yes", "asked": first}));
+    assert_ne!(token(second), first, "each ask has a token of its own");
+    assert_eq!(
+        second.get("answer"),
+        Some(&Value::Null),
+        "the earlier ask's answer is not this one's: {second}"
+    );
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(10),
+        "{took:?}"
+    );
+    let sent: Vec<&Value> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "send")
+        .collect();
+    assert_eq!(sent.len(), 1, "{events}");
+    assert_eq!(
+        (&sent[0]["board"], &sent[0]["payload"]["values"]),
+        (&json!("go"), &json!({"answer": "Yes", "asked": first})),
+        "the first ask's answer is in the log"
+    );
+}
+
+#[test]
+fn an_ask_waiting_for_words_passes_over_blank_answers_and_returns_the_words_sent_after_them() {
+    let place = Place::new("ask-blank");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let question = question_file(
+        &place,
+        "when.json",
+        &json!({"question": "When is the review?", "field": {}}),
+    );
+
+    let asking = ask_on_a_thread(&place, &["when", "--file", &question, "--wait", "20"]);
+    board_comes(&place, "when");
+    // Enter in the empty field sends `""`, which ends the field's input; Send sends what the field holds, here
+    // spaces; and Ctrl+A in the field selects what it holds, which the words typed take the place of.
+    let typed = stand_in(
+        &place,
+        "when",
+        json!([
+            {"click": "field"}, {"key": "Enter"},
+            {"click": "field"}, {"type": "   "}, {"click": "send"},
+            {"click": "field"}, {"key": "A", "ctrl": true}, {"type": "In ten days."}, {"key": "Enter"}
+        ]),
+    );
+    let answered = asking.join().unwrap();
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+
+    let answered = result(&answered);
+    let asked = token(answered);
+    assert_eq!(
+        typed,
+        json!({"answer": "In ten days.", "sent": "In ten days.", "asked": asked})
+    );
+    let sent: Vec<(Value, Value)> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "send")
+        .map(|event| {
+            (
+                event["payload"]["item"].clone(),
+                event["payload"]["values"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (json!("field"), json!({"answer": "", "asked": asked})),
+            (json!("send"), json!({"answer": "   ", "asked": asked})),
+            (
+                json!("field"),
+                json!({"answer": "In ten days.", "asked": asked})
+            )
+        ],
+        "the blank answers are in the log, before the words"
+    );
+    assert_eq!(
+        answered["answer"]["payload"]["values"],
+        json!({"answer": "In ten days.", "asked": asked}),
+        "{answered}"
+    );
+    assert_eq!(answered["answer"]["by"], "stand_in");
+}
+
+#[test]
+fn an_ask_applies_its_board_at_once_and_waits_no_longer_than_its_time_while_another_board_keeps_sending()
+ {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let place = Place::new("ask-busy");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let busy = place.dir.join("busy.json");
+    fs::write(
+        &busy,
+        json!({"title": "Busy", "items": [
+            {"id": "tick", "content": {"kind": "button", "label": "Tick"}, "do": [{"send": "tick"}]}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "busy",
+        "--file",
+        busy.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let question = question_file(
+        &place,
+        "go.json",
+        &json!({"question": "Ship it?", "choices": ["Yes", "No"]}),
+    );
+
+    // The stand-in presses `tick` ten times a call, call after call, on a thread of its own, until told to stop, and
+    // for 20 seconds at most: each press is a `send` of that board in the session's log.
+    let (stop, calls) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let presser = {
+        let (stop, calls, socket) = (Arc::clone(&stop), Arc::clone(&calls), place.socket());
+        thread::spawn(move || {
+            let call = Call::new(
+                Some(Id::new("s1").unwrap()),
+                Request::StandIn {
+                    board: Id::new("busy").unwrap(),
+                    input: serde_json::from_value(json!(vec![json!({"click": "tick"}); 10]))
+                        .unwrap(),
+                    size: None,
+                },
+            );
+            let until = Instant::now() + Duration::from_secs(20);
+            while !stop.load(Ordering::SeqCst) && Instant::now() < until {
+                if matches!(
+                    client::call(&socket, &call).map(|reply| reply.answer),
+                    Ok(Answer::Done(_))
+                ) {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        })
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    while calls.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < until, "the stand-in pressed nothing");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let before = calls.load(Ordering::SeqCst);
+    let started = Instant::now();
+    let asking = ask_on_a_thread(&place, &["go", "--file", &question, "--wait", "2"]);
+    board_comes(&place, "go");
+    let (came, still_waiting) = (started.elapsed(), !asking.is_finished());
+    let asked = asking.join().unwrap();
+    let took = started.elapsed();
+    let during = calls.load(Ordering::SeqCst) - before;
+    stop.store(true, Ordering::SeqCst);
+    presser.join().unwrap();
+
+    eprintln!(
+        "the board came after {came:?}, the ask took {took:?}, with {during} calls of presses meanwhile"
+    );
+    assert!(
+        still_waiting && came < Duration::from_secs(2),
+        "the board is applied at once, while the command waits: {came:?}"
+    );
+    assert!(during >= 3, "the other board kept sending: {during} calls");
+    let asked = result(&asked);
+    assert_eq!(asked.get("answer"), Some(&Value::Null), "{asked}");
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(4),
+        "the wait's 2 seconds and a page, not more: {took:?}"
+    );
+}
+
+/// How many pixels of `picture` in the column `x` lean to red, and how many to green, by more than `by` steps.
+fn reds_and_greens(picture: &image::RgbImage, x: u32, by: u8) -> (usize, usize) {
+    let column: Vec<[u8; 3]> = (0..picture.height())
+        .map(|y| picture.get_pixel(x, y).0)
+        .collect();
+    let reds = column
+        .iter()
+        .filter(|[red, green, _]| *red > green.saturating_add(by))
+        .count();
+    let greens = column
+        .iter()
+        .filter(|[red, green, _]| *green > red.saturating_add(by))
+        .count();
+    (reds, greens)
+}
+
+#[test]
+fn a_styled_text_and_a_diff_of_two_hunks_reach_a_board_and_draw_in_their_colours_in_a_snapshot() {
+    let place = Place::rendering("styled");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let spans = json!([
+        {"text": "Ready: ", "strong": true},
+        {"text": "all checks pass", "color": "green", "size": 1.5},
+        {"text": " but one ", "italic": true},
+        {"text": "warning", "color": "red", "background": "yellow", "mono": true}
+    ]);
+    let lines = json!([
+        "fn read() {",
+        {"text": "    open(old)", "change": "removed"},
+        {"text": "    open(new)", "change": "added"},
+        "}",
+        {"text": "fn write() {", "old": 40, "new": 40},
+        {"text": "    save(old)", "change": "removed"},
+        {"spans": [{"text": "    save", "color": "blue"}, {"text": "(new)"}], "change": "added"},
+        {"spans": [{"text": "    flush", "color": "teal"}, {"text": "()"}], "change": "added"},
+        "}"
+    ]);
+    let document = json!({
+        "title": "Review",
+        "items": [
+            {"id": "summary", "content": {"kind": "styled", "spans": spans}},
+            {"id": "change", "title": "The change", "content": {
+                "kind": "code", "diff": true, "first": 10, "lines": lines,
+                "marks": [{"line": 11, "label": "opens the new file"}, {"lines": [42, 43], "label": "flushes, then ends"}]
+            }}
+        ]
+    });
+    let file = place.dir.join("review.json");
+    fs::write(&file, document.to_string()).unwrap();
+
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "review",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    let board = place.run(&["board", "get", "review", "--session", "s1"]);
+    let shot = |item: &str| {
+        let out = place.dir.join(format!("{item}.png"));
+        let taken = place.run(&[
+            "snapshot",
+            "review",
+            "--item",
+            item,
+            "--out",
+            out.to_str().unwrap(),
+            "--size",
+            "640x400",
+            "--session",
+            "s1",
+        ]);
+        assert!(taken.is_ok(), "{:?}", taken.answer());
+        picture(&out, 640, 400)
+    };
+    let (summary, change) = (shot("summary"), shot("change"));
+
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+    let items = result(&board)["items"].as_array().unwrap().clone();
+    let fields = |at: usize| -> Vec<String> {
+        let mut names: Vec<String> = items[at]["content"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(fields(0), ["hash", "kind", "size", "spans"]);
+    assert_eq!(fields(1), ["diff", "hash", "kind", "lines", "size"]);
+    assert_eq!(
+        (
+            &items[0]["content"]["spans"],
+            &items[1]["content"]["lines"],
+            &items[1]["content"]["diff"]
+        ),
+        (&json!(4), &json!(9), &json!(true))
+    );
+    // The styled text's red and green words, somewhere along it.
+    let leaning = |picture: &image::RgbImage, red: bool| {
+        picture
+            .pixels()
+            .filter(|pixel| {
+                let [r, g, _] = pixel.0;
+                if red {
+                    r > g.saturating_add(60)
+                } else {
+                    g > r.saturating_add(60)
+                }
+            })
+            .count()
+    };
+    assert!(leaning(&summary, true) > 5, "red words");
+    assert!(leaning(&summary, false) > 5, "green words");
+    // Near the right edge of the view, past every line's words: the removed lines' tint and the added lines' differ.
+    let (reds, greens) = reds_and_greens(&change, 620, 8);
+    assert!(reds >= 10, "{reds} rows of removed lines");
+    assert!(greens >= 10, "{greens} rows of added lines");
+}
+
+/// How many pixels of `picture` lean to green by more than 60 steps: words drawn green on either theme.
+fn greens(picture: &image::RgbImage) -> usize {
+    picture
+        .pixels()
+        .filter(|pixel| {
+            let [red, green, _] = pixel.0;
+            green > red.saturating_add(60)
+        })
+        .count()
+}
+
+#[test]
+fn code_and_a_diff_reach_their_boards_coloured_and_a_click_on_a_link_records_its_name() {
+    let place = Place::rendering("code");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let source = place.dir.join("search.rs");
+    fs::write(
+        &source,
+        "/// Finds `needle` in `hay`.\npub fn find(hay: &[u8], needle: u8) -> Option<usize> {\n    \
+         const NAME: &str = \"find\";\n    for (at, byte) in hay.iter().enumerate() {\n        if *byte == needle {\n\
+         \x20           return Some(at);\n        }\n    }\n    None\n}\n",
+    )
+    .unwrap();
+    let (old, new) = (place.dir.join("old.rs"), place.dir.join("new.rs"));
+    fs::write(
+        &old,
+        "fn read() {\n    open(old);\n}\n\nfn write() {\n    save(old);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        &new,
+        "fn read() {\n    open(\"new\");\n}\n\nfn write() {\n    save(\"new\");\n    flush();\n}\n",
+    )
+    .unwrap();
+    let (code_png, diff_png) = (place.dir.join("code.png"), place.dir.join("diff.png"));
+    let source = source.to_str().unwrap();
+
+    // 1. `canvas code` on a Rust function, with two marks, and the same command again.
+    let coded = place.run(&[
+        "code",
+        source,
+        "--mark",
+        "2",
+        "--mark",
+        "5-7",
+        "--snapshot",
+        code_png.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    let again = place.run(&[
+        "code",
+        source,
+        "--mark",
+        "2",
+        "--mark",
+        "5-7",
+        "--session",
+        "s1",
+    ]);
+    let board = place.run(&["board", "get", "code", "--session", "s1"]);
+
+    let coded = result(&coded);
+    assert_eq!(
+        coded["file"],
+        json!({"path": source, "item": "search", "lines": [1, 10], "language": "rust"})
+    );
+    assert_eq!(coded["snapshot"]["ok"], true, "{coded}");
+    assert_eq!(
+        (&result(&again)["revision"], &result(&again)["changed"]),
+        (&coded["revision"], &json!(false)),
+        "the same view again makes no revision"
+    );
+    let item = &result(&board)["items"][0];
+    assert_eq!(
+        (
+            &item["id"],
+            &item["title"],
+            &item["content"]["kind"],
+            &item["content"]["lines"]
+        ),
+        (
+            &json!("search"),
+            &json!("search.rs"),
+            &json!("code"),
+            &json!(10)
+        ),
+        "{item}"
+    );
+    let drawn = image::open(&code_png).unwrap().to_rgb8();
+    assert!(greens(&drawn) > 5, "the string drawn green");
+
+    // 2. `canvas diff` of two files: the removed rows and the added ones tinted apart.
+    let diffed = place.run(&[
+        "diff",
+        old.to_str().unwrap(),
+        new.to_str().unwrap(),
+        "--snapshot",
+        diff_png.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    let board = place.run(&["board", "get", "diff", "--session", "s1"]);
+
+    let diffed = result(&diffed);
+    assert_eq!(
+        (
+            &diffed["diff"]["added"],
+            &diffed["diff"]["removed"],
+            &diffed["diff"]["hunks"]
+        ),
+        (&json!(3), &json!(2), &json!(1)),
+        "{diffed}"
+    );
+    assert_eq!(diffed["snapshot"]["ok"], true, "{diffed}");
+    let content = &result(&board)["items"][0]["content"];
+    assert_eq!(
+        (&content["kind"], &content["diff"], &content["lines"]),
+        (&json!("code"), &json!(true), &json!(10)),
+        "{content}"
+    );
+    let drawn = image::open(&diff_png).unwrap().to_rgb8();
+    // Along some column of the view, past the words of every line: rows tinted red and rows tinted green.
+    let tinted = (0..drawn.width())
+        .step_by(4)
+        .map(|x| reds_and_greens(&drawn, x, 8))
+        .filter(|(reds, greens)| *reds >= 10 && *greens >= 10)
+        .count();
+    assert!(
+        tinted > 0,
+        "no column shows the removed rows' tint and the added rows' apart"
+    );
+
+    // 3. A styled text with a link, which the stand-in clicks as the person would.
+    let document = json!({
+        "items": [
+            {"id": "words", "content": {"kind": "styled", "spans": [
+                {"text": "Read "}, {"text": "the plan", "link": "plan"}, {"text": " first."}
+            ]},
+             "do": [{"send": "clicked"}],
+             "links": {"plan": [{"set": {"seen": true}}, {"send": "opened", "values": ["seen"]}]}},
+            {"id": "note", "content": {"kind": "text", "text": "No links here."}}
+        ],
+        "state": {"seen": false}
+    });
+    let file = place.dir.join("linked.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "linked",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+
+    let state = stand_in(
+        &place,
+        "linked",
+        json!([{"click": "words", "link": "plan"}]),
+    );
+    let events = place.run(&["events", "--since", "0", "--session", "s1"]);
+    let lacking = stand_in_fails(
+        &place,
+        "linked",
+        json!([{"click": "words", "link": "notes"}]),
+    );
+    let not_styled = stand_in_fails(&place, "linked", json!([{"click": "note", "link": "plan"}]));
+    let board = place.run(&["board", "get", "linked", "--session", "s1"]);
+    let hash = result(&board)["items"][0]["content"]["hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A patch that puts the item again without its link, its content named by its hash: the canvas reads the spans,
+    // and refuses the put.
+    let patch = place.dir.join("unlink.json");
+    fs::write(
+        &patch,
+        json!([{"put": {"id": "words", "content": {"kind": "styled", "hash": hash}}}]).to_string(),
+    )
+    .unwrap();
+    let unlinked = place.run(&[
+        "board",
+        "patch",
+        "linked",
+        "--file",
+        patch.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+
+    assert_eq!(state["seen"], true);
+    let sent: Vec<&Value> = result(&events)["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["board"] == "linked" && event["kind"] == "send")
+        .collect();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["by"], "stand_in");
+    assert_eq!(
+        sent[0]["payload"],
+        json!({"what": "opened", "values": {"seen": true}, "item": "words", "label": "the plan", "link": "plan"})
+    );
+    assert_eq!(
+        result(&board)["items"][0]["content"]["links"],
+        json!(["plan"])
+    );
+    assert_eq!(
+        result(&board)["items"][0]["links"]["plan"][1],
+        json!({"send": "opened", "values": ["seen"]})
+    );
+    for failure in [&lacking, &not_styled] {
+        assert_eq!(failure.code, Code::BadRequest, "{failure:?}");
+    }
+    assert!(lacking.message.contains("notes"), "{}", lacking.message);
+    assert_eq!(code(&unlinked), Code::BadDocument);
+    let Answer::Failed(refusal) = unlinked.answer() else {
+        unreachable!()
+    };
+    assert!(
+        format!("{refusal:?}").contains("names the link `plan`"),
+        "{refusal:?}"
+    );
+}

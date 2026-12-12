@@ -20,6 +20,7 @@ pub const TAKES: Takes = Takes {
     arguments: &["<file>..."],
     values: &["board", "title", SNAPSHOT, SESSION],
     flags: &[],
+    repeats: &[],
 };
 
 /// What `canvas show` does, as `canvas help` says it.
@@ -79,6 +80,8 @@ pub fn write(words: &Words) -> Result<Written, Failure> {
     Ok(Written {
         document: Value::Object(document),
         show: true,
+        reset_state: false,
+        wait: None,
         adds: Map::from_iter([("files".to_owned(), Value::Array(files))]),
     })
 }
@@ -121,7 +124,7 @@ fn starts_as_an_image(path: &Path) -> bool {
 /// made one `-`, from its first letter or digit and without a `-` at its end, or `file` when no letter or digit is
 /// left; cut to the most an id holds; and when an earlier file took that id, the same with `-2`, `-3` and so on, cut
 /// to leave room for them.
-fn item_id(path: &Path, taken: &mut HashSet<String>) -> Result<Id, Failure> {
+pub(crate) fn item_id(path: &Path, taken: &mut HashSet<String>) -> Result<Id, Failure> {
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy())

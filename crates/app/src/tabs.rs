@@ -21,7 +21,7 @@ pub struct Tab {
     pub revision: u64,
     /// The latest revision the person has seen.
     seen: u64,
-    /// Whether an agent asked the person to look, with `board show`, since the person last did.
+    /// Whether an agent asked the person to look, with `board show` or a note of its own, since the person last did.
     called: bool,
 }
 
@@ -154,6 +154,16 @@ impl Tabs {
             return false;
         };
         self.front = Some(index);
+        self.tabs[index].called = true;
+        true
+    }
+
+    /// Marks the board's tab, as [`Tabs::show`] does, and leaves the tab in front where it is: an agent's note asks
+    /// the person to look, and never pushes aside the board they look at. Whether there was such a tab.
+    pub fn call(&mut self, session: &Id, board: &Id) -> bool {
+        let Some(index) = self.find(session, board) else {
+            return false;
+        };
         self.tabs[index].called = true;
         true
     }
@@ -331,6 +341,24 @@ mod tests {
 
         // Another session's board of the same name is not this one.
         assert!(!tabs.show(&id("s2"), &id("notes")));
+    }
+
+    #[test]
+    fn a_call_marks_a_tab_until_the_person_looks_and_leaves_the_one_in_front_there() {
+        let mut tabs = Tabs::default();
+        tabs.put(&id("s1"), &id("plan"), "The plan", 1);
+        tabs.put(&id("s1"), &id("review"), "Review", 1);
+        tabs.pick(1);
+        tabs.pick(0);
+
+        assert!(tabs.call(&id("s1"), &id("review")));
+        assert_eq!(
+            seen(&tabs),
+            (vec![("plan", false), ("review", true)], Some("plan"))
+        );
+        tabs.pick(1);
+        assert_eq!(seen(&tabs).0, [("plan", false), ("review", false)]);
+        assert!(!tabs.call(&id("s2"), &id("review")));
     }
 
     #[test]

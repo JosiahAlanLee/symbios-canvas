@@ -224,6 +224,7 @@ mod tests {
     #[test]
     fn every_change_is_an_object_of_one_key_that_names_it_and_reads_back_the_same() {
         let put = Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),

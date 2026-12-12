@@ -276,6 +276,46 @@ pub enum Request {
         #[serde(default)]
         since: u64,
     },
+    /// Write a note on a board, as the session's agent: [`NoteAdded`](crate::NoteAdded), with the note's number
+    /// ([`Note`](crate::Note)). The note is kept beside the board, makes no revision and no event, and marks the
+    /// board's tab, as `board_show` does, without bringing it to the front. The canvas checks in this order: the
+    /// note's own shape ([`check_note`](crate::check_note)): a blank text is [`Code::BadContent`], one past
+    /// [`MAX_NOTE_BYTES`](crate::MAX_NOTE_BYTES) [`Code::TooLarge`], and a `point` without an `item`, or a `to` with
+    /// either, [`Code::BadRequest`]; then the board, [`Code::NoSuchBoard`]; then what the note names: a `to` that
+    /// names no note of the board is [`Code::NoSuchNote`], an `item` the board does not have [`Code::NoSuchItem`],
+    /// and a `point` on an item that is no image, or past its pixels, [`Code::BadContent`]; last, a board that holds
+    /// [`MAX_NOTES`](crate::MAX_NOTES) notes is [`Code::TooLarge`].
+    NoteAdd {
+        /// The board.
+        board: Id,
+        /// What the note says: from 1 to [`MAX_NOTE_BYTES`](crate::MAX_NOTE_BYTES) bytes, not blank.
+        text: String,
+        /// The item it is on; on the board when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<Id>,
+        /// With `item`, an image: the pixel it is at, `[x, y]` in the stored image's own pixels from its top left, as
+        /// a `send` event's `point` gives one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        point: Option<[u32; 2]>,
+        /// The note it answers, by its number, whose `item` and `point` it takes: it gives neither of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<u64>,
+    },
+    /// Every note of a board, oldest first, the person's and the agents': [`NoteList`](crate::NoteList).
+    NoteList {
+        /// The board.
+        board: Id,
+    },
+    /// Remove one of the agents' notes from a board: [`NoteRemoved`](crate::NoteRemoved). A note of the person's, or
+    /// of the stand-in in the person's place, is refused with [`Code::BadRequest`], as the person's words are theirs
+    /// and only the person removes them, in the window. Removing a note that is not there is no failure. A note
+    /// removed makes no event, and its number is not given again.
+    NoteRemove {
+        /// The board.
+        board: Id,
+        /// The note's number.
+        note: u64,
+    },
     /// Input in the person's place, for tests: the board's values after it, as
     /// [`StateRead`](crate::StateRead) gives them. Only a canvas started for tests (with `CANVAS_HEADLESS` set) takes
     /// it, and a canvas with a window refuses it with [`Code::BadRequest`], as the person's input is the person's.
@@ -320,6 +360,9 @@ impl Request {
         "snapshot",
         "events",
         "watch",
+        "note_add",
+        "note_list",
+        "note_remove",
         "stand_in",
     ];
 
@@ -346,6 +389,9 @@ impl Request {
             Self::Snapshot { .. } => "snapshot",
             Self::Events { .. } => "events",
             Self::Watch { .. } => "watch",
+            Self::NoteAdd { .. } => "note_add",
+            Self::NoteList { .. } => "note_list",
+            Self::NoteRemove { .. } => "note_remove",
             Self::StandIn { .. } => "stand_in",
         }
     }
@@ -514,7 +560,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
     match command.as_deref() {
         Some("item_put") => {
             let call: ItemPutCall = serde_json::from_str(line).map_err(|error| {
-                crate::item::table_cap_failure(&error)
+                crate::item::content_cap_failure(&error)
                     .unwrap_or_else(|| bad_request(error.to_string()))
             })?;
             return Ok(Call {
@@ -541,7 +587,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
             // Its tables share one budget, so that many hold no more than one may.
             let tables = crate::SharedCells::begin();
             let call: BoardApplyCall<'_> = serde_json::from_str(line).map_err(|error| {
-                crate::item::table_cap_failure(&error)
+                crate::item::content_cap_failure(&error)
                     .or_else(|| crate::state::names_cap_failure(&error))
                     .unwrap_or_else(|| bad_request(error.to_string()))
             })?;
@@ -588,7 +634,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
             // Its tables share one budget, as a `board_apply`'s do.
             let tables = crate::SharedCells::begin();
             let call: BoardPatchCall<'_> = serde_json::from_str(line).map_err(|error| {
-                crate::item::table_cap_failure(&error)
+                crate::item::content_cap_failure(&error)
                     .or_else(|| crate::patch::changes_cap_failure(&error))
                     .or_else(|| crate::state::names_cap_failure(&error))
                     .unwrap_or_else(|| bad_request(error.to_string()))
@@ -1056,6 +1102,7 @@ mod tests {
                 board: id("plan"),
                 title: Some("The plan".into()),
                 items: vec![Item {
+                    links: Default::default(),
                     mark: false,
                     marks: Vec::new(),
                     actions: Vec::new(),
@@ -1113,6 +1160,7 @@ mod tests {
             Request::ItemPut {
                 board: id("plan"),
                 item: Item {
+                    links: Default::default(),
                     mark: false,
                     marks: Vec::new(),
                     actions: Vec::new(),
@@ -1282,6 +1330,49 @@ mod tests {
             json!({ "command": "state_set", "board": "song", "values": { "bpm": 120.5, "playing": true } }),
         );
         round_trip(
+            Request::NoteAdd {
+                board: id("plan"),
+                text: "Less shine here.".into(),
+                item: None,
+                point: None,
+                to: None,
+            },
+            json!({ "command": "note_add", "board": "plan", "text": "Less shine here." }),
+        );
+        round_trip(
+            Request::NoteAdd {
+                board: id("plan"),
+                text: "Here.".into(),
+                item: Some(id("photo")),
+                point: Some([240, 160]),
+                to: None,
+            },
+            json!({
+                "command": "note_add", "board": "plan", "text": "Here.", "item": "photo", "point": [240, 160]
+            }),
+        );
+        round_trip(
+            Request::NoteAdd {
+                board: id("plan"),
+                text: "Toned down.".into(),
+                item: None,
+                point: None,
+                to: Some(1),
+            },
+            json!({ "command": "note_add", "board": "plan", "text": "Toned down.", "to": 1 }),
+        );
+        round_trip(
+            Request::NoteList { board: id("plan") },
+            json!({ "command": "note_list", "board": "plan" }),
+        );
+        round_trip(
+            Request::NoteRemove {
+                board: id("plan"),
+                note: 2,
+            },
+            json!({ "command": "note_remove", "board": "plan", "note": 2 }),
+        );
+        round_trip(
             Request::StandIn {
                 board: id("song"),
                 input: vec![],
@@ -1310,6 +1401,11 @@ mod tests {
                         ctrl: false,
                         shift: true,
                     },
+                    Step::Note {
+                        text: "Less shine here.".into(),
+                        on: Some(id("photo")),
+                        at: Some([0.25, 0.75]),
+                    },
                 ],
                 size: Some(Size {
                     width: 640,
@@ -1323,7 +1419,8 @@ mod tests {
                     { "click": "tempo", "at": [0.75, 0.5] },
                     { "drag": "bars", "from": [0.5, 0.5], "to": [0.9, 0.5] },
                     { "type": "a note" },
-                    { "key": "Enter", "shift": true }
+                    { "key": "Enter", "shift": true },
+                    { "note": "Less shine here.", "on": "photo", "at": [0.25, 0.75] }
                 ],
                 "size": { "width": 640, "height": 480 }
             }),
@@ -1541,6 +1638,18 @@ mod tests {
                 wait_secs: 0,
             },
             Request::Watch { since: 0 },
+            Request::NoteAdd {
+                board: id("b"),
+                text: "x".into(),
+                item: None,
+                point: None,
+                to: Some(1),
+            },
+            Request::NoteList { board: id("b") },
+            Request::NoteRemove {
+                board: id("b"),
+                note: 1,
+            },
         ];
         for request in requests {
             assert_eq!(
@@ -1657,6 +1766,66 @@ mod tests {
                 r#"{"protocol": 1, "request": {"command": "board_show", "board": "a", "tab": 2}}"#,
                 "tab",
             ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a"}}"#,
+                "missing field `text`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "text": "x"}}"#,
+                "missing field `board`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": 3}}"#,
+                "invalid type",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "point": [1]}}"#,
+                "array",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "point": [1, 2, 3]}}"#,
+                "invalid length 3",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "point": [-1, 2]}}"#,
+                "-1",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "point": [1.5, 2]}}"#,
+                "1.5",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "to": "1"}}"#,
+                "invalid type",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "by": "person"}}"#,
+                "unknown field `by`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "item": "a b"}}"#,
+                "an id holds only",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_list"}}"#,
+                "missing field `board`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_list", "board": "a", "since": 1}}"#,
+                "unknown field `since`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_remove", "board": "a"}}"#,
+                "missing field `note`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_remove", "board": "a", "note": -2}}"#,
+                "-2",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_remove", "board": "a", "note": 2, "by": "person"}}"#,
+                "unknown field `by`",
+            ),
         ] {
             let failure = read_call(line).unwrap_err();
             assert_eq!(failure.code, Code::BadRequest, "{line}");
@@ -1738,6 +1907,7 @@ mod tests {
                 Request::ItemPut {
                     board: id("plan"),
                     item: Item {
+                        links: Default::default(),
                         mark: false,
                         marks: Vec::new(),
                         actions: Vec::new(),
@@ -1836,6 +2006,7 @@ mod tests {
     #[test]
     fn an_image_at_the_content_cap_fits_in_a_line() {
         let item = Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -1875,6 +2046,7 @@ mod tests {
                 board: id("plan"),
                 title: Some("The plan".into()),
                 items: vec![Item {
+                    links: Default::default(),
                     mark: false,
                     marks: Vec::new(),
                     actions: Vec::new(),
@@ -2011,6 +2183,7 @@ mod tests {
                 board: id("plan"),
                 changes: vec![
                     Change::Put(Item {
+                        links: Default::default(),
                         mark: false,
                         marks: Vec::new(),
                         actions: Vec::new(),
@@ -2142,6 +2315,24 @@ mod tests {
         assert!(!Request::ContentHas { hashes: vec![] }.needs_session());
         assert!(Request::BoardList { all: false }.needs_session());
         assert!(Request::BoardShow { board: id("b") }.needs_session());
+        assert!(Request::NoteList { board: id("b") }.needs_session());
+        assert!(
+            Request::NoteRemove {
+                board: id("b"),
+                note: 1
+            }
+            .needs_session()
+        );
+        assert!(
+            Request::NoteAdd {
+                board: id("b"),
+                text: "x".into(),
+                item: None,
+                point: None,
+                to: None
+            }
+            .needs_session()
+        );
         assert!(
             Request::BoardApply {
                 keys: Default::default(),

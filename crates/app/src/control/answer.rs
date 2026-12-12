@@ -7,13 +7,14 @@ use std::time::Instant;
 
 use bevy::prelude::*;
 use symbios_canvas_protocol::{
-    Answer, BoardShown, Call, Code, Failure, Id, PROTOCOL_VERSION, Request, Status, check_label,
-    describe,
+    Answer, BoardShown, Call, Code, Failure, Id, NoteAdded, PROTOCOL_VERSION, Request, Status,
+    check_label, describe,
 };
 
 use super::{Envelope, Kept, Waiting, Watch};
 use crate::boards::{Boards, Document, Source, no_such_board};
 use crate::events::EventLog;
+use crate::notes::Spot;
 use crate::stand_in::{self, StandIn};
 use crate::tabs::Tabs;
 
@@ -338,6 +339,46 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             let session = call.require_session()?;
             Answer::done(event_log(world)?.page(session, *since))
         }
+        // An agent's note is no event, and marks the board's tab without bringing it to the front.
+        Request::NoteAdd {
+            board,
+            text,
+            item,
+            point,
+            to,
+        } => {
+            let session = call.require_session()?;
+            let spot = Spot {
+                item: item.clone(),
+                point: *point,
+            };
+            let note = world.resource_mut::<Boards>().add_note(
+                session,
+                board,
+                Source::Agent,
+                text.clone(),
+                spot,
+                *to,
+            )?;
+            world.resource_mut::<Tabs>().call(session, board);
+            Answer::done(NoteAdded {
+                board: board.clone(),
+                note: note.note,
+            })
+        }
+        Request::NoteList { board } => {
+            let session = call.require_session()?;
+            Answer::done(world.resource::<Boards>().note_list(session, board)?)
+        }
+        Request::NoteRemove { board, note } => {
+            let session = call.require_session()?;
+            Answer::done(world.resource_mut::<Boards>().remove_note(
+                session,
+                board,
+                *note,
+                Source::Agent,
+            )?)
+        }
         // A watch comes with its connection's channel, and is answered by `answer_watch`.
         Request::Watch { .. } => {
             return Err(Failure::new(
@@ -433,6 +474,7 @@ mod tests {
         text: &str,
     ) -> Answer {
         let item = Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -775,6 +817,7 @@ mod tests {
     /// A request of every command the protocol has, in its order.
     fn every_request() -> Vec<Request> {
         let item = Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -846,6 +889,18 @@ mod tests {
                 wait_secs: 0,
             },
             Request::Watch { since: 0 },
+            Request::NoteAdd {
+                board: id("plan"),
+                text: "n".into(),
+                item: None,
+                point: None,
+                to: None,
+            },
+            Request::NoteList { board: id("plan") },
+            Request::NoteRemove {
+                board: id("plan"),
+                note: 1,
+            },
             Request::StandIn {
                 board: id("plan"),
                 input: vec![],
@@ -895,6 +950,82 @@ mod tests {
                 .requests
                 .iter()
                 .any(|command| command == "describe")
+        );
+    }
+
+    #[test]
+    fn an_agents_note_marks_its_boards_tab_without_bringing_it_to_the_front_and_is_no_event() {
+        let (mut world, _calls) = world_with_inbox();
+        for board in ["plan", "review"] {
+            done(from(&mut world, Some("s1"), board_new(board, board)));
+        }
+        world.resource_mut::<Tabs>().look();
+        let note_add = |text: &str, to| Request::NoteAdd {
+            board: id("review"),
+            text: text.into(),
+            item: None,
+            point: None,
+            to,
+        };
+
+        let added = done(from(
+            &mut world,
+            Some("s1"),
+            note_add("Is this the one?", None),
+        ));
+        let tabs = world.resource::<Tabs>();
+        let seen: Vec<(String, bool)> = tabs
+            .tabs()
+            .iter()
+            .map(|tab| (tab.board.to_string(), tab.is_marked()))
+            .collect();
+        let front = tabs.front_tab().unwrap().board.clone();
+        let answered = done(from(&mut world, Some("s1"), note_add("Done.", Some(1))));
+        let listed = done(from(
+            &mut world,
+            Some("s1"),
+            Request::NoteList {
+                board: id("review"),
+            },
+        ));
+        let removed = done(from(
+            &mut world,
+            Some("s1"),
+            Request::NoteRemove {
+                board: id("review"),
+                note: 2,
+            },
+        ));
+        let other_session = failed(from(&mut world, Some("s2"), note_add("Mine?", None)));
+
+        assert_eq!(added, serde_json::json!({"board": "review", "note": 1}));
+        assert_eq!(
+            seen,
+            [("plan".to_owned(), false), ("review".to_owned(), true)]
+        );
+        assert_eq!(front, id("plan"), "the board in front stays there");
+        assert_eq!(answered["note"], 2);
+        assert_eq!(listed["notes"][1]["to"], 1);
+        assert_eq!(listed["notes"][0]["by"], "agent");
+        assert_eq!(
+            removed,
+            serde_json::json!({"board": "review", "note": 2, "removed": true})
+        );
+        assert_eq!(
+            other_session.code,
+            Code::NoSuchBoard,
+            "a session reaches its own boards"
+        );
+        let events = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        assert!(events.events.is_empty(), "an agent's note is no event");
+        assert_eq!(
+            world
+                .resource::<Boards>()
+                .find(&id("s1"), &id("review"))
+                .unwrap()
+                .revision,
+            1,
+            "nor a revision"
         );
     }
 
@@ -1008,6 +1139,7 @@ mod tests {
         let store = Store::open(&dir.join("store"), u64::MAX).unwrap();
         let apply = |world: &mut World, caption: &str| {
             let items = vec![Item {
+                links: Default::default(),
                 mark: false,
                 marks: Vec::new(),
                 actions: Vec::new(),
@@ -1103,6 +1235,7 @@ mod tests {
             )
         };
         let note = Change::Put(Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -1509,6 +1642,7 @@ mod tests {
         world.insert_resource(crate::control::Waker::Headless(mpsc::channel().0));
         world.init_resource::<StandIn>();
         let play = symbios_canvas_protocol::HeldItem {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -1527,6 +1661,7 @@ mod tests {
             board: id("song"),
             title: None,
             items: vec![Item {
+                links: Default::default(),
                 mark: false,
                 marks: Vec::new(),
                 actions: Vec::new(),

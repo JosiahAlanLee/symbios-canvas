@@ -14,6 +14,16 @@
 //! button it presses is a press event by the stand-in, as the person's is by the person. The context stays with its
 //! board from one call to the next, so that what has the keyboard focus stays as well, and how far each scrolling
 //! region is scrolled, and goes when the board goes ([`StandIn::forget`]).
+//!
+//! A `note` step writes a note as the person writes one in the window's panel of notes (canvas #19), by the stand-in:
+//! on the board, on an item, or at the pixel of an image that a spot of it, as the page draws it, falls on
+//! ([`Pass::pixel_now`]); it is kept, and recorded as a `note` event by the stand-in ([`notes::write`]). The page has
+//! no panel: the stand-in's page draws the board's notes, and a click on a pin or a badge does nothing there.
+//!
+//! A `rate` step rates the board as the person rates it with the pair in the window's tab bar (canvas #20), by the
+//! stand-in, at the board's latest revision ([`rating::rate`]): the same pick as the last one at that revision records
+//! nothing, and any other records a `rating` event by the stand-in. The page has no tab bar, so the step presses no
+//! button of it.
 
 use std::collections::{HashMap, HashSet, hash_map};
 use std::thread;
@@ -21,12 +31,16 @@ use std::time::{Duration, Instant};
 
 use bevy::prelude::{Mut, Resource, World};
 use bevy_egui::egui;
-use symbios_canvas_protocol::{Code, Failure, HeldContent, Id, Size, StateRead, Step};
+use symbios_canvas_protocol::{
+    Code, Failure, HeldContent, HeldItem, Id, MAX_NOTES, Size, StateRead, Step, check_note,
+};
 
 use crate::boards::{Boards, Source, no_such_board};
 use crate::control::Waker;
-use crate::controls::{Controls, Place};
+use crate::controls::{Controls, Place, pixel_at};
 use crate::events::EventLog;
+use crate::notes::{self, Spot};
+use crate::rating;
 use crate::shown::{Loader, Shown};
 use crate::store::Store;
 use crate::{tabs, ui};
@@ -90,8 +104,12 @@ struct Page {
     places: HashMap<Id, Place>,
     /// Where each item was drawn in the last pass, by its id.
     items: HashMap<Id, Place>,
+    /// Where each link of a styled text was drawn in the last pass, by its item's id and its name.
+    links: HashMap<(Id, Id), Place>,
     /// The controls a press at the pointer would have reached in the last pass, by their items' ids.
     pointed: HashSet<Id>,
+    /// The links a press at the pointer would have reached in the last pass, by their items' ids and their names.
+    pointed_links: HashSet<(Id, Id)>,
     /// The items the last pass did not draw as their `shown`, or a node's they are in, is false or gives no value,
     /// by their ids.
     hidden: HashSet<Id>,
@@ -100,6 +118,9 @@ struct Page {
     /// The items of `hidden` and `disabled` whose `shown` or `enabled`, or a node's `shown`, gave no value rather
     /// than false, by their ids.
     no_value: HashSet<Id>,
+    /// Where each image was drawn in the last pass, its picture's own place, by its item's id, and whether its
+    /// picture was there.
+    images: HashMap<Id, (Place, bool)>,
 }
 
 impl Page {
@@ -123,10 +144,13 @@ impl Page {
             time: 0.0,
             places: HashMap::new(),
             items: HashMap::new(),
+            links: HashMap::new(),
             pointed: HashSet::new(),
+            pointed_links: HashSet::new(),
             hidden: HashSet::new(),
             disabled: HashSet::new(),
             no_value: HashSet::new(),
+            images: HashMap::new(),
         })
     }
 
@@ -185,7 +209,8 @@ impl Pass<'_> {
             &found.values,
             egui::Id::new(("board", self.session, self.board)),
         )
-        .with_keys(&found.keys);
+        .with_keys(&found.keys)
+        .with_notes(&found.notes.list);
         let (shown, loader) = (&mut page.shown, &page.loader);
         page.ctx
             .run_ui(input, |ui| {
@@ -197,10 +222,13 @@ impl Pass<'_> {
         let drawn = controls.finish();
         page.places = drawn.places;
         page.items = drawn.items;
+        page.links = drawn.links;
         page.pointed = drawn.pointed;
+        page.pointed_links = drawn.pointed_links;
         page.hidden = drawn.hidden;
         page.disabled = drawn.disabled;
         page.no_value = drawn.no_value;
+        page.images = drawn.images;
         if drawn.changed.is_empty() && drawn.pressed.is_empty() && drawn.runs.is_empty() {
             return Ok(());
         }
@@ -252,6 +280,15 @@ impl Pass<'_> {
                 self.draw(world, page, vec![button(spot, true)])?;
                 self.draw(world, page, vec![button(spot, false)])?;
             }
+            Step::Link { item, link } => {
+                let spot = self.link_spot_now(page, index, item, link)?;
+                self.draw(world, page, vec![egui::Event::PointerMoved(spot)])?;
+                if !page.pointed_links.contains(&(item.clone(), link.clone())) {
+                    return Err(self.link_covered(index, item, link));
+                }
+                self.draw(world, page, vec![button(spot, true)])?;
+                self.draw(world, page, vec![button(spot, false)])?;
+            }
             Step::Drag { item, from, to } => {
                 let start = self.spot_now(page, index, item, *from)?;
                 let end = self.spot_now(page, index, item, *to)?;
@@ -294,6 +331,42 @@ impl Pass<'_> {
                     page,
                     vec![wheel(egui::Vec2::ZERO, egui::TouchPhase::End)],
                 )?;
+            }
+            Step::Note { text, on, at } => {
+                let point = match (on, at) {
+                    (Some(item), Some(at)) => self.pixel_now(page, index, item, *at)?,
+                    _ => None,
+                };
+                let spot = Spot {
+                    item: on.clone(),
+                    point,
+                };
+                world
+                    .resource_scope(|world, mut events: Mut<EventLog>| {
+                        notes::write(
+                            Source::StandIn,
+                            self.session,
+                            self.board,
+                            (text.clone(), spot),
+                            &mut world.resource_mut::<Boards>(),
+                            &mut events,
+                        )
+                    })
+                    .map_err(|failure| at_step(index, failure))?;
+            }
+            Step::Rate { helpful } => {
+                world
+                    .resource_scope(|world, mut events: Mut<EventLog>| {
+                        rating::rate(
+                            Source::StandIn,
+                            self.session,
+                            self.board,
+                            *helpful,
+                            &mut world.resource_mut::<Boards>(),
+                            &mut events,
+                        )
+                    })
+                    .map_err(|failure| at_step(index, failure))?;
             }
             Step::Key { key, ctrl, shift } => {
                 let named = key_named(index, key)?;
@@ -347,6 +420,126 @@ impl Pass<'_> {
             return Ok(spot);
         }
         Err(self.out_of_sight(index, "control", item, place))
+    }
+
+    /// The spot `at` names of the image `item`, two fractions of its picture's place as the last pass drew it, the
+    /// centre of a pixel ([`aim`]), with that place and whether its picture was there; refused when the image is not
+    /// in sight there, as a click's spot is.
+    fn image_spot(
+        &self,
+        page: &Page,
+        index: usize,
+        item: &Id,
+        at: [f64; 2],
+    ) -> Result<(egui::Pos2, Place, bool), Failure> {
+        let (place, ready) = page
+            .images
+            .get(item)
+            .ok_or_else(|| self.not_drawn(page, index, "image", item))?;
+        let spot = aim(place, at);
+        if place.seen.contains(spot) {
+            return Ok((spot, *place, *ready));
+        }
+        Err(self.out_of_sight(index, "image", item, place))
+    }
+
+    /// The pixel of the image `item`, in its stored pixels, that a `note` step's spot `at` falls on, for the step about
+    /// to run ([`Self::image_spot`]): none while its picture is not there, as the person picks none on a picture still
+    /// loading, and the note is on the image. A failure says that the steps before it ran, as [`Self::spot_now`]'s
+    /// does.
+    fn pixel_now(
+        &self,
+        page: &Page,
+        index: usize,
+        item: &Id,
+        at: [f64; 2],
+    ) -> Result<Option<[u32; 2]>, Failure> {
+        if !page.images.contains_key(item) {
+            return Err(self.not_drawn_now(page, index, "image", item));
+        }
+        let (spot, place, ready) = self
+            .image_spot(page, index, item, at)
+            .map_err(moved_by_a_step)?;
+        Ok(match place.pixels {
+            Some(pixels) if ready => pixel_at(place.rect, pixels, spot),
+            _ => None,
+        })
+    }
+
+    /// The spot where a `click` step with `link` clicks the link `link` of the styled text `item`, as the last pass
+    /// drew it: the middle of the first character in sight of the spans that name it ([`Drawn::links`]). Refused when
+    /// the page drew the item but no span that names the link is in sight there; the item not drawn is refused as any
+    /// step's is.
+    ///
+    /// [`Drawn::links`]: crate::controls::Drawn::links
+    fn link_spot(
+        &self,
+        page: &Page,
+        index: usize,
+        item: &Id,
+        link: &Id,
+    ) -> Result<egui::Pos2, Failure> {
+        let Some(drawn) = page.items.get(item) else {
+            return Err(self.not_drawn(page, index, "item", item));
+        };
+        match page.links.get(&(item.clone(), link.clone())) {
+            Some(place) if place.seen.is_positive() => Ok(place.seen.center()),
+            found => Err(Failure::new(
+                Code::BadRequest,
+                format!(
+                    "input[{index}]: no span of the styled text `{item}` that names the link `{link}` is in sight on \
+                     the stand-in's page of {}",
+                    self.size
+                ),
+                format!(
+                    "give `size` a height that reaches down to it, such as {}x{}, or bring it into sight with a \
+                     `scroll` step over the scrolling region it is in",
+                    self.size.width,
+                    (found
+                        .map_or(drawn.rect.bottom(), |place| place.rect.bottom())
+                        .ceil() as u32
+                        + 64)
+                        .clamp(Size::MIN, Size::MAX)
+                ),
+            )),
+        }
+    }
+
+    /// [`Self::link_spot`] for a step about to run, as [`Self::spot_now`] is to [`Self::spot`].
+    fn link_spot_now(
+        &self,
+        page: &Page,
+        index: usize,
+        item: &Id,
+        link: &Id,
+    ) -> Result<egui::Pos2, Failure> {
+        if !page.items.contains_key(item) {
+            return Err(self.not_drawn_now(page, index, "item", item));
+        }
+        self.link_spot(page, index, item, link)
+            .map_err(moved_by_a_step)
+    }
+
+    /// The failure for a `click` step with `link` whose spot is covered by what is drawn over the link, which a press
+    /// there would reach in its place, found before the press, so that nothing is pressed.
+    fn link_covered(&self, index: usize, item: &Id, link: &Id) -> Failure {
+        let ran = if index > 0 {
+            "; the steps before it ran, and what they changed stays"
+        } else {
+            ""
+        };
+        Failure::new(
+            Code::BadRequest,
+            format!(
+                "input[{index}]: the link `{link}` of `{item}` is covered by what is drawn over it on the stand-in's \
+                 page of {}, which a press there would reach in its place{ran}",
+                self.size
+            ),
+            format!(
+                "change the layout so that nothing is drawn over it; `canvas board get {}` shows the layout",
+                self.board
+            ),
+        )
     }
 
     /// The centre of the part of the item in sight, as the last pass drew it, where a `scroll` step turns the wheel;
@@ -537,6 +730,22 @@ impl Pass<'_> {
     }
 }
 
+/// The failure of the `index`th step of a call as it ran, which says the step, and that the steps before it ran.
+fn at_step(index: usize, failure: Failure) -> Failure {
+    Failure {
+        message: format!(
+            "input[{index}]: {}{}",
+            failure.message,
+            if index > 0 {
+                "; the steps before it ran, and what they changed stays"
+            } else {
+                ""
+            }
+        ),
+        ..failure
+    }
+}
+
 /// `failure`, of a step whose control or item, drawn on the page, was in sight before the call's first step ran, or is
 /// aimed at after a `scroll` step: a step before it moved it, and those steps ran.
 fn moved_by_a_step(failure: Failure) -> Failure {
@@ -602,6 +811,44 @@ fn key_named(index: usize, name: &str) -> Result<egui::Key, Failure> {
     })
 }
 
+/// Whether a `click` step with `link`, the `index`th, can click the link `link` of `held`, an item of `board`: `held`
+/// is a styled text, has the link, and a span of its content names it ([`HeldContent::Styled`]'s `links`); each refusal
+/// is [`Code::BadRequest`], as for any other click a step cannot do.
+fn check_link(index: usize, board: &Id, held: &HeldItem, link: &Id) -> Result<(), Failure> {
+    let item = &held.id;
+    let HeldContent::Styled { links: named, .. } = &held.content else {
+        return Err(Failure::new(
+            Code::BadRequest,
+            format!(
+                "input[{index}]: the item `{item}` is a {}, and a `click` step with `link` clicks a link of a styled \
+                 text",
+                held.content.kind()
+            ),
+            format!(
+                "aim it at a styled text whose spans name the link; `canvas board get {board}` lists the board's \
+                 items with their kinds"
+            ),
+        ));
+    };
+    if !held.links.has(link.as_str()) {
+        return Err(Failure::new(
+            Code::BadRequest,
+            format!("input[{index}]: the styled text `{item}` has no link `{link}`"),
+            format!("name one of its `links`; `canvas board get {board}` shows them"),
+        ));
+    }
+    if !named.iter().any(|name| name == link.as_str()) {
+        return Err(Failure::new(
+            Code::BadRequest,
+            format!("input[{index}]: no span of the styled text `{item}` names its link `{link}`"),
+            format!(
+                "name a link one of its spans names; `canvas board get {board}` shows them as its content's `links`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The failure for a `stand_in` that reached a canvas with a window.
 fn refused() -> Failure {
     Failure::new(
@@ -614,18 +861,19 @@ fn refused() -> Failure {
 }
 
 /// Answers a `stand_in` of the session's board: runs `input`'s steps on the board's page, at `size`, and answers the
-/// board's values after them. A canvas with a window refuses it ([`StandIn`]). A call that cannot run whole is
-/// refused before any step runs: one of more than [`Step::MOST_IN_A_CALL`] steps, of a size out of range, or with a
-/// step that aims at an item the board lacks, a click at an item that is no control and has no `do`, a drag at an
-/// item that is no control, a key egui does not
-/// name, or a step before the first `scroll` step that aims at a control or an item out of sight on the page as it
-/// stands before the steps. A step can still move a later step's control out of sight, as text typed into a field of
-/// several lines grows the field, and a `scroll` step moves what is after it: the later step's aim is checked as it
-/// runs, and one out of sight fails the call, after the steps before it ran, and what they changed stays
-/// ([`Pass::spot_now`]). So does a click or a drag whose spot is covered by what is drawn over its control, which a
-/// press there would reach in its place, before the press ([`Pass::reached`]). A step at an item that a live `shown`
-/// hides fails as not drawn, and says why ([`Pass::hidden`]); a click or a drag at a control whose live `enabled` is
-/// false fails as it runs, before the pointer moves ([`Pass::enabled`]).
+/// board's values after them. A canvas with a window refuses it ([`StandIn`]). A call that cannot run whole is refused
+/// before any step runs: one of more than [`Step::MOST_IN_A_CALL`] steps, of a size out of range, or with a step that
+/// aims at an item the board lacks, a click at an item that is no control and has no `do`, a click on a link of an item
+/// that is no styled text, of a link the item lacks or no span of it names, a drag at an item that is no control, a key
+/// egui does not name, a note whose text `note_add` would refuse, a note's `at` on an item that is no
+/// image, a note past the board's cap of notes, or a step before the first `scroll` step that aims at a control or an
+/// item out of sight on the page as it stands before the steps. A step can still move a later step's control out of
+/// sight, as text typed into a field of several lines grows the field, and a `scroll` step moves what is after it: the
+/// later step's aim is checked as it runs, and one out of sight fails the call, after the steps before it ran, and what
+/// they changed stays ([`Pass::spot_now`]). So does a click or a drag whose spot is covered by what is drawn over its
+/// control, which a press there would reach in its place, before the press ([`Pass::reached`]). A step at an item that
+/// a live `shown` hides fails as not drawn, and says why ([`Pass::hidden`]); a click or a drag at a control whose live
+/// `enabled` is false fails as it runs, before the pointer moves ([`Pass::enabled`]).
 pub fn answer(
     world: &mut World,
     session: &Id,
@@ -656,7 +904,15 @@ pub fn answer(
         .resource::<Boards>()
         .find(session, board)
         .ok_or_else(|| no_such_board(board))?;
+    let mut notes = found.notes.list.len();
     for (index, step) in input.iter().enumerate() {
+        // A note's text is checked as `note_add` checks one, first.
+        if let Step::Note { text, .. } = step {
+            check_note(text, None, None, None).map_err(|failure| Failure {
+                message: format!("input[{index}]: {}", failure.message),
+                ..failure
+            })?;
+        }
         if let Some(item) = step.item() {
             let held = found
                 .items
@@ -669,9 +925,13 @@ pub fn answer(
                         format!("`canvas board get {board}` lists the board's items"),
                     )
                 })?;
+            // A click on a link reaches a link of a styled text that one of its spans names.
+            if let Step::Link { link, .. } = step {
+                check_link(index, board, held, link)?;
+            }
             // A click reaches a control, or an item with a `do`, which runs as it is clicked; a drag only a control.
             let reaches = match step {
-                Step::Scroll { .. } => true,
+                Step::Scroll { .. } | Step::Note { .. } | Step::Link { .. } => true,
                 Step::Click { .. } => {
                     matches!(held.content, HeldContent::Control(_)) || !held.actions.is_empty()
                 }
@@ -694,6 +954,31 @@ pub fn answer(
                          a `click` at an item with a `do`; `canvas board get {board}` lists the board's items with \
                          their kinds"
                     ),
+                ));
+            }
+            if matches!(step, Step::Note { at: Some(_), .. })
+                && !matches!(held.content, HeldContent::Image { .. })
+            {
+                return Err(Failure::new(
+                    Code::BadContent,
+                    format!(
+                        "input[{index}]: the item `{item}` is a {}, and a `note` step's `at` is a spot of an image",
+                        held.content.kind()
+                    ),
+                    "leave `at` out for a note on the whole item",
+                ));
+            }
+        }
+        if matches!(step, Step::Note { .. }) {
+            notes += 1;
+            if notes > MAX_NOTES {
+                return Err(Failure::new(
+                    Code::TooLarge,
+                    format!(
+                        "input[{index}]: its note would take board `{board}` past the {MAX_NOTES} notes a board \
+                         keeps"
+                    ),
+                    format!("remove notes first: `canvas note list {board}` lists them"),
                 ));
             }
         }
@@ -732,13 +1017,27 @@ pub fn answer(
                         pass.spot(page, index, item, *to)?;
                     }
                 }
+                Step::Link { item, link } => {
+                    if index == 0 || page.items.contains_key(item) {
+                        pass.link_spot(page, index, item, link)?;
+                    }
+                }
                 Step::Scroll { item, .. } => {
                     if index == 0 || page.items.contains_key(item) {
                         pass.centre(page, index, item)?;
                     }
                     break;
                 }
-                Step::Type { .. } | Step::Key { .. } => {}
+                Step::Note {
+                    on: Some(item),
+                    at: Some(at),
+                    ..
+                } => {
+                    if index == 0 || page.images.contains_key(item) {
+                        pass.image_spot(page, index, item, *at)?;
+                    }
+                }
+                Step::Note { .. } | Step::Type { .. } | Step::Key { .. } | Step::Rate { .. } => {}
             }
         }
         for (index, step) in input.iter().enumerate() {
@@ -829,6 +1128,7 @@ mod tests {
 
     fn control(item: &str, wire: serde_json::Value) -> HeldItem {
         HeldItem {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -1107,6 +1407,7 @@ mod tests {
         let mut state = start();
         state["story"] = json!("");
         items.push(HeldItem {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: serde_json::from_value(json!([{"toggle": "looped"}])).unwrap(),
@@ -1186,6 +1487,7 @@ mod tests {
                 (
                     By::StandIn,
                     &EventKind::Send {
+                        link: None,
                         what: id("noted"),
                         values: State::from([(id("notes"), StateValue::Text("hi".into()))]),
                         item: Some(id("notes")),
@@ -1198,6 +1500,7 @@ mod tests {
                 (
                     By::StandIn,
                     &EventKind::Send {
+                        link: None,
                         what: id("told"),
                         values: State::from([(id("story"), StateValue::Text("a\nb".into()))]),
                         item: Some(id("story")),
@@ -1311,11 +1614,254 @@ mod tests {
         assert_eq!(points(&mut world), [None, None]);
     }
 
+    /// A note as a test reads it: its number, its writer, and its place, item and point.
+    type Noted = (u64, Source, Option<String>, Option<[u32; 2]>);
+
+    /// The session `s1`'s board `song`'s notes: number, writer, item and point, oldest first.
+    fn noted(world: &World) -> Vec<Noted> {
+        world
+            .resource::<Boards>()
+            .find(&id("s1"), &id("song"))
+            .unwrap()
+            .notes
+            .list
+            .iter()
+            .map(|note| {
+                (
+                    note.note,
+                    note.by,
+                    note.item.as_ref().map(ToString::to_string),
+                    note.point,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_note_step_writes_the_stand_ins_note_at_the_pixel_of_its_spot_and_records_its_event() {
+        let dir = TestDir::new("stand-in-notes");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let big = store.put(&crate::items::tests::png(3000, 2000)).unwrap();
+        let mut plain = picked("plain", big.as_str(), [3000, 2000]);
+        plain.actions = Vec::new();
+        let mut world = canvas(
+            &dir,
+            vec![
+                plain,
+                picked("gone", "0e7d91c4b2f35a6819e2d3c4b5a69788", [300, 200]),
+                button("play", "plays"),
+            ],
+            &json!({"plays": 0}),
+        );
+
+        run(
+            &mut world,
+            json!([
+                {"note": "On the board."},
+                {"note": "On the button.", "on": "play"},
+                {"note": "Here.", "on": "plain", "at": [0.25, 0.75]},
+                {"note": "Not there yet.", "on": "gone", "at": [0.5, 0.5]}
+            ]),
+            Some(Size {
+                width: 1280,
+                height: 1400,
+            }),
+        )
+        .unwrap();
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+
+        assert_eq!(
+            noted(&world),
+            [
+                (1, Source::StandIn, None, None),
+                (2, Source::StandIn, Some("play".into()), None),
+                (3, Source::StandIn, Some("plain".into()), Some([750, 1499])),
+                (4, Source::StandIn, Some("gone".into()), None),
+            ],
+            "the pixel of the spot, at the image's scale; on the image whose picture is not there"
+        );
+        assert_eq!(page.events.len(), 4, "one note event each");
+        assert!(
+            page.events
+                .iter()
+                .all(|event| event.by == symbios_canvas_protocol::By::StandIn)
+        );
+        assert_eq!(
+            page.events[2].what,
+            symbios_canvas_protocol::EventKind::Note {
+                note: 3,
+                item: Some(id("plain")),
+                point: Some([750, 1499]),
+                text: "Here.".into()
+            }
+        );
+        assert_eq!(
+            world
+                .resource::<Boards>()
+                .find(&id("s1"), &id("song"))
+                .unwrap()
+                .revision,
+            1,
+            "a note makes no revision"
+        );
+    }
+
+    #[test]
+    fn a_rate_step_rates_the_boards_latest_revision_by_the_stand_in_once_per_pick() {
+        use symbios_canvas_protocol::{By, EventKind};
+        let dir = TestDir::new("stand-in-rate");
+        let mut world = canvas(&dir, vec![button("play", "plays")], &json!({"plays": 0}));
+
+        let state = run(
+            &mut world,
+            json!([
+                {"rate": "helpful"},
+                {"rate": "helpful"},
+                {"click": "play"},
+                {"rate": "not_helpful"}
+            ]),
+            None,
+        )
+        .unwrap();
+        let held = world
+            .resource::<Boards>()
+            .find(&id("s1"), &id("song"))
+            .unwrap()
+            .rated;
+        world
+            .resource_mut::<Boards>()
+            .make(&id("s1"), &id("song"), "Song, v2")
+            .unwrap();
+        run(&mut world, json!([{"rate": "not_helpful"}]), None).unwrap();
+        let seen: Vec<(By, EventKind)> = world
+            .resource_mut::<EventLog>()
+            .page(&id("s1"), 0)
+            .events
+            .into_iter()
+            .map(|event| (event.by, event.what))
+            .collect();
+
+        assert_eq!(state[&id("plays")], StateValue::Number(1.0));
+        assert_eq!(held, Some(false), "the last pick is the board's");
+        let rating = |helpful, revision| (By::StandIn, EventKind::Rating { helpful, revision });
+        assert_eq!(
+            seen,
+            [
+                rating(true, 1),
+                (
+                    By::StandIn,
+                    EventKind::Press {
+                        item: id("play"),
+                        label: "play".into()
+                    }
+                ),
+                rating(false, 1),
+                rating(false, 2)
+            ],
+            "the same pick again records nothing; the other one, and a pick at a new revision, do"
+        );
+    }
+
+    #[test]
+    fn a_note_step_with_a_problem_is_refused_before_any_step_runs() {
+        let dir = TestDir::new("stand-in-notes-refused");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let small = store.put(&crate::items::tests::png(200, 100)).unwrap();
+        let mut world = canvas(
+            &dir,
+            vec![
+                picked("small", small.as_str(), [200, 100]),
+                button("play", "plays"),
+            ],
+            &json!({"plays": 0}),
+        );
+        let press = json!({"click": "play"});
+        let refused = |world: &mut World, step: serde_json::Value| {
+            run(world, json!([press, step]), None).unwrap_err()
+        };
+
+        let blank = refused(&mut world, json!({"note": "  "}));
+        let long = refused(
+            &mut world,
+            json!({"note": "a".repeat(symbios_canvas_protocol::MAX_NOTE_BYTES + 1)}),
+        );
+        let missing = refused(&mut world, json!({"note": "a", "on": "gone"}));
+        let not_image = refused(
+            &mut world,
+            json!({"note": "a", "on": "play", "at": [0.5, 0.5]}),
+        );
+        let out_of_sight = run(
+            &mut world,
+            json!([{"note": "a", "on": "small", "at": [0.5, 0.5]}]),
+            Some(Size {
+                width: 640,
+                height: 64,
+            }),
+        )
+        .unwrap_err();
+        for _ in 0..MAX_NOTES - 1 {
+            world
+                .resource_mut::<Boards>()
+                .add_note(
+                    &id("s1"),
+                    &id("song"),
+                    Source::Agent,
+                    "a".into(),
+                    Spot::default(),
+                    None,
+                )
+                .unwrap();
+        }
+        let two_past = run(
+            &mut world,
+            json!([press, {"note": "a"}, {"note": "b"}]),
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            (blank.code, blank.message.as_str()),
+            (Code::BadContent, "input[1]: a note's text is blank")
+        );
+        assert_eq!(long.code, Code::TooLarge);
+        assert_eq!(missing.code, Code::NoSuchItem);
+        assert_eq!(not_image.code, Code::BadContent, "{}", not_image.message);
+        assert_eq!(out_of_sight.code, Code::BadRequest);
+        assert!(
+            out_of_sight
+                .message
+                .contains("the image `small` is out of sight"),
+            "{}",
+            out_of_sight.message
+        );
+        assert_eq!(
+            two_past.code,
+            Code::TooLarge,
+            "the second note is one past the cap"
+        );
+        assert!(
+            two_past.message.starts_with("input[2]: "),
+            "{}",
+            two_past.message
+        );
+        let values = world
+            .resource::<Boards>()
+            .find(&id("s1"), &id("song"))
+            .unwrap();
+        assert_eq!(
+            values.values[&id("plays")],
+            StateValue::Number(0.0),
+            "no step ran: the press before each refused step did not"
+        );
+        assert_eq!(values.notes.list.len(), MAX_NOTES - 1);
+    }
+
     #[test]
     fn a_call_that_cannot_run_whole_is_refused_before_any_step_runs() {
         let dir = TestDir::new("stand-in-refused");
         let mut items = controls();
         items.push(HeldItem {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -1498,6 +2044,7 @@ mod tests {
                 let words = format!("Line {number} of a long page");
                 store.put(words.as_bytes()).unwrap();
                 items.push(HeldItem {
+                    links: Default::default(),
                     mark: false,
                     marks: Vec::new(),
                     actions: Vec::new(),

@@ -641,6 +641,7 @@ mod tests {
             (kept, inbox)
         });
         let text = |name: &str| Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -741,6 +742,7 @@ mod tests {
             (kept, inbox)
         });
         let item = symbios_canvas_protocol::Item {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),

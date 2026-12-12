@@ -1,4 +1,6 @@
-//! What the window draws: a tab per board, and the board in front, whose controls the person operates.
+//! What the window draws: a tab per board, and the board in front, whose controls the person operates; the panel of
+//! the board's notes, where the person writes one (canvas #19); and the pair with which the person rates the board,
+//! Helpful or Not helpful (canvas #20).
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -9,13 +11,14 @@ use crate::actions::{self, Run};
 use crate::boards::{Boards, Source};
 use crate::controls::{Controls, Press};
 use crate::events::EventLog;
+use crate::notes::{self, Note, Panel};
+use crate::rating;
 use crate::shown::{Loader, Shown};
 use crate::tabs::{Tab, Tabs};
 
-/// Draws the tabs and the board in front, and takes the person's pick of a tab and what the person does through the
-/// board's controls, in the same frame, after the page is drawn ([`take`]): the board's values take what the person
-/// changed, each button the person pressed is a press event by the person, and the actions the person set off run.
-/// The tab in front counts as seen while the person is in the window.
+/// Draws the tabs, the board in front and the panel of its notes, and takes the person's pick of a tab, what the
+/// person does through the board's controls and what the person asks of the panel, in the same frame, after the page
+/// is drawn ([`window`]). The tab in front counts as seen while the person is in the window.
 ///
 /// Since egui 0.36 a panel is shown inside a `Ui`, so the canvas draws into one root `Ui` over the whole viewport,
 /// as bevy_egui's own side-panel example does.
@@ -27,7 +30,7 @@ pub fn draw(
     mut shown: ResMut<Shown>,
     loader: Res<Loader>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut styled: Local<bool>,
+    (mut styled, mut panel): (Local<bool>, Local<Panel>),
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -43,7 +46,40 @@ pub fn draw(
     if in_window && tabs.front_tab().is_some_and(Tab::is_marked) {
         tabs.look();
     }
+    window(
+        ctx,
+        &mut tabs,
+        (&mut boards, &mut events),
+        (&mut shown, &loader),
+        &mut panel,
+    );
+}
 
+/// One pass of the window in `ctx`: the tabs, with the toggle of the panel of notes at the right end of their bar and
+/// the pair that rates the board in front left of it ([`rating::pair`]), the panel at the window's right while it is
+/// open ([`Panel::draw`]), and the board in front; then, after the pass, the person's pick of a tab, what the person
+/// did through the board's controls ([`take`]), the spot the person picked for a note on the board, the note the
+/// person wrote, or removed, in the panel, and the person's press of the pair. A note the person writes is kept on
+/// disk, and then recorded as a `note` event by the person ([`notes::write`]); one that is not kept is no event, and
+/// the panel says why. A press of the pair records a `rating` event by the person, unless it is the board's pick at
+/// its revision already ([`rating::rate`]).
+///
+/// The board's keys run only when no widget has the keyboard as the pass begins, before the panel's line takes it or
+/// gives it up, so that a key typed into the line, or the Enter that writes from it, runs none of them; and not while
+/// the person picks a spot, which Esc, or a click outside every item, ends.
+fn window(
+    ctx: &egui::Context,
+    tabs: &mut Tabs,
+    (boards, events): (&mut Boards, &mut EventLog),
+    (shown, loader): (&mut Shown, &Loader),
+    panel: &mut Panel,
+) {
+    let front = tabs
+        .front_tab()
+        .map(|tab| (tab.session.clone(), tab.board.clone()));
+    panel.follow(front.as_ref().map(|(session, board)| (session, board)));
+    let picking = panel.picking();
+    let keys_run = !picking && ctx.memory(|memory| memory.focused()).is_none();
     let mut root = egui::Ui::new(
         ctx.clone(),
         egui::Id::new("canvas"),
@@ -51,31 +87,71 @@ pub fn draw(
             .layer_id(egui::LayerId::background())
             .max_rect(ctx.viewport_rect()),
     );
-    let mut picked = None;
+    let found = front
+        .as_ref()
+        .and_then(|(session, board)| boards.find(session, board));
+    let notes: &[Note] = found.map_or(&[], |board| board.notes.list.as_slice());
+    let mut tab_picked = None;
     let mut done = None;
+    let mut spot = None;
+    let mut asked = notes::Asked::default();
+    let mut rated = None;
     if !tabs.tabs().is_empty() {
         egui::Panel::top("tabs")
             .resizable(false)
             .show(&mut root, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                // The toggle at the right end of the bar's first row, the pair left of it while a board is in front,
+                // and the tabs in the room to their left.
+                let bar = ui.available_rect_before_wrap();
+                let row = bar.with_max_y(bar.top() + ui.spacing().interact_size.y);
+                let mut right = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(row)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                );
+                panel.toggle(&mut right, notes.len());
+                if let Some(found) = found {
+                    rated = rating::pair(&mut right, found.rated);
+                }
+                let toggle = right.min_rect();
+                let room =
+                    bar.with_max_x((toggle.left() - ui.spacing().item_spacing.x).max(bar.left()));
+                let mut left = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(room)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                left.horizontal_wrapped(|ui| {
                     for (index, tab) in tabs.tabs().iter().enumerate() {
                         if tab_button(ui, tab, tabs.front() == Some(index)).clicked() {
-                            picked = Some(index);
+                            tab_picked = Some(index);
                         }
                     }
                 });
+                ui.advance_cursor_after_rect(left.min_rect().union(toggle));
+            });
+    }
+    if let Some(found) = found.filter(|_| panel.open) {
+        egui::Panel::right("notes")
+            .resizable(true)
+            .default_size(300.0)
+            .show(&mut root, |ui| {
+                asked = panel.draw(ui, notes, &found.items);
             });
     }
     egui::CentralPanel::default().show(&mut root, |ui| match tabs.front_tab() {
         Some(tab) => {
-            let found = boards.find(&tab.session, &tab.board);
             let none = State::new();
             let no_keys = Keys::default();
             let mut controls = Controls::live(
                 found.map_or(&none, |board| &board.values),
                 egui::Id::new(("board", &tab.session, &tab.board)),
             )
-            .with_keys(found.map_or(&no_keys, |board| &board.keys));
+            .with_notes(notes)
+            .picking(picking);
+            if keys_run {
+                controls = controls.with_keys(found.map_or(&no_keys, |board| &board.keys));
+            }
             page(
                 ui,
                 &Page {
@@ -88,11 +164,12 @@ pub fn draw(
                         .unwrap_or_default(),
                     layout: found.and_then(|board| board.layout.as_ref()),
                 },
-                &mut shown,
-                &loader,
+                shown,
+                loader,
                 &mut controls,
             );
             let drawn = controls.finish();
+            spot = drawn.picked;
             if !drawn.changed.is_empty() || !drawn.pressed.is_empty() || !drawn.runs.is_empty() {
                 done = Some((
                     tab.session.clone(),
@@ -109,8 +186,19 @@ pub fn draw(
             });
         }
     });
-    if let Some(index) = picked {
+    if let Some(index) = tab_picked {
         tabs.pick(index);
+    }
+    match spot {
+        Some(spot) => panel.pick(spot),
+        None if picking
+            && ctx.input(|input| {
+                input.key_pressed(egui::Key::Escape) || input.pointer.any_click()
+            }) =>
+        {
+            panel.stop_picking();
+        }
+        None => {}
     }
     if let Some((session, board, changed, pressed, runs)) = done {
         let values = !changed.is_empty() || !runs.is_empty();
@@ -119,14 +207,45 @@ pub fn draw(
             &session,
             &board,
             (changed, pressed, runs),
-            &mut boards,
-            &mut events,
+            boards,
+            events,
         );
         if values {
             // What else on the page shows a changed value, such as the value beside a slider, or a value an action
             // changed, shows it in the next frame.
             ctx.request_repaint();
         }
+    }
+    if let Some((session, board)) = &front
+        && (asked.remove.is_some() || asked.write.is_some())
+    {
+        if let Some(note) = asked.remove
+            && let Err(failure) = boards.remove_note(session, board, note, Source::Person)
+        {
+            panel.say(failure.message);
+        }
+        if let Some(write) = asked.write {
+            match notes::write(Source::Person, session, board, write, boards, events) {
+                Ok(_) => panel.written(),
+                Err(failure) => panel.say(failure.message),
+            }
+        }
+        // The panel, the tab's count and the board show the notes as they are now in the next frame.
+        ctx.request_repaint();
+    }
+    if let Some((session, board)) = &front
+        && let Some(helpful) = rated
+    {
+        // The pair is drawn only for a board that is there, in this frame.
+        if let Err(failure) = rating::rate(Source::Person, session, board, helpful, boards, events)
+        {
+            warn!(
+                "board {session}/{board}: the person's rating is not taken: {}",
+                failure.message
+            );
+        }
+        // The pair shows the pick in the next frame.
+        ctx.request_repaint();
     }
 }
 
@@ -825,9 +944,9 @@ mod tests {
             .runs
             .iter()
             .map(|run| match &run.trigger {
-                actions::Trigger::Item { item, label, point } => {
-                    (item.as_str(), label.as_deref(), *point)
-                }
+                actions::Trigger::Item {
+                    item, label, point, ..
+                } => (item.as_str(), label.as_deref(), *point),
                 other => panic!("{other:?}"),
             })
             .collect()
@@ -1073,5 +1192,883 @@ mod tests {
         assert_eq!(sends(&repeated), 0, "a repeat sends nothing");
         assert_eq!(sends(&again), 0, "nor a press with no release between");
         assert_eq!(sends(&next), 1, "a new press sends again");
+    }
+
+    /// A note as a test reads it: its number, its writer, its place, item and point, and its text.
+    type Written = (u64, Source, Option<String>, Option<[u32; 2]>, String);
+
+    /// The window as the canvas draws it, pass by pass ([`window`]): the tab of one board, `s1`'s `board`, the board
+    /// itself, its events and the panel of its notes, with a store of its own, as the window's system has them.
+    struct Windowed {
+        ctx: egui::Context,
+        tabs: Tabs,
+        boards: Boards,
+        events: EventLog,
+        shown: Shown,
+        loader: Loader,
+        panel: Panel,
+        time: f64,
+        _dir: crate::control::tests::TestDir,
+    }
+
+    impl Windowed {
+        /// The window of a board of `items`, with `state` and `keys`, whose store is the one in `dir`, drawn until
+        /// each content its items show is ready.
+        fn new(
+            dir: crate::control::tests::TestDir,
+            items: serde_json::Value,
+            (state, keys): (serde_json::Value, serde_json::Value),
+        ) -> Self {
+            let store = crate::store::Store::open(
+                &dir.join("store"),
+                symbios_canvas_protocol::MAX_STORE_BYTES,
+            )
+            .unwrap();
+            let (wake, _wakes) = std::sync::mpsc::channel();
+            let loader = Loader::start(store, crate::control::Waker::Headless(wake)).unwrap();
+            let (s1, board) = (id("s1"), id("board"));
+            let mut boards = Boards::default();
+            let document = Document {
+                title: "Board".into(),
+                items: serde_json::from_value(items).unwrap(),
+                layout: None,
+                state: serde_json::from_value(state).unwrap(),
+                keys: serde_json::from_value(keys).unwrap(),
+                when: Vec::new(),
+            };
+            boards.apply(&s1, &board, document, false).unwrap();
+            let mut tabs = Tabs::default();
+            tabs.put(&s1, &board, "Board", 1);
+            let mut windowed = Self {
+                ctx: egui::Context::default(),
+                tabs,
+                boards,
+                events: EventLog::default(),
+                shown: Shown::default(),
+                loader,
+                panel: Panel::default(),
+                time: 0.0,
+                _dir: dir,
+            };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            windowed.pass(Vec::new());
+            while windowed.shown.waiting() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the contents are made ready"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                windowed.pass(Vec::new());
+            }
+            windowed.pass(Vec::new());
+            windowed
+        }
+
+        /// One pass with `events` as its input: the words it drew, each with its rect.
+        fn pass(&mut self, events: Vec<egui::Event>) -> Vec<(String, egui::Rect)> {
+            texts(&self.shapes(events))
+        }
+
+        /// One pass with `events` as its input: what it drew.
+        fn shapes(&mut self, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+            self.time += 1.0 / 60.0;
+            self.shown.take_ready(&self.loader, &self.ctx);
+            self.ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 700.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..egui::RawInput::default()
+            });
+            window(
+                &self.ctx,
+                &mut self.tabs,
+                (&mut self.boards, &mut self.events),
+                (&mut self.shown, &self.loader),
+                &mut self.panel,
+            );
+            let mut output = self.ctx.end_pass();
+            output.textures_delta.clear();
+            output.shapes
+        }
+
+        /// A click at `spot`, over three passes, as the person's.
+        fn click_at(&mut self, spot: egui::Pos2) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: spot,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.pass(vec![egui::Event::PointerMoved(spot)]);
+            self.pass(vec![button(true)]);
+            self.pass(vec![button(false)]);
+        }
+
+        /// A click on the words `words`, where the last pass drew them.
+        fn click_words(&mut self, words: &str) {
+            let drawn = self.pass(Vec::new());
+            let (_, rect) = drawn
+                .iter()
+                .find(|(text, _)| text == words)
+                .unwrap_or_else(|| panic!("`{words}` is drawn: {drawn:?}"));
+            self.click_at(rect.center());
+        }
+
+        /// Words typed, and then Enter.
+        fn type_and_enter(&mut self, words: &str) {
+            self.pass(vec![egui::Event::Text(words.into())]);
+            self.pass(tap(egui::Key::Enter));
+        }
+
+        /// The board's notes: number, writer, item, point and text, oldest first.
+        fn notes(&self) -> Vec<Written> {
+            self.boards
+                .find(&id("s1"), &id("board"))
+                .unwrap()
+                .notes
+                .list
+                .iter()
+                .map(|note| {
+                    (
+                        note.note,
+                        note.by,
+                        note.item.as_ref().map(ToString::to_string),
+                        note.point,
+                        note.text.clone(),
+                    )
+                })
+                .collect()
+        }
+
+        /// The board's events, oldest first.
+        fn events(&mut self) -> Vec<symbios_canvas_protocol::Event> {
+            self.events.page(&id("s1"), 0).events
+        }
+
+        /// The value `name` of the board's state.
+        fn value(&self, name: &str) -> StateValue {
+            self.boards.find(&id("s1"), &id("board")).unwrap().values[&id(name)].clone()
+        }
+    }
+
+    /// The words in `shapes`, each with its rect.
+    fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The rect of the picture of `size` points in `shapes`, as an image is painted: a rect filled with its texture.
+    fn picture_in(shapes: &[egui::epaint::ClippedShape], size: egui::Vec2) -> egui::Rect {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.rect.size() == size => Some(rect.rect),
+                _ => None,
+            })
+            .expect("the picture is drawn")
+    }
+
+    #[test]
+    fn the_panel_lists_the_notes_and_the_person_writes_one_on_the_board_kept_before_its_event() {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-notes-panel"),
+            json!([{"id": "intro", "title": "Intro",
+                    "content": {"kind": "text", "hash": "00000000000000000000000000000000", "size": 3}}]),
+            (json!({"count": 0}), json!({"N": [{"step": "count"}]})),
+        );
+        windowed
+            .boards
+            .add_note(
+                &id("s1"),
+                &id("board"),
+                Source::Agent,
+                "Is the intro long enough?".into(),
+                notes::Spot {
+                    item: Some(id("intro")),
+                    point: None,
+                },
+                None,
+            )
+            .unwrap();
+
+        windowed.click_words("Notes (1)");
+        let listed = windowed.pass(Vec::new());
+        let field = windowed.ctx.read_response(notes::field_id()).unwrap().rect;
+        windowed.click_at(field.center());
+        // N, which the board binds, typed into the line: the line's, and no key of the board's.
+        windowed.pass(vec![
+            key(egui::Key::N, true, egui::Modifiers::NONE, false),
+            egui::Event::Text("N".into()),
+            key(egui::Key::N, false, egui::Modifiers::NONE, false),
+        ]);
+        windowed.type_and_enter("o, less shine here.");
+        let after = windowed.pass(Vec::new());
+
+        let words: Vec<&str> = listed.iter().map(|(text, _)| text.as_str()).collect();
+        for shown in [
+            "1. Agent",
+            "on Intro",
+            "Is the intro long enough?",
+            "Next note on the board",
+            "Pick a spot",
+        ] {
+            assert!(words.contains(&shown), "{shown} in {words:?}");
+        }
+        assert_eq!(
+            windowed.notes()[1],
+            (
+                2,
+                Source::Person,
+                None,
+                None,
+                "No, less shine here.".to_owned()
+            ),
+            "on the board, by the person"
+        );
+        let events = windowed.events();
+        assert_eq!(events.len(), 1, "one event: the person's note, and no key");
+        assert_eq!(events[0].by, By::Person);
+        assert_eq!(
+            events[0].what,
+            EventKind::Note {
+                note: 2,
+                item: None,
+                point: None,
+                text: "No, less shine here.".into()
+            }
+        );
+        assert_eq!(
+            windowed.value("count"),
+            StateValue::Number(0.0),
+            "the board's key did not run"
+        );
+        assert_eq!(
+            windowed.ctx.memory(|memory| memory.focused()),
+            Some(notes::field_id()),
+            "the line keeps the keyboard"
+        );
+        assert!(
+            after.iter().any(|(text, _)| text == "2. You")
+                && after.iter().any(|(text, _)| text == "Notes (2)"),
+            "listed, and counted, in the next pass"
+        );
+        assert!(
+            after.iter().any(|(text, _)| text == "Write a note"),
+            "the line is empty, and shows its hint"
+        );
+    }
+
+    #[test]
+    fn a_pick_on_an_image_records_the_pixel_runs_no_do_and_no_board_key_while_picking() {
+        let (dir, hash) = stored("ui-notes-pick", [200, 100]);
+        let mut windowed = Windowed::new(
+            dir,
+            json!([picture("small", [200, 100], &hash)]),
+            (
+                json!({"count": 0}),
+                json!({"N": [{"step": "count"}], "Escape": [{"step": "count"}]}),
+            ),
+        );
+        windowed.click_words("Notes (0)");
+        windowed.click_words("Pick a spot");
+        let picking = windowed.panel.picking();
+        windowed.pass(tap(egui::Key::N));
+        let place = picture_in(&windowed.shapes(Vec::new()), egui::vec2(200.0, 100.0));
+        windowed.click_at(spot_of(place, [200, 100], [37, 81]));
+        let picked = windowed.pass(Vec::new());
+        windowed.pass(tap(egui::Key::Escape));
+        let field = windowed.ctx.read_response(notes::field_id()).unwrap().rect;
+        windowed.click_at(field.center());
+        windowed.type_and_enter("This spot.");
+
+        assert!(picking, "the button starts picking");
+        assert!(
+            picked
+                .iter()
+                .any(|(text, _)| text == "Next note at 37, 81 on small"),
+            "{picked:?}"
+        );
+        assert!(!windowed.panel.picking(), "a pick ends picking");
+        assert_eq!(
+            windowed.value("count"),
+            StateValue::Number(1.0),
+            "N ran no key while picking; Esc after did"
+        );
+        assert_eq!(
+            windowed.notes(),
+            [(
+                1,
+                Source::Person,
+                Some("small".into()),
+                Some([37, 81]),
+                "This spot.".into()
+            )]
+        );
+        let events = windowed.events();
+        assert_eq!(
+            events.len(),
+            1,
+            "the note's, and no `send` of the image's `do`: {events:?}"
+        );
+        assert!(matches!(
+            &events[0].what,
+            EventKind::Note { point: Some([37, 81]), item: Some(item), .. } if item.as_str() == "small"
+        ));
+    }
+
+    #[test]
+    fn a_click_on_a_pin_runs_no_do_and_opens_the_panel_at_its_place_and_esc_or_a_click_aside_ends_picking()
+     {
+        let (dir, hash) = stored("ui-notes-pin", [200, 100]);
+        let mut windowed = Windowed::new(
+            dir,
+            json!([picture("small", [200, 100], &hash)]),
+            (json!({}), json!({})),
+        );
+        windowed
+            .boards
+            .add_note(
+                &id("s1"),
+                &id("board"),
+                Source::Agent,
+                "Here?".into(),
+                notes::Spot {
+                    item: Some(id("small")),
+                    point: Some([50, 40]),
+                },
+                None,
+            )
+            .unwrap();
+        let drawn = windowed.pass(Vec::new());
+        let (_, pin) = drawn.iter().find(|(text, _)| text == "1").unwrap().clone();
+
+        windowed.click_at(pin.center());
+        let opened = windowed.panel.open;
+        let after = windowed.pass(Vec::new());
+        windowed.click_words("Pick a spot");
+        let picking = windowed.panel.picking();
+        windowed.pass(tap(egui::Key::Escape));
+        let after_esc = windowed.panel.picking();
+        windowed.click_words("Pick a spot");
+        windowed.click_at(egui::pos2(5.0, 690.0));
+
+        assert!(
+            windowed.events().is_empty(),
+            "no `send` of the image's `do`"
+        );
+        assert!(opened, "the panel opens");
+        assert!(
+            after
+                .iter()
+                .any(|(text, _)| text == "Next note at 50, 40 on small"),
+            "{after:?}"
+        );
+        assert!(picking && !after_esc, "Esc ends picking");
+        assert!(
+            !windowed.panel.picking(),
+            "and so does a click outside every item"
+        );
+    }
+
+    /// Whether the words `words` in `shapes` stand on the fill of a selected button, as `ctx` draws one.
+    fn on_selected(
+        ctx: &egui::Context,
+        shapes: &[egui::epaint::ClippedShape],
+        words: &str,
+    ) -> bool {
+        let fill = ctx.global_style().visuals.selection.bg_fill;
+        let drawn = texts(shapes);
+        let (_, at) = drawn
+            .iter()
+            .find(|(text, _)| text == words)
+            .unwrap_or_else(|| panic!("`{words}` is drawn: {drawn:?}"));
+        shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == fill && rect.rect.contains(at.center()))
+        })
+    }
+
+    #[test]
+    fn the_pair_records_the_persons_rating_of_the_revision_once_per_pick_and_a_new_revision_shows_it_unpicked()
+     {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-rating"),
+            json!([{"id": "pad", "content": {"kind": "button", "label": "Pad", "value": "pads"}}]),
+            (json!({"pads": 0}), json!({})),
+        );
+        let (s1, board) = (id("s1"), id("board"));
+        let picks = |windowed: &mut Windowed| {
+            // The pointer away from the pair, so that no button of it is drawn hovered.
+            windowed.pass(vec![egui::Event::PointerGone]);
+            let shapes = windowed.shapes(Vec::new());
+            (
+                on_selected(&windowed.ctx, &shapes, "Helpful"),
+                on_selected(&windowed.ctx, &shapes, "Not helpful"),
+            )
+        };
+        let rating = |helpful, revision| EventKind::Rating { helpful, revision };
+
+        let drawn = windowed.pass(Vec::new());
+        let unpicked = picks(&mut windowed);
+        windowed.click_words("Helpful");
+        let helpful = picks(&mut windowed);
+        let first = windowed.events();
+        windowed.click_words("Helpful");
+        let again = windowed.events();
+        windowed.click_words("Not helpful");
+        let changed = picks(&mut windowed);
+        let the_other = windowed.events();
+        windowed.boards.make(&s1, &board, "Board, v2").unwrap();
+        let next_revision = picks(&mut windowed);
+        windowed.click_words("Not helpful");
+        let at_two = windowed.events();
+        // Two idle passes: the first's requests for a frame show as the second begins.
+        windowed.pass(vec![egui::Event::PointerGone]);
+        windowed.pass(Vec::new());
+        windowed.pass(Vec::new());
+        let idle = windowed.ctx.repaint_causes();
+
+        // Left of the Notes toggle, in the tab bar's row.
+        let at = |words: &str| drawn.iter().find(|(text, _)| text == words).unwrap().1;
+        let (helpful_at, not_at, notes_at) = (at("Helpful"), at("Not helpful"), at("Notes (0)"));
+        assert!(
+            helpful_at.right() < not_at.left() && not_at.right() < notes_at.left(),
+            "{helpful_at:?} {not_at:?} {notes_at:?}"
+        );
+        assert!((helpful_at.center().y - notes_at.center().y).abs() < 1.0);
+        assert_eq!(unpicked, (false, false), "none picked yet");
+        assert_eq!(helpful, (true, false));
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            (first[0].by, &first[0].what),
+            (By::Person, &rating(true, 1))
+        );
+        assert_eq!(
+            again, first,
+            "the pick that shows, pressed again, records nothing"
+        );
+        assert_eq!(changed, (false, true));
+        assert_eq!(the_other.len(), 2);
+        assert_eq!(
+            the_other[1].what,
+            rating(false, 1),
+            "the other one records the change"
+        );
+        assert_eq!(
+            next_revision,
+            (false, false),
+            "a new revision shows it unpicked"
+        );
+        assert_eq!(at_two.len(), 3);
+        assert_eq!(
+            (at_two[2].by, &at_two[2].what),
+            (By::Person, &rating(false, 2)),
+            "the same pick as before, at the new revision"
+        );
+        assert_eq!(
+            windowed.value("pads"),
+            StateValue::Number(0.0),
+            "no press of the board's"
+        );
+        assert!(
+            !idle
+                .iter()
+                .any(|cause| cause.file.ends_with("ui.rs") || cause.file.ends_with("rating.rs")),
+            "quiet when idle: {idle:?}"
+        );
+    }
+
+    #[test]
+    fn a_press_on_an_items_badge_opens_the_panel_and_moves_no_slider_under_it() {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-notes-badge"),
+            json!([
+                {"id": "level", "content": {"kind": "slider", "value": "level", "min": 0, "max": 100}},
+                {"id": "pad", "content": {"kind": "button", "label": "Pad", "value": "pads"}}
+            ]),
+            (json!({"level": 0, "pads": 0}), json!({})),
+        );
+        let (s1, board) = (id("s1"), id("board"));
+        // A cell narrower than the slider, whose badge then lies over its rail.
+        let narrow = json!({"row": [{"item": "level"}, {"item": "pad", "weight": 12}]});
+        windowed
+            .boards
+            .set_layout(&s1, &board, Some(serde_json::from_value(narrow).unwrap()))
+            .unwrap();
+        windowed
+            .boards
+            .add_note(
+                &s1,
+                &board,
+                Source::Agent,
+                "Too loud?".into(),
+                notes::Spot {
+                    item: Some(id("level")),
+                    point: None,
+                },
+                None,
+            )
+            .unwrap();
+        let drawn = windowed.pass(Vec::new());
+        let (_, badge) = drawn
+            .iter()
+            .find(|(text, _)| text == "1 note")
+            .unwrap()
+            .clone();
+
+        // The badge's lower edge, which lies over the top of the slider.
+        windowed.click_at(egui::pos2(badge.center().x, badge.bottom() - 1.0));
+
+        assert!(windowed.panel.open, "the panel opens");
+        assert_eq!(
+            windowed.value("level"),
+            StateValue::Number(0.0),
+            "the slider under the badge took no press"
+        );
+    }
+
+    /// A store in a directory `name` of its own that holds a styled text and a diff with a mark, and the items that
+    /// show them: `words`, and `diff`, whose `do` sends `opened`.
+    fn styled_and_code(name: &str) -> (crate::control::tests::TestDir, serde_json::Value) {
+        let dir = crate::control::tests::TestDir::new(name);
+        let store =
+            crate::store::Store::open(&dir.join("store"), symbios_canvas_protocol::MAX_STORE_BYTES)
+                .unwrap();
+        let styled =
+            br#"{"spans":[{"text":"Hello "},{"text":"world","color":"red","strong":true}]}"#;
+        let code = serde_json::to_vec(&json!({
+            "lines": ["keep", {"text": "old()", "change": "removed"}, {"text": "new()", "change": "added"}, "tail"],
+            "diff": true,
+            "marks": [{"line": 2, "label": LONG_MARK}]
+        }))
+        .unwrap();
+        let (styled_hash, code_hash) = (store.put(styled).unwrap(), store.put(&code).unwrap());
+        let items = json!([
+            {"id": "words", "content": {"kind": "styled", "hash": styled_hash.to_string(),
+                                        "size": styled.len(), "spans": 2}},
+            {"id": "diff", "title": "The change",
+             "content": {"kind": "code", "hash": code_hash.to_string(), "size": code.len(), "lines": 4,
+                         "diff": true},
+             "do": [{"send": "opened"}]}
+        ]);
+        (dir, items)
+    }
+
+    /// The words of the mark in [`styled_and_code`]: longer than a code view draws after its line.
+    const LONG_MARK: &str = "the call that used to read the old file now reads the new one";
+
+    #[test]
+    fn a_styled_text_draws_its_spans_as_one_flow_each_in_its_colour() {
+        let (dir, items) = styled_and_code("ui-styled");
+        let mut windowed = Windowed::new(dir, items, (json!({}), json!({})));
+
+        let shapes = windowed.shapes(Vec::new());
+
+        let flow = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Hello world" => {
+                    Some(text.galley.clone())
+                }
+                _ => None,
+            })
+            .expect("the styled text is drawn as one flow");
+        let dark = windowed.ctx.global_style().visuals.dark_mode;
+        let colours: Vec<egui::Color32> = flow
+            .job
+            .sections
+            .iter()
+            .map(|section| section.format.color)
+            .collect();
+        assert_eq!(
+            colours,
+            [
+                windowed.ctx.global_style().visuals.text_color(),
+                crate::styled::shade(
+                    symbios_canvas_protocol::Color::Named(symbios_canvas_protocol::ColorName::Red),
+                    dark
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn a_diff_draws_its_numbers_signs_tints_and_its_marks_words_cut_and_the_pointer_on_the_line_shows_them_whole()
+     {
+        let (dir, items) = styled_and_code("ui-code");
+        let mut windowed = Windowed::new(dir, items, (json!({}), json!({})));
+
+        let shapes = windowed.shapes(Vec::new());
+        let drawn = texts(&shapes);
+        let words: Vec<&str> = drawn.iter().map(|(text, _)| text.as_str()).collect();
+
+        // The old number, the new one and the sign: blank where a line has none.
+        for gutter in ["1 1  ", "2   -", "  2 +", "3 3  "] {
+            assert!(words.contains(&gutter), "{gutter:?} in {words:?}");
+        }
+        let cut = format!("{}…", &LONG_MARK[..40]);
+        assert!(words.contains(&cut.as_str()), "{words:?}");
+        assert!(!words.contains(&LONG_MARK));
+        // The added and the removed line tinted across the view, in two colours, marked or not.
+        let fills: Vec<egui::Color32> = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some(rect.fill),
+                _ => None,
+            })
+            .collect();
+        let dark = windowed.ctx.global_style().visuals.dark_mode;
+        for change in [
+            symbios_canvas_protocol::LineChange::Added,
+            symbios_canvas_protocol::LineChange::Removed,
+        ] {
+            assert!(
+                [false, true].iter().any(|marked| {
+                    fills.contains(&crate::styled::row_fill(Some(change), *marked, dark).unwrap())
+                }),
+                "{change:?}"
+            );
+        }
+
+        // The pointer kept still on the marked line, over the click the item's `do` takes.
+        let (_, added) = drawn.iter().find(|(text, _)| text == "  2 +").unwrap();
+        windowed.pass(vec![egui::Event::PointerMoved(added.center())]);
+        windowed.time += 1.0;
+        windowed.pass(Vec::new());
+        let over = windowed.pass(Vec::new());
+        let (_, removed) = drawn.iter().find(|(text, _)| text == "2   -").unwrap();
+        windowed.pass(vec![egui::Event::PointerMoved(removed.center())]);
+        windowed.time += 1.0;
+        windowed.pass(Vec::new());
+        let beside = windowed.pass(Vec::new());
+
+        assert!(over.iter().any(|(text, _)| text == LONG_MARK), "{over:?}");
+        assert!(
+            !beside.iter().any(|(text, _)| text == LONG_MARK),
+            "{beside:?}"
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_code_view_with_a_do_runs_it() {
+        let (dir, items) = styled_and_code("ui-code-do");
+        let mut windowed = Windowed::new(dir, items, (json!({}), json!({})));
+        let drawn = windowed.pass(Vec::new());
+        let (_, tail) = drawn.iter().find(|(text, _)| text == "tail").unwrap();
+
+        windowed.click_at(tail.center());
+        let events = windowed.events();
+
+        assert_eq!(events.len(), 1, "{events:?}");
+        let EventKind::Send { what, item, .. } = &events[0].what else {
+            panic!("{:?}", events[0].what);
+        };
+        assert_eq!((what, item.as_ref()), (&id("opened"), Some(&id("diff"))));
+        assert_eq!(events[0].by, By::Person);
+    }
+
+    /// The words of the styled text [`linked`] holds, drawn as one flow.
+    const LINKED: &str = "Read the plan or the rest.";
+
+    /// A store in a directory `name` of its own that holds a styled text whose span `the plan` names the link `plan`,
+    /// and the item that shows it, `words`: its link sets `seen` and sends `opened`, and its `do` sends `clicked`.
+    fn linked(name: &str) -> (crate::control::tests::TestDir, serde_json::Value) {
+        let dir = crate::control::tests::TestDir::new(name);
+        let store =
+            crate::store::Store::open(&dir.join("store"), symbios_canvas_protocol::MAX_STORE_BYTES)
+                .unwrap();
+        let styled = br#"{"spans":[{"text":"Read "},{"text":"the plan","link":"plan"},{"text":" or the rest."}]}"#;
+        let hash = store.put(styled).unwrap();
+        let items = json!([{
+            "id": "words",
+            "content": {"kind": "styled", "hash": hash.to_string(), "size": styled.len(), "spans": 3,
+                        "links": ["plan"]},
+            "do": [{"send": "clicked"}],
+            "links": {"plan": [{"set": {"seen": true}}, {"send": "opened", "values": ["seen"]}]}
+        }]);
+        (dir, items)
+    }
+
+    /// Where the flow [`LINKED`] was drawn in `shapes`, at the middle of its character `at`, counted from 0.
+    fn in_flow(shapes: &[egui::epaint::ClippedShape], at: usize) -> egui::Pos2 {
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == LINKED => {
+                    let left = text.galley.pos_from_cursor(egui::text::CCursor::new(at));
+                    let right = text
+                        .galley
+                        .pos_from_cursor(egui::text::CCursor::new(at + 1));
+                    Some(text.pos + left.center().lerp(right.center(), 0.5).to_vec2())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("`{LINKED}` is drawn as one flow"))
+    }
+
+    #[test]
+    fn a_click_on_a_link_runs_its_actions_in_place_of_the_do_and_a_click_beside_it_runs_the_do() {
+        let (dir, items) = linked("ui-link");
+        let mut windowed = Windowed::new(dir, items, (json!({"seen": false}), json!({})));
+        let shapes = windowed.shapes(Vec::new());
+        let underlined = shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == LINKED => text
+                .galley
+                .job
+                .sections
+                .iter()
+                .any(|section| section.format.underline.width > 0.0),
+            _ => false,
+        });
+        let (on, beside) = (in_flow(&shapes, 9), in_flow(&shapes, 20));
+
+        windowed.click_at(on);
+        let after_link = windowed.events();
+        windowed.click_at(beside);
+        let events = windowed.events();
+
+        assert!(underlined, "the link is underlined");
+        assert_eq!(after_link.len(), 1, "the link's send alone: {after_link:?}");
+        assert_eq!(windowed.value("seen"), StateValue::Bool(true));
+        let EventKind::Send {
+            what,
+            values,
+            item,
+            label,
+            link,
+            ..
+        } = &events[0].what
+        else {
+            panic!("{:?}", events[0].what);
+        };
+        assert_eq!(
+            (what, item.as_ref(), label.as_deref(), link.as_ref()),
+            (
+                &id("opened"),
+                Some(&id("words")),
+                Some("the plan"),
+                Some(&id("plan"))
+            )
+        );
+        assert_eq!(values[&id("seen")], StateValue::Bool(true));
+        assert_eq!(events[0].by, By::Person);
+        assert_eq!(events.len(), 2, "{events:?}");
+        let EventKind::Send { what, link, .. } = &events[1].what else {
+            panic!("{:?}", events[1].what);
+        };
+        assert_eq!(
+            (what, link),
+            (&id("clicked"), &None),
+            "beside the link, the `do`"
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_link_while_the_person_picks_a_spot_runs_nothing_and_picks_the_item() {
+        let (dir, items) = linked("ui-link-pick");
+        let mut windowed = Windowed::new(dir, items, (json!({"seen": false}), json!({})));
+        windowed.click_words("Notes (0)");
+        windowed.click_words("Pick a spot");
+        let on = in_flow(&windowed.shapes(Vec::new()), 9);
+
+        windowed.click_at(on);
+        let picked = windowed.pass(Vec::new());
+
+        assert!(
+            picked.iter().any(|(text, _)| text == "Next note on words"),
+            "{picked:?}"
+        );
+        assert_eq!(windowed.value("seen"), StateValue::Bool(false));
+        assert!(windowed.events().is_empty(), "no send while picking");
+    }
+
+    #[test]
+    fn a_link_drawn_by_still_controls_as_a_snapshot_draws_takes_no_click() {
+        let (dir, items) = linked("ui-link-still");
+        let items: Vec<HeldItem> = serde_json::from_value(items).unwrap();
+        let mut drawing = Drawing::in_dir(
+            dir,
+            items,
+            json!({"column": [{"item": "words"}]}),
+            json!({"seen": false}),
+        );
+        let (s1, board) = (id("s1"), id("board"));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut pass = |events: Vec<egui::Event>, time: f64| {
+            let shows = Page {
+                heading: "Board",
+                session: &s1,
+                board: &board,
+                revision: 1,
+                items: &drawing.items,
+                layout: Some(&drawing.layout),
+            };
+            let (shown, loader) = (&mut drawing.shown, &drawing.loader);
+            shown.take_ready(loader, &drawing.ctx);
+            let mut controls = Controls::still(&drawing.values);
+            let mut output = drawing.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        page(ui, &shows, shown, loader, &mut controls);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            (controls.finish(), shown.waiting(), output.shapes)
+        };
+        let mut time = 0.0;
+        let shapes = loop {
+            time += 1.0;
+            let (_, waiting, _) = pass(Vec::new(), time);
+            if !waiting {
+                break pass(Vec::new(), time + 1.0).2;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "the content is made ready"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let on = in_flow(&shapes, 9);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: on,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let drawn: Vec<Drawn> = [
+            vec![egui::Event::PointerMoved(on)],
+            vec![button(true)],
+            vec![button(false)],
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(at, events)| pass(events, time + 2.0 + at as f64).0)
+        .collect();
+
+        for drawn in &drawn {
+            assert!(drawn.runs.is_empty(), "{:?}", drawn.runs);
+            assert!(drawn.links.is_empty());
+        }
     }
 }

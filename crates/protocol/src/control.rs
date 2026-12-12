@@ -752,7 +752,7 @@ mod tests {
             ),
             (
                 json!({"kind": "field", "value": "notes", "lines": -1}),
-                "expected u32",
+                "expected a field's number of lines",
             ),
             (json!({"kind": "toggle", "value": "a/b"}), "not '/'"),
         ] {

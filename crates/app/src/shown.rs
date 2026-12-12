@@ -13,6 +13,11 @@
 //! The caps apply as a content is made ready, so that no frame lays out more than they allow. The store keeps the
 //! whole content, and the item says how much more there is.
 //!
+//! A styled text shows its first [`SHOWN_CHARS`] characters too, and a code view every line, each cut at
+//! [`styled::SHOWN_LINE_CHARS`] characters, its numbers worked out as it is made ready; only the rows of a code view
+//! in sight are laid out ([`styled`]). The pointer over a line of a code view that a mark's words go after shows them
+//! whole.
+//!
 //! A control has no content to make ready: it is drawn at once, with the board's values ([`Controls`]).
 //!
 //! An item's live properties (canvas #42) are evaluated as it is drawn, with the values of the pass: an item or a
@@ -27,6 +32,11 @@
 //! ([`draw_marks`]). Neither moves anything, and both are drawn with the rest of the pass, in no frame of their own. A
 //! mark's words are drawn on one line beside it, cut short, and only those of an image in sight are laid out
 //! ([`draw_words`]); the pointer over a mark shows them whole.
+//!
+//! A board's notes (canvas #19) show on their items the same way, in nothing's room: a note at a pixel of an image is
+//! a numbered pin over its picture, over its marks ([`draw_pins`]), and an item's other notes are a badge with their
+//! count at its top right ([`draw_badge`]). The pointer over one shows its notes' words, and in the window a click on
+//! one opens the panel of notes there ([`Shown::draw_placed`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -37,13 +47,17 @@ use std::time::{Duration, Instant};
 use bevy::log::warn;
 use bevy::prelude::Resource;
 use bevy_egui::egui;
-use symbios_canvas_protocol::{Cell, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable};
+use symbios_canvas_protocol::{
+    Cell, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable, read_code, read_styled,
+};
 
 use crate::control::Waker;
 use crate::controls::{Controls, Guard};
 use crate::items;
 use crate::markdown::{self, Block};
+use crate::notes::{Note, Spot};
 use crate::store::Store;
+use crate::styled::{self, ShownCode, ShownStyled};
 
 /// The longest side of an image as the window keeps it ready, in pixels: one scaled down to it still fills a large
 /// board, and the store keeps the file whole.
@@ -91,6 +105,8 @@ pub enum Ready {
     },
     Image(egui::ColorImage),
     Table(ShownTable),
+    Styled(ShownStyled),
+    Code(ShownCode),
 }
 
 /// A table as an item shows it: its columns' names and its first rows, each cell as its text, cut when long.
@@ -161,6 +177,8 @@ enum Entry {
     },
     Image(egui::TextureHandle),
     Table(ShownTable),
+    Styled(ShownStyled),
+    Code(ShownCode),
     /// It could not be made ready: why, and when that was.
     Failed {
         why: String,
@@ -177,6 +195,8 @@ impl Entry {
             Self::Markdown { blocks, .. } => blocks.iter().map(Block::bytes).sum(),
             Self::Image(texture) => texture.size()[0] * texture.size()[1] * 4,
             Self::Table(table) => table.bytes(),
+            Self::Styled(styled) => styled.bytes(),
+            Self::Code(code) => code.bytes(),
             Self::Failed { why, .. } => why.len(),
         }
     }
@@ -190,6 +210,8 @@ pub enum Kind {
     Markdown,
     Image,
     Table,
+    Styled,
+    Code,
 }
 
 impl Kind {
@@ -200,6 +222,8 @@ impl Kind {
             HeldContent::Markdown { hash, .. } => (hash, Self::Markdown),
             HeldContent::Image { hash, .. } => (hash, Self::Image),
             HeldContent::Table { hash, .. } => (hash, Self::Table),
+            HeldContent::Styled { hash, .. } => (hash, Self::Styled),
+            HeldContent::Code { hash, .. } => (hash, Self::Code),
             HeldContent::Control(_) => return None,
         })
     }
@@ -298,6 +322,14 @@ pub fn make_ready(store: &Store, hash: &str, kind: Kind) -> Result<Ready, String
                 .map_err(|error| format!("the canvas's copy is not a table: {error}"))?;
             Ready::Table(ShownTable::of(&table))
         }
+        Kind::Styled => {
+            let spans = read_styled(&bytes).map_err(|failure| failure.message)?;
+            Ready::Styled(ShownStyled::of(&spans, SHOWN_CHARS))
+        }
+        Kind::Code => {
+            let view = read_code(&bytes).map_err(|failure| failure.message)?;
+            Ready::Code(ShownCode::of(&view))
+        }
     })
 }
 
@@ -376,6 +408,8 @@ impl Shown {
                     egui::TextureOptions::LINEAR,
                 )),
                 Ok(Ready::Table(table)) => Entry::Table(table),
+                Ok(Ready::Styled(styled)) => Entry::Styled(styled),
+                Ok(Ready::Code(code)) => Entry::Code(code),
                 Err(why) => {
                     warn!("content {hash} cannot be shown: {why}");
                     Entry::Failed {
@@ -738,11 +772,15 @@ impl Shown {
         ));
     }
 
-    /// Draws one item as [`Shown::draw_item`] does, and notes where it was drawn ([`Controls::placed`]): from where
-    /// it starts to the bottom of what it drew, across the room it was drawn in. A marked item is framed there
+    /// Draws one item as [`Shown::draw_item`] does, and notes where it was drawn ([`Controls::placed`]): from where it
+    /// starts to the bottom of what it drew, across the room it was drawn in. A marked item is framed there
     /// ([`Controls::marked`], [`draw_frame`]). An item that is no control and has a `do` takes a click there
     /// ([`Controls::clickable`]), an image's telling the pixel its press fell on while the picture is there; over that
-    /// click, the pointer over one of the image's marks shows the mark's whole words.
+    /// click, the pointer over one of the image's marks shows the mark's whole words, and over a code view's line its
+    /// marks' words; and a styled text's links each take a click of their own, which runs the link's actions in place
+    /// of the `do` ([`Controls::links`]). While the person picks a spot for a note, a click anywhere on the item picks
+    /// it in place of all that ([`Controls::pickable`]). Over everything else go its notes' pins and badge
+    /// ([`draw_notes`]).
     fn draw_placed(
         &mut self,
         ui: &mut egui::Ui,
@@ -758,7 +796,7 @@ impl Shown {
         }
         let top_left = ui.cursor().min;
         let width = ui.available_width().max(0.0);
-        let image = self.draw_item(ui, item, loader, controls);
+        let (image, over) = self.draw_item(ui, item, loader, controls);
         let bottom = ui.min_rect().bottom().max(top_left.y);
         let rect = egui::Rect::from_min_max(top_left, egui::pos2(top_left.x + width, bottom));
         controls.placed(&item.id, rect, ui.clip_rect());
@@ -779,10 +817,10 @@ impl Shown {
             place,
             over_click: Some(words),
             ..
-        }) = image
+        }) = &image
         {
             let over = ui.interact(
-                place,
+                *place,
                 controls.salt().with(("marks", item.id.as_str())),
                 egui::Sense::hover(),
             );
@@ -790,20 +828,45 @@ impl Shown {
                 over.on_hover_text(egui::RichText::from(cut(words, SHOWN_LABEL_CHARS)));
             }
         }
+        match over {
+            // And over the click too, the words of the marks of the code view's line the pointer is over.
+            Some(Over::Words(line, words)) => {
+                ui.interact(
+                    line,
+                    controls.salt().with(("code-marks", item.id.as_str())),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(egui::RichText::from(cut(&words, SHOWN_LABEL_CHARS)));
+            }
+            // And over it, a styled text's links, which a click runs in place of the `do`.
+            Some(Over::Links(linked)) => controls.links(ui, item, &linked),
+            None => {}
+        }
+        controls.pickable(
+            ui,
+            item,
+            rect,
+            image.as_ref().map(|image| (image.place, image.ready)),
+        );
+        if !controls.notes_on(&item.id).is_empty() {
+            draw_notes(ui, item, rect, image.as_ref(), controls);
+        }
     }
 
     /// Draws one item: its title, its content or its control, and its caption, one under another, each as its live
     /// property gives it when it has one ([`Controls::title_of`], [`Shown::draw_live`]). An image's marks are drawn
     /// over its picture once that is there ([`draw_marks`]), and the pointer over one shows its whole words in place
-    /// of the image's own (`alt`). Gives back an image as it is drawn ([`Picture`]).
+    /// of the image's own (`alt`). Gives back an image as it is drawn ([`Picture`]), and what goes over the content:
+    /// the line of a code view the pointer is over with its marks' words, or where a styled text drew its links
+    /// ([`draw_entry`]).
     fn draw_item<'i>(
         &mut self,
         ui: &mut egui::Ui,
         item: &'i HeldItem,
         loader: &Loader,
         controls: &mut Controls<'_>,
-    ) -> Option<Picture<'i>> {
-        let mut image = None;
+    ) -> (Option<Picture<'i>>, Option<Over>) {
+        let (mut image, mut over) = (None, None);
         ui.add_space(8.0);
         if let Some(title) = &controls.title_of(item) {
             ui.add(
@@ -825,11 +888,12 @@ impl Shown {
                 // as visible: a place of no size, or one that overflows a cell of no width, would be decoded and
                 // never seen.
                 let seen = place.intersect(ui.clip_rect());
-                let (mut ready, mut over_click) = (false, None);
+                let (mut ready, mut over_click, mut pins, mut marked) =
+                    (false, None, Vec::new(), None);
                 if ui.is_visible() && seen.width() >= 1.0 && seen.height() >= 1.0 {
                     let entry = self.kept(&item.content, loader);
-                    // The marks, and a click's pixel, only over the picture: not over the patch of one still loading,
-                    // or one that failed.
+                    // The marks, the notes' pins and a click's pixel, only over the picture: not over the patch of one
+                    // still loading, or one that failed.
                     ready = matches!(entry, Entry::Image(_));
                     draw_image(ui, entry, place);
                     let pointed = if ready && !item.marks.is_empty() {
@@ -837,6 +901,11 @@ impl Shown {
                     } else {
                         None
                     };
+                    let notes = controls.notes_on(&item.id);
+                    if ready && notes.iter().any(|note| note.point.is_some()) {
+                        pins = draw_pins(ui, notes, [*width, *height], place);
+                    }
+                    marked = pointed;
                     let alt = alt.as_deref().filter(|alt| !alt.is_empty());
                     if controls.takes_click(item) {
                         // The click drawn over the image would leave its own words unhovered: those of a mark go over
@@ -852,16 +921,19 @@ impl Shown {
                         response.on_hover_text(egui::RichText::from(cut(words, SHOWN_LABEL_CHARS)));
                     }
                 }
+                controls.imaged(&item.id, (place, ui.clip_rect()), [*width, *height], ready);
                 image = Some(Picture {
                     place,
                     ready,
                     over_click,
+                    pins,
+                    marked,
                 });
             }
             HeldContent::Control(control) => controls.draw(ui, item, control),
             _ => {
                 if !self.draw_live(ui, item, controls) {
-                    draw_entry(ui, self.kept(&item.content, loader), item);
+                    over = draw_entry(ui, self.kept(&item.content, loader), item);
                 }
             }
         }
@@ -873,7 +945,7 @@ impl Shown {
                     .wrap(),
             );
         }
-        image
+        (image, over)
     }
 
     /// Draws what the live `text` or `markdown` of `item` gives in place of its content, as the content would be
@@ -886,7 +958,8 @@ impl Shown {
                     return false;
                 };
                 let (shown, more) = first_chars(text.into_owned(), SHOWN_CHARS);
-                draw_entry(ui, &Entry::Text { shown, more }, item);
+                // INTENTIONAL: a text has no marks' words to give back.
+                let _ = draw_entry(ui, &Entry::Text { shown, more }, item);
             }
             HeldContent::Markdown { .. } => {
                 let Some(text) = controls.live_text(item.live.markdown.as_ref()) else {
@@ -1104,6 +1177,201 @@ struct Picture<'i> {
     /// For an image that takes a click and shows marks with words, the words of the mark the pointer is over, if
     /// any, which go over the click ([`Shown::draw_placed`]); none otherwise.
     over_click: Option<Option<&'i str>>,
+    /// The pins of its notes, as drawn over its picture ([`draw_pins`]).
+    pins: Vec<Pin>,
+    /// The words of the mark the pointer is over, if any, which a pin over the mark shows after its notes'.
+    marked: Option<&'i str>,
+}
+
+/// The radius of a note's pin, in points, for a number of one or two digits, however the image is scaled: a longer
+/// number widens it.
+const PIN_RADIUS: f32 = 8.0;
+
+/// The room round a badge's words, in points.
+const BADGE_PAD: egui::Vec2 = egui::vec2(5.0, 1.0);
+
+/// The most notes whose words the pointer over a pin or a badge shows: the latest, and a line for the rest, which
+/// the panel lists.
+const HOVER_NOTES: usize = 5;
+
+/// A pin as [`draw_pins`] drew it: its rect, and the pixel of the image its notes are at.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pin {
+    rect: egui::Rect,
+    point: [u32; 2],
+}
+
+/// Draws a pin over an image drawn at `place` from its `size` in pixels for each pixel of it that `notes` are at:
+/// a filled circle in the theme's accent colour, with a rim of the darkest or lightest colour of the theme and the
+/// number of the latest note there in that colour, at the pixel's middle as the image is scaled, cut at the image's
+/// edges, and as large whatever the scale. A note at a point past the image's pixels, as when a smaller image took
+/// its place, has no pin: it shows in the item's badge ([`draw_notes`]). Gives back the pins drawn, in the order of
+/// their first notes, the later drawn over the earlier.
+fn draw_pins(ui: &egui::Ui, notes: &[&Note], size: [u32; 2], place: egui::Rect) -> Vec<Pin> {
+    let painter = ui.painter().with_clip_rect(place);
+    let accent = ui.visuals().selection.stroke.color;
+    let rim = ui.visuals().extreme_bg_color;
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let mut at: Vec<([u32; 2], u64)> = Vec::new();
+    for note in notes {
+        let Some(point) = note.point.filter(|[x, y]| *x < size[0] && *y < size[1]) else {
+            continue;
+        };
+        match at.iter_mut().find(|(pixel, _)| *pixel == point) {
+            Some((_, latest)) => *latest = (*latest).max(note.note),
+            None => at.push((point, note.note)),
+        }
+    }
+    let pixels = [size[0].max(1) as f32, size[1].max(1) as f32];
+    at.into_iter()
+        .map(|(point, latest)| {
+            let centre = place.min
+                + egui::vec2(
+                    (point[0] as f32 + 0.5) / pixels[0] * place.width(),
+                    (point[1] as f32 + 0.5) / pixels[1] * place.height(),
+                );
+            let galley = painter.layout_no_wrap(latest.to_string(), font.clone(), rim);
+            let radius = PIN_RADIUS.max(galley.size().x / 2.0 + 3.0);
+            painter.circle(centre, radius, accent, egui::Stroke::new(1.5, rim));
+            painter.galley(centre - galley.size() / 2.0, galley, rim);
+            Pin {
+                rect: egui::Rect::from_center_size(centre, egui::Vec2::splat(radius * 2.0)),
+                point,
+            }
+        })
+        .collect()
+}
+
+/// Draws the badge of `count` notes of an item at the top right of its place `rect`: their count, "1 note" or
+/// "3 notes", on a rounded patch of the accent colour with the theme's rim round it, in the room above the item's title
+/// and over its corner, cut where the item is cut. Gives back its rect.
+fn draw_badge(ui: &egui::Ui, rect: egui::Rect, count: usize) -> egui::Rect {
+    let accent = ui.visuals().selection.stroke.color;
+    let rim = ui.visuals().extreme_bg_color;
+    let words = if count == 1 {
+        "1 note".to_owned()
+    } else {
+        format!("{count} notes")
+    };
+    let painter = ui.painter();
+    let galley = painter.layout_no_wrap(words, egui::TextStyle::Small.resolve(ui.style()), rim);
+    let size = galley.size() + 2.0 * BADGE_PAD;
+    let badge = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - size.x - 1.0, rect.top() + 1.0),
+        size,
+    );
+    painter.rect(
+        badge,
+        size.y / 2.0,
+        accent,
+        egui::Stroke::new(1.0, rim),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(badge.min + BADGE_PAD, galley, rim);
+    badge
+}
+
+/// The words the pointer over a pin or a badge shows: those of each of `notes`, with who wrote them, oldest first,
+/// each cut as a mark's whole words are, the latest [`HOVER_NOTES`] of them with a line for the rest; then `mark`, the
+/// words of the mark under a pin, if any.
+fn notes_words(notes: &[&Note], mark: Option<&str>) -> String {
+    let earlier = notes.len().saturating_sub(HOVER_NOTES);
+    let mut lines = Vec::new();
+    if earlier > 0 {
+        lines.push(format!("{earlier} earlier, in the panel of notes"));
+    }
+    for note in &notes[earlier..] {
+        lines.push(format!(
+            "{}: {}",
+            note.who(),
+            cut(note.text.trim(), SHOWN_LABEL_CHARS)
+        ));
+    }
+    if let Some(mark) = mark {
+        lines.push(cut(mark, SHOWN_LABEL_CHARS).into_owned());
+    }
+    lines.join("\n")
+}
+
+/// Draws the badge of the notes on `item`, drawn at `rect`, that no pin shows ([`draw_badge`]): those on the item as a
+/// whole, and those at a point past the pixels of the image it shows now, or on an item that shows no image now. A
+/// note at a pixel of an image whose picture is not there, or is out of sight, shows in neither, and its pin comes
+/// with the picture. On a page that takes input, the pointer over a pin or the badge shows its notes' words, over a
+/// pin before those of a mark there, and in the window a click on one opens the panel of notes with its place picked,
+/// and runs no `do` of the item ([`Controls::pick`]); on the stand-in's page, it does nothing.
+fn draw_notes(
+    ui: &mut egui::Ui,
+    item: &HeldItem,
+    rect: egui::Rect,
+    image: Option<&Picture<'_>>,
+    controls: &mut Controls<'_>,
+) {
+    let notes: Vec<&Note> = controls.notes_on(&item.id).to_vec();
+    let pixels = match &item.content {
+        HeldContent::Image { width, height, .. } => Some([*width, *height]),
+        _ => None,
+    };
+    let within = |[x, y]: [u32; 2]| pixels.is_some_and(|[width, height]| x < width && y < height);
+    let badged: Vec<&Note> = notes
+        .iter()
+        .filter(|note| note.point.is_none_or(|point| !within(point)))
+        .copied()
+        .collect();
+    let live = controls.takes_input();
+    if let Some(picture) = image.filter(|_| live) {
+        for pin in &picture.pins {
+            let at: Vec<&Note> = notes
+                .iter()
+                .filter(|note| note.point == Some(pin.point))
+                .copied()
+                .collect();
+            let response = ui
+                .interact(
+                    pin.rect.intersect(picture.place),
+                    controls.salt().with(("pin", item.id.as_str(), pin.point)),
+                    // A drag too, so that a press on it reaches nothing under it, such as a slider.
+                    egui::Sense::click_and_drag(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let response = if response.hovered() {
+                response.on_hover_text(notes_words(&at, picture.marked))
+            } else {
+                response
+            };
+            if response.clicked() {
+                controls.pick(Spot {
+                    item: Some(item.id.clone()),
+                    point: Some(pin.point),
+                });
+            }
+        }
+    }
+    if badged.is_empty() {
+        return;
+    }
+    let badge = draw_badge(ui, rect, badged.len());
+    if live {
+        let response = ui
+            .interact(
+                badge,
+                controls.salt().with(("badge", item.id.as_str())),
+                // A drag too: egui gives a drag past a widget that only clicks to the one under it, and a slider
+                // under the badge would take its value from the press.
+                egui::Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let response = if response.hovered() {
+            response.on_hover_text(notes_words(&badged, None))
+        } else {
+            response
+        };
+        if response.clicked() {
+            controls.pick(Spot {
+                item: Some(item.id.clone()),
+                point: None,
+            });
+        }
+    }
 }
 
 /// Frames a marked item's place, `rect`, so that the person sees which one is meant: a line twice as thick as egui's
@@ -1339,12 +1607,26 @@ fn draw_image(ui: &mut egui::Ui, entry: &Entry, place: egui::Rect) {
             );
         }
         // A content asked for as an image is made ready as nothing else.
-        Entry::Text { .. } | Entry::Markdown { .. } | Entry::Table(_) => {}
+        Entry::Text { .. }
+        | Entry::Markdown { .. }
+        | Entry::Table(_)
+        | Entry::Styled(_)
+        | Entry::Code(_) => {}
     }
 }
 
-/// Draws the content of an item that is not an image ([`draw_image`]) as the window has it.
-fn draw_entry(ui: &mut egui::Ui, entry: &Entry, item: &HeldItem) {
+/// What goes over an item's content once it is drawn, as [`draw_entry`] gives it back.
+enum Over {
+    /// The line of a code view the pointer is over, where it shows, with the words of the marks that go after it.
+    Words(egui::Rect, String),
+    /// Where a styled text drew the words of its links.
+    Links(styled::Linked),
+}
+
+/// Draws the content of an item that is not an image ([`draw_image`]) as the window has it. Gives back, for a code
+/// view, the line the pointer is over where it shows, with the words of the marks that go after it, when it has any;
+/// and for a styled text whose spans name links, where it drew them.
+fn draw_entry(ui: &mut egui::Ui, entry: &Entry, item: &HeldItem) -> Option<Over> {
     match entry {
         Entry::Loading => {
             ui.weak("loading…");
@@ -1368,9 +1650,15 @@ fn draw_entry(ui: &mut egui::Ui, entry: &Entry, item: &HeldItem) {
             }
         }
         Entry::Table(table) => draw_table(ui, table, item.id.as_str()),
+        Entry::Styled(styled) => return styled::draw_styled(ui, styled).map(Over::Links),
+        Entry::Code(code) => {
+            return styled::draw_code(ui, code, item.id.as_str())
+                .map(|(line, words)| Over::Words(line, words));
+        }
         // Only an image is made ready as one, and it draws in its place.
         Entry::Image(_) => {}
     }
+    None
 }
 
 /// Draws a table: its columns' names, then its rows as the item shows them, striped, in a grid that scrolls sideways
@@ -1417,6 +1705,7 @@ mod tests {
         bytes: &[u8],
     ) -> HeldItem {
         HeldItem {
+            links: Default::default(),
             mark: false,
             marks: Vec::new(),
             actions: Vec::new(),
@@ -2286,6 +2575,8 @@ mod tests {
         shown: Shown,
         loader: Loader,
         values: State,
+        /// The board's notes, which its items show.
+        notes: Vec<Note>,
         time: f64,
     }
 
@@ -2306,6 +2597,7 @@ mod tests {
                 shown: Shown::default(),
                 loader: Loader::start(store, Waker::Headless(wake)).unwrap(),
                 values: State::new(),
+                notes: Vec::new(),
                 time: 0.0,
             }
         }
@@ -2327,9 +2619,10 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let (shown, loader, values) = (&mut self.shown, &self.loader, &self.values);
+            let notes = &self.notes;
             let mut places = HashMap::new();
             let mut output = self.ctx.run_ui(input, |ui| {
-                let mut controls = Controls::live(values, egui::Id::new("board"));
+                let mut controls = Controls::live(values, egui::Id::new("board")).with_notes(notes);
                 shown.draw(ui, items, None, loader, &mut controls);
                 places = controls.finish().items;
             });
@@ -2755,6 +3048,211 @@ mod tests {
         assert!(beside_clicked.is_empty(), "{beside_clicked:?}");
         assert_eq!(over_plain, [plain], "in place of the image's own words");
         assert_eq!(beside_plain, ["the whole picture"]);
+    }
+
+    /// A note of the agent's, number `number`, on `item`, at `point` when it is at one, that says `text`.
+    fn note(number: u64, item: &str, point: Option<[u32; 2]>, text: &str) -> Note {
+        Note {
+            note: number,
+            by: crate::boards::Source::Agent,
+            time: 1.0,
+            item: Some(Id::new(item).unwrap()),
+            point,
+            to: None,
+            text: text.into(),
+        }
+    }
+
+    /// The centres and radii of the circles filled with `fill`, with their clips.
+    fn discs(
+        shapes: &[egui::epaint::ClippedShape],
+        fill: egui::Color32,
+    ) -> Vec<(egui::Pos2, f32, egui::Rect)> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(circle) if circle.fill == fill => {
+                    Some((circle.center, circle.radius, clipped.clip_rect))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_notes_pin_is_drawn_at_its_pixel_as_the_image_is_scaled_over_its_marks_and_cut_at_its_edges()
+     {
+        let dir = TestDir::new("shown-note-pins");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let photo = photo(
+            &store,
+            "photo",
+            [200, 100],
+            serde_json::json!([{"at": [140, 40], "size": [20, 20]}]),
+        );
+        let mut large = photo.clone();
+        large.id = Id::new("large").unwrap();
+        large.marks = Vec::new();
+        if let HeldContent::Image { width, height, .. } = &mut large.content {
+            (*width, *height) = (1568, 784);
+        }
+        let items = [photo, large];
+        let mut passes = Passes::new(store);
+        passes.notes = vec![
+            note(1, "photo", Some([150, 50]), "the glare"),
+            note(2, "photo", Some([199, 0]), "the corner"),
+            note(3, "photo", Some([150, 50]), "still the glare"),
+            note(4, "photo", Some([300, 10]), "past its edge"),
+            note(5, "large", Some([784, 392]), "the middle"),
+        ];
+
+        let (shapes, places) = passes.ready(&items, egui::vec2(800.0, 600.0));
+        let (accent, rim) = passes.colours();
+
+        let place = image_place(
+            &places[&Id::new("photo").unwrap()],
+            egui::vec2(200.0, 100.0),
+        );
+        let large = places[&Id::new("large").unwrap()].rect;
+        let scaled = egui::Rect::from_min_size(
+            large.min + egui::vec2(0.0, 8.0),
+            egui::vec2(large.width(), large.width() / 2.0),
+        );
+        let pins = discs(&shapes, accent);
+        assert_eq!(
+            pins.iter()
+                .map(|(centre, radius, _)| (*centre, *radius))
+                .collect::<Vec<_>>(),
+            [
+                (place.min + egui::vec2(150.5, 50.5), PIN_RADIUS),
+                (place.min + egui::vec2(199.5, 0.5), PIN_RADIUS),
+                (
+                    scaled.min
+                        + egui::vec2(
+                            784.5 / 1568.0 * scaled.width(),
+                            392.5 / 784.0 * scaled.height()
+                        ),
+                    PIN_RADIUS
+                ),
+            ],
+            "one pin a pixel, at its middle as the image is scaled; none for a point past the pixels"
+        );
+        assert_eq!(pins[0].2, place, "cut at the image's edges");
+        assert_eq!(pins[2].2, scaled);
+        let numbers: Vec<String> = words_drawn(&shapes)
+            .into_iter()
+            .map(|(galley, _, _)| galley.text().to_owned())
+            .filter(|text| text.parse::<u64>().is_ok() || text.contains("note"))
+            .collect();
+        assert_eq!(
+            numbers,
+            ["3", "2", "1 note", "5"],
+            "the latest number of the notes at a pixel, and the note past the edge in the item's badge"
+        );
+        // Over the mark's lines, which are drawn before it.
+        let pin_at = shapes
+            .iter()
+            .position(|clipped| matches!(&clipped.shape, egui::Shape::Circle(circle) if circle.fill == accent))
+            .unwrap();
+        let mark_at = shapes
+            .iter()
+            .position(|clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.stroke.color == rim))
+            .unwrap();
+        assert!(mark_at < pin_at, "the pin is drawn over the mark");
+    }
+
+    #[test]
+    fn an_items_notes_without_a_pin_are_a_badge_at_its_top_right_and_a_board_without_notes_draws_none()
+     {
+        let text = |id: &str| {
+            item(serde_json::json!({
+                "id": id, "title": "A text",
+                "content": {"kind": "text", "hash": "00000000000000000000000000000000", "size": 3},
+            }))
+        };
+        let items = [text("first"), text("second")];
+        let dir = TestDir::new("shown-note-badge");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let mut passes = Passes::new(store);
+        let (bare, _) = passes.pass(&items, egui::vec2(800.0, 600.0), FRAME, Vec::new());
+        passes.notes = vec![
+            note(1, "second", None, "one"),
+            // A point on an item that is no image shows in the badge too.
+            note(2, "second", Some([1, 1]), "two"),
+        ];
+
+        let (shapes, places) = passes.pass(&items, egui::vec2(800.0, 600.0), FRAME, Vec::new());
+        let (accent, _) = passes.colours();
+
+        let second = places[&Id::new("second").unwrap()].rect;
+        let badges = filled(&shapes, accent);
+        assert_eq!(badges.len(), 1, "{badges:?}");
+        assert!(
+            (badges[0].right() - (second.right() - 1.0)).abs() < 0.01
+                && (badges[0].top() - (second.top() + 1.0)).abs() < 0.01,
+            "{:?} at the top right of {second:?}",
+            badges[0]
+        );
+        assert!(
+            words_drawn(&shapes)
+                .iter()
+                .any(|(galley, _, _)| galley.text() == "2 notes")
+        );
+        assert!(filled(&bare, accent).is_empty() && discs(&bare, accent).is_empty());
+        assert_eq!(
+            places[&Id::new("first").unwrap()].rect.height(),
+            second.height(),
+            "the badge takes no room"
+        );
+    }
+
+    #[test]
+    fn the_pointer_over_a_pin_shows_its_notes_words_before_a_marks_and_over_a_badge_those_of_its_notes()
+     {
+        let dir = TestDir::new("shown-note-tooltips");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let photo = photo(
+            &store,
+            "photo",
+            [300, 150],
+            serde_json::json!([{"at": [20, 20], "size": [60, 40], "label": "the crack"}]),
+        );
+        let items = [photo];
+        let mut passes = Passes::new(store);
+        let mut by_person = note(1, "photo", Some([50, 40]), "Less shine here.");
+        by_person.by = crate::boards::Source::Person;
+        passes.notes = vec![
+            by_person,
+            note(2, "photo", Some([50, 40]), "Toned it down."),
+            note(3, "photo", None, "The whole picture is dark."),
+        ];
+        let size = egui::vec2(800.0, 700.0);
+        let (shapes, places) = passes.ready(&items, size);
+        let image = image_place(
+            &places[&Id::new("photo").unwrap()],
+            egui::vec2(300.0, 150.0),
+        );
+        let (accent, _) = passes.colours();
+        let badge = filled(&shapes, accent)[0];
+        let mut rest_at = |spot: egui::Pos2| -> Vec<String> {
+            passes.pass(&items, size, FRAME, vec![egui::Event::PointerMoved(spot)]);
+            passes.pass(&items, size, 1.0, Vec::new());
+            let (shapes, _) = passes.pass(&items, size, FRAME, Vec::new());
+            words_drawn(&shapes)
+                .into_iter()
+                .map(|(galley, _, _)| galley.text().to_owned())
+                .filter(|text| text.contains('\n') || text.contains(": "))
+                .collect()
+        };
+
+        let over_pin = rest_at(image.min + egui::vec2(50.5, 40.5));
+        let over_badge = rest_at(badge.center());
+
+        assert_eq!(
+            over_pin,
+            ["You: Less shine here.\nAgent: Toned it down.\nthe crack"]
+        );
+        assert_eq!(over_badge, ["Agent: The whole picture is dark."]);
     }
 
     #[test]
