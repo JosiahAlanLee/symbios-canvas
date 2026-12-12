@@ -132,6 +132,14 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
             control.check()?;
             (HeldContent::Control(control.clone()), Vec::new())
         }
+        // A feed holds no content: its entries are kept beside the board (canvas #45), and it is held as it was put.
+        Content::Feed(feed) => (
+            HeldContent::Feed {
+                chat: feed.chat,
+                entries: None,
+            },
+            Vec::new(),
+        ),
         carried => (keep_carried(store, carried)?, Vec::new()),
     };
     item.check_do()?;
@@ -348,6 +356,14 @@ fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure
                 "this is a bug in the canvas: report it with the command",
             ));
         }
+        // None comes here: `keep` holds a feed as it was put, and `stored` above refuses one.
+        Content::Feed(_) => {
+            return Err(Failure::new(
+                Code::Internal,
+                "a feed came to be kept as a content an item carries, and a feed holds none",
+                "this is a bug in the canvas: report it with the command",
+            ));
+        }
         // None comes here: `keep` reads a content named by its hash from the store, and `stored` above refuses one.
         Content::Stored { hash, .. } => {
             return Err(Failure::new(
@@ -384,11 +400,17 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Fa
     let hash_text = hash.to_string();
     let content = match kind {
         // None comes here: a control has no `hash` to name a content by, as it holds none.
-        Kind::Button | Kind::Toggle | Kind::Choice | Kind::Slider | Kind::Number | Kind::Field => {
+        Kind::Button
+        | Kind::Toggle
+        | Kind::Choice
+        | Kind::Slider
+        | Kind::Number
+        | Kind::Field
+        | Kind::Feed => {
             return Err(Failure::new(
                 Code::Internal,
                 format!(
-                    "a {} came to be read from the store, and a control holds no content",
+                    "a {} came to be read from the store, and a control or a feed holds no content",
                     kind.name()
                 ),
                 "this is a bug in the canvas: report it with the command",

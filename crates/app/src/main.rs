@@ -16,13 +16,17 @@
 
 mod actions;
 mod boards;
+mod clock;
 mod control;
 mod controls;
 mod events;
+mod feeds;
+mod heard;
 mod items;
 mod markdown;
 mod notes;
 mod persist;
+mod presence;
 mod rating;
 mod shown;
 mod snapshot;
@@ -119,14 +123,18 @@ fn main() -> AppExit {
     }
     info!("{} boards kept from the last run", boards.count());
     // The boards, their events, their tabs and the store of what they show, which calls change in either mode; and
-    // the values of the boards' state that wait to be kept on disk, written at the end of a frame, and in the app's
-    // last frame after Bevy's exit systems, which end the app when its window closes.
+    // the values of the boards' state that wait to be kept on disk, and what each session's agent was given, written
+    // at the end of a frame, and in the app's last frame after Bevy's exit systems, which end the app when its window
+    // closes.
     app.insert_resource(boards)
         .insert_resource(events)
         .insert_resource(tabs)
         .insert_resource(store.clone())
         .insert_resource(waker.clone())
-        .add_systems(Last, boards::keep_values.after(ExitSystems));
+        .add_systems(
+            Last,
+            (boards::keep_values, events::keep_read).after(ExitSystems),
+        );
     let connections = match control::serve(&mut app, &socket, listener, waker, store) {
         Ok(connections) => connections,
         Err(message) => return refuse(&message),
@@ -207,7 +215,7 @@ fn with_window(
     })
     .add_systems(Startup, (say_versions, spawn_camera))
     .add_systems(EguiPrimaryContextPass, ui::draw)
-    .add_plugins((window_state::plugin, snapshot::plugin))
+    .add_plugins((window_state::plugin, snapshot::plugin, presence::plugin))
     .add_systems(Update, say_focus)
     // After Bevy's exit systems, which end the app in `Last` when its window closes, so that the last frame is
     // counted and said.

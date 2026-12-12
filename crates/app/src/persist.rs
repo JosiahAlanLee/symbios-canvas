@@ -8,17 +8,19 @@
 //! and read back for the names the latest revision declares ([`Disk::load_values`]); values that change with a revision
 //! are written beside their place before it, and moved there once it is kept ([`Disk::prepare_values`]). Nor are the
 //! board's notes (canvas #19): they are one file beside the revisions too, `notes.json`, written whole in place of the
-//! one before with each note written or removed, with the number the next note takes ([`Disk::save_notes`]). Ids name
-//! the directories, which is why an id leaves no room for a path; the file system must tell case apart, as ids do, or
-//! two boards whose ids differ only in case would share a directory. Everything is private to its owner, and a file is
-//! written beside its place and moved there, so that a canvas that stops while it writes leaves no half revision under
-//! a number.
+//! one before with each note written or removed, with the number the next note takes ([`Disk::save_notes`]). Nor are
+//! the entries of its feeds (canvas #45): one file beside the revisions, `feeds.json`, written whole with each entry,
+//! each feed with the number its next entry takes ([`Disk::save_feeds`]). Ids name the directories, which is why an id
+//! leaves no room for a path; the file system must tell case apart, as ids do, or two boards whose ids differ only in
+//! case would share a directory. Everything is private to its owner, and a file is written beside its place and moved
+//! there, so that a canvas that stops while it writes leaves no half revision under a number.
 //!
 //! A revision is not synced to the disk on its own, so that making one costs a frame next to nothing: a power cut
 //! can take the last seconds of changes with it, but never a content that a kept revision names, as the store syncs
 //! each content before a revision names it. Nothing the canvas cannot read is written over or deleted unasked: a
-//! board goes on after revisions that do not read rather than over them ([`Disk::load`]), values and notes that do not
-//! read are set aside in the board's directory ([`Disk::load_values`], [`Disk::load_notes`]), and the directory left
+//! board goes on after revisions that do not read rather than over them ([`Disk::load`]), values, notes and feeds that
+//! do not read are set aside in the board's directory ([`Disk::load_values`], [`Disk::load_notes`],
+//! [`Disk::load_feeds`]), and the directory left
 //! by a board of the same id is set aside when a board is made anew ([`Disk::set_aside`]). Only `board remove` deletes
 //! a board, its values and its notes with it.
 //!
@@ -38,6 +40,7 @@ use bevy::log::warn;
 use serde::{Deserialize, Serialize};
 use symbios_canvas_protocol::{HeldItem, Id, Keys, Node, State, When, lock_holder};
 
+use crate::feeds::{Feed, Feeds};
 use crate::notes::{Note, Notes};
 
 /// How the name of a file that is still being written begins. Any found as the boards load is one that a canvas
@@ -61,6 +64,9 @@ const VALUES: &str = "state.json";
 /// The name of the file that holds a board's notes, in the board's directory. No revision's name is it either.
 const NOTES: &str = "notes.json";
 
+/// The name of the file that holds the entries of a board's feeds, in the board's directory.
+const FEEDS: &str = "feeds.json";
+
 /// The highest revision number the canvas reads. A file numbered past it was not written by a canvas, and is left
 /// alone; up to it, a number stays exact as a JSON number in any client.
 const LAST_REVISION: u64 = 1 << 53;
@@ -77,6 +83,9 @@ static VALUES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// Tells apart the files of notes one canvas writes, beside their place, before each is moved there.
 static NOTES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Tells apart the files of feeds one canvas writes, beside their place, before each is moved there.
+static FEEDS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// How often the lock is tried while another canvas holds it.
 const LOCK_POLL: Duration = Duration::from_millis(50);
@@ -146,6 +155,23 @@ struct NotesIn {
     board: Id,
     next: u64,
     notes: Vec<Note>,
+}
+
+/// The entries of a board's feeds as their file holds them, with whose they are.
+#[derive(Serialize)]
+struct FeedsOut<'a> {
+    session: &'a Id,
+    board: &'a Id,
+    feeds: &'a Feeds,
+}
+
+/// A board's file of feeds as it is read back.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedsIn {
+    session: Id,
+    board: Id,
+    feeds: Feeds,
 }
 
 /// The boards' directory, and the lock that makes this canvas the only one that keeps boards there.
@@ -522,6 +548,114 @@ impl Disk {
         }))
     }
 
+    /// Writes the entries of a board's feeds, all of them, each feed with the number its next entry takes, in place of
+    /// those written before, beside its revisions, as its notes are ([`Disk::save_notes`]).
+    pub fn save_feeds(&self, session: &Id, board: &Id, feeds: &Feeds) -> io::Result<()> {
+        let dir = self.board_dir(session, board);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let json = serde_json::to_vec(&FeedsOut {
+            session,
+            board,
+            feeds,
+        })
+        .map_err(io::Error::other)?;
+        let writing = dir.join(format!(
+            "{WRITING}{}-feeds-{}",
+            process::id(),
+            FEEDS_WRITTEN.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written =
+            write_new(&writing, &json).and_then(|()| fs::rename(&writing, dir.join(FEEDS)));
+        if written.is_err() {
+            // INTENTIONAL: best effort; one left is removed at the next start.
+            let _ = fs::remove_file(&writing);
+        }
+        written
+    }
+
+    /// The entries of a board's feeds that the disk keeps, each feed's oldest first, with their bytes counted, or
+    /// `None` when it keeps none, as for a board no entry was ever written on. Each feed's next entry is numbered past
+    /// every entry read, whatever the file says. A file of feeds that does not read, such as one a later build wrote,
+    /// one that numbers an entry past [`LAST_NOTE`], or one that holds what the canvas does not keep, such as an
+    /// entry's `time` that is not finite or past the year 9999, spans a `say` refuses, or entries past their caps
+    /// ([`crate::feeds::check_kept`]), is set aside as notes that do not read are ([`Disk::load_notes`]): the board
+    /// starts with no entries, and each feed numbers on past what the file still shows ([`feeds_numbered_past`]), so
+    /// that a `chat` event an agent holds never names an entry written after it. One that cannot be set aside fails
+    /// the load.
+    pub fn load_feeds(&self, session: &Id, board: &Id) -> Result<Option<Feeds>, String> {
+        let dir = self.board_dir(session, board);
+        let path = dir.join(FEEDS);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => Ok(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
+        let read = bytes.as_deref().map_err(Clone::clone).and_then(|bytes| {
+            let saved =
+                serde_json::from_slice::<FeedsIn>(bytes).map_err(|error| error.to_string())?;
+            if saved.session != *session || saved.board != *board {
+                return Err(format!(
+                    "it holds the feeds of {}/{}",
+                    saved.session, saved.board
+                ));
+            }
+            if saved.feeds.values().any(|feed| {
+                feed.next > LAST_NOTE + 1
+                    || feed
+                        .entries
+                        .iter()
+                        .any(|entry| !(1..=LAST_NOTE).contains(&entry.entry))
+            }) {
+                return Err(format!(
+                    "it numbers an entry outside 1 to {LAST_NOTE}, the numbers an entry takes"
+                ));
+            }
+            let feeds: Feeds = saved
+                .feeds
+                .into_iter()
+                .map(|(id, feed)| {
+                    let mut entries = feed.entries;
+                    entries.sort_by_key(|entry| entry.entry);
+                    let past = entries.last().map_or(1, |entry| entry.entry + 1);
+                    (id, Feed::of(feed.next.max(past), entries))
+                })
+                .collect();
+            crate::feeds::check_kept(&feeds)?;
+            Ok(feeds)
+        });
+        let error = match read {
+            Ok(feeds) => return Ok(Some(feeds)),
+            Err(error) => error,
+        };
+        let numbered = bytes
+            .as_deref()
+            .map_or_else(|_| Feeds::new(), feeds_numbered_past);
+        let since = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let aside = dir.join(format!(
+            "{SET_ASIDE}feeds-{since}-{}.json",
+            MOVED_ASIDE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::rename(&path, &aside).map_err(|set_aside| {
+            format!(
+                "board {session}/{board}: its feeds at {} do not read ({error}), and could not be set aside, so as \
+                 not to be written over: {set_aside}",
+                path.display()
+            )
+        })?;
+        warn!(
+            "board {session}/{board}: its feeds do not read, and the board starts with no entries, each feed \
+             numbering on past what was there; what was there is kept at {}: {error}",
+            aside.display()
+        );
+        Ok((!numbered.is_empty()).then_some(numbered))
+    }
+
     /// Removes a board and every revision of it. Its directory is first moved aside under a name that is no id, in
     /// one step, so that the board is gone whatever happens next, and then deleted; anything left of it is deleted
     /// as the boards next load.
@@ -636,21 +770,48 @@ fn numbered_past(bytes: &[u8]) -> u64 {
     let Ok(file) = serde_json::from_slice::<serde_json::Value>(bytes) else {
         return 1;
     };
+    numbered_past_in(&file, "notes", "note")
+}
+
+/// The feeds after a file of feeds that does not read, read loosely as any JSON, each with no entries and the number
+/// its next entry takes: one past the highest number the file still shows for it, its `next` less one or an entry's
+/// `entry`, each counted only as a whole number from 1 to [`LAST_NOTE`], under a key that is an id. A feed that shows
+/// none is left out, as one that starts from 1.
+fn feeds_numbered_past(bytes: &[u8]) -> Feeds {
+    let Ok(file) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Feeds::new();
+    };
+    let Some(feeds) = file.get("feeds").and_then(serde_json::Value::as_object) else {
+        return Feeds::new();
+    };
+    feeds
+        .iter()
+        .filter_map(|(id, feed)| {
+            let id = Id::new(id.clone()).ok()?;
+            let next = numbered_past_in(feed, "entries", "entry");
+            (next > 1).then(|| (id, Feed::of(next, Vec::new())))
+        })
+        .collect()
+}
+
+/// One past the highest number `file` shows: its `next` less one, or a number `number` of one of its `list`, each
+/// counted only as a whole number from 1 to [`LAST_NOTE`]; 1 when it shows none.
+fn numbered_past_in(file: &serde_json::Value, list: &str, number: &str) -> u64 {
     let next = file
         .get("next")
         .and_then(serde_json::Value::as_u64)
         .filter(|next| (1..=LAST_NOTE + 1).contains(next))
         .unwrap_or(1);
-    let past_notes = file
-        .get("notes")
+    let past = file
+        .get(list)
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|note| note.get("note").and_then(serde_json::Value::as_u64))
+        .filter_map(|held| held.get(number).and_then(serde_json::Value::as_u64))
         .filter(|number| (1..=LAST_NOTE).contains(number))
         .max()
         .map_or(1, |number| number + 1);
-    next.max(past_notes)
+    next.max(past)
 }
 
 /// Writes `bytes` to a new file at `path`, private to its owner.
@@ -861,6 +1022,7 @@ mod tests {
             point: Some([240, 160]),
             to: None,
             text: text.into(),
+            event: None,
         }
     }
 
@@ -1142,5 +1304,230 @@ mod tests {
 
         assert_eq!(disk.load().unwrap(), []);
         assert!(!boards.join("s1").exists());
+    }
+
+    #[test]
+    fn feeds_that_do_not_read_are_set_aside_and_each_feed_numbers_on_past_what_still_holds() {
+        let dir = TestDir::new("persist-feeds-broken");
+        let boards = dir.join("boards");
+        let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+        disk.save(&saved("s1", "talk", 1, 1)).unwrap();
+        let (s1, talk) = (id("s1"), id("talk"));
+        let talk_dir = boards.join("s1").join("talk");
+        assert_eq!(disk.load_feeds(&s1, &talk).unwrap(), None, "none yet");
+        let mut feeds = Feeds::new();
+        feeds.insert(
+            id("chat"),
+            Feed::of(
+                3,
+                vec![crate::feeds::Entry {
+                    entry: 2,
+                    by: crate::boards::Source::Person,
+                    time: 1.5,
+                    spans: vec![symbios_canvas_protocol::Span::plain("Yes.")],
+                    event: Some(7),
+                }],
+            ),
+        );
+        disk.save_feeds(&s1, &talk, &feeds).unwrap();
+        assert_eq!(disk.load_feeds(&s1, &talk).unwrap(), Some(feeds.clone()));
+        assert_eq!(mode(&talk_dir.join(FEEDS)), 0o600);
+        assert_eq!(disk.load().unwrap().len(), 1, "feeds.json is no revision");
+        // A field a later build may write: feed `chat` gave 1 to 8, feed `side` 1 to 4, and the key `x y` is no id.
+        fs::write(
+            talk_dir.join(FEEDS),
+            br#"{"session":"s1","board":"talk","feeds":{"chat":{"next":9,"entries":[],"pinned":1},
+                "side":{"next":2,"entries":[{"entry":4}]},"x y":{"next":50},"empty":{"next":1}}}"#,
+        )
+        .unwrap();
+
+        let read = disk.load_feeds(&s1, &talk).unwrap().unwrap();
+
+        let numbered: Vec<(String, u64, usize)> = read
+            .iter()
+            .map(|(id, feed)| (id.to_string(), feed.next, feed.entries.len()))
+            .collect();
+        assert_eq!(
+            numbered,
+            [("chat".to_owned(), 9, 0), ("side".to_owned(), 5, 0)],
+            "no number a feed gave is given again"
+        );
+        assert!(!talk_dir.join(FEEDS).exists());
+        let aside = fs::read_dir(&talk_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{SET_ASIDE}feeds-"))
+            })
+            .count();
+        assert_eq!(aside, 1, "kept as it was");
+        fs::write(talk_dir.join(FEEDS), b"not json").unwrap();
+        assert_eq!(
+            disk.load_feeds(&s1, &talk).unwrap(),
+            None,
+            "nothing to number past"
+        );
+    }
+
+    #[test]
+    fn feeds_that_hold_what_the_canvas_does_not_keep_are_set_aside_as_files_that_do_not_read_are() {
+        use serde_json::{Value, json};
+        use symbios_canvas_protocol::{MAX_CHAT_LINE_BYTES, MAX_FEED_ENTRIES};
+        let dir = TestDir::new("persist-feeds-unkept");
+        let boards = dir.join("boards");
+        let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+        disk.save(&saved("s1", "talk", 1, 1)).unwrap();
+        let (s1, talk) = (id("s1"), id("talk"));
+        let talk_dir = boards.join("s1").join("talk");
+        let entry = |number: usize, by: &str, time: Value, spans: Value| json!({"entry": number, "by": by, "time": time, "spans": spans});
+        let plain = |text: &str| json!([{ "text": text }]);
+        let at = json!(1_765_400_000.5);
+        let file = |feeds: Vec<(&str, Vec<Value>)>| {
+            let feeds: serde_json::Map<String, Value> = feeds
+                .into_iter()
+                .map(|(feed, entries)| {
+                    (
+                        feed.to_owned(),
+                        json!({"next": entries.len() + 1, "entries": entries}),
+                    )
+                })
+                .collect();
+            json!({"session": "s1", "board": "talk", "feeds": feeds}).to_string()
+        };
+        let one = |entry: Value| file(vec![("chat", vec![entry])]);
+        let asides = || {
+            fs::read_dir(&talk_dir)
+                .unwrap()
+                .filter(|entry| {
+                    entry
+                        .as_ref()
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{SET_ASIDE}feeds-"))
+                })
+                .count()
+        };
+        // What the canvas keeps reads, at the edges of each check.
+        let most_line = "é".repeat(MAX_CHAT_LINE_BYTES / 2);
+        let kept = file(vec![(
+            "chat",
+            vec![
+                entry(
+                    1,
+                    "agent",
+                    json!(-62_167_219_200.0),
+                    json!([{"text": "Ship", "strong": true}]),
+                ),
+                entry(2, "person", json!(253_402_300_799.9), plain(&most_line)),
+                entry(3, "stand_in", at.clone(), plain("Yes.")),
+            ],
+        )]);
+        fs::write(talk_dir.join(FEEDS), &kept).unwrap();
+        let read = disk.load_feeds(&s1, &talk).unwrap().unwrap();
+        assert_eq!(read[&id("chat")].entries.len(), 3, "kept as it was");
+        assert_eq!(asides(), 0);
+
+        let many: Vec<Value> = (1..=MAX_FEED_ENTRIES + 1)
+            .map(|number| entry(number, "agent", at.clone(), plain("a")))
+            .collect();
+        let long = |feed: usize| -> Vec<Value> {
+            (1..=70)
+                .map(|number| {
+                    entry(
+                        number,
+                        "agent",
+                        at.clone(),
+                        plain(&format!("{feed}{}", "w".repeat(16_000))),
+                    )
+                })
+                .collect()
+        };
+        let cases = [
+            (
+                "a time past the year 9999",
+                one(entry(1, "agent", json!(1e300), plain("a"))),
+            ),
+            (
+                "a time past what 64 bits of seconds hold",
+                one(entry(1, "agent", json!(9.3e18), plain("a"))),
+            ),
+            (
+                "a time before the year 0",
+                one(entry(1, "agent", json!(-1e12), plain("a"))),
+            ),
+            (
+                "an agent's link",
+                one(entry(
+                    1,
+                    "agent",
+                    at.clone(),
+                    json!([{"text": "a", "link": "go"}]),
+                )),
+            ),
+            (
+                "an agent's colour that is none",
+                one(entry(
+                    1,
+                    "agent",
+                    at.clone(),
+                    json!([{"text": "a", "color": "mauve"}]),
+                )),
+            ),
+            (
+                "an agent's blank line",
+                one(entry(1, "agent", at.clone(), plain(" "))),
+            ),
+            (
+                "an agent's line of no spans",
+                one(entry(1, "agent", at.clone(), json!([]))),
+            ),
+            (
+                "a person's line of two spans",
+                one(entry(
+                    1,
+                    "person",
+                    at.clone(),
+                    json!([{"text": "a"}, {"text": "b"}]),
+                )),
+            ),
+            (
+                "a person's styled line",
+                one(entry(
+                    1,
+                    "person",
+                    at.clone(),
+                    json!([{"text": "You, 05:34", "strong": true}]),
+                )),
+            ),
+            (
+                "a stand-in's line past its bytes",
+                one(entry(
+                    1,
+                    "stand_in",
+                    at.clone(),
+                    plain(&"a".repeat(MAX_CHAT_LINE_BYTES + 1)),
+                )),
+            ),
+            ("a feed past its entries", file(vec![("chat", many)])),
+            (
+                "a board past its bytes",
+                file(vec![("chat", long(1)), ("side", long(2))]),
+            ),
+        ];
+        for (number, (what, written)) in cases.iter().enumerate() {
+            fs::write(talk_dir.join(FEEDS), written).unwrap();
+            let read = disk.load_feeds(&s1, &talk).unwrap().unwrap();
+            assert!(!talk_dir.join(FEEDS).exists(), "{what}: set aside");
+            assert_eq!(asides(), number + 1, "{what}: kept as it was, aside");
+            assert!(
+                read.values()
+                    .all(|feed| feed.entries.is_empty() && feed.next > 1),
+                "{what}: no entries, numbering on past them: {read:?}"
+            );
+        }
     }
 }

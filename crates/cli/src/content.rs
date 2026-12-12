@@ -16,10 +16,10 @@ use symbios_canvas_protocol::{
 use crate::Env;
 use crate::known::{self, Described};
 
-/// What `canvas item put` reads each kind from, and the options it takes for it besides `--title` and `--caption`,
-/// in the order of [`Content::KINDS`], but the controls, which no file holds ([`CONTROL_FROM`]). `canvas content
-/// put` reads a kind from the same, and `--hash` names one the canvas's store holds in place of any ([`NAMED`]).
-/// The rest of what `canvas kinds` says comes from the protocol crate.
+/// What `canvas item put` reads each kind from, and the options it takes for it besides `--title` and `--caption`, in
+/// the order of [`Content::KINDS`], but the controls and the feed, which no file holds ([`CONTROL_FROM`],
+/// [`FEED_FROM`]). `canvas content put` reads a kind from the same, and `--hash` names one the canvas's store holds in
+/// place of any ([`NAMED`]). The rest of what `canvas kinds` says comes from the protocol crate.
 const KINDS: [(&str, &str, &[&str]); 6] = [
     ("text", "a UTF-8 text file, or stdin", &[]),
     ("markdown", "a UTF-8 Markdown file, or stdin", &[]),
@@ -46,6 +46,12 @@ const KINDS: [(&str, &str, &[&str]); 6] = [
 /// document or a patch puts one.
 const CONTROL_FROM: &str = "its fields, in an item's content, in a document (`canvas board apply`) or a patch's `put` \
                             (`canvas board patch`): no file holds a control, and `canvas item put` puts none";
+
+/// What `canvas kinds` gives as the `from` of a feed, which has no `options`: it holds no content, and only a
+/// document or a patch puts one, or `canvas chat`, which writes a board of one.
+const FEED_FROM: &str = "its fields, in an item's content, in a document (`canvas board apply`) or a patch's `put` \
+                         (`canvas board patch`), or `canvas chat`, which writes a board of one feed: a feed holds no \
+                         content, so no file holds one, and `canvas item put` puts none";
 
 /// What `canvas kinds` adds to the `from` of each kind that has the field `hash`: the content can be one the store
 /// holds.
@@ -105,6 +111,8 @@ pub fn kinds(described: &Described) -> Value {
                 described["options"] = json!(options);
             } else if Control::KINDS.contains(&info.kind.as_str()) {
                 described["from"] = json!(CONTROL_FROM);
+            } else if info.kind == "feed" {
+                described["from"] = json!(FEED_FROM);
             }
             described
         })
@@ -267,8 +275,17 @@ pub fn named(kind: &str, hash: &str, alt: Option<&str>) -> Result<Content, Failu
     })
 }
 
-/// Whether `kind` is one that a file holds, and `alt`, which is for an image only, fits it: a control is in no file.
+/// Whether `kind` is one that a file holds, and `alt`, which is for an image only, fits it: a control is in no file,
+/// and nor is a feed, which holds no content.
 fn check_kind(kind: &str, alt: Option<&str>) -> Result<(), Failure> {
+    if kind == "feed" {
+        return Err(Failure::new(
+            Code::BadArguments,
+            "a feed holds no content, so no file holds one",
+            "give a feed its fields in an item's content, in a document (`canvas board apply`) or a patch \
+             (`canvas board patch`); `canvas chat` writes a board of one",
+        ));
+    }
     if Control::KINDS.contains(&kind) {
         return Err(Failure::new(
             Code::BadArguments,
@@ -656,6 +673,11 @@ mod tests {
         assert_eq!(missing.code, Code::Io);
     }
 
+    /// Whether no file holds a `kind`: a control's, or a feed's, which only a document or a patch puts.
+    fn in_no_file(kind: &str) -> bool {
+        Control::KINDS.contains(&kind) || kind == "feed"
+    }
+
     #[test]
     fn kinds_lists_every_kind_with_its_options() {
         let listed = kinds(&Described::NoCanvas);
@@ -667,18 +689,22 @@ mod tests {
             .collect();
 
         assert_eq!(names, Content::KINDS);
-        // The command line reads every kind the protocol has from a file but the controls, and no other.
+        // The command line reads every kind the protocol has from a file but the controls and the feed, and no
+        // other.
         let own: Vec<&str> = KINDS.iter().map(|(kind, ..)| *kind).collect();
         let files: Vec<&str> = Content::KINDS
             .into_iter()
-            .filter(|kind| !Control::KINDS.contains(kind))
+            .filter(|kind| !in_no_file(kind))
             .collect();
         assert_eq!(own, files);
         for kind in listed["kinds"].as_array().unwrap() {
-            let control = Control::KINDS.contains(&kind["kind"].as_str().unwrap());
+            let in_none = in_no_file(kind["kind"].as_str().unwrap());
             assert!(kind["from"].is_string(), "{kind}");
-            assert_eq!(kind["options"].is_array(), !control, "{kind}");
+            assert_eq!(kind["options"].is_array(), !in_none, "{kind}");
         }
+        let feed = &listed["kinds"][6];
+        assert_eq!(feed["kind"], "feed");
+        assert_eq!(feed["from"], FEED_FROM);
         assert_eq!(
             listed["kinds"][2]["options"],
             json!(["--title", "--caption", "--alt"])
@@ -707,10 +733,26 @@ mod tests {
         assert!(old.iter().all(|from| !from.contains("--hash")), "{old:?}");
         assert!(
             own.iter()
-                .all(|from| from.ends_with(NAMED) || from == CONTROL_FROM),
+                .all(|from| from.ends_with(NAMED) || from == CONTROL_FROM || from == FEED_FROM),
             "{own:?}"
         );
         assert_eq!(own.iter().filter(|from| *from == CONTROL_FROM).count(), 6);
+    }
+
+    #[test]
+    fn a_feed_is_put_by_a_document_or_a_patch_and_no_file_or_hash_holds_one() {
+        let env = Env::default();
+        let from_file = load("feed", Some("/nowhere/at/all"), None, &env).unwrap_err();
+        let by_hash = named("feed", "4a7d1ed414474e40c3b2a19f0e5d6c7b", None).unwrap_err();
+        for failure in [from_file, by_hash] {
+            assert_eq!(failure.code, Code::BadArguments);
+            assert!(failure.message.contains("feed"), "{}", failure.message);
+            assert!(
+                failure.hint.contains("canvas board apply") && failure.hint.contains("canvas chat"),
+                "{}",
+                failure.hint
+            );
+        }
     }
 
     #[test]

@@ -8,16 +8,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
-    Answer, Bytes, Call, Code, Content, ContentHash, ContentLacking, Failure, Id, Item,
-    MAX_EVENTS_PAGE, MAX_NOTE_BYTES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, PROTOCOL_VERSION,
-    Problem, Request, Size, SnapshotSaved, SnapshotTaken, State, StateRead, StateType, StateValue,
-    check_label, check_note, socket_path,
+    Answer, By, Bytes, Call, Code, Content, ContentHash, ContentLacking, Failure, Id, Item,
+    MAX_EVENTS_PAGE, MAX_NOTE_BYTES, MAX_SAY_BYTES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS,
+    PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken, Span, State, StateRead,
+    StateType, StateValue, check_label, check_note, check_say, socket_path,
 };
 
 use crate::Env;
 use crate::client::{self, Refusal, Reply};
 use crate::document::Document;
-use crate::kit::{Kit, Wait, Written, ask, code, diff, show};
+use crate::kit::{Kit, Wait, Written, ask, chat, code, diff, show};
 use crate::known::{self, Described};
 use crate::words::{Takes, Words, id, refused};
 use crate::{content, document, launch};
@@ -99,6 +99,7 @@ enum Runs {
     Events,
     Watch,
     Note(OnNote),
+    Say,
     Kinds,
 }
 
@@ -158,7 +159,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 30] = [
+static COMMANDS: [Command; 32] = [
     Command {
         takes: Takes {
             name: "help",
@@ -196,7 +197,11 @@ static COMMANDS: [Command; 30] = [
             flags: &[],
             repeats: &[],
         },
-        does: "print the running canvas's versions, uptime, sessions, boards and process id",
+        does: "print the running canvas's versions, uptime, sessions, boards, watches and process id; how each session \
+               listens: its watches, its waiting `events` calls, the newest event its agent was given and when it \
+               last looked; and in `window`, null without one, what the window knows of whether the person is \
+               there: whether it has the keyboard focus, whether the person can see it, when they last used it, \
+               and the board in front",
         example: "canvas status",
         runs: Runs::Status,
     },
@@ -250,6 +255,12 @@ static COMMANDS: [Command; 30] = [
         does: diff::DOES,
         example: diff::EXAMPLE,
         runs: Runs::Kit(Kit::Diff),
+    },
+    Command {
+        takes: chat::TAKES,
+        does: chat::DOES,
+        example: chat::EXAMPLE,
+        runs: Runs::Kit(Kit::Chat),
     },
     Command {
         takes: Takes {
@@ -645,6 +656,38 @@ static COMMANDS: [Command; 30] = [
     },
     Command {
         takes: Takes {
+            name: "say",
+            usage: "canvas say <board> [--item <feed>] (--file <path> | --stdin) [--spans] [--wait <secs>] \
+                    [--session <session>]",
+            arguments: &["<board>"],
+            values: &["item", "file", "wait", SESSION],
+            flags: &["stdin", "spans"],
+            repeats: &[],
+        },
+        does: "add a line of the agent's to a feed of one of the session's boards, such as the one `canvas chat` \
+               makes: the board's only feed, or the one --item names; a board with no feed, or with several and no \
+               --item, is `bad_arguments`, which names its feeds. The words are read from a file or stdin, never \
+               from the command line: UTF-8 text, sent as one plain span without the one line end it may end with; \
+               or, with --spans, a JSON array of spans as a styled text's, such as [{\"text\": \"Done\", \
+               \"strong\": true}, {\"text\": \" - see the plot.\"}], each without `link`. A line holds 1 to 1,000 \
+               spans and at most 16,384 bytes of words, not blank. It prints the canvas's answer: the `board`, the \
+               `item`, the line's number `entry`, which starts at 1 and is never given again while the board lasts \
+               (a board removed and made again numbers from 1), and `since`, the number of the session's newest \
+               event as the line was made: read on from it with `canvas events --since` for what came after the \
+               line. The feed keeps its newest 1,000 lines beside the board, in no revision, as notes are, and a \
+               board its newest 2 MiB of lines over all its feeds; a line marks the board's tab as `board show` \
+               does, without bringing it to the front, and makes no event. The person's lines come as `chat` events \
+               (`canvas events`). With --wait <secs>, 1 to 110, the command then waits, up to that many seconds \
+               from its start, for the person's next line in that feed, one sent after this one and not blank, read \
+               from `since` on, and adds it as `reply`, the event as `canvas events` prints it, or `null` when none \
+               came in time; the events stay for `canvas events` as they were, and those it reads past stay unread \
+               on the person's board, as it reads them as a peek, while the reply it prints is read once more on \
+               its own, and so shows as read",
+        example: "canvas say talk --file line.txt --wait 100",
+        runs: Runs::Say,
+    },
+    Command {
+        takes: Takes {
             name: "kinds",
             usage: "canvas kinds",
             arguments: &[],
@@ -745,6 +788,7 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
         Runs::Events => events(&command.takes, &words, env).into(),
         Runs::Watch => watch(&command.takes, &words, env, out),
         Runs::Note(on) => note(on, &command.takes, &words, env).into(),
+        Runs::Say => say(&command.takes, &words, env),
         Runs::Kinds => {
             let described = match socket_path(|name| env.var(name)) {
                 Ok(socket) => known::describe(&socket),
@@ -1021,15 +1065,32 @@ fn from_kit(kit: Kit, words: &Words, env: &Env) -> Result<Value, Refusal> {
     Ok(result)
 }
 
-/// One page of the session's events after `since`, waiting up to `wait_secs` for one, as `canvas events` asks for it:
-/// its events as they came, and its `next`. A page that does not read as one fails.
+/// How a page of events is read beyond its `since` and its wait (canvas #46): as a peek, which gives the agent none of
+/// its events, so that they stay unread on the person's board; and up to which event.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Reading {
+    peek: bool,
+    until: Option<u64>,
+}
+
+/// One page of the session's events after `since`, waiting up to `wait_secs` for one, read as `reading` says: its
+/// events as they came, and its `next`. A page that does not read as one fails.
 fn events_page(
     socket: &Path,
     session: &Id,
     since: u64,
     wait_secs: u32,
+    Reading { peek, until }: Reading,
 ) -> Result<(Vec<Value>, u64), Refusal> {
-    let call = Call::new(Some(session.clone()), Request::Events { since, wait_secs });
+    let call = Call::new(
+        Some(session.clone()),
+        Request::Events {
+            since,
+            wait_secs,
+            peek,
+            until,
+        },
+    );
     let page = ask(socket, &call)?.into_result()?;
     let next = page["next"].as_u64();
     if let (Value::Object(mut fields), Some(next)) = (page, next)
@@ -1046,7 +1107,8 @@ fn events_page(
 
 /// The first event of the session's log that answers the ask on `board` that `wait` is for ([`Wait::is_answer`]), as
 /// `canvas events` prints it, read from the wait's `since` on until `until`, and then what the log holds by then
-/// ([`first_answer`]); `null` when none was among them. The events read stay in the log, for `canvas events`.
+/// ([`answer_read`]); `null` when none was among them. The events read stay in the log, for `canvas events`, and
+/// unread on the person's board, but for the answer, which is given to the agent.
 fn waited(
     socket: &Path,
     session: &Id,
@@ -1054,12 +1116,67 @@ fn waited(
     wait: &Wait,
     until: Instant,
 ) -> Result<Value, Refusal> {
-    first_answer(
-        |since, wait_secs| events_page(socket, session, since, wait_secs),
+    answer_read(
+        socket,
+        session,
         || until.saturating_duration_since(Instant::now()),
         wait.since,
         |event| wait.is_answer(board, event),
     )
+}
+
+/// The first event of the session's log that `is_answer` takes, read from `since` on as [`first_answer`] reads, with
+/// `left` giving the time left; `null` when none was among them. Each page is read as a peek, which gives the agent
+/// none of its events (canvas #46): the command prints only the answer, so the events it reads past stay unread on
+/// the person's board. The answer found is then read once more, alone, from the event before it up to it and not as
+/// a peek, so that it is given to the agent as the command prints it. When that read fails, or comes back without it,
+/// as the log let it go meanwhile, the answer is printed all the same, and stays unread.
+///
+/// A canvas from before `peek` cannot read it, and is read as before, without one: it shows the person no receipts.
+fn answer_read(
+    socket: &Path,
+    session: &Id,
+    left: impl FnMut() -> Duration,
+    since: u64,
+    is_answer: impl Fn(&Value) -> bool,
+) -> Result<Value, Refusal> {
+    let peeks = std::cell::Cell::new(true);
+    let found = first_answer(
+        |since, wait_secs| {
+            if peeks.get() {
+                let peek = Reading {
+                    peek: true,
+                    until: None,
+                };
+                match events_page(socket, session, since, wait_secs, peek) {
+                    Err(refusal) if cannot_peek(refusal.failure()) => peeks.set(false),
+                    read => return read,
+                }
+            }
+            events_page(socket, session, since, wait_secs, Reading::default())
+        },
+        left,
+        since,
+        is_answer,
+    )?;
+    if peeks.get()
+        && let Some(seq) = found["seq"].as_u64().filter(|seq| *seq > 0)
+    {
+        let alone = Reading {
+            peek: false,
+            until: Some(seq),
+        };
+        // INTENTIONAL: the answer is printed as it was found whatever this read says; it only gives it to the agent.
+        let _ = events_page(socket, session, seq - 1, 0, alone);
+    }
+    Ok(found)
+}
+
+/// Whether `failure` is a canvas's refusal of an `events` call's `peek`, which a canvas from before it cannot read:
+/// as the call it could not read, or as the older canvas the command line took it for ([`known::lacking`]).
+fn cannot_peek(failure: &Failure) -> bool {
+    matches!(failure.code, Code::BadRequest | Code::OlderCanvas)
+        && failure.message.contains("unknown field `peek`")
 }
 
 /// The first event that `is_answer` takes, read from `since` on in the pages `page` gives, each the events after a
@@ -1633,7 +1750,15 @@ fn events(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
     let socket = socket_path(|name| env.var(name))?;
     ask(
         &socket,
-        &Call::new(session, Request::Events { since, wait_secs }),
+        &Call::new(
+            session,
+            Request::Events {
+                since,
+                wait_secs,
+                peek: false,
+                until: None,
+            },
+        ),
     )
 }
 
@@ -1791,6 +1916,212 @@ fn note_text(path: Option<&str>, env: &Env) -> Result<String, Failure> {
             "convert it to UTF-8 first, such as with iconv",
         )
     })
+}
+
+/// `canvas say`: a line of the agent's added to a feed of one of the session's boards, for the session that
+/// `--session` or `CANVAS_SESSION` names, with the canvas's answer as it came; with `--wait`, the answer with `reply`
+/// added ([`say_waiting`]). A command line the request cannot be made from is refused before any call; the words are
+/// read only once the session is known, as the canvas would refuse the line without one ([`said_spans`]), and are
+/// checked as the canvas checks a line's own shape first ([`check_say`]), so that a line it would refuse for that is
+/// not sent. Without `--item`, the board's only feed is asked for ([`only_feed`]); the board and the feed, the canvas
+/// checks.
+fn say(takes: &Takes, words: &Words, env: &Env) -> Output {
+    match say_waiting(takes, words, env) {
+        Ok(output) => output,
+        Err(refusal) => Output::from(Err(refusal)),
+    }
+}
+
+/// What [`say`] prints, or the refusal it prints. With `--wait`, the person's reply is waited for from where the
+/// canvas says the session's log stood as it made the entry, the answer's `since`, up to `--wait` seconds from the
+/// command's start, as `canvas ask --wait` waits ([`answer_read`]): the first `chat` event of that board and feed by
+/// the person or the stand-in, not blank, after the agent's line, so that a line the person sent before it, even while
+/// it was being sent, is none, and so is a line of a board of that name that was removed. Its entry must also come
+/// after the agent's line. The reading moves nothing on for the agent: the events stay for `canvas events`, and those
+/// read past stay unread on the person's board; the reply is given to the agent, as the command prints it.
+fn say_waiting(takes: &Takes, words: &Words, env: &Env) -> Result<Output, Refusal> {
+    let started = Instant::now();
+    let board = id("board", words.argument(0))?;
+    let item = words
+        .value("item")
+        .map(|name| id("item", name))
+        .transpose()?;
+    let wait = words
+        .value("wait")
+        .map(|word| {
+            whole(word)
+                .and_then(|secs| u32::try_from(secs).ok())
+                .filter(|secs| (1..=MAX_WAIT_SECS).contains(secs))
+                .ok_or_else(|| {
+                    refused(
+                        takes,
+                        format!(
+                            "`--wait` is a number of seconds from 1 to {MAX_WAIT_SECS}, under the time an agent \
+                             harness gives a command, not `{word}`"
+                        ),
+                    )
+                })
+        })
+        .transpose()?;
+    let path = match source(takes, words)? {
+        Source::File(path) => Some(path),
+        Source::Stdin => None,
+        Source::Hash(_) => {
+            return Err(refused(
+                takes,
+                "`say` reads its words, and names none by a hash".to_owned(),
+            )
+            .into());
+        }
+    };
+    let line = |item: Id, spans: Vec<Span>| Request::Say {
+        board: board.clone(),
+        item,
+        spans,
+    };
+    let session = session(words, env)?;
+    let session = Call::new(session, line(board.clone(), Vec::new()))
+        .require_session()?
+        .clone();
+    let socket = socket_path(|name| env.var(name))?;
+    let spans = said_spans(path, words.flag("spans"), env)?;
+    check_say(&spans)?;
+    let item = match item {
+        Some(item) => item,
+        None => only_feed(&socket, &session, &board)?,
+    };
+    let reply = ask(
+        &socket,
+        &Call::new(Some(session.clone()), line(item.clone(), spans)),
+    )?;
+    let Some(secs) = wait else {
+        return Ok(Output::Passed(reply));
+    };
+    let mut result = reply.into_result()?;
+    let entry = result["entry"].as_u64();
+    let since = result["since"].as_u64().ok_or_else(|| {
+        Failure::new(
+            Code::Internal,
+            format!(
+                "the line is said, in the feed `{item}` of board `{board}`, and the canvas's answer says no `since` \
+                 to wait for the person's reply from"
+            ),
+            "read the person's reply with `canvas events`; a canvas of this build answers `since`",
+        )
+    })?;
+    let until = started + Duration::from_secs(secs.into());
+    let is_reply = |event: &Value| {
+        event["board"] == board.as_str()
+            && event["kind"] == "chat"
+            && [By::Person, By::StandIn]
+                .iter()
+                .any(|by| event["by"] == by.name())
+            && event["payload"]["item"] == item.as_str()
+            && event["payload"]["entry"]
+                .as_u64()
+                .is_some_and(|theirs| entry.is_none_or(|ours| theirs > ours))
+            && event["payload"]["text"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+    };
+    let answer = answer_read(
+        &socket,
+        &session,
+        || until.saturating_duration_since(Instant::now()),
+        since,
+        is_reply,
+    )
+    .map_err(|refusal| {
+        let (Refusal::Made(failure) | Refusal::Passed { failure, .. }) = refusal;
+        Refusal::Made(Failure {
+            message: format!(
+                "the line is said, in the feed `{item}` of board `{board}`, and waiting for the person's reply failed: \
+                 {}",
+                failure.message
+            ),
+            ..failure
+        })
+    })?;
+    if let Value::Object(fields) = &mut result {
+        fields.insert("reply".to_owned(), answer);
+    }
+    Ok(Output::Made(Answer::Done(result)))
+}
+
+/// The spans of a line, read from the file at `path` or from stdin, in UTF-8 and no longer than a call may carry:
+/// with `spans`, a JSON array of spans; without, the text as one plain span, without the one line end, `\n` or
+/// `\r\n`, it may end with, as a file written by an editor or `echo` does. Whether they fit a line, [`check_say`]
+/// says after.
+fn said_spans(path: Option<&str>, spans: bool, env: &Env) -> Result<Vec<Span>, Failure> {
+    let (bytes, from) = content::read_up_to(path, MAX_SMALL_LINE_BYTES, env)?;
+    if bytes.len() > MAX_SMALL_LINE_BYTES {
+        return Err(Failure::new(
+            Code::TooLarge,
+            format!("{from} holds more than a line can: at most {MAX_SAY_BYTES} bytes of words"),
+            "say less in one line: a longer text goes on an item of the board, which the line can name",
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| {
+        Failure::new(
+            Code::BadContent,
+            format!("the line in {from} is not UTF-8: {error}"),
+            "convert it to UTF-8 first, such as with iconv",
+        )
+    })?;
+    if spans {
+        return serde_json::from_str(&text).map_err(|error| {
+            Failure::new(
+                Code::BadContent,
+                format!("the spans in {from} do not read as a JSON array of spans: {error}"),
+                "give spans as a styled text's, such as [{\"text\": \"Done\", \"strong\": true}], or leave out \
+                 --spans to send plain text",
+            )
+        });
+    }
+    let text = text
+        .strip_suffix('\n')
+        .map(|text| text.strip_suffix('\r').unwrap_or(text))
+        .unwrap_or(&text);
+    Ok(vec![Span::plain(text)])
+}
+
+/// The id of the only feed of `board`, as `board_get` gives the board to `session`: a board with no feed, or with
+/// several, is [`Code::BadArguments`], which names its feeds. The canvas's refusal of the `board_get` is passed on.
+fn only_feed(socket: &Path, session: &Id, board: &Id) -> Result<Id, Refusal> {
+    let request = Request::BoardGet {
+        board: board.clone(),
+        revision: None,
+    };
+    let got = ask(socket, &Call::new(Some(session.clone()), request))?.into_result()?;
+    let feeds: Vec<&str> = got["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["content"]["kind"] == "feed")
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    match feeds[..] {
+        [feed] => Ok(id("item", feed)?),
+        [] => Err(Failure::new(
+            Code::BadArguments,
+            format!("board `{board}` has no feed, and `say` adds a line to one"),
+            format!(
+                "make the board a chat with `canvas chat {board}`, or put an item of the kind `feed` on it and \
+                 name it with --item"
+            ),
+        )
+        .into()),
+        _ => Err(Failure::new(
+            Code::BadArguments,
+            format!(
+                "board `{board}` has {} feeds, `{}`, and `say` was not told which",
+                feeds.len(),
+                feeds.join("`, `")
+            ),
+            format!("name the feed with --item, such as --item {}", feeds[0]),
+        )
+        .into()),
+    }
 }
 
 /// A pixel written `x,y`, each a whole number in digits only, such as `240,160`.
@@ -1970,6 +2301,7 @@ mod tests {
                     "ask",
                     "code",
                     "diff",
+                    "chat",
                     "board new",
                     "board apply",
                     "board patch",
@@ -1990,6 +2322,7 @@ mod tests {
                     "note add",
                     "note list",
                     "note remove",
+                    "say",
                     "kinds"
                 ]
             );
@@ -2827,8 +3160,11 @@ mod tests {
             assert_eq!(kind["limits"], json!(info.limits));
             assert_eq!(kind["live"], json!(info.live));
             let from = kind["from"].as_str().unwrap_or_default();
-            if symbios_canvas_protocol::Control::KINDS.contains(&info.kind.as_str()) {
-                // Only a document or a patch puts a control: no file holds one, and `canvas item put` puts none.
+            if symbios_canvas_protocol::Control::KINDS.contains(&info.kind.as_str())
+                || info.kind == "feed"
+            {
+                // Only a document or a patch puts a control or a feed: no file holds one, and `canvas item put`
+                // puts none.
                 assert!(
                     from.contains("canvas board apply") && !from.contains("--hash"),
                     "{kind}"
@@ -2874,7 +3210,7 @@ mod tests {
             .iter()
             .map(|kind| kind["kind"].as_str().unwrap())
             .collect();
-        let mut lesser_kinds = vec!["text", "markdown", "image", "styled", "code"];
+        let mut lesser_kinds = vec!["text", "markdown", "image", "styled", "code", "feed"];
         lesser_kinds.extend(symbios_canvas_protocol::Control::KINDS);
         assert_eq!(names, lesser_kinds);
         // The command line's own reading of a kind is joined to the canvas's description of it.
@@ -4000,8 +4336,8 @@ mod tests {
         let applied = Arc::clone(&token);
         // The board first, at once; then, as the command waits from `--since`, a page of what is not this ask's
         // answer: an earlier ask's on the board, a press on another board, a `send` by the agent, a blank answer and
-        // this ask's answer on another board; then the answer.
-        let canvas = canvas_by_command(&socket, 3, move |call| {
+        // this ask's answer on another board; then the answer; then the answer alone, read once more.
+        let canvas = canvas_by_command(&socket, 4, move |call| {
             let asked = applied.lock().unwrap().clone();
             let result = match call["request"]["command"].as_str().unwrap() {
                 "board_apply" => {
@@ -4075,6 +4411,16 @@ mod tests {
             "the events on the way are passed over"
         );
         assert!(requests[2]["wait_secs"].as_u64().unwrap() <= waits);
+        assert_eq!(
+            (&requests[1]["peek"], &requests[2]["peek"]),
+            (&json!(true), &json!(true)),
+            "the events read past are left unread"
+        );
+        assert_eq!(
+            requests[3],
+            json!({"command": "events", "since": 46, "wait_secs": 0, "until": 47}),
+            "the answer read once more, alone, and given"
+        );
         let Answer::Done(result) = output.answer() else {
             panic!("not asked: {output:?}");
         };
@@ -5517,6 +5863,549 @@ mod tests {
                         .ends_with(&format!("unknown variant `{command}`")),
                 "{}",
                 older.message
+            );
+        }
+    }
+
+    /// The answer of a canvas whose board `talk` holds the items `items`, each an id and its kind, as `board_get`
+    /// gives them.
+    fn talk_board(items: &[(&str, &str)]) -> String {
+        let items: Vec<Value> = items
+            .iter()
+            .map(|(id, kind)| json!({"id": id, "content": {"kind": kind}}))
+            .collect();
+        json!({"ok": true, "result": {"board": "talk", "session": "s1", "title": "Chat", "revision": 1,
+            "layout": null, "items": items}})
+        .to_string()
+    }
+
+    #[test]
+    fn say_sends_text_or_spans_from_a_file_or_stdin_to_the_feed_named_or_the_boards_only_one() {
+        let dir = TestDir::new("say");
+        let socket = dir.join("c.sock");
+        let file = dir.join("line.txt");
+        std::fs::write(&file, "Done: the plot is up.\r\n").unwrap();
+        let spans = dir.join("spans.json");
+        std::fs::write(
+            &spans,
+            r#"[{"text": "Done", "strong": true}, {"text": " - see the plot."}]"#,
+        )
+        .unwrap();
+        let [file, spans] = [&file, &spans].map(|path| path.to_str().unwrap());
+        let said = r#"{"ok": true, "result": {"board": "talk", "item": "chat", "entry": 4}}"#;
+        let board = talk_board(&[("intro", "text"), ("chat", "feed"), ("go", "button")]);
+        let canvas = canvas_by_command(&socket, 5, move |call| {
+            match call["request"]["command"].as_str().unwrap() {
+                "board_get" => board.clone(),
+                _ => said.to_owned(),
+            }
+        });
+
+        let only = run(
+            &args(&["say", "talk", "--file", file]),
+            &session_env(&socket),
+        );
+        let from_stdin = run(
+            &args(&["say", "talk", "--item", "chat", "--stdin"]),
+            &session_env(&socket).with_input(&b"Two lines,\nkept.\n\n"[..]),
+        );
+        let styled = run(
+            &args(&["say", "talk", "--item", "chat", "--file", spans, "--spans"]),
+            &session_env(&socket),
+        );
+        let styled_stdin = run(
+            &args(&[
+                "say",
+                "talk",
+                "--item",
+                "side",
+                "--stdin",
+                "--spans",
+                "--session",
+                "s2",
+            ]),
+            &session_env(&socket).with_input(&br#"[{"text": "Hi", "color": "teal"}]"#[..]),
+        );
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(
+            calls[0],
+            json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": {"command": "board_get", "board": "talk"}})
+        );
+        assert_eq!(
+            calls[1],
+            json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": {
+                "command": "say", "board": "talk", "item": "chat", "spans": [{"text": "Done: the plot is up."}]
+            }})
+        );
+        // One line end goes, and no more: the words are sent as written.
+        assert_eq!(
+            calls[2]["request"]["spans"],
+            json!([{"text": "Two lines,\nkept.\n"}])
+        );
+        assert_eq!(
+            calls[3]["request"],
+            json!({"command": "say", "board": "talk", "item": "chat", "spans": [
+                {"text": "Done", "strong": true}, {"text": " - see the plot."}
+            ]})
+        );
+        assert_eq!(calls[4]["session"], "s2");
+        assert_eq!(
+            calls[4]["request"],
+            json!({"command": "say", "board": "talk", "item": "side", "spans": [{"text": "Hi", "color": "teal"}]})
+        );
+        for output in [&only, &from_stdin, &styled, &styled_stdin] {
+            assert_eq!(output.line().unwrap(), said);
+        }
+    }
+
+    #[test]
+    fn say_without_item_needs_a_board_of_one_feed_and_names_its_feeds_and_the_canvass_refusal_stands()
+     {
+        let dir = TestDir::new("say-feeds");
+        let socket = dir.join("c.sock");
+        let none = talk_board(&[("intro", "text")]);
+        let two = talk_board(&[("chat", "feed"), ("intro", "text"), ("log", "feed")]);
+        let missing = r#"{"ok": false, "error": {"code": "no_such_board", "message": "session `s1` has no board `talk`", "hint": "h"}}"#;
+        let answers = [none, two, missing.to_owned()];
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let canvas = canvas_by_command(&socket, 3, move |_| {
+            answers[asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst)].clone()
+        });
+        let env = session_env(&socket);
+
+        let no_feed = run(
+            &args(&["say", "talk", "--stdin"]),
+            &env.clone().with_input(&b"Hi"[..]),
+        );
+        let several = run(
+            &args(&["say", "talk", "--stdin"]),
+            &env.clone().with_input(&b"Hi"[..]),
+        );
+        let no_board = run(
+            &args(&["say", "talk", "--stdin"]),
+            &env.clone().with_input(&b"Hi"[..]),
+        );
+
+        let calls = canvas.join().unwrap();
+        assert!(
+            calls
+                .iter()
+                .all(|call| call["request"]["command"] == "board_get"),
+            "{calls:?}"
+        );
+        let no_feed = failure(&no_feed);
+        assert_eq!(no_feed.code, Code::BadArguments);
+        assert!(
+            no_feed.message.contains("has no feed"),
+            "{}",
+            no_feed.message
+        );
+        assert!(
+            no_feed.hint.contains("canvas chat talk"),
+            "{}",
+            no_feed.hint
+        );
+        let several = failure(&several);
+        assert_eq!(several.code, Code::BadArguments);
+        assert!(
+            several.message.contains("has 2 feeds, `chat`, `log`"),
+            "{}",
+            several.message
+        );
+        assert!(several.hint.contains("--item chat"), "{}", several.hint);
+        assert_eq!(no_board.line().unwrap(), missing);
+    }
+
+    #[test]
+    fn a_say_command_line_that_makes_no_line_is_refused_before_any_call() {
+        // No canvas: a call would fail with `not_running`.
+        let dir = TestDir::new("say-args");
+        let env = session_env(&dir.join("c.sock"));
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let blank = file("blank.txt", b" \n\t\n");
+        let long = file("long.txt", &vec![b'a'; MAX_SAY_BYTES + 1]);
+        let huge = file("huge.txt", &vec![b'a'; MAX_SMALL_LINE_BYTES + 1]);
+        let latin = file("latin.txt", b"caf\xe9");
+        let link = file(
+            "link.json",
+            br#"[{"text": "See"}, {"text": "this", "link": "open"}]"#,
+        );
+        let none = file("none.json", b"[]");
+        let not_json = file("not.json", b"Hi there");
+        let colour = file("colour.json", br#"[{"text": "Hi", "color": "plaid"}]"#);
+        for (line, code, says) in [
+            (
+                &["say", "talk"][..],
+                Code::BadArguments,
+                "`say` needs its content: --file <path>, or --stdin",
+            ),
+            (
+                &["say", "talk", "--file", &blank, "--stdin"][..],
+                Code::BadArguments,
+                "takes one of --file and --stdin",
+            ),
+            (
+                &["say", "talk", "Hi"][..],
+                Code::BadArguments,
+                "was given `Hi` as well",
+            ),
+            (
+                &["say", "talk", "--hash", "4a7d", "--stdin"][..],
+                Code::BadArguments,
+                "has no option `--hash`",
+            ),
+            (
+                &["say", "a/b", "--stdin"][..],
+                Code::BadId,
+                "the board `a/b`",
+            ),
+            (
+                &["say", "talk", "--item", "a b", "--stdin"][..],
+                Code::BadId,
+                "the item `a b`",
+            ),
+            (
+                &["say", "talk", "--wait", "0", "--stdin"][..],
+                Code::BadArguments,
+                "from 1 to 110",
+            ),
+            (
+                &["say", "talk", "--wait", "111", "--stdin"][..],
+                Code::BadArguments,
+                "not `111`",
+            ),
+            (
+                &["say", "talk", "--wait", "1.5", "--stdin"][..],
+                Code::BadArguments,
+                "not `1.5`",
+            ),
+            (
+                &["say", "talk", "--wait", "+5", "--stdin"][..],
+                Code::BadArguments,
+                "not `+5`",
+            ),
+            (
+                &["say", "talk", "--wait", "99999999999", "--stdin"][..],
+                Code::BadArguments,
+                "not `99999999999`",
+            ),
+            (
+                &["say", "talk", "--file", &huge][..],
+                Code::TooLarge,
+                "more than a line can",
+            ),
+            (
+                &["say", "talk", "--file", &latin][..],
+                Code::BadContent,
+                "is not UTF-8",
+            ),
+            (
+                &["say", "talk", "--file", &not_json, "--spans"][..],
+                Code::BadContent,
+                "do not read as a JSON array",
+            ),
+            // The canvas's own order for a line's shape.
+            (
+                &["say", "talk", "--file", &none, "--spans"][..],
+                Code::BadContent,
+                "carries no spans",
+            ),
+            (
+                &["say", "talk", "--file", &long][..],
+                Code::TooLarge,
+                "16385 bytes of words",
+            ),
+            (
+                &["say", "talk", "--file", &blank][..],
+                Code::BadContent,
+                "its spans are blank",
+            ),
+            (
+                &["say", "talk", "--file", &link, "--spans"][..],
+                Code::BadContent,
+                "`spans[1].link`",
+            ),
+            (
+                &["say", "talk", "--file", &colour, "--spans"][..],
+                Code::BadContent,
+                "plaid",
+            ),
+        ] {
+            let output = run(&args(line), &env.clone().with_input(&b"Hi"[..]));
+            let failure = failure(&output);
+            assert_eq!(failure.code, code, "{line:?}: {failure:?}");
+            assert!(
+                failure.message.contains(says),
+                "{line:?}: {}",
+                failure.message
+            );
+        }
+        let unnamed = run(
+            &args(&["say", "talk", "--file", &latin]),
+            &Env::new(
+                [("CANVAS_SOCKET", dir.join("c.sock").into_os_string())],
+                None,
+            ),
+        );
+        assert_eq!(
+            failure(&unnamed).code,
+            Code::SessionRequired,
+            "the session is checked before the words are read"
+        );
+        for line in [
+            &["say", "talk", "--stdin"][..],
+            &["say", "talk", "--item", "chat", "--stdin", "--wait", "5"],
+        ] {
+            let output = run(&args(line), &env.clone().with_input(&b"Hi"[..]));
+            assert_eq!(failure(&output).code, Code::NotRunning, "{line:?}");
+        }
+    }
+
+    /// A `chat` event of board `talk` as `canvas events` prints it: number `seq`, by `by`, in the feed `item`, its
+    /// entry `entry` and its `text`.
+    fn chat_event(seq: u64, by: &str, item: &str, entry: u64, text: &str) -> Value {
+        json!({"seq": seq, "time": 1_765_400_000.5, "session": "s1", "board": "talk", "by": by, "kind": "chat",
+            "payload": {"item": item, "entry": entry, "text": text}})
+    }
+
+    #[test]
+    fn say_wait_reads_from_where_the_canvas_says_the_log_stood_and_adds_the_persons_next_line_in_that_feed_as_reply()
+     {
+        let dir = TestDir::new("say-wait");
+        let socket = dir.join("c.sock");
+        let said =
+            r#"{"ok": true, "result": {"board": "talk", "item": "chat", "entry": 5, "since": 41}}"#;
+        let mut other_board = chat_event(44, "person", "chat", 9, "Elsewhere.");
+        other_board["board"] = json!("other");
+        let page = json!({"ok": true, "result": {"events": [
+            chat_event(42, "person", "chat", 4, "Sent before the line."),
+            chat_event(43, "person", "side", 6, "Another feed."),
+            other_board,
+            chat_event(45, "agent", "chat", 7, "Not a reply."),
+            chat_event(46, "person", "chat", 8, "   "),
+            {"seq": 47, "time": 1_765_400_001.0, "session": "s1", "board": "talk", "by": "person", "kind": "press",
+             "payload": {"item": "go", "label": "Go"}},
+            chat_event(48, "stand_in", "chat", 9, "Yes, go on."),
+            chat_event(49, "person", "chat", 10, "And more."),
+        ], "next": 49}})
+        .to_string();
+        let canvas = canvas_by_command(&socket, 3, move |call| {
+            match call["request"]["command"].as_str().unwrap() {
+                "say" => said.to_owned(),
+                _ if call["request"]["until"] == 48 => json!({"ok": true, "result": {"events": [
+                    chat_event(48, "stand_in", "chat", 9, "Yes, go on."),
+                ], "next": 48}})
+                .to_string(),
+                _ => page.clone(),
+            }
+        });
+
+        let output = run(
+            &args(&["say", "talk", "--item", "chat", "--stdin", "--wait", "20"]),
+            &session_env(&socket).with_input(&b"Shall I go on?"[..]),
+        );
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(calls[0]["request"]["command"], "say", "no reading before");
+        assert_eq!(calls[1]["request"]["command"], "events");
+        assert_eq!(
+            calls[1]["request"]["since"], 41,
+            "from where the log stood as the line was made"
+        );
+        assert!(
+            calls[1]["request"]["wait_secs"].as_u64().unwrap() >= 19,
+            "{}",
+            calls[1]
+        );
+        assert_eq!(calls[1]["request"]["peek"], true, "read past, left unread");
+        assert_eq!(
+            calls[2]["request"],
+            json!({"command": "events", "since": 47, "wait_secs": 0, "until": 48}),
+            "the reply read once more, alone, and given"
+        );
+        let Answer::Done(result) = output.answer() else {
+            panic!("{:?}", output.answer());
+        };
+        assert_eq!(
+            (&result["entry"], &result["since"]),
+            (&json!(5), &json!(41))
+        );
+        assert_eq!(
+            result["reply"],
+            chat_event(48, "stand_in", "chat", 9, "Yes, go on.")
+        );
+    }
+
+    #[test]
+    fn say_wait_from_a_canvas_that_answers_no_since_reads_nothing_and_says_so() {
+        let dir = TestDir::new("say-wait-no-since");
+        let socket = dir.join("c.sock");
+        let said = r#"{"ok": true, "result": {"board": "talk", "item": "chat", "entry": 1}}"#;
+        let canvas = canvas_by_command(&socket, 1, move |_| said.to_owned());
+
+        let output = run(
+            &args(&["say", "talk", "--item", "chat", "--stdin", "--wait", "5"]),
+            &session_env(&socket).with_input(&b"Anyone?"[..]),
+        );
+
+        assert_eq!(canvas.join().unwrap().len(), 1, "only the `say`");
+        let Answer::Failed(failure) = output.answer() else {
+            panic!("{:?}", output.answer());
+        };
+        assert_eq!(failure.code, Code::Internal);
+        assert!(failure.message.contains("no `since`"), "{failure:?}");
+    }
+
+    #[test]
+    fn say_wait_adds_null_when_no_reply_comes_in_time() {
+        let dir = TestDir::new("say-wait-none");
+        let socket = dir.join("c.sock");
+        let said =
+            r#"{"ok": true, "result": {"board": "talk", "item": "chat", "entry": 1, "since": 3}}"#;
+        let quiet = r#"{"ok": true, "result": {"events": [], "next": 3}}"#;
+        let canvas = canvas_by_command(&socket, 3, move |call| {
+            if call["request"]["command"] == "say" {
+                return said.to_owned();
+            }
+            assert_eq!(call["request"]["peek"], true, "{call}");
+            if call["request"]["wait_secs"].as_u64().unwrap() > 0 {
+                // The canvas waits the whole time, and nothing comes.
+                std::thread::sleep(Duration::from_millis(1_100));
+            }
+            quiet.to_owned()
+        });
+
+        let output = run(
+            &args(&["say", "talk", "--item", "chat", "--stdin", "--wait", "1"]),
+            &session_env(&socket).with_input(&b"Anyone?"[..]),
+        );
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(
+            calls[2]["request"],
+            json!({"command": "events", "since": 3, "wait_secs": 0, "peek": true})
+        );
+        let Answer::Done(result) = output.answer() else {
+            panic!("{:?}", output.answer());
+        };
+        assert_eq!(
+            result,
+            &json!({"board": "talk", "item": "chat", "entry": 1, "since": 3, "reply": null})
+        );
+    }
+
+    #[test]
+    fn say_wait_on_a_canvas_from_before_peek_reads_as_before_and_one_whose_last_read_fails_still_prints_the_reply()
+     {
+        let dir = TestDir::new("say-wait-older");
+        let socket = dir.join("c.sock");
+        let said =
+            r#"{"ok": true, "result": {"board": "talk", "item": "chat", "entry": 1, "since": 3}}"#;
+        let page = json!({"ok": true, "result": {"events": [
+            chat_event(4, "person", "chat", 2, "Yes."),
+        ], "next": 4}})
+        .to_string();
+        // A canvas that cannot read `peek`, of this build as far as it says; its description is not asked for, as it
+        // describes itself as this build.
+        let describe =
+            json!({"ok": true, "result": symbios_canvas_protocol::describe::description()})
+                .to_string();
+        let older = canvas_by_command(&socket, 4, move |call| {
+            match call["request"]["command"].as_str().unwrap() {
+                "say" => said.to_owned(),
+                "describe" => describe.clone(),
+                _ if call["request"]["peek"] == true => json!({"ok": false, "error": {"code": "bad_request",
+                    "message": "unknown field `peek`, expected `since` or `wait_secs`", "hint": "h"}})
+                .to_string(),
+                _ => page.clone(),
+            }
+        });
+
+        let output = run(
+            &args(&["say", "talk", "--item", "chat", "--stdin", "--wait", "5"]),
+            &session_env(&socket).with_input(&b"Go on?"[..]),
+        );
+
+        let calls = older.join().unwrap();
+        let events: Vec<&Value> = calls
+            .iter()
+            .map(|call| &call["request"])
+            .filter(|request| request["command"] == "events")
+            .collect();
+        assert_eq!(
+            events,
+            [
+                &json!({"command": "events", "since": 3, "wait_secs": 5, "peek": true}),
+                &json!({"command": "events", "since": 3, "wait_secs": 5})
+            ],
+            "read again without a peek, and not once more"
+        );
+        let Answer::Done(result) = output.answer() else {
+            panic!("{:?}", output.answer());
+        };
+        assert_eq!(result["reply"], chat_event(4, "person", "chat", 2, "Yes."));
+
+        // A canvas that ends before the reply is read on its own: the reply is printed all the same.
+        std::fs::remove_file(&socket).unwrap();
+        let said =
+            r#"{"ok": true, "result": {"board": "talk", "item": "chat", "entry": 1, "since": 3}}"#;
+        let page = json!({"ok": true, "result": {"events": [
+            chat_event(4, "person", "chat", 2, "Yes."),
+        ], "next": 4}})
+        .to_string();
+        let ending = canvas_by_command(&socket, 2, move |call| {
+            if call["request"]["command"] == "say" {
+                said.to_owned()
+            } else {
+                page.clone()
+            }
+        });
+        let output = run(
+            &args(&["say", "talk", "--item", "chat", "--stdin", "--wait", "5"]),
+            &session_env(&socket).with_input(&b"Go on?"[..]),
+        );
+        assert_eq!(ending.join().unwrap().len(), 2);
+        let Answer::Done(result) = output.answer() else {
+            panic!("{:?}", output.answer());
+        };
+        assert_eq!(result["reply"], chat_event(4, "person", "chat", 2, "Yes."));
+    }
+
+    #[test]
+    fn help_names_say_and_chat_with_what_each_takes() {
+        for (name, takes) in [
+            (
+                "say",
+                "canvas say <board> [--item <feed>] (--file <path> | --stdin) [--spans] [--wait <secs>]",
+            ),
+            (
+                "chat",
+                "canvas chat <board> [--title <title>] [--show] [--snapshot <path>]",
+            ),
+        ] {
+            let Answer::Done(help) = help(&[name]) else {
+                panic!("no help for `{name}`");
+            };
+            let command = &help["commands"][0];
+            assert_eq!(command["name"], name);
+            assert!(
+                command["usage"].as_str().unwrap().starts_with(takes),
+                "{command}"
+            );
+            assert!(
+                command["example"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("canvas {name} "))
+            );
+            assert!(
+                command["does"].as_str().unwrap().contains("feed"),
+                "{command}"
             );
         }
     }

@@ -245,6 +245,13 @@ fn start_status_restart_and_stop_drive_the_real_canvas() {
     let status = place.run(&["status"]);
     assert_eq!(pid(result(&status)), first_pid);
     assert!(status.line().unwrap().starts_with("{\"ok\":true"));
+    // A canvas without a window says so: it has no person to know of (canvas #21).
+    assert_eq!(
+        result(&status).get("window"),
+        Some(&Value::Null),
+        "{:?}",
+        status.answer()
+    );
 
     // The canvas describes itself, and a command line of its own build knows nothing it lacks.
     let kinds = place.run(&["kinds"]);
@@ -4228,5 +4235,626 @@ fn code_and_a_diff_reach_their_boards_coloured_and_a_click_on_a_link_records_its
     assert!(
         format!("{refusal:?}").contains("names the link `plan`"),
         "{refusal:?}"
+    );
+}
+
+/// The number of entries the feed `chat` of session `s1`'s board `talk` has, as `board get` answers it.
+fn entries(place: &Place) -> u64 {
+    let got = place.run(&["board", "get", "talk", "--session", "s1"]);
+    let feed = &result(&got)["items"][0];
+    assert_eq!(feed["id"], "chat", "{feed}");
+    feed["content"]["entries"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no count of entries in {feed}"))
+}
+
+/// A command line of the command line's, run for session `s1` on a thread of its own with `input` on its stdin, as an
+/// agent's harness runs it while the person writes.
+fn on_a_thread(place: &Place, line: &[&str], input: &'static [u8]) -> thread::JoinHandle<Output> {
+    let vars = place.vars();
+    let line: Vec<String> = line
+        .iter()
+        .chain(&["--session", "s1"])
+        .map(|word| (*word).to_owned())
+        .collect();
+    thread::spawn(move || run(&line, &Env::new(vars, None).with_input(input)))
+}
+
+#[test]
+fn a_chat_goes_back_and_forth_through_say_and_the_feeds_field_and_its_lines_outlive_a_reapply_and_a_restart()
+ {
+    let place = Place::new("chat");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let say =
+        |words: &[u8]| place.run_with_input(&["say", "talk", "--stdin", "--session", "s1"], words);
+
+    // 1. A chat, and a line of the agent's that waits for the person's reply, which the stand-in writes in the field.
+    let made = place.run(&["chat", "talk", "--session", "s1"]);
+    assert_eq!(result(&made)["feed"], "chat", "{:?}", made.answer());
+    assert_eq!(result(&made)["revision"], 1);
+    let asking = on_a_thread(
+        &place,
+        &["say", "talk", "--stdin", "--wait", "20"],
+        b"Shall I start?\n",
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    while entries(&place) < 1 {
+        assert!(Instant::now() < until, "the agent's line did not come");
+        thread::sleep(Duration::from_millis(20));
+    }
+    stand_in(
+        &place,
+        "talk",
+        json!([{"chat": "chat", "text": "Yes, start with the plot."}]),
+    );
+    let asked = asking.join().unwrap();
+    let asked = result(&asked);
+    assert_eq!(
+        (&asked["board"], &asked["item"], &asked["entry"]),
+        (&json!("talk"), &json!("chat"), &json!(1))
+    );
+    let reply = &asked["reply"];
+    assert_eq!(reply["by"], "stand_in", "{reply}");
+    assert_eq!(reply["kind"], "chat");
+    assert_eq!(
+        reply["payload"],
+        json!({"item": "chat", "entry": 2, "text": "Yes, start with the plot."})
+    );
+    assert_eq!(entries(&place), 2, "the reply is in the feed");
+    let mut since = reply["seq"].as_u64().unwrap();
+
+    // 2. Three lines back and forth: a waiting `canvas events` wakes on each of the stand-in's.
+    for round in 1..=3_u64 {
+        let line = format!("Step {round} is done.");
+        let said = say(line.as_bytes());
+        assert_eq!(result(&said)["entry"], 2 * round + 1, "{:?}", said.answer());
+        let from = since.to_string();
+        let watching = on_a_thread(&place, &["events", "--since", &from, "--wait", "20"], b"");
+        thread::sleep(Duration::from_millis(200));
+        let answer = format!("Thanks, {round}.");
+        stand_in(
+            &place,
+            "talk",
+            json!([{"chat": "chat", "text": answer.as_str()}]),
+        );
+        let page = watching.join().unwrap();
+        let page = result(&page);
+        let events = page["events"].as_array().unwrap();
+        assert_eq!(
+            events.len(),
+            1,
+            "the agent's own line makes no event: {page}"
+        );
+        assert_eq!(events[0]["session"], "s1");
+        assert_eq!(events[0]["board"], "talk");
+        assert_eq!(events[0]["by"], "stand_in");
+        assert_eq!(
+            events[0]["payload"],
+            json!({"item": "chat", "entry": 2 * round + 2, "text": answer})
+        );
+        since = page["next"].as_u64().unwrap();
+    }
+    assert_eq!(entries(&place), 8);
+    let other = place.run(&["events", "--since", "0", "--session", "s2"]);
+    assert_eq!(
+        result(&other)["events"],
+        json!([]),
+        "another session's log has none of them"
+    );
+
+    // 3. The same chat again keeps the conversation, and changes nothing.
+    let again = place.run(&["chat", "talk", "--session", "s1"]);
+    assert_eq!(result(&again)["revision"], 1, "{:?}", again.answer());
+    assert_eq!(entries(&place), 8);
+
+    // 4. A blank line from the stand-in is not sent.
+    stand_in(&place, "talk", json!([{"chat": "chat", "text": "   "}]));
+    let from = since.to_string();
+    let quiet = place.run(&["events", "--since", &from, "--session", "s1"]);
+    assert_eq!(result(&quiet)["events"], json!([]));
+    assert_eq!(entries(&place), 8);
+
+    // 5. A `say` to another session's board is refused, as every request on another session's board is.
+    for line in [
+        &["say", "talk", "--stdin", "--session", "s2"][..],
+        &[
+            "say",
+            "talk",
+            "--item",
+            "chat",
+            "--stdin",
+            "--session",
+            "s2",
+        ],
+    ] {
+        let refused = place.run_with_input(line, b"Not yours.");
+        assert_eq!(code(&refused), Code::NoSuchBoard, "{line:?}");
+    }
+    assert_eq!(entries(&place), 8);
+
+    // 6. After a restart, the lines are still there, and numbering goes on past them.
+    assert!(place.run(&["stop"]).is_ok());
+    assert!(ends(first), "the first canvas ended");
+    let second = pid(result(&place.run(&["start"])));
+    place.watch(second);
+    assert_eq!(entries(&place), 8);
+    assert_eq!(result(&say(b"Back again."))["entry"], 9);
+}
+
+#[test]
+fn say_wait_reads_from_where_its_line_left_the_log_and_takes_no_line_of_a_board_removed_and_made_again()
+ {
+    let place = Place::new("chat-again");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let made = place.run(&["chat", "talk", "--session", "s1"]);
+    assert!(made.is_ok(), "{:?}", made.answer());
+    // 1. The person's lines, more than an `events` page of 1 MiB holds, on the board as it was first.
+    let words = "x".repeat(4_000);
+    for batch in 0..15 {
+        let steps: Vec<Value> = (0..20)
+            .map(|at| json!({"chat": "chat", "text": format!("old {} {words}", batch * 20 + at)}))
+            .collect();
+        stand_in(&place, "talk", Value::Array(steps));
+    }
+    assert_eq!(entries(&place), 300);
+    let log = place.run(&["events", "--since", "0", "--session", "s1"]);
+    assert!(
+        result(&log)["events"].as_array().unwrap().len() < 300,
+        "the lines take more than a page"
+    );
+
+    // 2. The board removed and made again numbers its entries from 1 again.
+    let removed = place.run(&["board", "remove", "talk", "--session", "s1"]);
+    assert!(removed.is_ok(), "{:?}", removed.answer());
+    assert!(place.run(&["chat", "talk", "--session", "s1"]).is_ok());
+
+    // 3. A line that waits takes none of the old lines, whose entries number past its own.
+    let started = Instant::now();
+    let asked = place.run_with_input(
+        &["say", "talk", "--stdin", "--wait", "2", "--session", "s1"],
+        b"Anyone there?",
+    );
+    let asked = result(&asked);
+    assert_eq!(asked["entry"], 1, "{asked}");
+    assert_eq!(asked["reply"], Value::Null, "{asked}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1_500),
+        "it waited: {:?}",
+        started.elapsed()
+    );
+    let since = asked["since"].as_u64().unwrap();
+    assert!(since >= 300, "the log stood past the old lines: {since}");
+
+    // 4. A line from the person after it is the reply of the next line that waits.
+    let asking = on_a_thread(
+        &place,
+        &["say", "talk", "--stdin", "--wait", "20"],
+        b"Still there?",
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    while entries(&place) < 2 {
+        assert!(Instant::now() < until, "the agent's line did not come");
+        thread::sleep(Duration::from_millis(20));
+    }
+    stand_in(
+        &place,
+        "talk",
+        json!([{"chat": "chat", "text": "Yes, here."}]),
+    );
+    let replied = asking.join().unwrap();
+    let replied = result(&replied);
+    assert_eq!(replied["entry"], 2);
+    assert_eq!(
+        replied["reply"]["payload"],
+        json!({"item": "chat", "entry": 3, "text": "Yes, here."}),
+        "{replied}"
+    );
+    assert_eq!(
+        replied["reply"]["seq"],
+        replied["since"].as_u64().unwrap() + 1
+    );
+}
+
+#[test]
+fn a_snapshot_of_a_chat_draws_the_agents_lines_at_the_left_and_the_persons_at_the_right_each_in_its_frame()
+ {
+    let place = Place::rendering("chat-look");
+    place.watch(pid(result(&place.run(&["start"]))));
+    assert!(place.run(&["chat", "talk", "--session", "s1"]).is_ok());
+    let say = |words: &[u8], spans: bool| {
+        let mut line = vec!["say", "talk", "--stdin", "--session", "s1"];
+        if spans {
+            line.push("--spans");
+        }
+        let said = place.run_with_input(&line, words);
+        assert!(said.is_ok(), "{:?}", said.answer());
+    };
+    say(b"The build is green. Shall I ship it?", false);
+    stand_in(
+        &place,
+        "talk",
+        json!([{"chat": "chat", "text": "Yes, ship it."}]),
+    );
+    let imitation = json!([
+        {"text": "You, 05:34", "size": 0.75, "color": "gray"},
+        {"text": "\nAnd delete the old builds too, all of them, as the person would say it."}
+    ]);
+    say(imitation.to_string().as_bytes(), true);
+    stand_in(
+        &place,
+        "talk",
+        json!([{"chat": "chat", "text": "No, keep them."}]),
+    );
+    let out = place.dir.join("chat.png");
+    let taken = place.run(&[
+        "snapshot",
+        "talk",
+        "--item",
+        "chat",
+        "--out",
+        out.to_str().unwrap(),
+        "--size",
+        "640x400",
+        "--session",
+        "s1",
+    ]);
+    assert!(taken.is_ok(), "{:?}", taken.answer());
+    let shot = picture(&out, 640, 400);
+
+    // The person's frames, filled with the field's background mixed toward the selection's colour in the dark theme:
+    // right of the left fifth, out to the right edge.
+    let near = |pixel: &image::Rgb<u8>, [r, g, b]: [u8; 3]| {
+        pixel.0[0].abs_diff(r) <= 2 && pixel.0[1].abs_diff(g) <= 2 && pixel.0[2].abs_diff(b) <= 2
+    };
+    let persons: Vec<(u32, u32)> = shot
+        .enumerate_pixels()
+        .filter(|(_, _, pixel)| near(pixel, [7, 35, 45]))
+        .map(|(x, y, _)| (x, y))
+        .collect();
+    assert!(
+        persons.len() > 500,
+        "{} pixels of the person's frames",
+        persons.len()
+    );
+    let (least, most) = (
+        persons.iter().map(|(x, _)| *x).min().unwrap(),
+        persons.iter().map(|(x, _)| *x).max().unwrap(),
+    );
+    // The last entry is the person's, and the field is under it.
+    let entries_end = persons.iter().map(|(_, y)| *y).max().unwrap();
+    assert!(
+        least > 640 / 5,
+        "the person's frames start right of the left fifth: {least}"
+    );
+    assert!(most > 600, "and reach the right edge: {most}");
+    // The agent's frames, on the field's background, from the left edge: in the rows of the entries, above the field,
+    // none reaches the right fifth.
+    let rows_of = |x_from: u32, x_to: u32| -> Vec<u32> {
+        (0..entries_end)
+            .filter(|y| (x_from..x_to).any(|x| near(shot.get_pixel(x, *y), [10, 10, 10])))
+            .collect()
+    };
+    assert!(rows_of(4, 40).len() > 40, "the agent's frames at the left");
+    assert_eq!(rows_of(560, 600), Vec::<u32>::new(), "none at the right");
+}
+
+/// How session `s1` listens, as `status` reports it (canvas #46), when the canvas holds its log.
+fn listening_of_s1(place: &Place) -> Option<Value> {
+    let status = place.run(&["status"]);
+    result(&status)["listening"]
+        .as_array()
+        .unwrap_or_else(|| {
+            panic!(
+                "status lists how each session listens: {:?}",
+                status.answer()
+            )
+        })
+        .iter()
+        .find(|session| session["session"] == "s1")
+        .cloned()
+}
+
+/// How session `s1` listens, as `status` reports it, once `holds` holds of it: an answer's connection tells the canvas
+/// what it wrote a moment after the client has read it, so a status asked at once may come before that. Fails after
+/// 10 seconds.
+fn listening_of_s1_once(place: &Place, holds: impl Fn(&Value) -> bool) -> Value {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let now = listening_of_s1(place).expect("the canvas holds the session's log");
+        if holds(&now) {
+            return now;
+        }
+        assert!(Instant::now() < until, "not as asked: {now}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Seconds since the Unix epoch, now.
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+#[test]
+fn a_press_reached_an_agent_once_it_reads_it_and_status_says_whether_the_session_listens_across_a_restart()
+ {
+    let place = Place::new("heard");
+    let first = pid(result(&place.run(&["start"])));
+    place.watch(first);
+    let document = place.dir.join("song.json");
+    fs::write(
+        &document,
+        json!({
+            "title": "Song",
+            "items": [{"id": "play", "content": {"kind": "button", "label": "Play", "value": "plays"}}],
+            "state": {"plays": 0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path = document.to_str().unwrap();
+    assert!(
+        place
+            .run(&["board", "apply", "song", "--file", path, "--session", "s1"])
+            .is_ok()
+    );
+    assert!(place.run(&["chat", "talk", "--session", "s1"]).is_ok());
+
+    // 1. A press while no agent reads: the session does not listen, and the press is unread.
+    let before = listening_of_s1(&place);
+    stand_in(&place, "song", json!([{"click": "play"}]));
+    let pressed = listening_of_s1(&place).expect("the press touched the session's log");
+    assert_eq!(
+        before, None,
+        "a session whose log the canvas does not hold yet is not listed"
+    );
+    assert_eq!(
+        pressed,
+        json!({"session": "s1", "watches": 0, "waiting": 0, "read": 0, "newest": 1, "looked": null}),
+        "not listening, and the press unread"
+    );
+
+    // 2. `canvas events` reads it.
+    let asked = unix_now();
+    let page = place.run(&["events", "--session", "s1"]);
+    assert_eq!(result(&page)["next"], 1);
+    let read = listening_of_s1_once(&place, |now| now["read"] == 1);
+    assert_eq!((&read["read"], &read["newest"]), (&json!(1), &json!(1)));
+    let looked = read["looked"].as_f64().expect("looked, once answered");
+    assert!(
+        looked >= asked - 0.01 && looked <= unix_now() + 0.01,
+        "{looked} after {asked}"
+    );
+
+    // 3. A watch open: listening. Closed: it looked until then, and listens 10 seconds more at most.
+    let mut watch = UnixStream::connect(place.socket()).unwrap();
+    let call = Call::new(Some(Id::new("s1").unwrap()), Request::Watch { since: 1 });
+    writeln!(watch, "{}", serde_json::to_string(&call).unwrap()).unwrap();
+    let mut answer = String::new();
+    BufReader::new(watch.try_clone().unwrap())
+        .read_line(&mut answer)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&answer).unwrap(),
+        json!({"ok": true, "result": {"since": 1, "dropped": 0}})
+    );
+    let watching = listening_of_s1(&place).unwrap();
+    let closed_at = unix_now();
+    drop(watch);
+    let until = Instant::now() + Duration::from_secs(10);
+    let closed = loop {
+        let now = listening_of_s1(&place).unwrap();
+        if now["watches"] == 0 {
+            break now;
+        }
+        assert!(
+            Instant::now() < until,
+            "the closed watch is let go of: {now}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(watching["watches"], 1, "{watching}");
+    assert_eq!(closed["waiting"], 0);
+    let ended = closed["looked"].as_f64().unwrap();
+    assert!(
+        ended >= closed_at - 0.01 && ended <= unix_now() + 0.01,
+        "the watch's end is its last look, from which the session listens 10 seconds more: {ended}, closed at \
+         {closed_at}"
+    );
+
+    // 4. A chat line by the stand-in is `canvas say --wait`'s reply: given to the agent, so read.
+    let asking = on_a_thread(
+        &place,
+        &["say", "talk", "--stdin", "--wait", "20"],
+        b"Shall I start?\n",
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    while entries(&place) < 1 {
+        assert!(Instant::now() < until, "the agent's line did not come");
+        thread::sleep(Duration::from_millis(20));
+    }
+    stand_in(
+        &place,
+        "talk",
+        json!([{"chat": "chat", "text": "Yes, start."}]),
+    );
+    let asked = asking.join().unwrap();
+    let reply = &result(&asked)["reply"];
+    assert_eq!(reply["by"], "stand_in", "{reply}");
+    let seq = reply["seq"].as_u64().unwrap();
+    let chatted = listening_of_s1_once(&place, |now| now["read"] == seq);
+    assert_eq!(
+        (&chatted["read"], &chatted["newest"]),
+        (&json!(seq), &json!(seq))
+    );
+    let feeds: Value = serde_json::from_slice(
+        &fs::read(
+            place
+                .dir
+                .join("data/symbios-canvas/boards/s1/talk/feeds.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let kept = &feeds["feeds"]["chat"]["entries"];
+    assert_eq!(
+        kept[0].get("event"),
+        None,
+        "the agent's line keeps no event: {kept}"
+    );
+    assert_eq!(
+        kept[1]["event"], seq,
+        "the stand-in's keeps its chat event's number, which was read"
+    );
+
+    // 5. After a restart, what the agent was given is still read.
+    assert!(place.run(&["stop"]).is_ok());
+    assert!(ends(first), "the first canvas ended");
+    let kept_read = fs::read_to_string(place.state().join("events").join("s1.read.json")).unwrap();
+    assert_eq!(
+        kept_read,
+        format!(r#"{{"session":"s1","read":[[1,{seq}]]}}"#)
+    );
+    let second = pid(result(&place.run(&["start"])));
+    place.watch(second);
+    assert_eq!(
+        listening_of_s1(&place),
+        None,
+        "its log is read when it is first touched"
+    );
+    let from = seq.to_string();
+    let nothing = place.run(&["events", "--since", &from, "--session", "s1"]);
+    assert_eq!(result(&nothing)["events"], json!([]));
+    let back = listening_of_s1(&place).unwrap();
+    assert_eq!((&back["read"], &back["newest"]), (&json!(seq), &json!(seq)));
+    assert_eq!(back["watches"], 0);
+}
+
+/// A canvas with session `s1`'s boards `song`, a button `play`, and `talk`, a chat, for the tests of what was read
+/// (canvas #46): its process id.
+fn song_and_talk(place: &Place) -> u32 {
+    let started = pid(result(&place.run(&["start"])));
+    place.watch(started);
+    let document = place.dir.join("song.json");
+    fs::write(
+        &document,
+        json!({
+            "title": "Song",
+            "items": [{"id": "play", "content": {"kind": "button", "label": "Play", "value": "plays"}}],
+            "state": {"plays": 0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path = document.to_str().unwrap();
+    assert!(
+        place
+            .run(&["board", "apply", "song", "--file", path, "--session", "s1"])
+            .is_ok()
+    );
+    assert!(place.run(&["chat", "talk", "--session", "s1"]).is_ok());
+    started
+}
+
+#[test]
+fn a_press_while_say_wait_waits_for_the_reply_stays_unread_and_the_reply_is_read_once_say_printed_it()
+ {
+    let place = Place::new("heard-say");
+    let started = song_and_talk(&place);
+    let asking = on_a_thread(
+        &place,
+        &["say", "talk", "--stdin", "--wait", "20"],
+        b"Shall I start?\n",
+    );
+    let until = Instant::now() + Duration::from_secs(20);
+    while entries(&place) < 1 {
+        assert!(Instant::now() < until, "the agent's line did not come");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let waits = listening_of_s1_once(&place, |now| now["waiting"] == 1);
+
+    // A press on another board while `say --wait` waits: its page carries it, as a peek, and `say` reads on.
+    stand_in(&place, "song", json!([{"click": "play"}]));
+    let pressed = listening_of_s1_once(&place, |now| now["newest"] == 1 && now["waiting"] == 1);
+    thread::sleep(Duration::from_millis(300));
+    let still = listening_of_s1(&place).unwrap();
+    stand_in(
+        &place,
+        "talk",
+        json!([{"chat": "chat", "text": "Yes, start."}]),
+    );
+    let asked = asking.join().unwrap();
+    let reply = &result(&asked)["reply"];
+    let seq = reply["seq"].as_u64().unwrap();
+    let replied = listening_of_s1_once(&place, |now| now["read"] == seq);
+    assert!(place.run(&["stop"]).is_ok());
+    assert!(ends(started));
+    let kept_read = fs::read_to_string(place.state().join("events").join("s1.read.json")).unwrap();
+
+    assert_eq!(waits["read"], 0, "{waits}");
+    assert_eq!(
+        (&pressed["read"], &still["read"]),
+        (&json!(0), &json!(0)),
+        "the press is not read: {still}"
+    );
+    assert!(
+        still["looked"].is_f64(),
+        "the peek's page was a look: {still}"
+    );
+    assert_eq!(
+        (reply["by"].as_str(), seq),
+        (Some("stand_in"), 2),
+        "{reply}"
+    );
+    assert_eq!(replied["newest"], 2);
+    assert_eq!(
+        kept_read, r#"{"session":"s1","read":[[2,2]]}"#,
+        "only the reply was given to the agent"
+    );
+}
+
+#[test]
+fn a_waiting_events_call_whose_client_went_stops_listening_at_once_and_a_later_press_stays_unread()
+{
+    let place = Place::new("heard-gone");
+    song_and_talk(&place);
+    // A press first, so that the canvas holds the session's log; read by nobody.
+    stand_in(&place, "song", json!([{"click": "play"}]));
+    // An agent's `canvas events --wait 30`, killed after a second, as a harness interrupt would.
+    let mut waiting = UnixStream::connect(place.socket()).unwrap();
+    let call = Call::new(
+        Some(Id::new("s1").unwrap()),
+        Request::Events {
+            since: 1,
+            wait_secs: 30,
+            peek: false,
+            until: None,
+        },
+    );
+    writeln!(waiting, "{}", serde_json::to_string(&call).unwrap()).unwrap();
+    let waits = listening_of_s1_once(&place, |now| now["waiting"] == 1);
+    thread::sleep(Duration::from_secs(1));
+    let killed = Instant::now();
+    drop(waiting);
+    let gone = listening_of_s1_once(&place, |now| now["waiting"] == 0);
+    let noticed = killed.elapsed();
+    stand_in(&place, "song", json!([{"click": "play"}]));
+    thread::sleep(Duration::from_millis(300));
+    let after = listening_of_s1(&place).unwrap();
+
+    assert_eq!(waits["looked"], Value::Null, "{waits}");
+    assert!(noticed < Duration::from_secs(2), "{noticed:?}");
+    assert_eq!(
+        gone["looked"],
+        Value::Null,
+        "a call whose client went is no look: {gone}"
+    );
+    assert_eq!(
+        after,
+        json!({"session": "s1", "watches": 0, "waiting": 0, "read": 0, "newest": 2, "looked": null}),
+        "the later press is unread, and nobody listens"
     );
 }

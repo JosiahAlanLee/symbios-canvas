@@ -24,6 +24,11 @@
 //! stand-in, at the board's latest revision ([`rating::rate`]): the same pick as the last one at that revision records
 //! nothing, and any other records a `rating` event by the stand-in. The page has no tab bar, so the step presses no
 //! button of it.
+//!
+//! A `chat` step sends a line in the field of a feed with `chat` as the person sends one (canvas #45): a click into the
+//! field, the End key, the words typed and Enter, through the page's input, so that the field itself sends the line,
+//! which is kept as the feed's entry by the stand-in and recorded as a `chat` event by the stand-in ([`feeds::send`]).
+//! The spaces at a line's two ends are dropped, and a line that is blank then is not sent, as the field sends none.
 
 use std::collections::{HashMap, HashSet, hash_map};
 use std::thread;
@@ -32,13 +37,15 @@ use std::time::{Duration, Instant};
 use bevy::prelude::{Mut, Resource, World};
 use bevy_egui::egui;
 use symbios_canvas_protocol::{
-    Code, Failure, HeldContent, HeldItem, Id, MAX_NOTES, Size, StateRead, Step, check_note,
+    Code, Failure, HeldContent, HeldItem, Id, MAX_NOTES, Size, StateRead, Step, check_chat_line,
+    check_note,
 };
 
 use crate::boards::{Boards, Source, no_such_board};
 use crate::control::Waker;
 use crate::controls::{Controls, Place, pixel_at};
 use crate::events::EventLog;
+use crate::feeds;
 use crate::notes::{self, Spot};
 use crate::rating;
 use crate::shown::{Loader, Shown};
@@ -175,12 +182,25 @@ impl Pass<'_> {
     /// Draws the board's page once, as it is now, with `events`, and takes what the stand-in did through its controls
     /// as the window takes the person's ([`ui::take`]): the board's values take what they changed, each value on its
     /// own, each button pressed is a press event by the stand-in, and the actions it set off run.
+    ///
+    /// The page shows how the board stands with the agent of its session, as the window's does (canvas #46): the line
+    /// under its title, its items' marks and whether the stand-in's entries and notes were read.
     fn draw(
         &self,
         world: &mut World,
         page: &mut Page,
         events: Vec<egui::Event>,
     ) -> Result<(), Failure> {
+        let owned = world
+            .resource::<Boards>()
+            .find(self.session, self.board)
+            .map(crate::heard::owned)
+            .unwrap_or_default();
+        let heard = world.get_resource_mut::<EventLog>().map(|mut events| {
+            events
+                .heard(self.session, self.board, Instant::now(), &owned)
+                .0
+        });
         let boards = world.resource::<Boards>();
         let found = boards
             .find(self.session, self.board)
@@ -204,13 +224,18 @@ impl Pass<'_> {
             revision: found.revision,
             items: &found.items,
             layout: found.layout.as_ref(),
+            heard: heard.as_ref(),
         };
         let mut controls = Controls::live(
             &found.values,
             egui::Id::new(("board", self.session, self.board)),
         )
         .with_keys(&found.keys)
-        .with_notes(&found.notes.list);
+        .with_notes(&found.notes.list)
+        .with_feeds(self.session, &found.feeds);
+        if let Some(heard) = &heard {
+            controls = controls.with_heard(heard);
+        }
         let (shown, loader) = (&mut page.shown, &page.loader);
         page.ctx
             .run_ui(input, |ui| {
@@ -219,7 +244,8 @@ impl Pass<'_> {
                 });
             })
             .drop_without_applying_deltas();
-        let drawn = controls.finish();
+        let mut drawn = controls.finish();
+        let said = std::mem::take(&mut drawn.said);
         page.places = drawn.places;
         page.items = drawn.items;
         page.links = drawn.links;
@@ -229,6 +255,21 @@ impl Pass<'_> {
         page.disabled = drawn.disabled;
         page.no_value = drawn.no_value;
         page.images = drawn.images;
+        if !said.is_empty() {
+            world.resource_scope(|world, mut events: Mut<EventLog>| {
+                for (item, line) in &said {
+                    feeds::send(
+                        Source::StandIn,
+                        self.session,
+                        self.board,
+                        (item, line),
+                        &mut world.resource_mut::<Boards>(),
+                        &mut events,
+                    )?;
+                }
+                Ok::<(), Failure>(())
+            })?;
+        }
         if drawn.changed.is_empty() && drawn.pressed.is_empty() && drawn.runs.is_empty() {
             return Ok(());
         }
@@ -304,6 +345,19 @@ impl Pass<'_> {
             }
             Step::Type { text } => {
                 self.draw(world, page, vec![egui::Event::Text(text.clone())])?;
+            }
+            Step::Chat { item, text } => {
+                let spot = self.spot_now(page, index, item, [0.5, 0.5])?;
+                self.draw(world, page, vec![egui::Event::PointerMoved(spot)])?;
+                self.reached(page, index, item)?;
+                self.draw(world, page, vec![button(spot, true)])?;
+                self.draw(world, page, vec![button(spot, false)])?;
+                // On at the end of the words the field holds, as the person types on.
+                self.draw(world, page, vec![key(egui::Key::End, true)])?;
+                self.draw(world, page, vec![key(egui::Key::End, false)])?;
+                self.draw(world, page, vec![egui::Event::Text(text.clone())])?;
+                self.draw(world, page, vec![key(egui::Key::Enter, true)])?;
+                self.draw(world, page, vec![key(egui::Key::Enter, false)])?;
             }
             Step::Scroll { item, by } => {
                 let spot = self.centre_now(page, index, item)?;
@@ -781,6 +835,17 @@ fn aim(place: &Place, at: [f64; 2]) -> egui::Pos2 {
         )
 }
 
+/// A press, or a release, of `named`, with no key held with it.
+fn key(named: egui::Key, pressed: bool) -> egui::Event {
+    egui::Event::Key {
+        key: named,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
 /// A press, or a release, of the primary button at `spot`.
 fn button(spot: egui::Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton {
@@ -809,6 +874,33 @@ fn key_named(index: usize, name: &str) -> Result<egui::Key, Failure> {
             "name a key as egui does, such as Enter, Tab, Backspace, ArrowLeft or A",
         )
     })
+}
+
+/// Whether a `chat` step, the `index`th, can send a line in the field of `held`, an item of `board`: `held` is a feed
+/// with `chat`; each refusal is [`Code::BadRequest`], as for any other step that aims at what it cannot reach.
+fn check_chat(index: usize, board: &Id, held: &HeldItem) -> Result<(), Failure> {
+    let item = &held.id;
+    match held.content {
+        HeldContent::Feed { chat: true, .. } => Ok(()),
+        HeldContent::Feed { chat: false, .. } => Err(Failure::new(
+            Code::BadRequest,
+            format!(
+                "input[{index}]: the feed `{item}` has no field: its `chat` is false, and a `chat` step sends a line \
+                 in a feed's field"
+            ),
+            format!("put the feed with `\"chat\": true`; `canvas board get {board}` shows it"),
+        )),
+        _ => Err(Failure::new(
+            Code::BadRequest,
+            format!(
+                "input[{index}]: the item `{item}` is a {}, and a `chat` step sends a line in the field of a feed",
+                held.content.kind()
+            ),
+            format!(
+                "aim it at a feed with `chat`; `canvas board get {board}` lists the board's items with their kinds"
+            ),
+        )),
+    }
 }
 
 /// Whether a `click` step with `link`, the `index`th, can click the link `link` of `held`, an item of `board`: `held`
@@ -906,9 +998,15 @@ pub fn answer(
         .ok_or_else(|| no_such_board(board))?;
     let mut notes = found.notes.list.len();
     for (index, step) in input.iter().enumerate() {
-        // A note's text is checked as `note_add` checks one, first.
+        // A note's text is checked as `note_add` checks one, first, and a chat line's as the field takes one.
         if let Step::Note { text, .. } = step {
             check_note(text, None, None, None).map_err(|failure| Failure {
+                message: format!("input[{index}]: {}", failure.message),
+                ..failure
+            })?;
+        }
+        if let Step::Chat { text, .. } = step {
+            check_chat_line(text).map_err(|failure| Failure {
                 message: format!("input[{index}]: {}", failure.message),
                 ..failure
             })?;
@@ -929,9 +1027,15 @@ pub fn answer(
             if let Step::Link { link, .. } = step {
                 check_link(index, board, held, link)?;
             }
+            // A chat line goes into the field of a feed with `chat`.
+            if matches!(step, Step::Chat { .. }) {
+                check_chat(index, board, held)?;
+            }
             // A click reaches a control, or an item with a `do`, which runs as it is clicked; a drag only a control.
             let reaches = match step {
-                Step::Scroll { .. } | Step::Note { .. } | Step::Link { .. } => true,
+                Step::Scroll { .. } | Step::Note { .. } | Step::Link { .. } | Step::Chat { .. } => {
+                    true
+                }
                 Step::Click { .. } => {
                     matches!(held.content, HeldContent::Control(_)) || !held.actions.is_empty()
                 }
@@ -1035,6 +1139,11 @@ pub fn answer(
                 } => {
                     if index == 0 || page.images.contains_key(item) {
                         pass.image_spot(page, index, item, *at)?;
+                    }
+                }
+                Step::Chat { item, .. } => {
+                    if index == 0 || page.places.contains_key(item) {
+                        pass.spot(page, index, item, [0.5, 0.5])?;
                     }
                 }
                 Step::Note { .. } | Step::Type { .. } | Step::Key { .. } | Step::Rate { .. } => {}
@@ -1321,7 +1430,7 @@ mod tests {
         );
         assert_eq!(said[&id("buys")], StateValue::Number(0.0));
         assert_eq!(said[&id("says")], StateValue::Number(1.0));
-        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0, None);
         let labels: Vec<&str> = page
             .events
             .iter()
@@ -1360,7 +1469,7 @@ mod tests {
         )
         .unwrap();
 
-        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0, None);
         let presses: Vec<(u64, By, &EventKind)> = page
             .events
             .iter()
@@ -1475,7 +1584,7 @@ mod tests {
         assert_eq!(sent[&id("plays")], StateValue::Number(1.0));
         assert_eq!(sent[&id("notes")], StateValue::Text("hi".into()));
         assert_eq!(told[&id("story")], StateValue::Text("a\nb".into()));
-        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0, None);
         let events: Vec<(By, &EventKind)> = page
             .events
             .iter()
@@ -1528,7 +1637,7 @@ mod tests {
 
     /// The `point` of each `send` the session `s1` recorded, in order.
     fn points(world: &mut World) -> Vec<Option<[u32; 2]>> {
-        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0, None);
         page.events
             .iter()
             .map(|event| match &event.what {
@@ -1668,7 +1777,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let page = world.resource_mut::<EventLog>().page(&id("s1"), 0, None);
 
         assert_eq!(
             noted(&world),
@@ -1735,7 +1844,7 @@ mod tests {
         run(&mut world, json!([{"rate": "not_helpful"}]), None).unwrap();
         let seen: Vec<(By, EventKind)> = world
             .resource_mut::<EventLog>()
-            .page(&id("s1"), 0)
+            .page(&id("s1"), 0, None)
             .events
             .into_iter()
             .map(|event| (event.by, event.what))
@@ -2261,7 +2370,7 @@ mod tests {
             (&StateValue::Number(1.0), &StateValue::Number(0.0)),
             "the step before ran, and nothing was pressed for the covered one"
         );
-        let page = covered.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let page = covered.resource_mut::<EventLog>().page(&id("s1"), 0, None);
         let pressed: Vec<&EventKind> = page.events.iter().map(|event| &event.what).collect();
         assert_eq!(
             pressed,
@@ -2389,5 +2498,155 @@ mod tests {
             ),
             "the press of `back` before the refused step stays"
         );
+    }
+
+    /// The entries of the feed `chat` of the board `song`: number, writer and words.
+    fn chatted(world: &World) -> Vec<(u64, Source, String)> {
+        world
+            .resource::<Boards>()
+            .find(&id("s1"), &id("song"))
+            .unwrap()
+            .feeds
+            .get(&id("chat"))
+            .map(|feed| {
+                feed.entries
+                    .iter()
+                    .map(|entry| (entry.entry, entry.by, entry.spans[0].text.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_chat_step_sends_a_line_through_the_feeds_field_as_the_stand_ins_entry_and_chat_event() {
+        use symbios_canvas_protocol::{By, EventKind};
+        let dir = TestDir::new("stand-in-chat");
+        let mut world = canvas(
+            &dir,
+            vec![
+                control("chat", json!({"kind": "feed", "chat": true})),
+                button("play", "plays"),
+            ],
+            &json!({"plays": 0}),
+        );
+        run(
+            &mut world,
+            json!([{"chat": "chat", "text": "Yes, go"}, {"chat": "chat", "text": "   "}]),
+            None,
+        )
+        .unwrap();
+        // The blank line is not sent, and its spaces stay in the field: they go with the next line, as spaces at its
+        // start, which are dropped.
+        run(&mut world, json!([{"click": "play"}]), None).unwrap();
+        run(
+            &mut world,
+            json!([{"chat": "chat", "text": "ahead."}]),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            chatted(&world),
+            [
+                (1, Source::StandIn, "Yes, go".to_owned()),
+                (2, Source::StandIn, "ahead.".to_owned())
+            ],
+            "the blank line was not sent, and its spaces went with the next line, without them"
+        );
+        let events = world
+            .resource_mut::<EventLog>()
+            .page(&id("s1"), 0, None)
+            .events;
+        let chats: Vec<(By, EventKind)> = events
+            .into_iter()
+            .filter(|event| matches!(event.what, EventKind::Chat { .. }))
+            .map(|event| (event.by, event.what))
+            .collect();
+        assert_eq!(
+            chats,
+            [
+                (
+                    By::StandIn,
+                    EventKind::Chat {
+                        item: id("chat"),
+                        entry: 1,
+                        text: "Yes, go".into()
+                    }
+                ),
+                (
+                    By::StandIn,
+                    EventKind::Chat {
+                        item: id("chat"),
+                        entry: 2,
+                        text: "ahead.".into()
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_chat_step_on_no_feed_a_feed_without_chat_out_of_sight_or_past_the_cap_is_refused_before_any_step()
+     {
+        let dir = TestDir::new("stand-in-chat-refused");
+        let mut items: Vec<HeldItem> = (0..40)
+            .map(|number| button(&format!("b{number}"), "plays"))
+            .collect();
+        items.push(control("quiet", json!({"kind": "feed"})));
+        items.push(control("chat", json!({"kind": "feed", "chat": true})));
+        let layout = json!({"column": [{"column": (0..40).map(|number| json!({"item": format!("b{number}")})).collect::<Vec<_>>()},
+                                       {"item": "quiet"}, {"item": "chat"}]});
+        let mut world = laid_out(&dir, items, &json!({"plays": 0}), Some(layout));
+        let refused = |world: &mut World, step: serde_json::Value, size: Option<Size>| {
+            run(world, json!([{"click": "b0"}, step]), size).unwrap_err()
+        };
+
+        let no_feed = refused(&mut world, json!({"chat": "b1", "text": "hi"}), None);
+        let quiet = refused(&mut world, json!({"chat": "quiet", "text": "hi"}), None);
+        let long = refused(
+            &mut world,
+            json!({"chat": "chat", "text": "x".repeat(symbios_canvas_protocol::MAX_CHAT_LINE_BYTES + 1)}),
+            None,
+        );
+        let missing = refused(&mut world, json!({"chat": "gone", "text": "hi"}), None);
+        let first = run(
+            &mut world,
+            json!([{"chat": "chat", "text": "hi"}]),
+            Some(Size {
+                width: 400,
+                height: 200,
+            }),
+        )
+        .unwrap_err();
+
+        assert_eq!(no_feed.code, Code::BadRequest);
+        assert!(
+            no_feed
+                .message
+                .starts_with("input[1]: the item `b1` is a button"),
+            "{}",
+            no_feed.message
+        );
+        assert_eq!(quiet.code, Code::BadRequest);
+        assert!(
+            quiet.message.contains("its `chat` is false"),
+            "{}",
+            quiet.message
+        );
+        assert_eq!(long.code, Code::TooLarge);
+        assert!(long.message.starts_with("input[1]: "), "{}", long.message);
+        assert_eq!(missing.code, Code::NoSuchItem);
+        assert_eq!(first.code, Code::BadRequest);
+        assert!(first.message.contains("out of sight"), "{}", first.message);
+        assert_eq!(
+            world
+                .resource::<Boards>()
+                .find(&id("s1"), &id("song"))
+                .unwrap()
+                .values[&id("plays")],
+            StateValue::Number(0.0),
+            "no step ran"
+        );
+        assert_eq!(chatted(&world), []);
     }
 }

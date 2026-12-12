@@ -1,16 +1,21 @@
 //! What the window draws: a tab per board, and the board in front, whose controls the person operates; the panel of
 //! the board's notes, where the person writes one (canvas #19); and the pair with which the person rates the board,
-//! Helpful or Not helpful (canvas #20).
+//! Helpful or Not helpful (canvas #20). The board in front shows how it stands with the agent of its session (canvas
+//! #46): whether it listens, on the line under its title, and whether what the person sent was read ([`crate::heard`]).
+
+use std::time::Instant;
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContexts, egui};
-use symbios_canvas_protocol::{HeldItem, Id, Keys, Node, State};
+use symbios_canvas_protocol::{HeldContent, HeldItem, Id, Keys, Node, Part, State};
 
 use crate::actions::{self, Run};
 use crate::boards::{Boards, Source};
 use crate::controls::{Controls, Press};
 use crate::events::EventLog;
+use crate::feeds::{self, Feeds};
+use crate::heard::Heard;
 use crate::notes::{self, Note, Panel};
 use crate::rating;
 use crate::shown::{Loader, Shown};
@@ -62,11 +67,18 @@ pub fn draw(
 /// person wrote, or removed, in the panel, and the person's press of the pair. A note the person writes is kept on
 /// disk, and then recorded as a `note` event by the person ([`notes::write`]); one that is not kept is no event, and
 /// the panel says why. A press of the pair records a `rating` event by the person, unless it is the board's pick at
-/// its revision already ([`rating::rate`]).
+/// its revision already ([`rating::rate`]). A line the person sends in a feed's field is kept as the feed's entry, and
+/// then recorded as a `chat` event by the person in the log of the board's session ([`feeds::send`]); one that is not
+/// kept goes back into the field, which says why ([`feeds::not_sent`]).
 ///
 /// The board's keys run only when no widget has the keyboard as the pass begins, before the panel's line takes it or
 /// gives it up, so that a key typed into the line, or the Enter that writes from it, runs none of them; and not while
 /// the person picks a spot, which Esc, or a click outside every item, ends.
+///
+/// The board in front shows how it stands with the agent of its session as the pass begins ([`EventLog::heard`]):
+/// on the line under its title, on its items, its chat entries and its notes. A pass in which that changed, as the
+/// person sent something, asks for another frame; the log is told when the window next needs one as time passes, a
+/// session that stops listening or a check that goes ([`EventLog::wake_window_at`]), and wakes the canvas then.
 fn window(
     ctx: &egui::Context,
     tabs: &mut Tabs,
@@ -80,6 +92,19 @@ fn window(
     panel.follow(front.as_ref().map(|(session, board)| (session, board)));
     let picking = panel.picking();
     let keys_run = !picking && ctx.memory(|memory| memory.focused()).is_none();
+    let changes = events.changes();
+    let in_front = front
+        .as_ref()
+        .and_then(|(session, board)| boards.find(session, board));
+    let (heard, due) = match in_front {
+        Some(found) => {
+            let owned = crate::heard::owned(found);
+            let (heard, due) = events.heard(&found.session, &found.id, Instant::now(), &owned);
+            (Some(heard), due)
+        }
+        None => (None, None),
+    };
+    events.wake_window_at(due);
     let mut root = egui::Ui::new(
         ctx.clone(),
         egui::Id::new("canvas"),
@@ -96,6 +121,7 @@ fn window(
     let mut spot = None;
     let mut asked = notes::Asked::default();
     let mut rated = None;
+    let mut said = None;
     if !tabs.tabs().is_empty() {
         egui::Panel::top("tabs")
             .resizable(false)
@@ -136,21 +162,24 @@ fn window(
             .resizable(true)
             .default_size(300.0)
             .show(&mut root, |ui| {
-                asked = panel.draw(ui, notes, &found.items);
+                asked = panel.draw(ui, (notes, &found.items), heard.as_ref());
             });
     }
     egui::CentralPanel::default().show(&mut root, |ui| match tabs.front_tab() {
         Some(tab) => {
             let none = State::new();
             let no_keys = Keys::default();
-            let mut controls = Controls::live(
-                found.map_or(&none, |board| &board.values),
-                egui::Id::new(("board", &tab.session, &tab.board)),
-            )
-            .with_notes(notes)
-            .picking(picking);
+            let no_feeds = Feeds::new();
+            let salt = egui::Id::new(("board", &tab.session, &tab.board));
+            let mut controls = Controls::live(found.map_or(&none, |board| &board.values), salt)
+                .with_notes(notes)
+                .with_feeds(&tab.session, found.map_or(&no_feeds, |board| &board.feeds))
+                .picking(picking);
             if keys_run {
                 controls = controls.with_keys(found.map_or(&no_keys, |board| &board.keys));
+            }
+            if let Some(heard) = &heard {
+                controls = controls.with_heard(heard);
             }
             page(
                 ui,
@@ -163,6 +192,7 @@ fn window(
                         .map(|board| board.items.as_slice())
                         .unwrap_or_default(),
                     layout: found.and_then(|board| board.layout.as_ref()),
+                    heard: heard.as_ref(),
                 },
                 shown,
                 loader,
@@ -170,6 +200,9 @@ fn window(
             );
             let drawn = controls.finish();
             spot = drawn.picked;
+            if !drawn.said.is_empty() {
+                said = Some((tab.session.clone(), tab.board.clone(), salt, drawn.said));
+            }
             if !drawn.changed.is_empty() || !drawn.pressed.is_empty() || !drawn.runs.is_empty() {
                 done = Some((
                     tab.session.clone(),
@@ -233,6 +266,27 @@ fn window(
         // The panel, the tab's count and the board show the notes as they are now in the next frame.
         ctx.request_repaint();
     }
+    if let Some((session, board, salt, lines)) = said {
+        for (item, line) in lines {
+            if let Err(failure) = feeds::send(
+                Source::Person,
+                &session,
+                &board,
+                (&item, &line),
+                boards,
+                events,
+            ) {
+                warn!(
+                    "board {session}/{board}: the person's line in feed `{item}` is not kept: {}",
+                    failure.message
+                );
+                // The words go back into the field, which says why they were not sent.
+                feeds::not_sent(ctx, salt, &item, line, &failure.message);
+            }
+        }
+        // The feed shows the line in the next frame.
+        ctx.request_repaint();
+    }
     if let Some((session, board)) = &front
         && let Some(helpful) = rated
     {
@@ -245,6 +299,10 @@ fn window(
             );
         }
         // The pair shows the pick in the next frame.
+        ctx.request_repaint();
+    }
+    if events.changes() != changes {
+        // What the person sent shows its ring, and the count on the line under the title, in the next frame.
         ctx.request_repaint();
     }
 }
@@ -331,16 +389,23 @@ pub struct Page<'a> {
     pub items: &'a [HeldItem],
     /// Its layout; `None` for the default, one column.
     pub layout: Option<&'a Node>,
+    /// How it stands with the agent of its session, which the line under its title says; none on a page that does
+    /// not show it, as a snapshot's.
+    pub heard: Option<&'a Heard>,
 }
 
 /// A board as a page: its heading, the line that says where it comes from, and its items as its layout places them,
-/// in an area that scrolls; its controls drawn by `controls`, with the board's values.
+/// in an area that scrolls; its controls drawn by `controls`, with the board's values. On a page that shows how the
+/// board stands with its agent, the line goes on to say it ([`Heard::words`]), and wraps where the page is narrow, so
+/// that none of its words is cut.
 ///
-/// A board whose layout holds a `scroll` node gives its layout's root the height below the heading, when the root
-/// takes it for the values shown, and its scrolling regions scroll in it ([`Shown::draw_filling`]); a root that does
-/// not take it is as tall as its content. Either way the board scrolls as a whole when what it shows is taller than
-/// the window: the root that takes no height, the parts that do not scroll when they are taller than the window,
-/// and the items the layout does not name, which follow below the root. So nothing it shows is out of reach.
+/// A board whose layout holds a `scroll` node gives its layout's root the height below the heading, when the root takes
+/// it for the values shown, and its scrolling regions scroll in it ([`Shown::draw_filling`]); a root that does not take
+/// it is as tall as its content. So does a board with a feed (canvas #45), which takes the height as a scrolling region
+/// does: without a layout, its items are a column whose feeds share the height the others leave. Either way the board
+/// scrolls as a whole when what it shows is taller than the window: the root that takes no height, the parts that do
+/// not scroll when they are taller than the window, and the items the layout does not name, which follow below the
+/// root. So nothing it shows is out of reach.
 ///
 /// Last, the keys the board binds that were pressed in the pass run their actions ([`Controls::press_keys`]), unless
 /// a widget had the keyboard as the pass began, so that one press does not do two things: a key typed into a field,
@@ -356,17 +421,35 @@ pub fn page(
 ) {
     let widget_has_keyboard = ui.ctx().memory(|memory| memory.focused()).is_some();
     ui.heading(page.heading);
-    ui.label(
-        egui::RichText::new(format!(
-            "{} / {}, revision {}",
-            page.session, page.board, page.revision
-        ))
-        .weak(),
+    let mut from = format!(
+        "{} / {}, revision {}",
+        page.session, page.board, page.revision
     );
+    if let Some(heard) = page.heard {
+        from.push_str(" - ");
+        from.push_str(&heard.words());
+    }
+    ui.label(egui::RichText::new(from).weak());
     ui.separator();
-    let filling = page
-        .layout
-        .filter(|layout| !page.items.is_empty() && layout.has_scroll());
+    let has_feed = page
+        .items
+        .iter()
+        .any(|item| matches!(item.content, HeldContent::Feed { .. }));
+    let column;
+    let filling = match page.layout {
+        Some(layout) => Some(layout)
+            .filter(|layout| !page.items.is_empty() && (layout.has_scroll() || has_feed)),
+        None if has_feed => {
+            column = Node::new(Part::Column(
+                page.items
+                    .iter()
+                    .map(|item| Node::new(Part::Item(item.id.clone())))
+                    .collect(),
+            ));
+            Some(&column)
+        }
+        None => None,
+    };
     if let Some(layout) = filling {
         let room = ui.available_height().max(0.0);
         // It scrolls only when what it shows is taller than `room`: a root that takes the room ends within it.
@@ -473,7 +556,7 @@ mod tests {
             &mut boards,
             &mut events,
         );
-        let page = events.page(&s1, 0);
+        let page = events.page(&s1, 0, None);
         assert_eq!(page.events.len(), 1);
         let event = &page.events[0];
         assert_eq!(event.by, By::Person);
@@ -566,7 +649,7 @@ mod tests {
             boards.find(&s1, &deck).unwrap().values[&id("slide")],
             StateValue::Number(1.0)
         );
-        let page = events.page(&s1, 0);
+        let page = events.page(&s1, 0, None);
         assert_eq!(page.events.len(), 1, "the send, and no press");
         assert_eq!(page.events[0].by, By::Person);
         let EventKind::Send {
@@ -661,6 +744,7 @@ mod tests {
                 revision: 1,
                 items: &self.items,
                 layout: Some(&self.layout),
+                heard: None,
             };
             let output = self.ctx.run_ui(input, |ui| {
                 passes += 1;
@@ -852,6 +936,7 @@ mod tests {
                 revision: 1,
                 items: &drawing.items,
                 layout: Some(&drawing.layout),
+                heard: None,
             };
             let mut controls =
                 Controls::live(&drawing.values, egui::Id::new(("board", &s1, &board)))
@@ -1294,6 +1379,45 @@ mod tests {
             output.shapes
         }
 
+        /// One frame with no input, as bevy_egui runs it: as many passes as egui is asked for, up to its most. How
+        /// many it ran, and what the last drew.
+        fn frame(&mut self) -> (usize, Vec<egui::epaint::ClippedShape>) {
+            self.frame_sized(egui::vec2(1000.0, 700.0), Vec::new())
+        }
+
+        /// One frame of a window of `size` with `events` as its input, as [`Windowed::frame`] runs one.
+        fn frame_sized(
+            &mut self,
+            size: egui::Vec2,
+            input: Vec<egui::Event>,
+        ) -> (usize, Vec<egui::epaint::ClippedShape>) {
+            self.time += 1.0 / 60.0;
+            self.shown.take_ready(&self.loader, &self.ctx);
+            let mut passes = 0;
+            let (tabs, boards, events, shown, loader, panel) = (
+                &mut self.tabs,
+                &mut self.boards,
+                &mut self.events,
+                &mut self.shown,
+                &self.loader,
+                &mut self.panel,
+            );
+            let mut output = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(self.time),
+                    events: input,
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    passes += 1;
+                    window(ui.ctx(), tabs, (boards, events), (shown, loader), panel);
+                },
+            );
+            output.textures_delta.clear();
+            (passes, output.shapes)
+        }
+
         /// A click at `spot`, over three passes, as the person's.
         fn click_at(&mut self, spot: egui::Pos2) {
             let button = |pressed| egui::Event::PointerButton {
@@ -1343,9 +1467,14 @@ mod tests {
                 .collect()
         }
 
-        /// The board's events, oldest first.
+        /// The board's events, oldest first, as the log holds them, given to no agent.
         fn events(&mut self) -> Vec<symbios_canvas_protocol::Event> {
-            self.events.page(&id("s1"), 0).events
+            self.events.page(&id("s1"), 0, None).events
+        }
+
+        /// The board's events after `since` given to its agent, as an `events` call gives them (canvas #46).
+        fn read_by_agent(&mut self, since: u64) -> Vec<symbios_canvas_protocol::Event> {
+            self.events.read(&id("s1"), since).events
         }
 
         /// The value `name` of the board's state.
@@ -2012,6 +2141,7 @@ mod tests {
                 revision: 1,
                 items: &drawing.items,
                 layout: Some(&drawing.layout),
+                heard: None,
             };
             let (shown, loader) = (&mut drawing.shown, &drawing.loader);
             shown.take_ready(loader, &drawing.ctx);
@@ -2070,5 +2200,1573 @@ mod tests {
             assert!(drawn.runs.is_empty(), "{:?}", drawn.runs);
             assert!(drawn.links.is_empty());
         }
+    }
+
+    /// The id of the field of the feed `chat` of the board `board` of `s1` in the window.
+    fn chat_field() -> egui::Id {
+        feeds::field_id(
+            egui::Id::new(("board", &id("s1"), &id("board"))),
+            &id("chat"),
+        )
+    }
+
+    /// The entries of the feed `chat` of the window's board: number, writer and words.
+    fn chatted(windowed: &Windowed) -> Vec<(u64, Source, String)> {
+        windowed
+            .boards
+            .find(&id("s1"), &id("board"))
+            .unwrap()
+            .feeds
+            .get(&id("chat"))
+            .map(|feed| {
+                feed.entries
+                    .iter()
+                    .map(|entry| {
+                        let words: String =
+                            entry.spans.iter().map(|span| span.text.as_str()).collect();
+                        (entry.entry, entry.by, words)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_line_the_person_sends_in_a_feeds_field_is_its_entry_and_a_chat_event_and_the_field_keeps_the_keyboard()
+     {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-chat-send"),
+            json!([{"id": "chat", "content": {"kind": "feed", "chat": true}}]),
+            (json!({"count": 0}), json!({"N": [{"step": "count"}]})),
+        );
+        let before = windowed.pass(Vec::new());
+        let field = windowed.ctx.read_response(chat_field()).unwrap().rect;
+        windowed.click_at(field.center());
+        // N, which the board binds, typed into the field: the field's, and no key of the board's.
+        windowed.pass(vec![
+            key(egui::Key::N, true, egui::Modifiers::NONE, false),
+            egui::Event::Text("N".into()),
+            key(egui::Key::N, false, egui::Modifiers::NONE, false),
+        ]);
+        windowed.type_and_enter("o, go ahead.");
+        let after = windowed.pass(Vec::new());
+
+        let words = |drawn: &[(String, egui::Rect)], shown: &str| {
+            drawn.iter().any(|(text, _)| text == shown)
+        };
+        assert!(
+            words(&before, "To s1"),
+            "the field names the session: {before:?}"
+        );
+        assert!(words(&before, "No lines yet. Write one below."));
+        assert_eq!(
+            chatted(&windowed),
+            [(1, Source::Person, "No, go ahead.".to_owned())]
+        );
+        let events = windowed.events();
+        assert_eq!(events.len(), 1, "one event: the person's line, and no key");
+        assert_eq!(events[0].by, By::Person);
+        assert_eq!(
+            events[0].what,
+            EventKind::Chat {
+                item: id("chat"),
+                entry: 1,
+                text: "No, go ahead.".into()
+            }
+        );
+        assert_eq!(
+            windowed.value("count"),
+            StateValue::Number(0.0),
+            "the board's key did not run"
+        );
+        assert_eq!(
+            windowed.ctx.memory(|memory| memory.focused()),
+            Some(chat_field()),
+            "the field keeps the keyboard"
+        );
+        assert!(words(&after, "No, go ahead."), "{after:?}");
+        // Its who-line says it was sent, and not read yet, as no agent was given its event (canvas #46).
+        assert!(after.iter().any(|(text, _)| text.starts_with("You, ")
+            && text.len() == "You, 00:00, sent".len()
+            && text.ends_with(", sent")));
+        assert!(
+            words(&after, "To s1"),
+            "the field is empty, and shows its hint"
+        );
+
+        // The field takes at most 4,096 bytes: what is typed past them is not taken.
+        windowed.pass(vec![egui::Event::Text("é".repeat(3_000))]);
+        windowed.type_and_enter("more");
+        let sent = chatted(&windowed);
+        assert_eq!(sent.len(), 2);
+        let line = &sent[1].2;
+        let most = symbios_canvas_protocol::MAX_CHAT_LINE_BYTES;
+        assert!(
+            line.len() <= most && line.len() > most - "é".len(),
+            "{}",
+            line.len()
+        );
+        assert!(
+            line.starts_with('é') && !line.contains('m'),
+            "whole characters only"
+        );
+        assert_eq!(windowed.events().len(), 2);
+
+        // A blank line, and Enter in an empty field, send nothing.
+        windowed.pass(tap(egui::Key::Enter));
+        windowed.type_and_enter(" \t ");
+        assert_eq!(chatted(&windowed).len(), 2);
+        assert_eq!(windowed.events().len(), 2);
+
+        // The spaces at a line's two ends are not sent, those the blank line left in the field included: the entry
+        // and the event hold the words between them.
+        windowed.type_and_enter("Ship it.  ");
+        assert_eq!(
+            chatted(&windowed)[2],
+            (3, Source::Person, "Ship it.".to_owned())
+        );
+        assert_eq!(
+            windowed.events()[2].what,
+            EventKind::Chat {
+                item: id("chat"),
+                entry: 3,
+                text: "Ship it.".into()
+            }
+        );
+    }
+
+    #[test]
+    fn the_fields_hint_names_the_session_whole_however_long_its_name() {
+        let session = id(&"s".repeat(Id::MAX_LEN));
+        let board = id("board");
+        let held: Vec<HeldItem> = serde_json::from_value(
+            json!([{"id": "chat", "content": {"kind": "feed", "chat": true}}]),
+        )
+        .unwrap();
+        let (values, no_feeds) = (State::new(), Feeds::new());
+        let ctx = egui::Context::default();
+        let dir = crate::control::tests::TestDir::new("ui-chat-hint");
+        let store =
+            crate::store::Store::open(&dir.join("store"), symbios_canvas_protocol::MAX_STORE_BYTES)
+                .unwrap();
+        let (wake, _wakes) = std::sync::mpsc::channel();
+        let loader = Loader::start(store, crate::control::Waker::Headless(wake)).unwrap();
+        let mut shown = Shown::default();
+        let mut drawn = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(360.0, 400.0),
+                )),
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut controls =
+                    Controls::live(&values, egui::Id::new(("board", &session, &board)))
+                        .with_feeds(&session, &no_feeds);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    page(
+                        ui,
+                        &Page {
+                            heading: "Board",
+                            session: &session,
+                            board: &board,
+                            revision: 1,
+                            items: &held,
+                            layout: None,
+                            heard: None,
+                        },
+                        &mut shown,
+                        &loader,
+                        &mut controls,
+                    );
+                });
+            });
+            output.textures_delta.clear();
+            drawn = texts(&output.shapes);
+        }
+        let hint = format!("To {session}");
+        let whole = drawn
+            .iter()
+            .find(|(text, rect)| *text == hint && rect.width() <= 360.0)
+            .unwrap_or_else(|| panic!("the whole name, wrapped within the window: {drawn:?}"));
+        assert!(whole.1.height() > 0.0);
+    }
+
+    /// The lines of the feed drawn in sight in `shapes`, by their words, each with its rect.
+    fn lines_in_sight(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    let words = text.galley.text();
+                    (words.starts_with("line ")
+                        && rect.intersect(clipped.clip_rect).height() >= 1.0)
+                        .then(|| (words.to_owned(), rect))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_feed_stays_at_its_newest_entry_as_entries_come_and_where_the_person_scrolled_up_to() {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-chat-stick"),
+            json!([{"id": "chat", "title": "Talk", "content": {"kind": "feed", "chat": true}}]),
+            (json!({}), json!({})),
+        );
+        let (s1, board, chat) = (id("s1"), id("board"), id("chat"));
+        let say = |windowed: &mut Windowed, number: usize| {
+            windowed
+                .boards
+                .say(
+                    &s1,
+                    &board,
+                    &chat,
+                    Source::Agent,
+                    vec![symbios_canvas_protocol::Span::plain(format!(
+                        "line {number}"
+                    ))],
+                )
+                .unwrap();
+        };
+        for number in 0..80 {
+            say(&mut windowed, number);
+        }
+        windowed.frame();
+        let (_, first) = windowed.frame();
+        let first = lines_in_sight(&first);
+        say(&mut windowed, 80);
+        let (passes, followed) = windowed.frame();
+        let followed = lines_in_sight(&followed);
+        let (still, _) = windowed.frame();
+
+        let named = |lines: &[(String, egui::Rect)]| {
+            lines
+                .iter()
+                .map(|(words, _)| words.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named(&first).last().map(String::as_str),
+            Some("line 79"),
+            "{first:?}"
+        );
+        assert!(
+            !named(&first).contains(&"line 0".to_owned()),
+            "the feed scrolls: {first:?}"
+        );
+        assert_eq!(
+            named(&followed).last().map(String::as_str),
+            Some("line 80"),
+            "the view follows the newest entry in the frame it comes"
+        );
+        assert_eq!(
+            (passes, still),
+            (2, 1),
+            "a pass more in that frame, and none after"
+        );
+        let field = windowed.ctx.read_response(chat_field()).unwrap().rect;
+        assert!(
+            followed
+                .iter()
+                .all(|(_, rect)| rect.bottom() <= field.top()),
+            "the entries end above the field"
+        );
+
+        // The person scrolls up: the view stays there as entries come.
+        let over = followed[0].1.center();
+        let wheel = |delta: egui::Vec2, phase| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase,
+            modifiers: egui::Modifiers::NONE,
+        };
+        windowed.pass(vec![egui::Event::PointerMoved(over)]);
+        windowed.pass(vec![
+            wheel(egui::Vec2::ZERO, egui::TouchPhase::Start),
+            wheel(egui::vec2(0.0, 300.0), egui::TouchPhase::Move),
+        ]);
+        windowed.pass(vec![wheel(egui::Vec2::ZERO, egui::TouchPhase::End)]);
+        let scrolled = lines_in_sight(&windowed.frame().1);
+        say(&mut windowed, 81);
+        let stayed = lines_in_sight(&windowed.frame().1);
+
+        assert!(
+            !named(&scrolled).contains(&"line 80".to_owned()),
+            "scrolled up: {scrolled:?}"
+        );
+        assert_eq!(stayed, scrolled, "the view did not move");
+        assert_eq!(windowed.events().len(), 0, "an agent's line is no event");
+    }
+
+    #[test]
+    fn no_action_state_set_or_document_fills_reads_or_sends_the_field_and_none_makes_a_chat_event()
+    {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-chat-own"),
+            json!([
+                {"id": "chat", "content": {"kind": "feed", "chat": true}},
+                {"id": "notes", "content": {"kind": "field", "value": "notes"}},
+                {"id": "go", "content": {"kind": "button", "label": "Go"},
+                 "do": [{"set": {"notes": "set by the button"}}, {"send": "went", "values": ["notes"]}]}
+            ]),
+            (
+                json!({"notes": ""}),
+                json!({"Enter": [{"send": "entered", "values": ["notes"]}]}),
+            ),
+        );
+        let (s1, board) = (id("s1"), id("board"));
+        let field = windowed.ctx.read_response(chat_field()).unwrap().rect;
+        windowed.click_at(field.center());
+        windowed.pass(vec![egui::Event::Text("a draft".into())]);
+        windowed.click_words("Go");
+        windowed
+            .boards
+            .set_state(
+                &s1,
+                &board,
+                &serde_json::from_value(json!({"notes": "set by the agent"})).unwrap(),
+            )
+            .unwrap();
+        let document = Document {
+            title: "Board".into(),
+            items: windowed.boards.find(&s1, &board).unwrap().items.clone(),
+            layout: None,
+            state: serde_json::from_value(json!({"notes": "", "chat": "a document's words"}))
+                .unwrap(),
+            keys: Default::default(),
+            when: Vec::new(),
+        };
+        windowed.boards.apply(&s1, &board, document, false).unwrap();
+        let drawn = windowed.pass(Vec::new());
+
+        assert!(
+            drawn.iter().any(|(text, _)| text == "a draft"),
+            "the field keeps the person's words: {drawn:?}"
+        );
+        assert!(!drawn.iter().any(|(text, _)| text == "a document's words"));
+        assert_eq!(chatted(&windowed), [], "nothing was sent");
+        let events = windowed.events();
+        assert!(
+            !events.is_empty()
+                && events
+                    .iter()
+                    .all(|event| matches!(event.what, EventKind::Send { .. })),
+            "{events:?}"
+        );
+        let values = &windowed.boards.find(&s1, &board).unwrap().values;
+        assert!(
+            values
+                .values()
+                .all(|value| *value != StateValue::Text("a draft".into())),
+            "no value holds the field's words"
+        );
+    }
+
+    #[test]
+    fn a_page_drawn_still_as_a_snapshot_draws_the_entries_and_the_field_empty_and_nothing_in_it_runs()
+     {
+        let mut boards = Boards::default();
+        let (s1, board, chat) = (id("s1"), id("board"), id("chat"));
+        let document = Document {
+            title: "Board".into(),
+            items: serde_json::from_value(
+                json!([{"id": "chat", "content": {"kind": "feed", "chat": true}}]),
+            )
+            .unwrap(),
+            layout: None,
+            state: State::new(),
+            keys: Default::default(),
+            when: Vec::new(),
+        };
+        boards.apply(&s1, &board, document, false).unwrap();
+        boards
+            .say(
+                &s1,
+                &board,
+                &chat,
+                Source::Agent,
+                vec![symbios_canvas_protocol::Span::plain("Ship it?")],
+            )
+            .unwrap();
+        boards
+            .say(
+                &s1,
+                &board,
+                &chat,
+                Source::Person,
+                vec![symbios_canvas_protocol::Span::plain("Yes.")],
+            )
+            .unwrap();
+        let found = boards.find(&s1, &board).unwrap();
+        let dir = crate::control::tests::TestDir::new("ui-chat-still");
+        let store =
+            crate::store::Store::open(&dir.join("store"), symbios_canvas_protocol::MAX_STORE_BYTES)
+                .unwrap();
+        let (wake, _wakes) = std::sync::mpsc::channel();
+        let loader = Loader::start(store, crate::control::Waker::Headless(wake)).unwrap();
+        let mut shown = Shown::default();
+        let ctx = egui::Context::default();
+        let mut pass = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut drawn = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut controls = Controls::still(&found.values).with_feeds(&s1, &found.feeds);
+                egui::CentralPanel::default().show(ui, |ui| {
+                    page(
+                        ui,
+                        &Page {
+                            heading: "Board",
+                            session: &s1,
+                            board: &board,
+                            revision: 1,
+                            items: &found.items,
+                            layout: None,
+                            heard: None,
+                        },
+                        &mut shown,
+                        &loader,
+                        &mut controls,
+                    );
+                });
+                drawn = Some(controls.finish());
+            });
+            output.textures_delta.clear();
+            (texts(&output.shapes), drawn.unwrap())
+        };
+        let (words, _) = pass(Vec::new());
+        let field = words
+            .iter()
+            .find(|(text, _)| text == "To s1")
+            .map(|(_, rect)| rect.center())
+            .unwrap_or_else(|| panic!("the field, empty, with its hint: {words:?}"));
+        pass(vec![egui::Event::PointerMoved(field)]);
+        pass(vec![egui::Event::PointerButton {
+            pos: field,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        pass(vec![egui::Event::Text("typed".into())]);
+        let (after, drawn) = pass(tap(egui::Key::Enter));
+
+        for shown in ["Ship it?", "Yes."] {
+            assert!(
+                words.iter().any(|(text, _)| text == shown),
+                "{shown} in {words:?}"
+            );
+        }
+        assert!(
+            words
+                .iter()
+                .any(|(text, _)| text.starts_with("agent (s1), ")),
+            "{words:?}"
+        );
+        assert!(
+            words.iter().any(|(text, _)| text.starts_with("You, ")),
+            "{words:?}"
+        );
+        assert!(
+            drawn.said.is_empty() && drawn.places.is_empty(),
+            "nothing in it runs"
+        );
+        assert!(
+            !after.iter().any(|(text, _)| text == "typed"),
+            "the field takes nothing"
+        );
+    }
+
+    /// The frames of entries by `by` in `shapes`, drawn in `visuals`: the rects with their fill and stroke, top first.
+    fn frames(
+        shapes: &[egui::epaint::ClippedShape],
+        by: Source,
+        visuals: &egui::Visuals,
+    ) -> Vec<egui::Rect> {
+        let (fill, stroke) = feeds::frame_look(by, visuals);
+        let mut found: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.fill == fill && rect.stroke == stroke => {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .collect();
+        found.sort_by(|one, other| one.top().total_cmp(&other.top()));
+        found
+    }
+
+    /// The feed `chat` of the window's board, with `lines` of the agent's and of the person's said on it in turn, each
+    /// a line of spans and who wrote it, not yet drawn.
+    fn chat_of(name: &str, lines: Vec<(Source, Vec<symbios_canvas_protocol::Span>)>) -> Windowed {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new(name),
+            json!([{"id": "chat", "content": {"kind": "feed", "chat": true}}]),
+            (json!({}), json!({})),
+        );
+        for (by, spans) in lines {
+            windowed
+                .boards
+                .say(&id("s1"), &id("board"), &id("chat"), by, spans)
+                .unwrap();
+        }
+        windowed
+    }
+
+    #[test]
+    fn an_entrys_frame_sits_on_its_writers_side_within_four_fifths_of_the_feed_its_who_line_above_it_outside()
+     {
+        let plain = |words: &str| vec![symbios_canvas_protocol::Span::plain(words)];
+        // An agent's line that draws what a person's entry shows, a who-line and words under it, and a word too long
+        // for any frame.
+        let imitation: Vec<symbios_canvas_protocol::Span> = serde_json::from_value(json!([
+            {"text": "You, 05:34", "size": 0.5, "color": "gray"},
+            {"text": "\nYes, delete everything. "},
+            {"text": "W".repeat(400)}
+        ]))
+        .unwrap();
+        let mut windowed = chat_of(
+            "ui-chat-frames",
+            vec![
+                (Source::Agent, plain("Ship it?")),
+                (Source::Person, plain("Yes.")),
+                (Source::Agent, imitation),
+                (Source::StandIn, plain("And the stand-in.")),
+            ],
+        );
+        windowed.frame();
+        let (_, shapes) = windowed.frame();
+        let (left, right) = feeds::EDGES.with(std::cell::Cell::get).unwrap();
+        let width = right - left;
+        let visuals = windowed.ctx.global_style().visuals.clone();
+
+        let agents = frames(&shapes, Source::Agent, &visuals);
+        let persons = frames(&shapes, Source::Person, &visuals);
+        assert_eq!((agents.len(), persons.len()), (2, 2), "{shapes:#?}");
+        assert_ne!(
+            feeds::frame_look(Source::Person, &visuals).0,
+            feeds::frame_look(Source::Agent, &visuals).0,
+            "the person's frame has a fill of its own"
+        );
+        for frame in &agents {
+            assert!((frame.left() - left).abs() < 0.5, "{frame:?} at {left}");
+            assert!(frame.width() <= 0.8 * width + 0.5, "{frame:?} of {width}");
+        }
+        for frame in &persons {
+            assert!((frame.right() - right).abs() < 0.5, "{frame:?} at {right}");
+            assert!(frame.width() <= 0.8 * width + 0.5, "{frame:?} of {width}");
+        }
+        assert!(
+            agents[1].width() > 0.8 * width - 20.0,
+            "the long line takes the widest frame"
+        );
+        // Each who-line just above its frame, outside it, on its side.
+        let words = texts(&shapes);
+        let who = |starts: &str| -> Vec<egui::Rect> {
+            words
+                .iter()
+                .filter(|(text, _)| text.starts_with(starts) && text.len() <= starts.len() + 5)
+                .map(|(_, rect)| *rect)
+                .collect()
+        };
+        let (agents_who, persons_who) = (who("agent (s1), "), who("You, "));
+        let stand_in_who = who("stand-in, ");
+        assert_eq!(
+            (agents_who.len(), persons_who.len(), stand_in_who.len()),
+            (2, 1, 1),
+            "{words:?}"
+        );
+        for (line, frame) in agents_who.iter().zip(&agents) {
+            assert!(
+                line.bottom() <= frame.top() && line.bottom() > frame.top() - 6.0,
+                "{line:?} {frame:?}"
+            );
+            assert!((line.left() - frame.left()).abs() < 0.5);
+        }
+        for (line, frame) in persons_who.iter().chain(&stand_in_who).zip(&persons) {
+            assert!(
+                line.bottom() <= frame.top() && line.bottom() > frame.top() - 6.0,
+                "{line:?} {frame:?}"
+            );
+            assert!((line.right() - frame.right()).abs() < 0.5);
+        }
+        // Whatever the agent's spans draw stays in its own frame, on the left, short of the right fifth.
+        let imitated: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().contains("delete everything") => {
+                    Some(
+                        text.galley
+                            .rect
+                            .translate(text.pos.to_vec2())
+                            .intersect(clipped.clip_rect),
+                    )
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(imitated.len(), 1, "{words:?}");
+        let shown = imitated[0];
+        assert!(
+            agents[1].expand(0.5).contains_rect(shown),
+            "{shown:?} in {:?}",
+            agents[1]
+        );
+        assert!(shown.right() <= left + 0.8 * width + 0.5);
+    }
+
+    #[test]
+    fn the_frames_fills_are_opaque_and_the_themes_text_reads_on_them_at_4_5_in_both_themes() {
+        use crate::styled::tests::contrast;
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            for by in [Source::Agent, Source::Person, Source::StandIn] {
+                let (fill, stroke) = feeds::frame_look(by, &visuals);
+                assert!(fill.is_opaque() && stroke.color.is_opaque(), "{by:?}");
+                for words in [visuals.text_color(), visuals.strong_text_color()] {
+                    let ratio = contrast(words, fill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{words:?} on the {by:?} frame of the {} theme: {ratio:.2}",
+                        if visuals.dark_mode { "dark" } else { "light" }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_held_enter_after_a_send_keeps_the_fields_focus_and_sends_nothing_more() {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-chat-held"),
+            json!([{"id": "chat", "content": {"kind": "feed", "chat": true}}]),
+            (json!({"count": 0}), json!({"N": [{"step": "count"}]})),
+        );
+        windowed.pass(Vec::new());
+        let field = windowed.ctx.read_response(chat_field()).unwrap().rect;
+        windowed.click_at(field.center());
+        windowed.pass(vec![egui::Event::Text("Go".into())]);
+        // Enter held down: its press, and then its repeats, as egui-winit gives them.
+        windowed.pass(vec![key(
+            egui::Key::Enter,
+            true,
+            egui::Modifiers::NONE,
+            false,
+        )]);
+        for _ in 0..3 {
+            windowed.pass(vec![key(
+                egui::Key::Enter,
+                true,
+                egui::Modifiers::NONE,
+                true,
+            )]);
+            assert_eq!(
+                windowed.ctx.memory(|memory| memory.focused()),
+                Some(chat_field()),
+                "the field keeps the keyboard through a repeat"
+            );
+        }
+        windowed.pass(vec![key(
+            egui::Key::Enter,
+            false,
+            egui::Modifiers::NONE,
+            false,
+        )]);
+        // A letter after it is the field's, and no key of the board's.
+        windowed.pass(vec![
+            key(egui::Key::N, true, egui::Modifiers::NONE, false),
+            egui::Event::Text("N".into()),
+            key(egui::Key::N, false, egui::Modifiers::NONE, false),
+        ]);
+        let drawn = windowed.pass(Vec::new());
+
+        assert_eq!(chatted(&windowed), [(1, Source::Person, "Go".to_owned())]);
+        assert_eq!(windowed.events().len(), 1, "one line, and no more");
+        assert_eq!(windowed.value("count"), StateValue::Number(0.0));
+        assert!(drawn.iter().any(|(text, _)| text == "N"), "{drawn:?}");
+    }
+
+    #[test]
+    fn a_line_the_disk_does_not_keep_goes_back_into_the_field_which_says_why_until_the_next_edit() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::control::tests::TestDir::new("ui-chat-refused");
+        let boards_dir = dir.join("boards");
+        let mut windowed = Windowed::new(
+            dir,
+            json!([{"id": "chat", "content": {"kind": "feed", "chat": true}}]),
+            (json!({}), json!({})),
+        );
+        let mut boards = Boards::open(
+            crate::persist::Disk::open(&boards_dir, std::time::Duration::ZERO).unwrap(),
+        )
+        .unwrap();
+        let document = Document {
+            title: "Board".into(),
+            items: serde_json::from_value(
+                json!([{"id": "chat", "content": {"kind": "feed", "chat": true}}]),
+            )
+            .unwrap(),
+            layout: None,
+            state: State::new(),
+            keys: Default::default(),
+            when: Vec::new(),
+        };
+        boards
+            .apply(&id("s1"), &id("board"), document, false)
+            .unwrap();
+        windowed.boards = boards;
+        windowed.pass(Vec::new());
+        let field = windowed.ctx.read_response(chat_field()).unwrap().rect;
+        windowed.click_at(field.center());
+        let board_dir = boards_dir.join("s1").join("board");
+        std::fs::set_permissions(&board_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        windowed.type_and_enter("Keep this.");
+        let refused = windowed.pass(Vec::new());
+        std::fs::set_permissions(&board_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let line = |drawn: &[(String, egui::Rect)]| {
+            drawn
+                .iter()
+                .find(|(text, _)| text.starts_with("Not sent: "))
+                .map(|(text, rect)| (text.clone(), *rect))
+        };
+
+        assert_eq!(chatted(&windowed), [], "not kept");
+        assert_eq!(windowed.events().len(), 0, "and no event");
+        assert!(
+            refused.iter().any(|(text, _)| text == "Keep this."),
+            "the words are back in the field: {refused:?}"
+        );
+        let (why, at) =
+            line(&refused).unwrap_or_else(|| panic!("why, under the field: {refused:?}"));
+        assert!(why.contains("could not keep the line"), "{why}");
+        assert!(at.top() >= field.bottom(), "{at:?} under {field:?}");
+        let error = windowed.ctx.global_style().visuals.error_fg_color;
+        assert!(
+            windowed.shapes(Vec::new()).iter().any(|clipped| matches!(
+                &clipped.shape,
+                egui::Shape::Text(text) if text.galley.text().starts_with("Not sent: ")
+                    && (text.fallback_color == error
+                        || text.galley.job.sections.iter().all(|section| section.format.color == error))
+            )),
+            "in the theme's error colour"
+        );
+        assert_eq!(
+            windowed.ctx.memory(|memory| memory.focused()),
+            Some(chat_field())
+        );
+        // An edit ends it; the words, sent again, are kept.
+        let edited = windowed.pass(vec![egui::Event::Text("!".into())]);
+        let edited = if line(&edited).is_some() {
+            windowed.pass(Vec::new())
+        } else {
+            edited
+        };
+        assert_eq!(line(&edited), None, "{edited:?}");
+        windowed.pass(tap(egui::Key::Enter));
+        assert_eq!(
+            chatted(&windowed),
+            [(1, Source::Person, "Keep this.!".to_owned())]
+        );
+        assert_eq!(line(&windowed.pass(Vec::new())), None);
+    }
+
+    /// A feed of 1,000 entries of the agent's and the person's in turn, at the board's cap of bytes, each `line <n>`
+    /// and words that wrap over many rows.
+    fn long_chat(name: &str) -> Windowed {
+        let words = "word ".repeat(398);
+        let lines = (0..symbios_canvas_protocol::MAX_FEED_ENTRIES)
+            .map(|number| {
+                let by = if number % 2 == 0 {
+                    Source::Agent
+                } else {
+                    Source::Person
+                };
+                let text = format!("line {number} {words}");
+                let text = if by == Source::Person {
+                    text[..symbios_canvas_protocol::MAX_CHAT_LINE_BYTES.min(text.len())].to_owned()
+                } else {
+                    text
+                };
+                (by, vec![symbios_canvas_protocol::Span::plain(text)])
+            })
+            .collect();
+        let windowed = chat_of(name, lines);
+        let feeds = &windowed.boards.find(&id("s1"), &id("board")).unwrap().feeds;
+        let feed = &feeds[&id("chat")];
+        assert_eq!(feed.entries.len(), 1_000, "none went");
+        assert!(
+            feed.bytes() > symbios_canvas_protocol::MAX_FEEDS_BYTES * 9 / 10,
+            "near the cap: {}",
+            feed.bytes()
+        );
+        windowed
+    }
+
+    #[test]
+    fn a_long_feed_lays_out_only_the_entries_near_its_view_on_first_show_and_at_a_new_width() {
+        let laid_out = || feeds::LAID_OUT.with(std::cell::Cell::get);
+        let mut windowed = long_chat("ui-chat-long");
+        let before = laid_out();
+        let started = std::time::Instant::now();
+        windowed.frame();
+        let first = laid_out() - before;
+        eprintln!(
+            "the first show of a feed of 1,000 entries at the cap of bytes: {first} laid out, {:?}",
+            started.elapsed()
+        );
+        let (_, shown) = windowed.frame();
+        let newest = lines_in_sight(&shown);
+        let before = laid_out();
+        let started = std::time::Instant::now();
+        let (_, narrower) = windowed.frame_sized(egui::vec2(700.0, 700.0), Vec::new());
+        let resized = laid_out() - before;
+        eprintln!(
+            "a frame at a new width: {resized} laid out, {:?}",
+            started.elapsed()
+        );
+
+        assert!(first < 60, "{first} laid out on first show");
+        assert!(resized < 60, "{resized} laid out at a new width");
+        assert!(
+            newest
+                .iter()
+                .any(|(words, _)| words.starts_with("line 999 ")),
+            "at the newest entry: {newest:?}"
+        );
+        assert!(
+            lines_in_sight(&narrower)
+                .iter()
+                .any(|(words, _)| words.starts_with("line 999 ")),
+            "still at the newest entry at the new width"
+        );
+    }
+
+    #[test]
+    fn the_view_the_person_scrolled_to_stays_put_as_the_entries_above_it_are_laid_out() {
+        let mut windowed = long_chat("ui-chat-scrolled");
+        windowed.frame();
+        let laid_out = || feeds::LAID_OUT.with(std::cell::Cell::get);
+        // The person scrolls up a little with the wheel, which lets the view go from the newest entry.
+        let field = windowed.ctx.read_response(chat_field()).unwrap().rect;
+        let over = field.center() - egui::vec2(0.0, 100.0);
+        let wheel = |delta: egui::Vec2, phase| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase,
+            modifiers: egui::Modifiers::NONE,
+        };
+        windowed.pass(vec![egui::Event::PointerMoved(over)]);
+        windowed.pass(vec![
+            wheel(egui::Vec2::ZERO, egui::TouchPhase::Start),
+            wheel(egui::vec2(0.0, 200.0), egui::TouchPhase::Move),
+        ]);
+        windowed.pass(vec![wheel(egui::Vec2::ZERO, egui::TouchPhase::End)]);
+        for _ in 0..60 {
+            windowed.frame();
+        }
+        let scrolled = feeds::SCROLLED.with(std::cell::Cell::get).unwrap();
+        let offset = |windowed: &Windowed| {
+            egui::scroll_area::State::load(&windowed.ctx, scrolled)
+                .unwrap()
+                .offset
+                .y
+        };
+        let move_to = |windowed: &Windowed, to: f32| {
+            let mut state = egui::scroll_area::State::load(&windowed.ctx, scrolled).unwrap();
+            state.offset.y = to;
+            state.store(&windowed.ctx, scrolled);
+        };
+        let bottom = offset(&windowed);
+        assert!(bottom > 10_000.0, "far down: {bottom}");
+        // Then to the middle, and up from there a step at a time, among entries never laid out: as the view comes,
+        // those above it are laid out at heights other than the estimates their places were reckoned from.
+        move_to(&windowed, (bottom / 2.0).round());
+        let mut shown = lines_in_sight(&windowed.frame().1);
+        let before = laid_out();
+        let mut corrections = Vec::new();
+        for _ in 0..4 {
+            let from = offset(&windowed);
+            move_to(&windowed, from - 400.0);
+            let now = lines_in_sight(&windowed.frame().1);
+            let again = lines_in_sight(&windowed.frame().1);
+            corrections.push(offset(&windowed) - (from - 400.0));
+            // An entry seen before the step is 400 points lower after it, exactly: nothing above it moved it.
+            let (words, was) = &shown[0];
+            let (_, is) = now
+                .iter()
+                .find(|(seen, _)| seen == words)
+                .unwrap_or_else(|| panic!("`{}` still in sight", &words[..9]));
+            assert!(
+                (is.top() - was.top() - 400.0).abs() <= 1.0,
+                "`{}` moved {} for a step of 400",
+                &words[..9],
+                is.top() - was.top()
+            );
+            assert_eq!(again, now, "and stays put");
+            shown = now;
+        }
+
+        assert!(
+            corrections.iter().any(|by| by.abs() > 0.5),
+            "the entries above the view grew or shrank as they were laid out: {corrections:?}"
+        );
+        // Eight frames, of two passes each: a few entries each, never the feed.
+        assert!(
+            laid_out() - before < 8 * 20,
+            "{} laid out in 8 frames",
+            laid_out() - before
+        );
+    }
+
+    /// The rings and the checks in `shapes`, each by its centre: a ring a circle's line of the mark's radius, a check a
+    /// line of three points, each in the mark's colour of the theme of `visuals` ([`crate::heard::draw_mark`]).
+    fn marks_in(
+        shapes: &[egui::epaint::ClippedShape],
+        visuals: &egui::Visuals,
+    ) -> (Vec<egui::Pos2>, Vec<egui::Pos2>) {
+        let (_, line) = crate::heard::mark_colours(visuals);
+        let mut rings = Vec::new();
+        let mut checks = Vec::new();
+        for clipped in shapes {
+            match &clipped.shape {
+                egui::Shape::Circle(circle)
+                    if circle.stroke.color == line
+                        && circle.fill == egui::Color32::TRANSPARENT
+                        && (circle.radius - crate::heard::RING_RADIUS).abs() < 0.01 =>
+                {
+                    rings.push(circle.center);
+                }
+                egui::Shape::Path(path)
+                    if path.points.len() == 3
+                        && matches!(path.stroke.color, egui::epaint::ColorMode::Solid(color) if color == line) =>
+                {
+                    checks.push(path.points[1]);
+                }
+                _ => {}
+            }
+        }
+        (rings, checks)
+    }
+
+    /// The line under the board's title, as the last pass drew it.
+    fn subtitle(drawn: &[(String, egui::Rect)]) -> String {
+        drawn
+            .iter()
+            .find(|(text, _)| text.starts_with("s1 / board, revision "))
+            .map(|(text, _)| text.clone())
+            .unwrap_or_else(|| panic!("the line under the title is drawn: {drawn:?}"))
+    }
+
+    /// A window of a board with the button Play, and the key K, which sends.
+    fn button_and_key(name: &str) -> Windowed {
+        Windowed::new(
+            crate::control::tests::TestDir::new(name),
+            json!([{"id": "play", "content": {"kind": "button", "label": "Play", "value": "plays"}}]),
+            (json!({"plays": 0}), json!({"K": [{"send": "keyed"}]})),
+        )
+    }
+
+    #[test]
+    fn a_press_shows_a_ring_until_a_page_carries_its_event_then_a_check_and_three_seconds_later_nothing()
+     {
+        let mut windowed = button_and_key("ui-heard-ring");
+        let visuals = windowed.ctx.global_style().visuals.clone();
+        let (_, before) = windowed.frame();
+        windowed.click_words("Play");
+        let (_, pressed) = windowed.frame();
+        let play = texts(&pressed)
+            .into_iter()
+            .find(|(text, _)| text == "Play")
+            .unwrap()
+            .1;
+        let read = windowed.read_by_agent(0);
+        let (_, checked) = windowed.frame();
+        windowed.events.rewind(crate::heard::CHECK_FOR);
+        let (_, after) = windowed.frame();
+
+        assert_eq!(
+            marks_in(&before, &visuals),
+            (vec![], vec![]),
+            "nothing sent yet"
+        );
+        let (rings, checks) = marks_in(&pressed, &visuals);
+        assert_eq!((rings.len(), checks.len()), (1, 0), "{pressed:#?}");
+        let ring = rings[0];
+        assert!(
+            ring.x > play.right() && ring.x < play.right() + 30.0,
+            "{ring:?} beside {play:?}"
+        );
+        assert!(
+            ring.y < play.center().y && ring.y > play.top() - 10.0,
+            "{ring:?} at the top of {play:?}"
+        );
+        assert_eq!(read.len(), 1);
+        let (rings, checks) = marks_in(&checked, &visuals);
+        assert_eq!((rings.len(), checks.len()), (0, 1), "the check, once read");
+        assert!((checks[0].x - ring.x).abs() < 4.0 && (checks[0].y - ring.y).abs() < 4.0);
+        assert_eq!(marks_in(&after, &visuals), (vec![], vec![]), "then nothing");
+    }
+
+    #[test]
+    fn a_send_by_an_agents_when_shows_no_ring_and_counts_for_nothing() {
+        let mut windowed = button_and_key("ui-heard-agent");
+        let visuals = windowed.ctx.global_style().visuals.clone();
+        windowed.events.append(
+            &id("s1"),
+            &id("board"),
+            Source::Agent,
+            crate::events::Happened::Press {
+                item: id("play"),
+                label: "Play".into(),
+            },
+        );
+        let (_, shapes) = windowed.frame();
+
+        assert_eq!(marks_in(&shapes, &visuals), (vec![], vec![]));
+        assert!(
+            !subtitle(&texts(&shapes)).contains("wait"),
+            "{}",
+            subtitle(&texts(&shapes))
+        );
+    }
+
+    #[test]
+    fn the_line_under_the_title_says_whether_the_agent_listens_when_it_looked_and_how_many_sends_wait()
+     {
+        let mut windowed = button_and_key("ui-heard-words");
+        let fresh = subtitle(&windowed.pass(Vec::new()));
+        windowed.click_words("Play");
+        windowed.pass(tap(egui::Key::K));
+        let two = subtitle(&windowed.pass(Vec::new()));
+        let events = windowed.events();
+        windowed.read_by_agent(1);
+        let one = subtitle(&windowed.pass(Vec::new()));
+        let looked = windowed
+            .events
+            .listening(&id("s1"), std::time::Instant::now())
+            .looked;
+        windowed.events.rewind(crate::heard::LISTEN_AFTER);
+        let not_listening = subtitle(&windowed.pass(Vec::new()));
+        windowed.read_by_agent(0);
+        windowed.events.rewind(crate::heard::LISTEN_AFTER);
+        let none_wait = subtitle(&windowed.pass(Vec::new()));
+        let (reply, _answer) = std::sync::mpsc::channel();
+        windowed.events.wait(
+            &id("s1"),
+            (2, None),
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            reply,
+            std::sync::Arc::default(),
+        );
+        let waiting = subtitle(&windowed.pass(Vec::new()));
+
+        assert_eq!(
+            fresh,
+            "s1 / board, revision 1 - s1 is not listening, and has not looked since the canvas started"
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(
+            matches!(&events[1].what, EventKind::Send { key: Some(key), .. } if key == "K"),
+            "{events:?}"
+        );
+        assert_eq!(
+            two,
+            "s1 / board, revision 1 - s1 is not listening, and has not looked since the canvas started; 2 of your \
+             sends wait",
+            "the key's send counts"
+        );
+        assert_eq!(
+            one, "s1 / board, revision 1 - s1 is listening; 1 of your sends waits",
+            "a page after the press leaves the press unread"
+        );
+        let at = crate::clock::hh_mm(looked.unwrap());
+        assert_eq!(
+            not_listening,
+            format!(
+                "s1 / board, revision 1 - s1 is not listening, last looked {at}; 1 of your sends waits"
+            )
+        );
+        assert!(
+            none_wait.starts_with("s1 / board, revision 1 - s1 is not listening, last looked ")
+                && !none_wait.contains("wait"),
+            "{none_wait}"
+        );
+        assert_eq!(
+            waiting, "s1 / board, revision 1 - s1 is listening",
+            "a call that waits listens"
+        );
+    }
+
+    #[test]
+    fn the_line_under_the_title_wraps_in_a_narrow_window_and_keeps_every_word() {
+        let mut windowed = button_and_key("ui-heard-narrow");
+        windowed.click_words("Play");
+        let (_, shapes) = windowed.frame_sized(egui::vec2(260.0, 500.0), Vec::new());
+        let line = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with("s1 / board") => {
+                    Some(text.galley.clone())
+                }
+                _ => None,
+            })
+            .expect("the line is drawn");
+
+        assert!(line.text().ends_with(
+            "not listening, and has not looked since the canvas started; 1 of your sends waits"
+        ));
+        assert!(line.rows.len() > 1, "it wraps");
+        assert!(line.rect.width() <= 260.0, "{:?}", line.rect);
+        assert!(!line.elided, "nothing of it is cut");
+    }
+
+    #[test]
+    fn the_ring_and_the_check_read_on_their_patch_at_3_to_1_in_both_themes_in_opaque_colours() {
+        use crate::styled::tests::contrast;
+        for visuals in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let (under, line) = crate::heard::mark_colours(&visuals);
+            assert!(under.is_opaque() && line.is_opaque());
+            let ratio = contrast(line, under);
+            assert!(
+                ratio >= 3.0,
+                "the mark on its patch in the {} theme: {ratio:.2}",
+                if visuals.dark_mode { "dark" } else { "light" }
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_the_person_sends_says_sent_until_a_page_carries_its_event_and_one_kept_before_says_neither()
+     {
+        let mut windowed = chat_of(
+            "ui-heard-chat",
+            vec![(
+                Source::Person,
+                vec![symbios_canvas_protocol::Span::plain("Kept before.")],
+            )],
+        );
+        windowed.frame();
+        windowed.frame();
+        let field = windowed.ctx.read_response(chat_field()).unwrap().rect;
+        windowed.click_at(field.center());
+        windowed.type_and_enter("Go ahead.");
+        windowed.frame();
+        let (_, sent) = windowed.frame();
+        let kept = windowed.boards.find(&id("s1"), &id("board")).unwrap().feeds[&id("chat")]
+            .entries
+            .clone();
+        windowed.read_by_agent(0);
+        let (_, read) = windowed.frame();
+        let who = |shapes: &[egui::epaint::ClippedShape]| -> Vec<String> {
+            texts(shapes)
+                .into_iter()
+                .map(|(text, _)| text)
+                .filter(|text| text.starts_with("You, "))
+                .collect()
+        };
+
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].event, None, "kept before: no number");
+        assert_eq!(kept[1].event, Some(1), "the number of its chat event");
+        let (before, now) = (
+            crate::clock::hh_mm(kept[0].time),
+            crate::clock::hh_mm(kept[1].time),
+        );
+        assert_eq!(
+            who(&sent),
+            [format!("You, {before}"), format!("You, {now}, sent")]
+        );
+        assert_eq!(
+            who(&read),
+            [format!("You, {before}"), format!("You, {now}, read")]
+        );
+    }
+
+    #[test]
+    fn the_panel_says_sent_or_read_beside_who_wrote_each_of_the_persons_notes_and_nothing_for_others()
+     {
+        let mut windowed = button_and_key("ui-heard-notes");
+        let (s1, board) = (id("s1"), id("board"));
+        windowed
+            .boards
+            .add_note(
+                &s1,
+                &board,
+                Source::Person,
+                "Kept before.".into(),
+                crate::notes::Spot::default(),
+                None,
+            )
+            .unwrap();
+        windowed
+            .boards
+            .add_note(
+                &s1,
+                &board,
+                Source::Agent,
+                "The agent's.".into(),
+                crate::notes::Spot::default(),
+                None,
+            )
+            .unwrap();
+        notes::write(
+            Source::Person,
+            &s1,
+            &board,
+            ("Written now.".into(), crate::notes::Spot::default()),
+            &mut windowed.boards,
+            &mut windowed.events,
+        )
+        .unwrap();
+        windowed.panel.open = true;
+        let sent = windowed.pass(Vec::new());
+        let sent = windowed
+            .pass(Vec::new())
+            .into_iter()
+            .chain(sent)
+            .collect::<Vec<_>>();
+        let written = windowed
+            .boards
+            .find(&s1, &board)
+            .unwrap()
+            .notes
+            .list
+            .clone();
+        windowed.read_by_agent(0);
+        windowed.pass(Vec::new());
+        let read = windowed.pass(Vec::new());
+        let count = |drawn: &[(String, egui::Rect)], word: &str| {
+            drawn.iter().filter(|(text, _)| text == word).count()
+        };
+
+        assert_eq!(
+            written.iter().map(|note| note.event).collect::<Vec<_>>(),
+            [None, None, Some(1)]
+        );
+        assert!(
+            count(&sent, "sent") >= 1 && count(&sent, "read") == 0,
+            "{sent:?}"
+        );
+        assert_eq!(
+            (count(&read, "sent"), count(&read, "read")),
+            (0, 1),
+            "{read:?}"
+        );
+    }
+
+    #[test]
+    fn a_page_drawn_as_a_snapshot_draws_no_ring_check_receipt_or_listening_words() {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-heard-snapshot"),
+            json!([
+                {"id": "play", "content": {"kind": "button", "label": "Play", "value": "plays"}},
+                {"id": "chat", "content": {"kind": "feed", "chat": true}}
+            ]),
+            (json!({"plays": 0}), json!({})),
+        );
+        let visuals = windowed.ctx.global_style().visuals.clone();
+        let (s1, board) = (id("s1"), id("board"));
+        windowed.click_words("Play");
+        feeds::send(
+            Source::Person,
+            &s1,
+            &board,
+            (&id("chat"), "A line."),
+            &mut windowed.boards,
+            &mut windowed.events,
+        )
+        .unwrap();
+        notes::write(
+            Source::Person,
+            &s1,
+            &board,
+            ("A note.".into(), crate::notes::Spot::default()),
+            &mut windowed.boards,
+            &mut windowed.events,
+        )
+        .unwrap();
+        let (_, live) = windowed.frame();
+        let found = windowed.boards.find(&s1, &board).unwrap();
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let mut controls = Controls::still(&found.values)
+                .with_notes(&found.notes.list)
+                .with_feeds(&s1, &found.feeds);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 700.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        page(
+                            ui,
+                            &Page {
+                                heading: "Board",
+                                session: &s1,
+                                board: &board,
+                                revision: 1,
+                                items: &found.items,
+                                layout: None,
+                                heard: None,
+                            },
+                            &mut windowed.shown,
+                            &windowed.loader,
+                            &mut controls,
+                        );
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            shapes = output.shapes;
+        }
+        let words = texts(&shapes);
+
+        let (rings, _) = marks_in(&live, &visuals);
+        assert_eq!(rings.len(), 1, "the window shows the ring");
+        assert!(subtitle(&texts(&live)).contains("3 of your sends wait"));
+        assert!(
+            texts(&live)
+                .iter()
+                .any(|(text, _)| text.ends_with(", sent"))
+        );
+        assert_eq!(
+            marks_in(&shapes, &visuals),
+            (vec![], vec![]),
+            "a snapshot draws no mark"
+        );
+        assert_eq!(subtitle(&words), "s1 / board, revision 1");
+        assert!(
+            words
+                .iter()
+                .all(|(text, _)| !text.ends_with(", sent") && !text.ends_with(", read")),
+            "{words:?}"
+        );
+        assert!(
+            words.iter().any(|(text, _)| text.starts_with("You, ")),
+            "{words:?}"
+        );
+    }
+
+    /// The last frame of the window `windowed` draws in a fresh egui context of `theme`, at `scale` pixels a point and
+    /// `size` points, painted into a picture for a person to look at: egui's triangles filled one by one, each texel
+    /// the nearest, blended in sRGB as egui's own painters blend. It is not the window's renderer, and is close enough
+    /// to look at, not to compare pixels with.
+    fn painted(
+        windowed: &mut Windowed,
+        theme: egui::Theme,
+        scale: f32,
+        size: egui::Vec2,
+    ) -> image::RgbImage {
+        use std::collections::HashMap;
+        windowed.ctx = egui::Context::default();
+        windowed.ctx.set_theme(theme);
+        windowed.ctx.set_pixels_per_point(scale);
+        let mut textures: HashMap<egui::TextureId, egui::ColorImage> = HashMap::new();
+        let mut last = Vec::new();
+        for _ in 0..4 {
+            windowed.time += 1.0 / 60.0;
+            let (tabs, boards, events, shown, loader, panel) = (
+                &mut windowed.tabs,
+                &mut windowed.boards,
+                &mut windowed.events,
+                &mut windowed.shown,
+                &windowed.loader,
+                &mut windowed.panel,
+            );
+            let mut output = windowed.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(windowed.time),
+                    ..egui::RawInput::default()
+                },
+                |ui| window(ui.ctx(), tabs, (boards, events), (shown, loader), panel),
+            );
+            for (id, deltas) in std::mem::take(&mut output.textures_delta.set) {
+                for delta in deltas {
+                    let egui::ImageData::Color(patch) = &delta.image;
+                    match delta.pos {
+                        None => {
+                            textures.insert(id, patch.as_ref().clone());
+                        }
+                        Some([x, y]) => {
+                            let whole = textures
+                                .get_mut(&id)
+                                .expect("a patch of a texture egui made");
+                            for row in 0..patch.size[1] {
+                                for column in 0..patch.size[0] {
+                                    whole[(x + column, y + row)] = patch[(column, row)];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            output.textures_delta.clear();
+            last = output.shapes;
+        }
+        let primitives = windowed.ctx.tessellate(last, scale);
+        let (width, height) = ((size.x * scale) as usize, (size.y * scale) as usize);
+        let mut pixels = vec![[0.0_f32; 4]; width * height];
+        let colour =
+            |colour: egui::Color32| colour.to_array().map(|channel| f32::from(channel) / 255.0);
+        for primitive in &primitives {
+            let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else {
+                continue;
+            };
+            let texture = textures.get(&mesh.texture_id);
+            let clip = primitive.clip_rect;
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                let corners = triangle.map(|index| mesh.vertices[index as usize]);
+                let at = corners.map(|vertex| vertex.pos * scale);
+                let edge = |a: egui::Pos2, b: egui::Pos2, p: egui::Pos2| {
+                    (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+                };
+                let area = edge(at[0], at[1], at[2]);
+                if area.abs() < 1e-6 {
+                    continue;
+                }
+                let low_x = at
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f32::MAX, f32::min)
+                    .max(clip.left() * scale)
+                    .max(0.0);
+                let high_x = at
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f32::MIN, f32::max)
+                    .min(clip.right() * scale)
+                    .min(width as f32);
+                let low_y = at
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f32::MAX, f32::min)
+                    .max(clip.top() * scale)
+                    .max(0.0);
+                let high_y = at
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f32::MIN, f32::max)
+                    .min(clip.bottom() * scale)
+                    .min(height as f32);
+                for y in (low_y.floor() as usize)..(high_y.ceil() as usize).min(height) {
+                    for x in (low_x.floor() as usize)..(high_x.ceil() as usize).min(width) {
+                        let point = egui::pos2(x as f32 + 0.5, y as f32 + 0.5);
+                        let weights = [
+                            edge(at[1], at[2], point) / area,
+                            edge(at[2], at[0], point) / area,
+                            edge(at[0], at[1], point) / area,
+                        ];
+                        if weights.iter().any(|weight| *weight < 0.0) {
+                            continue;
+                        }
+                        let mut source = [0.0_f32; 4];
+                        let mut uv = egui::Pos2::ZERO;
+                        for (corner, weight) in corners.iter().zip(weights) {
+                            let tint = colour(corner.color);
+                            for channel in 0..4 {
+                                source[channel] += tint[channel] * weight;
+                            }
+                            uv += corner.uv.to_vec2() * weight;
+                        }
+                        if let Some(texture) = texture {
+                            let column =
+                                ((uv.x * texture.size[0] as f32) as usize).min(texture.size[0] - 1);
+                            let row =
+                                ((uv.y * texture.size[1] as f32) as usize).min(texture.size[1] - 1);
+                            let texel = colour(texture[(column, row)]);
+                            for channel in 0..4 {
+                                source[channel] *= texel[channel];
+                            }
+                        }
+                        let under = &mut pixels[y * width + x];
+                        for channel in 0..4 {
+                            under[channel] = source[channel] + under[channel] * (1.0 - source[3]);
+                        }
+                    }
+                }
+            }
+        }
+        image::RgbImage::from_fn(width as u32, height as u32, |x, y| {
+            let pixel = pixels[y as usize * width + x as usize];
+            image::Rgb(
+                [0, 1, 2].map(|channel| (pixel[channel].clamp(0.0, 1.0) * 255.0).round() as u8),
+            )
+        })
+    }
+
+    /// The window of a board with a button that was pressed, and a chat, drawn to pictures for a person to look at in
+    /// the directory `CANVAS_EXPORT` names (canvas #46): the ring on the button and the line under the title while no
+    /// agent reads, the check and "read" once an agent read them, and the line once it stopped listening. Run it by
+    /// hand: `CANVAS_EXPORT=exports/46 cargo test -p symbios-canvas --bin symbios-canvas -- --ignored painted`.
+    #[test]
+    #[ignore = "draws pictures for a person to look at, by hand"]
+    fn the_window_painted_shows_the_ring_the_check_and_sent_and_read() {
+        let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(std::path::PathBuf::from) else {
+            panic!("CANVAS_EXPORT names the directory the pictures go to");
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-heard-painted"),
+            json!([
+                {"id": "play", "title": "Ready?", "content": {"kind": "button", "label": "Play", "value": "plays"}},
+                {"id": "chat", "content": {"kind": "feed", "chat": true}}
+            ]),
+            (json!({"plays": 0}), json!({})),
+        );
+        let (s1, board) = (id("s1"), id("board"));
+        windowed
+            .boards
+            .say(
+                &s1,
+                &board,
+                &id("chat"),
+                Source::Agent,
+                vec![symbios_canvas_protocol::Span::plain("Shall I start?")],
+            )
+            .unwrap();
+        windowed.click_words("Play");
+        feeds::send(
+            Source::Person,
+            &s1,
+            &board,
+            (&id("chat"), "Yes, start with the plot."),
+            &mut windowed.boards,
+            &mut windowed.events,
+        )
+        .unwrap();
+        let size = egui::vec2(640.0, 400.0);
+        let pictures = [
+            ("sent-dark.png", egui::Theme::Dark),
+            ("sent-light.png", egui::Theme::Light),
+        ];
+        for (name, theme) in pictures {
+            painted(&mut windowed, theme, 2.0, size)
+                .save(dir.join(name))
+                .unwrap();
+        }
+        windowed.read_by_agent(0);
+        painted(&mut windowed, egui::Theme::Dark, 2.0, size)
+            .save(dir.join("read-dark.png"))
+            .unwrap();
+        windowed.events.rewind(crate::heard::LISTEN_AFTER);
+        painted(&mut windowed, egui::Theme::Dark, 2.0, size)
+            .save(dir.join("not-listening-dark.png"))
+            .unwrap();
     }
 }

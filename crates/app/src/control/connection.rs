@@ -2,13 +2,20 @@
 //! call, hands it to the app, and writes the answer back. A slow client never holds up another, and none holds up a
 //! frame. A call about the store alone, `content_put` and `content_has`, the thread answers itself, and so it
 //! answers an `events` call that waited for an event in vain, with the empty page the app left it, at the call's
-//! deadline: the app keeps no timer of its own for it.
+//! deadline: the app keeps no timer of its own for it. While such a call waits, a second thread blocks on reading the
+//! socket, to notice the client's end closing, mark the call, and wake the app, which drops it in that frame
+//! ([`notice_left`]).
+//!
+//! Once the thread has written the answer to an `events` call, it tells the app what it wrote, and wakes it: the
+//! events of the page are given to the session's agent only then ([`Paging`], canvas #46). A page the thread never
+//! wrote, such as the app's answer to a call whose wait the thread had answered already, gives nothing.
 //!
 //! A `watch` keeps its connection after the answer ([`follow`]): the thread writes each event the app hands it as a
-//! line, blocked on its channel in between, and a second thread blocks on reading the socket, to notice the client's
-//! end closing, mark the watch, and wake the app, which drops it in that frame. The watch ends when the app lets go
-//! of it: with a last line that says why when it fell behind or its client closed its sending side, with none when
-//! the canvas ends.
+//! line, blocked on its channel in between, notes the newest it wrote, and wakes the app once it has written what it
+//! had, for the app to give them to the agent; and a second thread blocks on reading the socket, to notice the
+//! client's end closing, mark the watch, and wake the app, which drops it in that frame. The watch ends when the app
+//! lets go of it: with a last line that says why when it fell behind or its client closed its sending side, with none
+//! when the canvas ends.
 
 use std::io::{self, BufReader, Read as _, Write as _};
 use std::net::Shutdown;
@@ -19,11 +26,13 @@ use std::{process, thread};
 
 use bevy::log::warn;
 use symbios_canvas_protocol::{
-    Answer, Call, Code, ContentKept, ContentLacking, Failure, MAX_CONTENT_BYTES, MAX_LINE_BYTES,
-    MAX_WAIT_SECS, MAX_WATCH_QUEUE, Request, read_call, read_line,
+    Answer, Call, Code, ContentKept, ContentLacking, Failure, Id, MAX_CONTENT_BYTES,
+    MAX_LINE_BYTES, MAX_WAIT_SECS, MAX_WATCH_QUEUE, Request, read_call, read_line,
 };
 
-use super::{Connections, Envelope, Kept, Waiting, Waker, Watch, WatchLine, WatchState};
+use super::{
+    CallState, Connections, Envelope, Kept, Waiting, Waker, Watch, WatchLine, WatchState, Written,
+};
 use crate::items;
 use crate::store::Store;
 
@@ -72,7 +81,7 @@ pub(super) fn accept(
 }
 
 /// Serves one connection: one call, one answer, and for a `watch` that the app took, its events after it. A watch's
-/// reader going is noted in `connections`, for the app.
+/// reader going is noted in `connections`, for the app, and so is what the answer to an `events` call wrote.
 fn serve(
     stream: &UnixStream,
     calls: &mpsc::Sender<Envelope>,
@@ -80,17 +89,166 @@ fn serve(
     store: &Store,
     connections: &Connections,
 ) {
-    let Some((answer, following)) = answer(stream, calls, waker, store, connections) else {
+    let Some(Answered {
+        answer,
+        following,
+        paging,
+    }) = answer(stream, calls, waker, store, connections)
+    else {
         return;
     };
     let written = write_answer(stream, &answer);
+    if let Some(paging) = paging {
+        paging.done(stream, &answer, written.is_ok());
+    }
     match following {
         Some(following) if answer.is_ok() && written.is_ok() => follow(stream, &following),
         // The app may have kept the watch already: it drops it in the frame this wakes.
-        Some(following) => following.marks.reader_gone(),
+        Some(following) => {
+            following.marks.state.end();
+            following.marks.reader_gone();
+        }
         // INTENTIONAL: a client that went before its answer has nobody left to tell.
         None => {}
     }
+}
+
+/// The answer to a call, with what follows it: for a `watch`, its events; for an `events` call, what its connection
+/// tells the app once the answer is written.
+struct Answered {
+    answer: Answer,
+    following: Option<Following>,
+    paging: Option<Paging>,
+}
+
+impl From<Answer> for Answered {
+    fn from(answer: Answer) -> Self {
+        Self {
+            answer,
+            following: None,
+            paging: None,
+        }
+    }
+}
+
+/// An `events` call's side of its connection (canvas #46): its session, whether it peeks, and for a call that waits,
+/// what the thread that notices its client going shares with the app. Once the answer is written, the app is told
+/// what it held, and woken: an event is given to the agent only once its line was written to the agent's connection.
+struct Paging {
+    session: Id,
+    peek: bool,
+    caller: Option<Arc<CallState>>,
+    connections: Connections,
+    waker: Waker,
+}
+
+impl Paging {
+    /// The paging of `call`, when it is an `events` call with a session, and so is answered with a page; for one that
+    /// waits as `wait` says, a thread of its own reads `stream` until the client's end closes ([`notice_left`]). The
+    /// read timeout goes, as the call may wait longer than it, and nothing else reads the connection from now on.
+    fn of(
+        call: &Call,
+        wait: Option<&Waiting>,
+        stream: &UnixStream,
+        waker: &Waker,
+        connections: &Connections,
+    ) -> Option<Self> {
+        let Request::Events { peek, .. } = call.request else {
+            return None;
+        };
+        let session = call.session.clone()?;
+        let caller = wait.map(|wait| {
+            let caller = wait.caller.clone();
+            match (stream.set_read_timeout(None), stream.try_clone()) {
+                (Ok(()), Ok(reading)) => {
+                    let noticing = (caller.clone(), waker.clone(), connections.clone());
+                    let spawned = thread::Builder::new()
+                        .name("canvas-call-reader".into())
+                        .spawn(move || notice_left(&reading, &noticing.0, &noticing.1, &noticing.2));
+                    if let Err(error) = spawned {
+                        warn!(
+                            "control socket: no thread to notice the client of a waiting call going; it counts as \
+                             waiting until its wait is over: {error}"
+                        );
+                    }
+                }
+                (Err(error), _) | (_, Err(error)) => warn!(
+                    "control socket: the client of a waiting call going is not noticed, as its connection could not \
+                     be read from another thread; it counts as waiting until its wait is over: {error}"
+                ),
+            }
+            caller
+        });
+        Some(Self {
+            session,
+            peek,
+            caller,
+            connections: connections.clone(),
+            waker: waker.clone(),
+        })
+    }
+
+    /// Done with the call once its `answer` was written, or failed to be: the thread that notices its client going
+    /// ends, as the connection shuts down; and an answer `written` that is a page tells the app what it held, and
+    /// wakes it.
+    fn done(self, stream: &UnixStream, answer: &Answer, written: bool) {
+        if let Some(caller) = &self.caller {
+            // Marked first, so that the reading thread, which this shutdown wakes, takes it for no client going.
+            caller.end();
+            // INTENTIONAL: a socket the client closed first is closed already.
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        let Answer::Done(page) = answer else {
+            return;
+        };
+        if !written {
+            return;
+        }
+        let numbers = |at: Option<&serde_json::Value>| at.and_then(|event| event["seq"].as_u64());
+        let events = page["events"]
+            .as_array()
+            .and_then(|events| Some((numbers(events.first())?, numbers(events.last())?)));
+        self.connections.wrote(Written {
+            session: self.session,
+            events: events.filter(|_| !self.peek),
+        });
+        self.waker.wake();
+    }
+}
+
+/// Reads the connection of an `events` call that waits until the client's end closes, or the connection is done with
+/// the call and shuts down. Reading to its end, or a read that fails, marks the call's client gone, and wakes the
+/// app, for which the call counts as waiting and listening no more from that frame. The call is still answered as
+/// before: a client that closed only its sending side, as `socat` does after a call, reads its page, and for one that
+/// closed the whole connection the write fails, which gives nothing. A call its own connection is done with is left
+/// alone. A client sends nothing after its call; whatever it sends is passed over.
+fn notice_left(
+    mut reading: &UnixStream,
+    caller: &CallState,
+    waker: &Waker,
+    connections: &Connections,
+) {
+    let mut passed_over = [0_u8; 256];
+    loop {
+        match reading.read(&mut passed_over) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    if caller.has_ended() {
+        return;
+    }
+    caller.client_gone();
+    connections.caller_went();
+    waker.wake();
 }
 
 /// A `watch`'s side of its connection: the events the app sends, and what the two tell each other.
@@ -101,7 +259,7 @@ struct Following {
 
 /// How a watch's connection marks the watch for the app, from either of its threads: the mark, then a note that a
 /// reader went, then a wake, so that the app drops the watch in the frame the wake brings
-/// ([`super::drop_gone_watches`]).
+/// ([`super::hear_connections`]).
 #[derive(Clone)]
 struct Marks {
     state: Arc<WatchState>,
@@ -128,44 +286,53 @@ impl Marks {
     }
 }
 
-/// The answer to the call on `stream`, with the events that follow it for a `watch`; or `None` for a connection that
-/// ended without a word, which is how a client checks that a canvas answers.
+/// The answer to the call on `stream`, with the events that follow it for a `watch`, and what its connection tells
+/// the app once it is written for an `events` call; or `None` for a connection that ended without a word, which is
+/// how a client checks that a canvas answers.
 fn answer(
     stream: &UnixStream,
     calls: &mpsc::Sender<Envelope>,
     waker: &Waker,
     store: &Store,
     connections: &Connections,
-) -> Option<(Answer, Option<Following>)> {
+) -> Option<Answered> {
     if let Err(error) = stream
         .set_read_timeout(Some(READ_WITHIN))
         .and_then(|()| stream.set_write_timeout(Some(READ_WITHIN)))
     {
-        return Some((
-            Failure::new(
+        return Some(
+            Answer::from(Failure::new(
                 Code::Io,
                 format!("the canvas could not set up the connection: {error}"),
                 "try again",
-            )
+            ))
             .into(),
-            None,
-        ));
+        );
     }
     let line = match read_line(&mut BufReader::new(stream), MAX_LINE_BYTES) {
         Ok(Some(line)) => line,
         Ok(None) => return None,
-        Err(failure) => return Some((failure.into(), None)),
+        Err(failure) => return Some(Answer::from(failure).into()),
     };
     let call = match read_call(&line) {
         Ok(call) => call,
-        Err(failure) => return Some((failure.into(), None)),
+        Err(failure) => return Some(Answer::from(failure).into()),
     };
     if let Some(answer) = answer_here(&call, store) {
-        return Some((answer, None));
+        return Some(answer.into());
     }
     Some(match prepare(&call, store) {
-        Ok(kept) => ask_the_app(call, kept, calls, waker, connections),
-        Err(failure) => (failure.into(), None),
+        Ok(kept) => {
+            let wait = waiting(&call.request);
+            let paging = Paging::of(&call, wait.as_ref(), stream, waker, connections);
+            let (answer, following) = ask_the_app(call, kept, wait, calls, waker, connections);
+            Answered {
+                answer,
+                following,
+                paging,
+            }
+        }
+        Err(failure) => Answer::from(failure).into(),
     })
 }
 
@@ -241,13 +408,14 @@ fn prepare(call: &Call, store: &Store) -> Result<Option<Kept>, Failure> {
 }
 
 /// Hands `call` to the app, wakes its loop, and waits for the answer it gives in its next frame: up to
-/// [`Request::answer_within`]. An `events` call that asks to wait ([`waiting`]) is answered by its session's next
-/// event, or at its deadline with the empty page the app left for it, which this thread answers itself. A `watch`
-/// comes with the channel its events go down, whose other end comes back with the answer, with what the connection
-/// needs to tell the app that its reader went: `waker`, and `connections`.
+/// [`Request::answer_within`]. An `events` call that asks to wait, as `wait` says ([`waiting`]), is answered by its
+/// session's next event, or at its deadline with the empty page the app left for it, which this thread answers
+/// itself. A `watch` comes with the channel its events go down, whose other end comes back with the answer, with what
+/// the connection needs to tell the app that its reader went: `waker`, and `connections`.
 fn ask_the_app(
     call: Call,
     kept: Option<Kept>,
+    wait: Option<Waiting>,
     calls: &mpsc::Sender<Envelope>,
     waker: &Waker,
     connections: &Connections,
@@ -268,13 +436,14 @@ fn ask_the_app(
         }
         _ => (None, None),
     };
-    (ask(call, kept, watch, calls, waker), following)
+    (ask(call, kept, wait, watch, calls, waker), following)
 }
 
 /// [`ask_the_app`], but for the channel of a `watch`: the answer.
 fn ask(
     call: Call,
     kept: Option<Kept>,
+    wait: Option<Waiting>,
     watch: Option<Watch>,
     calls: &mpsc::Sender<Envelope>,
     waker: &Waker,
@@ -282,7 +451,6 @@ fn ask(
     let command = call.request.command();
     let within = call.request.answer_within();
     let deadline = Instant::now() + within;
-    let wait = waiting(&call.request);
     let (reply, answer) = mpsc::channel();
     let envelope = Envelope {
         call,
@@ -295,7 +463,7 @@ fn ask(
         return stopped_before_answering(command);
     }
     waker.wake();
-    if let Some(Waiting { until, empty }) = &wait {
+    if let Some(Waiting { until, empty, .. }) = &wait {
         match answer.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(answer) => return answer,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -349,6 +517,7 @@ fn waiting(request: &Request) -> Option<Waiting> {
         Request::Events { wait_secs, .. } if *wait_secs > 0 => Some(Waiting {
             until: Instant::now() + Duration::from_secs(u64::from((*wait_secs).min(MAX_WAIT_SECS))),
             empty: Arc::new(OnceLock::new()),
+            caller: Arc::new(CallState::default()),
         }),
         _ => None,
     }
@@ -384,6 +553,10 @@ fn write_line(mut stream: &UnixStream, line: &[u8]) -> io::Result<()> {
 /// connection closes. The client's end closing is noticed by a thread of its own ([`notice_gone`]); a write that
 /// fails marks the watch gone too, and ends it at once.
 ///
+/// Each line written is noted in the watch's state, and once it has written every line it had, it wakes the app, which
+/// gives the events written to the session's agent (canvas #46): a line on the channel that was not written is not
+/// given. As it ends, it wakes the app once more, which takes the last of them.
+///
 /// No read and no write is timed any more ([`unlimited`]): a watch may go on for hours with nothing to say, and a
 /// reader that pauses blocks only this thread, while the app holds the events that come, up to [`MAX_WATCH_QUEUE`],
 /// and then lets go of the watch as fallen behind. When the reader reads again, it gets the events held and then the
@@ -412,26 +585,32 @@ fn follow(stream: &UnixStream, following: &Following) {
     }
     let mut last = None;
     let mut written = true;
-    'lines: for line in &following.lines {
-        match line {
-            WatchLine::Kept(backlog) => {
-                for (seq, json) in backlog.lines() {
-                    if write_line(stream, json.as_bytes()).is_err() {
-                        written = false;
-                        break 'lines;
-                    }
-                    last = Some(seq);
-                }
-            }
-            WatchLine::New { seq, json } => {
-                state.took_one();
-                if write_line(stream, json.as_bytes()).is_err() {
-                    written = false;
-                    break 'lines;
-                }
+    'batches: for line in &following.lines {
+        let mut line = Some(line);
+        while let Some(next) = line.take() {
+            let mut wrote = |seq: u64, json: &str| {
+                write_line(stream, json.as_bytes())?;
+                state.wrote(seq);
                 last = Some(seq);
+                io::Result::Ok(())
+            };
+            let wrote = match next {
+                WatchLine::Kept(backlog) => backlog
+                    .lines()
+                    .try_for_each(|(seq, json)| wrote(seq, &json)),
+                WatchLine::New { seq, json } => {
+                    state.took_one();
+                    wrote(seq, &json)
+                }
+            };
+            if wrote.is_err() {
+                written = false;
+                break 'batches;
             }
+            line = following.lines.try_recv().ok();
         }
+        // Every line it had is written: the app gives them to the agent in the frame this wakes.
+        marks.waker.wake();
     }
     if !written {
         marks.reader_gone();
@@ -447,6 +626,8 @@ fn follow(stream: &UnixStream, following: &Following) {
     // The reading thread's copy of the socket would keep it open: this ends it for both, and the client reads its end.
     // INTENTIONAL: a socket the client closed first is closed already.
     let _ = stream.shutdown(Shutdown::Both);
+    // The app takes the last lines written, and lets go of the watch's state.
+    marks.waker.wake();
 }
 
 /// Lets a watch's connection wait as long as it takes, both ways, from the answer on: its reads, which wait for the
@@ -937,7 +1118,12 @@ mod tests {
     fn events_line(since: u64, wait_secs: u32) -> String {
         let call = Call::new(
             Some(symbios_canvas_protocol::Id::new("s1").unwrap()),
-            Request::Events { since, wait_secs },
+            Request::Events {
+                since,
+                wait_secs,
+                peek: false,
+                until: None,
+            },
         );
         format!("{}\n", serde_json::to_string(&call).unwrap())
     }
@@ -987,6 +1173,125 @@ mod tests {
         });
         assert!(call(&path, &events_line(4, 0)).is_ok());
         assert!(!app.join().unwrap());
+    }
+
+    #[test]
+    fn a_page_is_given_once_its_connection_wrote_it_and_a_peek_or_a_refusal_gives_none() {
+        let dir = TestDir::new("conn-written");
+        let (path, inbox, connections, wakes) = waking_listening(&dir);
+        let page = serde_json::json!({"events": [{"seq": 4}, {"seq": 5}], "next": 5, "dropped": 0});
+        let answers = [
+            Answer::done(page.clone()),
+            Answer::done(page.clone()),
+            Failure::new(Code::Internal, "no", "h").into(),
+        ];
+        let app = thread::spawn(move || {
+            for answer in answers {
+                let envelope = inbox.recv().unwrap();
+                envelope.reply.send(answer).unwrap();
+            }
+        });
+        let line = |peek: bool| {
+            let call = Call::new(
+                Some(Id::new("s1").unwrap()),
+                Request::Events {
+                    since: 3,
+                    wait_secs: 0,
+                    peek,
+                    until: None,
+                },
+            );
+            format!("{}\n", serde_json::to_string(&call).unwrap())
+        };
+        let before = connections.take_written();
+
+        let read = call(&path, &line(false));
+        let peeked = call(&path, &line(true));
+        let refused = call(&path, &line(false));
+        app.join().unwrap();
+        assert!(connections.settle(Duration::from_secs(5)));
+        let woken = wakes.try_iter().count();
+
+        assert!(before.is_empty(), "nothing before a page is written");
+        assert!(read.is_ok() && peeked.is_ok() && !refused.is_ok());
+        let s1 = Id::new("s1").unwrap();
+        assert_eq!(
+            connections.take_written(),
+            [
+                Written {
+                    session: s1.clone(),
+                    events: Some((4, 5))
+                },
+                Written {
+                    session: s1,
+                    events: None
+                }
+            ],
+            "the page's events from its first to its last; a peek's none; a refusal is not told"
+        );
+        assert!(
+            woken >= 5,
+            "each call wakes the app, and each page written: {woken}"
+        );
+    }
+
+    #[test]
+    fn a_waiting_call_whose_client_closes_is_marked_and_one_that_closes_its_sending_side_still_reads_its_page()
+     {
+        let dir = TestDir::new("conn-wait-gone");
+        let (path, inbox, connections, wakes) = waking_listening(&dir);
+        let page = serde_json::json!({"events": [{"seq": 4}], "next": 4, "dropped": 0});
+        let closing = UnixStream::connect(&path).unwrap();
+        (&closing).write_all(events_line(0, 60).as_bytes()).unwrap();
+        wakes.recv_timeout(Duration::from_secs(10)).unwrap();
+        let closed = inbox.recv().unwrap();
+        let caller = closed.wait.as_ref().unwrap().caller.clone();
+        let before = caller.is_gone();
+
+        drop(closing);
+        let woken = wakes.recv_timeout(Duration::from_secs(10));
+        let marked = (caller.is_gone(), connections.take_callers_gone());
+        // The app still answers it, at its session's next event: nobody reads that, and the write that fails gives
+        // nothing.
+        closed.reply.send(Answer::done(page.clone())).unwrap();
+
+        let mut half = UnixStream::connect(&path).unwrap();
+        half.write_all(events_line(0, 60).as_bytes()).unwrap();
+        half.shutdown(Shutdown::Write).unwrap();
+        let envelope = inbox.recv().unwrap();
+        let half_caller = envelope.wait.as_ref().unwrap().caller.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !half_caller.is_gone() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        envelope.reply.send(Answer::done(page)).unwrap();
+        let mut answer = String::new();
+        BufReader::new(&half).read_line(&mut answer).unwrap();
+        let heard: Answer = serde_json::from_str(&answer).unwrap();
+
+        assert!(!before, "a call waiting is not gone");
+        assert!(woken.is_ok(), "the connection woke the app");
+        assert_eq!(marked, (true, true));
+        assert!(
+            half_caller.is_gone(),
+            "a closed sending side is noticed too"
+        );
+        assert!(
+            heard.is_ok(),
+            "a client that closed only its sending side still reads its page: {answer}"
+        );
+        assert!(
+            connections.settle(Duration::from_secs(5)),
+            "the threads end with the call"
+        );
+        assert_eq!(
+            connections.take_written(),
+            [Written {
+                session: symbios_canvas_protocol::Id::new("s1").unwrap(),
+                events: Some((4, 4))
+            }],
+            "only the page written to the client that reads gives its events"
+        );
     }
 
     #[test]
@@ -1136,6 +1441,10 @@ mod tests {
             press(&mut log, "play", 2_000);
             slowest = slowest.max(started.elapsed());
         }
+        // What the connection wrote while its reader stalled, and the app handed it: only the first is given.
+        thread::sleep(Duration::from_millis(100));
+        log.hear_watches();
+        let given_while_stalled = log.listening_all()[0].read;
         let mut seqs = Vec::new();
         let last = loop {
             let line = next_line(&mut reader).expect("a last line");
@@ -1179,6 +1488,17 @@ mod tests {
         assert_eq!(after, None, "and the connection closes");
         assert_eq!(log.watchers(), 0);
         assert!(connections.settle(Duration::from_secs(5)));
+        assert!(
+            given_while_stalled > 0
+                && given_while_stalled + (MAX_WATCH_QUEUE as u64) / 2 < sent as u64,
+            "lines held for the connection but not written are not given: {given_while_stalled} of {sent}"
+        );
+        log.hear_watches();
+        assert_eq!(
+            log.listening_all()[0].read,
+            sent as u64,
+            "and once written, they are"
+        );
     }
 
     #[test]
@@ -1203,6 +1523,10 @@ mod tests {
         stream.write_all(watch_line(0).as_bytes()).unwrap();
         // As `socat` and many helpers do after their call.
         stream.shutdown(Shutdown::Write).unwrap();
+        // A line that never comes fails the test rather than holding it up.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let mut reader = BufReader::new(stream.try_clone().unwrap());
 
         // The call's wake, then the app's answer.
@@ -1210,9 +1534,15 @@ mod tests {
         watched(&inbox, &mut log);
         let answer = next_line(&mut reader);
         let kept = next_line(&mut reader);
-        // The connection reads to the end, marks the watch and wakes the app, whose frame drops it.
-        wakes.recv_timeout(Duration::from_secs(10)).unwrap();
-        log.drop_gone();
+        // The connection reads to the end, marks the watch and wakes the app, whose frame drops it. It wakes the app
+        // as well once it has written the kept line (canvas #46), and the two come in either order: each wake is a
+        // frame, until the one that drops it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while log.open_watches() > 0 && Instant::now() < deadline {
+            if wakes.recv_timeout(Duration::from_millis(500)).is_ok() {
+                log.drop_gone();
+            }
+        }
         let open = log.open_watches();
         let last = next_line(&mut reader).expect("a last line");
         let after = next_line(&mut reader);

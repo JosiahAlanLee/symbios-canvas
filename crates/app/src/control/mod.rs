@@ -5,11 +5,16 @@
 //! beside it that makes this canvas the only one listening there ([`open`]). One thread accepts connections, and each
 //! connection gets a thread that reads its one call, hands it to the app over a channel, wakes the app's loop, and
 //! writes the answer back. The app answers in its next frame; an `events` call that finds no event waits for one, and
-//! its connection's thread answers it with the empty page when its wait is over ([`Waiting`]). A `watch` call's
-//! connection stays open after its answer, and its thread writes each event of the session the app hands it, a line
-//! each, while a second thread of the connection notices the client's end closing ([`Watch`]). The app sleeps
-//! until something happens (docs/plan.md, "Quiet when idle"), so a call must wake it: through winit's event loop in the
-//! window, or through the headless loop's channel without one ([`Waker`]).
+//! its connection's thread answers it with the empty page when its wait is over ([`Waiting`]), while a second thread
+//! of the connection notices the client's end closing ([`CallState`]). A `watch` call's connection stays open after
+//! its answer, and its thread writes each event of the session the app hands it, a line each, while a second thread
+//! of the connection notices the client's end closing ([`Watch`]). The app sleeps until something happens
+//! (docs/plan.md, "Quiet when idle"), so a call must wake it: through winit's event loop in the window, or through the
+//! headless loop's channel without one ([`Waker`]).
+//!
+//! An event is given to the session's agent, and so read (canvas #46), only once its line was written to the agent's
+//! connection: the connection tells the app what it wrote of an `events` answer ([`Written`]), and a watch's what it
+//! wrote of its lines ([`WatchState`]). The socket's buffer is the limit of what the canvas can know.
 //!
 //! As the app ends, its socket's path goes in its last frame ([`withdraw`]), the answers still on their way go out
 //! once its loop has ended ([`Connections::settle`]), and the lock goes last, as the hold drops.
@@ -21,7 +26,7 @@ mod socket;
 use std::fs;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,7 +34,7 @@ use std::time::{Duration, Instant};
 use bevy::prelude::*;
 use bevy::window::ExitSystems;
 use bevy::winit::{EventLoopProxy, EventLoopProxyWrapper, WinitUserEvent};
-use symbios_canvas_protocol::{Answer, Call, Failure, HeldItem, MAX_WATCH_QUEUE};
+use symbios_canvas_protocol::{Answer, Call, Failure, HeldItem, Id, MAX_WATCH_QUEUE};
 
 use crate::store::Store;
 
@@ -55,13 +60,59 @@ pub struct Envelope {
 /// How an `events` call waits for its session's next event. The app keeps no timer for it: when it finds no event, it
 /// leaves the empty page here and keeps the call's reply, which the session's next event answers in its frame
 /// ([`crate::events::EventLog::wait`]); at `until` the connection's thread answers the empty page itself, unless the
-/// app has answered first.
+/// app has answered first. Meanwhile the connection notices its client's end closing, in `caller`.
 #[derive(Debug, Clone)]
 pub struct Waiting {
     /// When the wait is over.
     pub until: Instant,
     /// The answer for a wait that sees no event: the page the call would have had at once.
     pub empty: Arc<OnceLock<Answer>>,
+    /// What the call's connection and the app tell each other about the call while it waits.
+    pub caller: Arc<CallState>,
+}
+
+/// What the app and the connection of an `events` call that waits tell each other, with no lock (canvas #46): whether
+/// the call's client has gone, as a thread of the connection that reads it noticed its end closing, and whether the
+/// connection is done with the call, so that the end of reading its own shutdown brings is not taken for that. A
+/// call whose client has gone no longer counts as waiting, nor as listening, from the frame the connection wakes the
+/// app for ([`crate::events::EventLog::caller_left`]), and is still answered as before.
+#[derive(Debug, Default)]
+pub struct CallState {
+    gone: AtomicBool,
+    ended: AtomicBool,
+}
+
+impl CallState {
+    /// Marks the call's client gone: reading its connection came to the end, or failed.
+    pub fn client_gone(&self) {
+        self.gone.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the call's client has gone.
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::SeqCst)
+    }
+
+    /// Marks the call done with by its connection, before the connection shuts down.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the connection is done with the call.
+    pub fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+}
+
+/// What the connection of an `events` call wrote of its answer, as it tells the app once the answer was written
+/// (canvas #46): the session, and the numbers of the first and the last event of the page, given to the agent from
+/// then on. A page that held none, and a peek's, give nothing, and still count as the session looking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Written {
+    /// The call's session.
+    pub session: Id,
+    /// The first and the last event of the page written; none for an empty page, and for a peek's.
+    pub events: Option<(u64, u64)>,
 }
 
 /// How a `watch` call's connection follows its session's events. The app answers the call on its reply, hands over
@@ -96,7 +147,9 @@ pub enum WatchLine {
 
 /// What the app and a watch's connection tell each other, with no lock: how many new events the app sent that the
 /// connection has not taken yet, whether its reader has gone or its client closed its sending side, whether it fell
-/// behind, and whether the connection is ending it.
+/// behind, and whether the connection is ending it; and the lines the connection wrote (canvas #46): the number of the
+/// first and of the newest, and the newest the app gave the agent, so that an event a watch carries is read only once
+/// its line was written, not when it was handed to the connection.
 #[derive(Debug, Default)]
 pub struct WatchState {
     held: AtomicUsize,
@@ -104,6 +157,9 @@ pub struct WatchState {
     closed: AtomicBool,
     fell_behind: AtomicBool,
     ended: AtomicBool,
+    first_written: AtomicU64,
+    written: AtomicU64,
+    given: AtomicU64,
 }
 
 impl WatchState {
@@ -163,6 +219,30 @@ impl WatchState {
     /// Whether the connection ended the watch itself.
     pub fn has_ended(&self) -> bool {
         self.ended.load(Ordering::SeqCst)
+    }
+
+    /// Notes that the connection wrote the line of the event numbered `seq`, the newest it wrote.
+    pub fn wrote(&self, seq: u64) {
+        // INTENTIONAL: only the first line's number is kept; the later ones find it set.
+        let _ = self
+            .first_written
+            .compare_exchange(0, seq, Ordering::SeqCst, Ordering::SeqCst);
+        self.written.store(seq, Ordering::SeqCst);
+    }
+
+    /// The numbers of the events whose lines the connection wrote since the app last asked, the first and the last,
+    /// which the app gives the agent as it asks; none when it wrote none. The lines a watch writes are its session's
+    /// events from its first on, one after another, so the numbers between the two are those written. Only the app
+    /// asks.
+    pub fn newly_written(&self) -> Option<(u64, u64)> {
+        let last = self.written.load(Ordering::SeqCst);
+        let given = self.given.load(Ordering::SeqCst);
+        if last <= given {
+            return None;
+        }
+        self.given.store(last, Ordering::SeqCst);
+        let first = self.first_written.load(Ordering::SeqCst);
+        Some((if given == 0 { first } else { given + 1 }, last))
     }
 }
 
@@ -228,7 +308,7 @@ pub fn serve(
         .insert_resource(answer::Started(Instant::now()))
         .insert_resource(Socket(socket.to_owned()))
         .insert_resource(Watched(connections.clone()))
-        .add_systems(PreUpdate, (drop_gone_watches, answer::answer_calls).chain())
+        .add_systems(PreUpdate, (hear_connections, answer::answer_calls).chain())
         .add_systems(Last, withdraw.after(ExitSystems));
     thread::Builder::new()
         .name("canvas-control".into())
@@ -237,19 +317,34 @@ pub fn serve(
         .map_err(|error| format!("starting the control socket's thread: {error}"))
 }
 
-/// The connections, as far as the app asks them whether a watch's reader went ([`drop_gone_watches`]).
+/// The connections, as far as the app asks them what they wrote and whether a client went ([`hear_connections`]).
 #[derive(Resource)]
 struct Watched(Connections);
 
-/// Drops every watch whose reader has gone, of every session, in the frame that a connection woke the app for as it
-/// marked its watch so: a closed reader of a quiet session holds no thread and no file descriptor until the session's
-/// next event. No timer, no polling: a frame in which no reader went costs one atomic swap.
-fn drop_gone_watches(watched: Res<Watched>, events: Option<ResMut<crate::events::EventLog>>) {
-    if watched.0.take_readers_gone()
-        && let Some(mut events) = events
-    {
+/// Takes in, before the frame's calls, what the connections told the app since the last frame (canvas #46): the
+/// `events` answers they wrote, each given to its session's agent ([`crate::events::EventLog::written`]); the lines
+/// the watches wrote, given so ([`crate::events::EventLog::hear_watches`]); and every watch whose reader has gone,
+/// and every `events` call whose client has gone, of every session, dropped in the frame that a connection woke the
+/// app for as it marked it so: a closed reader of a quiet session holds no thread and no file descriptor until the
+/// session's next event. No timer, no polling: a frame in which nothing came costs a few atomic reads, and one for
+/// each watch open.
+fn hear_connections(watched: Res<Watched>, events: Option<ResMut<crate::events::EventLog>>) {
+    let written = watched.0.take_written();
+    let readers_gone = watched.0.take_readers_gone();
+    let callers_gone = watched.0.take_callers_gone();
+    let Some(mut events) = events else {
+        return;
+    };
+    for written in &written {
+        events.written(written);
+    }
+    if readers_gone {
         events.drop_gone();
     }
+    if callers_gone {
+        events.caller_left();
+    }
+    events.hear_watches();
 }
 
 /// The socket's path, which [`withdraw`] takes away.
@@ -278,15 +373,32 @@ fn withdraw(
 }
 
 /// The connections the socket's threads serve, counted, so that an ending canvas can let their answers go out before
-/// the process ends and takes the threads with it; and whether a watch's reader went since the app last asked.
+/// the process ends and takes the threads with it; whether a watch's reader, or the client of an `events` call that
+/// waits, went since the app last asked; and what the connections of `events` calls wrote, for the app to take.
 #[derive(Clone, Default)]
 pub struct Connections(Arc<Count>);
 
-#[derive(Default)]
 struct Count {
     open: Mutex<usize>,
     served: Condvar,
     readers_gone: AtomicBool,
+    callers_gone: AtomicBool,
+    written: mpsc::Sender<Written>,
+    taken: Mutex<mpsc::Receiver<Written>>,
+}
+
+impl Default for Count {
+    fn default() -> Self {
+        let (written, taken) = mpsc::channel();
+        Self {
+            open: Mutex::default(),
+            served: Condvar::default(),
+            readers_gone: AtomicBool::default(),
+            callers_gone: AtomicBool::default(),
+            written,
+            taken: Mutex::new(taken),
+        }
+    }
 }
 
 impl Connections {
@@ -305,6 +417,33 @@ impl Connections {
     /// Whether a watch's reader went since the last time this was asked.
     fn take_readers_gone(&self) -> bool {
         self.0.readers_gone.swap(false, Ordering::SeqCst)
+    }
+
+    /// Notes that the client of an `events` call that waits went, after its connection marked the call so, for the
+    /// app to drop it in the frame the connection wakes it for.
+    fn caller_went(&self) {
+        self.0.callers_gone.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the client of an `events` call that waits went since the last time this was asked.
+    fn take_callers_gone(&self) -> bool {
+        self.0.callers_gone.swap(false, Ordering::SeqCst)
+    }
+
+    /// Tells the app what the connection of an `events` call wrote of its answer.
+    fn wrote(&self, written: Written) {
+        // INTENTIONAL: the receiver lives as long as the connections; a send cannot fail while one is served.
+        let _ = self.0.written.send(written);
+    }
+
+    /// What the connections of `events` calls wrote since the last time this was asked, oldest first.
+    fn take_written(&self) -> Vec<Written> {
+        self.0
+            .taken
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_iter()
+            .collect()
     }
 
     /// Waits until every connection counted in has been served, or `within` has passed; whether they all were.

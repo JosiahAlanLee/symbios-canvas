@@ -31,6 +31,8 @@
 //!
 //! A board's notes (canvas #19) are no revision either ([`crate::notes`]): a revision carries them over as they are,
 //! those on items it drops among them, and a note is kept on disk before the board takes it ([`Boards::add_note`]).
+//! So are the entries of its feeds (canvas #45), by the feed's id ([`crate::feeds`]): a revision carries them over,
+//! and an entry is kept on disk before the board takes it ([`Boards::say`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
@@ -48,12 +50,13 @@ use symbios_canvas_protocol::{
     Board as BoardAnswer, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved,
     BoardSummary, By, Change, Code, Failure, HeldContent, HeldItem, Id, ItemRemoved, ItemSet,
     ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_KEYS, MAX_NOTES, MAX_STATE_NAMES,
-    MAX_WHENS, Node, NoteList, NoteRemoved, Problem, State, StateRead, StateType, StateValue,
-    StateWritten, When, check_label, check_marks_kind, check_note, check_state_change,
+    MAX_WHENS, Node, NoteList, NoteRemoved, Problem, Span, State, StateRead, StateType, StateValue,
+    StateWritten, When, check_label, check_marks_kind, check_note, check_say, check_state_change,
     check_state_len, past_board_marks,
 };
 
 use crate::control::Waker;
+use crate::feeds::Feeds;
 use crate::notes::{Note, Notes, Spot};
 use crate::persist::{Disk, LAST_NOTE, Saved};
 
@@ -91,6 +94,9 @@ pub struct Board {
     pub written: Option<Instant>,
     /// Its notes, oldest first, which no revision holds: kept on disk beside its revisions ([`Boards::add_note`]).
     pub notes: Notes,
+    /// The entries of its feeds, by the feed's id, which no revision holds: kept on disk beside its revisions
+    /// ([`Boards::say`]).
+    pub feeds: Feeds,
     /// The last pick of the pair in the window's tab bar for this revision, `true` for Helpful, which the stand-in's
     /// `rate` step makes as well ([`Boards::rate`]): kept in memory only, so that the next revision, and the board read
     /// back after a restart, start with none (canvas #20).
@@ -161,6 +167,7 @@ impl From<Saved> for Board {
             unsaved: false,
             written: None,
             notes: Notes::default(),
+            feeds: Feeds::new(),
             rated: None,
         }
     }
@@ -252,6 +259,9 @@ impl Boards {
             }
             if let Some(notes) = disk.load_notes(&board.session, &board.id)? {
                 board.notes = notes;
+            }
+            if let Some(feeds) = disk.load_feeds(&board.session, &board.id)? {
+                board.feeds = feeds;
             }
         }
         let next_made = boards
@@ -496,6 +506,7 @@ impl Boards {
             unsaved: false,
             written: None,
             notes: Notes::default(),
+            feeds: Feeds::new(),
             rated: None,
         };
         if let Some(disk) = &self.disk {
@@ -540,7 +551,7 @@ impl Boards {
         let found = self
             .find(session, board)
             .ok_or_else(|| no_such_board(board))?;
-        match revision {
+        let answer = match revision {
             Some(0) => Err(Failure::new(
                 Code::NoSuchRevision,
                 format!("board `{board}` has no revision 0: revisions start at 1"),
@@ -556,7 +567,11 @@ impl Boards {
             )),
             Some(asked) if asked < found.revision => self.past(found, asked),
             _ => Ok(found.answer()),
-        }
+        };
+        answer.map(|mut answer| {
+            counted(&mut answer.items, &found.feeds);
+            answer
+        })
     }
 
     /// An earlier revision of a board, read back from the disk.
@@ -1046,6 +1061,19 @@ impl Boards {
         spot: Spot,
         to: Option<u64>,
     ) -> Result<Note, Failure> {
+        self.add_note_numbered(session, board, by, (text, spot, to), None)
+    }
+
+    /// Writes a note as [`Boards::add_note`] does, which keeps `event`, the number of its `note` event, for a note of
+    /// the person's or the stand-in's ([`crate::notes::write`]).
+    pub fn add_note_numbered(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        by: Source,
+        (text, spot, to): (String, Spot, Option<u64>),
+        event: Option<u64>,
+    ) -> Result<Note, Failure> {
         check_note(&text, spot.item.as_ref(), spot.point, to)?;
         let index = self
             .position(session, board)
@@ -1099,6 +1127,7 @@ impl Boards {
             point: spot.point,
             to,
             text,
+            event,
         };
         notes.list.push(note.clone());
         notes.next += 1;
@@ -1110,6 +1139,84 @@ impl Boards {
             return Err(notes_not_kept(board, "the note", &error));
         }
         Ok(note)
+    }
+
+    /// Adds an entry by `by` with `spans` to the feed `item` of the session's board (canvas #45): the agent's line of a
+    /// `say`, or a line the person or the stand-in sent in the feed's field, one plain span ([`crate::feeds::send`]).
+    /// It is checked in this order: its own shape ([`check_say`]); the board; the item, one the board lacks
+    /// ([`Code::NoSuchItem`]), and one that is no feed ([`Code::BadRequest`]); and the numbers an entry takes, up to
+    /// [`LAST_NOTE`], which no feed reaches by use. It takes the feed's next number, and is kept on disk, with every
+    /// entry of the board's feeds, before the board takes it: one the disk cannot keep changes nothing, and fails, and
+    /// what it changed is taken back alone, without a copy of the feeds. A feed past
+    /// [`MAX_FEED_ENTRIES`](symbios_canvas_protocol::MAX_FEED_ENTRIES) lets its oldest entry go, and a board past
+    /// [`MAX_FEEDS_BYTES`](symbios_canvas_protocol::MAX_FEEDS_BYTES) its oldest, whichever feed holds them
+    /// ([`crate::feeds::add`]), so that the file each entry writes anew stays small. An entry makes no revision.
+    /// Answers its number.
+    pub fn say(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        item: &Id,
+        by: Source,
+        spans: Vec<Span>,
+    ) -> Result<u64, Failure> {
+        self.say_numbered(session, board, item, by, spans, None)
+    }
+
+    /// Adds an entry as [`Boards::say`] does, which keeps `event`, the number of its `chat` event, for a line of the
+    /// person's or the stand-in's ([`crate::feeds::send`]).
+    pub fn say_numbered(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        item: &Id,
+        by: Source,
+        spans: Vec<Span>,
+        event: Option<u64>,
+    ) -> Result<u64, Failure> {
+        check_say(&spans)?;
+        let index = self
+            .position(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        let found = &self.boards[index];
+        let held = found
+            .items
+            .iter()
+            .find(|held| held.id == *item)
+            .ok_or_else(|| no_such_item(board, item))?;
+        if !matches!(held.content, HeldContent::Feed { .. }) {
+            return Err(Failure::new(
+                Code::BadRequest,
+                format!(
+                    "item `{item}` of board `{board}` is a {}, not a feed",
+                    held.content.kind()
+                ),
+                "`say` adds to a feed: put an item of the kind `feed` on the board, or name one it has",
+            ));
+        }
+        if found.feeds.get(item).map_or(1, |feed| feed.next) > LAST_NOTE {
+            return Err(Failure::new(
+                Code::TooLarge,
+                format!(
+                    "feed `{item}` of board `{board}` has numbered {LAST_NOTE} entries, the most a feed numbers"
+                ),
+                "write further lines in a feed of another id",
+            ));
+        }
+        let feeds = &mut self.boards[index].feeds;
+        let added = crate::feeds::add(feeds, item, by, spans, event);
+        let entry = added.number;
+        if let Some(disk) = &self.disk
+            && let Err(error) = disk.save_feeds(session, board, feeds)
+        {
+            added.undo(feeds);
+            return Err(Failure::new(
+                Code::Io,
+                format!("the canvas could not keep the line on board `{board}`: {error}"),
+                "the board's feeds are as they were; check that the disk has room, and the canvas's log",
+            ));
+        }
+        Ok(entry)
     }
 
     /// Picks Helpful, when `helpful`, or Not helpful for the session's board at its latest revision, as the pair in the
@@ -1293,8 +1400,9 @@ impl Boards {
             values,
             unsaved: found.unsaved && !changes_values,
             written: found.written,
-            // Its notes are carried over once the revision is kept, below: no revision holds them.
+            // Its notes and feeds are carried over once the revision is kept, below: no revision holds them.
             notes: Notes::default(),
+            feeds: Feeds::new(),
             // A pick of the pair is of the revision it was made at: the next one starts with none.
             rated: None,
         };
@@ -1323,6 +1431,7 @@ impl Boards {
         }
         let revision = next.revision;
         next.notes = std::mem::take(&mut self.boards[index].notes);
+        next.feeds = std::mem::take(&mut self.boards[index].feeds);
         self.boards[index] = next;
         Ok((revision, true))
     }
@@ -2252,6 +2361,16 @@ fn check_point(board: &Id, held: &HeldItem, [x, y]: [u32; 2]) -> Result<(), Fail
     }
 }
 
+/// Gives each feed among `items`, as a board's answer holds them, the count of entries its feed holds now in `feeds`.
+fn counted(items: &mut [HeldItem], feeds: &Feeds) {
+    for held in items {
+        if let HeldContent::Feed { entries, .. } = &mut held.content {
+            let count = feeds.get(&held.id).map_or(0, |feed| feed.entries.len());
+            *entries = Some(u64::try_from(count).unwrap_or(u64::MAX));
+        }
+    }
+}
+
 /// The failure for notes the disk could not keep, as `what`, a note written or removed, left them.
 fn notes_not_kept(board: &Id, what: &str, error: &io::Error) -> Failure {
     Failure::new(
@@ -2292,7 +2411,8 @@ mod tests {
     use crate::control::tests::TestDir;
     use serde_json::json;
     use symbios_canvas_protocol::{
-        Content, ImageFormat, Item, MAX_LABEL_BYTES, MAX_STATE_TEXT_BYTES,
+        Content, ImageFormat, Item, MAX_FEED_ENTRIES, MAX_FEEDS_BYTES, MAX_LABEL_BYTES,
+        MAX_STATE_TEXT_BYTES,
     };
 
     fn id(name: &str) -> Id {
@@ -5380,5 +5500,333 @@ mod tests {
             "nor does a restart, or a board made anew"
         );
         assert_eq!(missing.code, Code::NoSuchBoard);
+    }
+
+    /// A feed of the id `item`, with its field when `chat`.
+    fn feed(item: &str, chat: bool) -> HeldItem {
+        serde_json::from_value(
+            serde_json::json!({"id": item, "content": {"kind": "feed", "chat": chat}}),
+        )
+        .unwrap()
+    }
+
+    /// Applies the board `talk` of a feed `chat` and a text `intro`.
+    fn talk(boards: &mut Boards) {
+        boards
+            .apply(
+                &id("s1"),
+                &id("talk"),
+                document("Talk", vec![feed("chat", true), held("intro", "a")], None),
+                false,
+            )
+            .unwrap();
+    }
+
+    /// A line of the words `text`, one plain span.
+    fn line(text: &str) -> Vec<Span> {
+        vec![Span::plain(text)]
+    }
+
+    /// The numbers, the writers and the words of the feed `chat` of the board `talk`, oldest first.
+    fn entries(boards: &Boards) -> Vec<(u64, Source, String)> {
+        boards
+            .find(&id("s1"), &id("talk"))
+            .unwrap()
+            .feeds
+            .get(&id("chat"))
+            .map(|feed| {
+                feed.entries
+                    .iter()
+                    .map(|entry| (entry.entry, entry.by, entry.spans[0].text.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_feeds_entries_are_numbered_from_1_kept_beside_the_board_across_a_restart_and_capped_oldest_first()
+     {
+        let dir = TestDir::new("boards-feeds");
+        let path = dir.join("boards");
+        let (s1, talk_id, chat) = (id("s1"), id("talk"), id("chat"));
+        {
+            let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+            talk(&mut boards);
+            let first = boards
+                .say(&s1, &talk_id, &chat, Source::Agent, line("Ship it?"))
+                .unwrap();
+            let second = boards
+                .say(&s1, &talk_id, &chat, Source::Person, line("Yes."))
+                .unwrap();
+            assert_eq!((first, second), (1, 2));
+            assert_eq!(
+                boards.find(&s1, &talk_id).unwrap().revision,
+                1,
+                "an entry makes no revision"
+            );
+            let got = boards.get(&s1, &talk_id, None).unwrap();
+            assert_eq!(
+                serde_json::to_value(&got.items[0].content).unwrap(),
+                serde_json::json!({"kind": "feed", "chat": true, "entries": 2}),
+                "`board_get` counts the entries"
+            );
+            assert_eq!(
+                serde_json::to_value(&got.items[1].content).unwrap()["kind"],
+                "text"
+            );
+            assert!(
+                matches!(
+                    boards.find(&s1, &talk_id).unwrap().items[0].content,
+                    HeldContent::Feed { entries: None, .. }
+                ),
+                "the board holds no count, so that the same document is the same board"
+            );
+        }
+
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        assert_eq!(
+            entries(&boards),
+            [
+                (1, Source::Agent, "Ship it?".to_owned()),
+                (2, Source::Person, "Yes.".to_owned())
+            ],
+            "read back after the restart"
+        );
+        for number in 3..=MAX_FEED_ENTRIES as u64 + 2 {
+            boards
+                .say(
+                    &s1,
+                    &talk_id,
+                    &chat,
+                    Source::StandIn,
+                    line(&number.to_string()),
+                )
+                .unwrap();
+        }
+        let kept = entries(&boards);
+        assert_eq!(kept.len(), MAX_FEED_ENTRIES, "the oldest went");
+        assert_eq!(kept[0].0, 3);
+        assert_eq!(kept.last().unwrap().0, MAX_FEED_ENTRIES as u64 + 2);
+        drop(boards);
+        let boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        assert_eq!(entries(&boards), kept, "as kept on disk");
+    }
+
+    #[test]
+    fn a_document_applied_with_or_without_the_feed_leaves_its_entries_and_removing_the_board_takes_them()
+     {
+        let dir = TestDir::new("boards-feeds-apply");
+        let path = dir.join("boards");
+        let (s1, talk_id, chat) = (id("s1"), id("talk"), id("chat"));
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        talk(&mut boards);
+        boards
+            .say(&s1, &talk_id, &chat, Source::Agent, line("One"))
+            .unwrap();
+        // The same document again is no change; one without the feed, and one with it back, are.
+        talk(&mut boards);
+        assert_eq!(boards.find(&s1, &talk_id).unwrap().revision, 1);
+        boards
+            .apply(
+                &s1,
+                &talk_id,
+                document("Talk", vec![held("intro", "b")], None),
+                false,
+            )
+            .unwrap();
+        assert_eq!(entries(&boards).len(), 1, "kept while no item shows them");
+        assert_eq!(
+            boards
+                .say(&s1, &talk_id, &chat, Source::Agent, line("Two"))
+                .unwrap_err()
+                .code,
+            Code::NoSuchItem
+        );
+        talk(&mut boards);
+        assert_eq!(
+            boards
+                .say(&s1, &talk_id, &chat, Source::Agent, line("Two"))
+                .unwrap(),
+            2
+        );
+        assert_eq!(boards.find(&s1, &talk_id).unwrap().revision, 3);
+        let removed = boards.remove(&s1, &talk_id).unwrap();
+        assert!(removed.removed);
+        talk(&mut boards);
+        assert_eq!(entries(&boards), [], "a board made anew starts with none");
+        assert_eq!(
+            boards
+                .say(&s1, &talk_id, &chat, Source::Agent, line("Again"))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_line_is_checked_for_its_own_shape_then_its_board_then_its_feed() {
+        let mut boards = Boards::default();
+        talk(&mut boards);
+        let (s1, talk_id, chat) = (id("s1"), id("talk"), id("chat"));
+        let code = |boards: &mut Boards, board: &str, item: &str, spans: Vec<Span>| {
+            boards
+                .say(&s1, &id(board), &id(item), Source::Agent, spans)
+                .unwrap_err()
+                .code
+        };
+        assert_eq!(
+            code(&mut boards, "gone", "chat", Vec::new()),
+            Code::BadContent
+        );
+        assert_eq!(
+            code(&mut boards, "talk", "chat", line("  \n ")),
+            Code::BadContent
+        );
+        let mut linked = Span::plain("open");
+        linked.link = Some("open".into());
+        assert_eq!(
+            code(&mut boards, "gone", "chat", vec![linked]),
+            Code::BadContent
+        );
+        assert_eq!(
+            code(
+                &mut boards,
+                "talk",
+                "chat",
+                line(&"x".repeat(symbios_canvas_protocol::MAX_SAY_BYTES + 1))
+            ),
+            Code::TooLarge
+        );
+        assert_eq!(
+            code(&mut boards, "gone", "chat", line("hi")),
+            Code::NoSuchBoard
+        );
+        assert_eq!(
+            code(&mut boards, "talk", "nothing", line("hi")),
+            Code::NoSuchItem
+        );
+        let failure = boards
+            .say(&s1, &talk_id, &id("intro"), Source::Agent, line("hi"))
+            .unwrap_err();
+        assert_eq!(failure.code, Code::BadRequest);
+        assert_eq!(
+            failure.message,
+            "item `intro` of board `talk` is a text, not a feed"
+        );
+        assert_eq!(
+            boards
+                .say(&id("s2"), &talk_id, &chat, Source::Agent, line("hi"))
+                .unwrap_err()
+                .code,
+            Code::NoSuchBoard,
+            "another session's board is none of this one's"
+        );
+        assert_eq!(entries(&boards), [], "no refused line is kept");
+    }
+
+    #[test]
+    fn a_boards_entries_keep_to_their_bytes_over_all_its_feeds_the_oldest_going_and_a_line_not_kept_changes_nothing()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TestDir::new("boards-feeds-bytes");
+        let path = dir.join("boards");
+        let (s1, talk_id, chat, side) = (id("s1"), id("talk"), id("chat"), id("side"));
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        boards
+            .apply(
+                &s1,
+                &talk_id,
+                document("Talk", vec![feed("chat", true), feed("side", false)], None),
+                false,
+            )
+            .unwrap();
+        let long = |at: u64| {
+            line(&format!(
+                "{at} {}",
+                "w".repeat(symbios_canvas_protocol::MAX_SAY_BYTES - 8)
+            ))
+        };
+        let feeds = |boards: &Boards| boards.find(&s1, &talk_id).unwrap().feeds.clone();
+        let total = |feeds: &Feeds| feeds.values().map(crate::feeds::Feed::bytes).sum::<usize>();
+        // The side feed first, then the chat, which passes the board's bytes: the side's oldest go first.
+        for at in 1..=40 {
+            boards
+                .say(&s1, &talk_id, &side, Source::Agent, long(at))
+                .unwrap();
+        }
+        let mut said = 0;
+        while feeds(&boards)[&side]
+            .entries
+            .first()
+            .map(|entry| entry.entry)
+            == Some(1)
+        {
+            said += 1;
+            boards
+                .say(&s1, &talk_id, &chat, Source::Agent, long(said))
+                .unwrap();
+            assert!(said < 200, "the side's oldest went");
+        }
+        let now = feeds(&boards);
+        assert!(total(&now) <= MAX_FEEDS_BYTES, "{}", total(&now));
+        assert!(total(&now) > MAX_FEEDS_BYTES - 2 * symbios_canvas_protocol::MAX_SAY_BYTES - 1_000);
+        assert_eq!(
+            now[&chat].entries.len() as u64,
+            said,
+            "the chat's lines, the newest, all stay"
+        );
+        assert_eq!(
+            now[&side].entries[0].entry, 2,
+            "the board's oldest went, from the side"
+        );
+        for feed in now.values() {
+            let counted: usize = feed.entries.iter().map(crate::feeds::entry_bytes).sum();
+            assert_eq!(
+                feed.bytes(),
+                counted,
+                "the count in memory is the entries' JSON"
+            );
+        }
+        // On until the side has none: its numbers are kept, and then the chat's own oldest go.
+        while !feeds(&boards)[&side].entries.is_empty() {
+            said += 1;
+            boards
+                .say(&s1, &talk_id, &chat, Source::Agent, long(said))
+                .unwrap();
+        }
+        said += 1;
+        boards
+            .say(&s1, &talk_id, &chat, Source::Agent, long(said))
+            .unwrap();
+        let now = feeds(&boards);
+        assert_eq!(
+            now[&side].next, 41,
+            "a feed left with no entries keeps its numbering"
+        );
+        assert!(now[&chat].entries[0].entry > 1, "the chat's oldest went");
+        assert_eq!(now[&chat].entries.last().unwrap().entry, said);
+        assert!(total(&now) <= MAX_FEEDS_BYTES);
+
+        // A line the disk cannot keep changes nothing: not its own entry, nor those the cap would have let go.
+        let board_dir = path.join("s1").join("talk");
+        fs::set_permissions(&board_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let refused = boards.say(&s1, &talk_id, &chat, Source::Agent, long(said + 1));
+        fs::set_permissions(&board_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(refused.unwrap_err().code, Code::Io);
+        assert_eq!(feeds(&boards), now, "as they were, the count of bytes too");
+        assert_eq!(
+            boards
+                .say(&s1, &talk_id, &side, Source::Agent, line("Back."))
+                .unwrap(),
+            41,
+            "no number was taken"
+        );
+        let kept = feeds(&boards);
+        drop(boards);
+        let boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        assert_eq!(
+            feeds(&boards),
+            kept,
+            "read back as kept, the bytes counted again"
+        );
     }
 }

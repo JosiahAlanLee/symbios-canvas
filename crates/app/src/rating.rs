@@ -105,7 +105,7 @@ mod tests {
             (Some(1), None, Some(2), Some(3))
         );
         let seen: Vec<(By, EventKind)> = events
-            .page(&s1, 0)
+            .page(&s1, 0, None)
             .events
             .into_iter()
             .map(|event| (event.by, event.what))

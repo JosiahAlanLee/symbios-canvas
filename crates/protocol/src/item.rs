@@ -13,7 +13,7 @@ use crate::span::{
     check_styled, wire_lines,
 };
 use crate::{
-    Action, Bytes, Code, ContentHash, Failure, Id, Live, MAX_BOARD_MARKS, MAX_CONTENT_BYTES,
+    Action, Bytes, Code, ContentHash, Failure, Feed, Id, Live, MAX_BOARD_MARKS, MAX_CONTENT_BYTES,
     MAX_LABEL_BYTES, MAX_LINKS, MAX_MARKS, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, Problem,
 };
 
@@ -138,6 +138,13 @@ fn check_do(kind: &str, content: &Content, actions: &[Action]) -> Result<(), Fai
     }
     if actions.is_empty() {
         return Ok(());
+    }
+    if matches!(content, Content::Feed(_)) {
+        return Err(Failure::new(
+            Code::BadContent,
+            "a feed takes no `do`: the person's lines in its field come to the session as `chat` events",
+            "leave `do` out of the feed's item, and read the person's lines with `canvas events`",
+        ));
     }
     if !KINDS_WITH_DO.contains(&kind) {
         let follows = match content {
@@ -485,6 +492,10 @@ pub enum Content {
         /// For an image, words that stand in for it where it cannot be seen.
         alt: Option<String>,
     },
+    /// A feed: a conversation's entries, which the agent adds with `say` and the person writes in its field when it
+    /// has `chat` ([`Feed`]). It has no content for the store, as a control has none: the board holds it as it is put,
+    /// and its entries beside the board.
+    Feed(Feed),
     /// A control the person operates, which shows a value of the board's state and changes it. It has no content
     /// for the store: the board holds it as it is put.
     Control(Control),
@@ -518,6 +529,7 @@ impl Serialize for Content {
                 flat.hash = Some(hash);
                 flat.alt = alt.as_deref();
             }
+            Self::Feed(feed) => flat.chat = feed.chat.then_some(true),
             Self::Control(control) => return control.serialize(serializer),
         }
         flat.serialize(serializer)
@@ -552,6 +564,8 @@ struct ContentOut<'a> {
     hash: Option<&'a ContentHash>,
     #[serde(skip_serializing_if = "Option::is_none")]
     alt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat: Option<bool>,
 }
 
 /// The kinds an item can be, as `kind` names them.
@@ -570,6 +584,8 @@ pub enum Kind {
     Styled,
     /// A code view.
     Code,
+    /// A feed: a conversation's entries.
+    Feed,
     /// A button, a control.
     Button,
     /// A toggle, a control.
@@ -586,13 +602,14 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, in the order of [`Content::KINDS`].
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Text,
         Self::Markdown,
         Self::Image,
         Self::Table,
         Self::Styled,
         Self::Code,
+        Self::Feed,
         Self::Button,
         Self::Toggle,
         Self::Choice,
@@ -610,6 +627,7 @@ impl Kind {
             Self::Table => "table",
             Self::Styled => "styled",
             Self::Code => "code",
+            Self::Feed => "feed",
             Self::Button => "button",
             Self::Toggle => "toggle",
             Self::Choice => "choice",
@@ -632,10 +650,11 @@ impl Kind {
 }
 
 impl Content {
-    /// Every kind's name, as `kind` carries it: the six kinds of content, then the controls ([`Control::KINDS`]).
-    pub const KINDS: [&'static str; 12] = [
-        "text", "markdown", "image", "table", "styled", "code", "button", "toggle", "choice",
-        "slider", "number", "field",
+    /// Every kind's name, as `kind` carries it: the six kinds of content, the feed, then the controls
+    /// ([`Control::KINDS`]).
+    pub const KINDS: [&'static str; 13] = [
+        "text", "markdown", "image", "table", "styled", "code", "feed", "button", "toggle",
+        "choice", "slider", "number", "field",
     ];
 
     /// The kind's name, as `kind` carries it.
@@ -648,6 +667,7 @@ impl Content {
             Self::Styled { .. } => "styled",
             Self::Code(_) => "code",
             Self::Stored { kind, .. } => kind.name(),
+            Self::Feed(_) => "feed",
             Self::Control(control) => control.kind(),
         }
     }
@@ -655,11 +675,11 @@ impl Content {
     /// Whether the canvas can show this: no content past [`MAX_CONTENT_BYTES`], an image in a format it reads, a
     /// table whose rows and columns agree and that keeps to [`MAX_TABLE_COLUMNS`] and [`MAX_TABLE_CELLS`], a styled
     /// text as [`check_styled`] checks it, a code view as [`CodeView::check`] checks it, a control as
-    /// [`Control::check`] checks it. A content named by its hash is checked by the canvas, from its store, when an
-    /// item names it.
+    /// [`Control::check`] checks it; a feed has nothing to check. A content named by its hash is checked by the
+    /// canvas, from its store, when an item names it.
     pub fn check(&self) -> Result<(), Failure> {
         match self {
-            Self::Stored { .. } => Ok(()),
+            Self::Stored { .. } | Self::Feed(_) => Ok(()),
             Self::Control(control) => control.check(),
             _ => self.stored().map(drop),
         }
@@ -669,8 +689,8 @@ impl Content {
     /// and its `size` counts. A text's or a Markdown source's UTF-8, an image's file, a table as the JSON object of
     /// its `columns` and `rows` ([`StoredTable`]), a styled text as the JSON object of its `spans` ([`StoredStyled`]),
     /// and a code view as the JSON object of its fields ([`CodeView`]). A content named by its hash carries no
-    /// bytes: the store holds them, and asking for them here is a bug; and so is asking for a control's, which has
-    /// none.
+    /// bytes: the store holds them, and asking for them here is a bug; and so is asking for a control's or a feed's,
+    /// which have none.
     pub fn stored(&self) -> Result<Cow<'_, [u8]>, Failure> {
         let stored = match self {
             Self::Text { text } => Cow::Borrowed(text.as_bytes()),
@@ -713,6 +733,13 @@ impl Content {
                         "a {} is a control, which the board holds as it is put, and has no content for the store",
                         control.kind()
                     ),
+                    "this is a bug: report it with the call",
+                ));
+            }
+            Self::Feed(_) => {
+                return Err(Failure::new(
+                    Code::Internal,
+                    "a feed is held as it is put, its entries beside the board, and has no content for the store",
                     "this is a bug: report it with the call",
                 ));
             }
@@ -951,6 +978,8 @@ struct ContentWire {
     lines: Option<WireLines>,
     #[serde(default)]
     placeholder: Option<String>,
+    #[serde(default)]
+    chat: Option<bool>,
 }
 
 impl TryFrom<ContentWire> for Content {
@@ -979,6 +1008,7 @@ impl TryFrom<ContentWire> for Content {
             ("step", wire.step.is_some()),
             ("lines", wire.lines.is_some()),
             ("placeholder", wire.placeholder.is_some()),
+            ("chat", wire.chat.is_some()),
         ];
         // The kind's own fields, those that carry its content first, in the order `describe` lists them. A control
         // carries no content: its fields are all its own.
@@ -996,6 +1026,7 @@ impl TryFrom<ContentWire> for Content {
             Kind::Choice => (&[], &["label", "value", "options", "style"]),
             Kind::Slider | Kind::Number => (&[], &["label", "value", "min", "max", "step"]),
             Kind::Field => (&[], &["label", "value", "lines", "placeholder"]),
+            Kind::Feed => (&[], &["chat"]),
         };
         if let Some((field, _)) = present
             .iter()
@@ -1008,6 +1039,11 @@ impl TryFrom<ContentWire> for Content {
         }
         if wire.kind.is_control() {
             return control(wire).map(Self::Control);
+        }
+        if wire.kind == Kind::Feed {
+            return Ok(Self::Feed(Feed {
+                chat: wire.chat.unwrap_or(false),
+            }));
         }
         let carried = carry
             .iter()
@@ -1073,8 +1109,9 @@ impl TryFrom<ContentWire> for Content {
                     marks: wire.marks.unwrap_or_default(),
                 })
             }
-            // Read above, as a control.
-            Kind::Button
+            // Read above, as a feed or a control.
+            Kind::Feed
+            | Kind::Button
             | Kind::Toggle
             | Kind::Choice
             | Kind::Slider
@@ -1145,7 +1182,13 @@ fn control(wire: ContentWire) -> Result<Control, String> {
             },
             placeholder: wire.placeholder,
         }),
-        Kind::Text | Kind::Markdown | Kind::Image | Kind::Table | Kind::Styled | Kind::Code => {
+        Kind::Text
+        | Kind::Markdown
+        | Kind::Image
+        | Kind::Table
+        | Kind::Styled
+        | Kind::Code
+        | Kind::Feed => {
             return Err(format!("a {name} item is no control"));
         }
     })
@@ -1452,6 +1495,17 @@ pub enum HeldContent {
         /// Whether it is a diff.
         diff: bool,
     },
+    /// A feed, held as it was put, with how many entries it has now, which only an answer gives.
+    Feed {
+        /// Whether the person writes into it, as it was put ([`Feed::chat`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chat: bool,
+        /// How many entries it has now, the agent's and the person's together, at most
+        /// [`MAX_FEED_ENTRIES`](crate::MAX_FEED_ENTRIES): what `board_get` adds to the feed as it was put. The board
+        /// holds none, as the entries are kept beside it, never in a revision.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entries: Option<u64>,
+    },
     /// A control, held as it was put, its `kind` its own: read when the content is of none of the kinds above.
     #[serde(untagged)]
     Control(Control),
@@ -1467,6 +1521,7 @@ impl HeldContent {
             Self::Table { .. } => "table",
             Self::Styled { .. } => "styled",
             Self::Code { .. } => "code",
+            Self::Feed { .. } => "feed",
             Self::Control(control) => control.kind(),
         }
     }
@@ -2080,6 +2135,7 @@ mod tests {
             },
             Content::Styled { spans: vec![] },
             Content::Code(CodeView::default()),
+            Content::Feed(Feed { chat: true }),
         ]
         .into_iter()
         .chain(
@@ -2404,5 +2460,112 @@ mod tests {
                 .starts_with("the board's images hold 1002 marks")
         );
         assert_eq!(past_board_marks(MAX_BOARD_MARKS - 1, &[0, 1, 0]), None);
+    }
+
+    #[test]
+    fn a_feed_reads_and_writes_chat_and_holds_no_content_do_marks_or_live_content() {
+        let feed = |wire: serde_json::Value| serde_json::from_value::<Item>(wire);
+        let chat =
+            feed(json!({"id": "chat", "title": "Chat", "content": {"kind": "feed", "chat": true}}))
+                .unwrap();
+        assert_eq!(chat.content, Content::Feed(Feed { chat: true }));
+        assert_eq!(chat.content.kind(), "feed");
+        assert_eq!(
+            serde_json::to_value(&chat).unwrap(),
+            json!({"id": "chat", "title": "Chat", "content": {"kind": "feed", "chat": true}})
+        );
+        let quiet = feed(json!({"id": "log", "content": {"kind": "feed", "chat": false}})).unwrap();
+        assert_eq!(quiet.content, Content::Feed(Feed { chat: false }));
+        assert_eq!(
+            serde_json::to_value(&quiet).unwrap(),
+            json!({"id": "log", "content": {"kind": "feed"}}),
+            "`chat` false is written as none"
+        );
+        assert_eq!(
+            feed(json!({"id": "log", "content": {"kind": "feed"}})).unwrap(),
+            quiet
+        );
+        assert_eq!(chat.content.check(), Ok(()));
+        assert_eq!(chat.content.stored().unwrap_err().code, Code::Internal);
+        assert_eq!(Kind::named("feed"), Some(Kind::Feed));
+        assert!(!Kind::Feed.is_control());
+
+        // Unknown fields, a hash, a control's field and a `chat` that is no boolean do not read.
+        for (wire, said) in [
+            (
+                json!({"kind": "feed", "chat": true, "text": "hi"}),
+                "a feed item has no `text`; its fields are chat",
+            ),
+            (
+                json!({"kind": "feed", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788"}),
+                "has no `hash`",
+            ),
+            (
+                json!({"kind": "feed", "value": "line"}),
+                "a feed item has no `value`",
+            ),
+            (json!({"kind": "feed", "chat": "yes"}), "invalid type"),
+            (
+                json!({"kind": "feed", "entries": 3}),
+                "unknown field `entries`",
+            ),
+            (
+                json!({"kind": "field", "value": "line", "chat": true}),
+                "a field item has no `chat`",
+            ),
+            (
+                json!({"kind": "text", "text": "a", "chat": true}),
+                "a text item has no `chat`",
+            ),
+        ] {
+            let error = serde_json::from_value::<Content>(wire.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(said), "{wire}: {error}");
+        }
+        // No `do`, no `marks`, and no live property of its content's own.
+        let mut doing = chat.clone();
+        doing.actions = vec![serde_json::from_value(json!({"send": "said"})).unwrap()];
+        let failure = doing.check_do().unwrap_err();
+        assert_eq!(failure.code, Code::BadContent);
+        assert!(
+            failure.message.contains("a feed takes no `do`"),
+            "{failure:?}"
+        );
+        let mut marked = chat.clone();
+        marked.marks = vec![Mark {
+            at: [1.0, 1.0],
+            size: None,
+            label: None,
+        }];
+        assert_eq!(marked.check_marks().unwrap_err().code, Code::BadContent);
+        let mut lived = chat.clone();
+        lived.live = serde_json::from_value(json!({"text": "x"})).unwrap();
+        assert_eq!(lived.check_live().unwrap_err().code, Code::BadContent);
+        lived.live =
+            serde_json::from_value(json!({"shown": true, "title": "T", "mark": true})).unwrap();
+        assert_eq!(lived.check_live(), Ok(()));
+
+        // As held: as it was put, and `entries` only in an answer.
+        for (held, wire) in [
+            (
+                HeldContent::Feed {
+                    chat: true,
+                    entries: None,
+                },
+                json!({"kind": "feed", "chat": true}),
+            ),
+            (
+                HeldContent::Feed {
+                    chat: false,
+                    entries: Some(3),
+                },
+                json!({"kind": "feed", "entries": 3}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&held).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<HeldContent>(wire).unwrap(), held);
+            assert_eq!(held.kind(), "feed");
+        }
     }
 }

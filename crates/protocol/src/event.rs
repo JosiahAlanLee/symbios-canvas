@@ -62,8 +62,8 @@ impl By {
 }
 
 /// What happened, by `kind`, with the kind's `payload`. The canvas of this build sends every kind: `press`, `send`,
-/// `note` and `rating`. A question the agent puts with `canvas ask` is a board like any other, and its answer a
-/// `send`.
+/// `note`, `rating` and `chat`. A question the agent puts with `canvas ask` is a board like any other, and its answer
+/// a `send`; a line of the person's in a feed's field is a `chat`, of its own, never an answer.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum EventKind {
@@ -91,6 +91,18 @@ pub enum EventKind {
         helpful: bool,
         /// The board's revision the person rated.
         revision: u64,
+    },
+    /// The person wrote a line in a feed's field and sent it, with Enter or the Send button (canvas #45): the line is
+    /// the feed's entry `entry` by the person, and reaches the session of the feed's board alone. Only that field makes
+    /// one: no request, document, control, action or `when` can, and a blank line is not sent.
+    Chat {
+        /// The feed.
+        item: Id,
+        /// The entry the line became, by its number in the feed.
+        entry: u64,
+        /// The line, as the person wrote it, a line end in it a space: at most
+        /// [`MAX_CHAT_LINE_BYTES`](crate::MAX_CHAT_LINE_BYTES) bytes, not blank.
+        text: String,
     },
     /// A button was pressed: each press is one, as a button is how the person tells the agent something. Its
     /// count goes up in the board's state as well. A button whose item has `do` runs its actions in its place.
@@ -209,6 +221,16 @@ mod tests {
                 },
                 "rating",
                 json!({ "helpful": false, "revision": 12 }),
+            ),
+            (
+                5,
+                EventKind::Chat {
+                    item: item("chat"),
+                    entry: 4,
+                    text: "Yes, go ahead.".into(),
+                },
+                "chat",
+                json!({ "item": "chat", "entry": 4, "text": "Yes, go ahead." }),
             ),
             (
                 5,

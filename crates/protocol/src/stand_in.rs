@@ -1,18 +1,18 @@
 //! The stand-in: input that a canvas started for tests takes in place of the person's, so that a test presses, drags
-//! and types through a board's controls, clicks a styled text's links, scrolls its scrolling regions, writes notes and
-//! rates the board, as the person would (`stand_in`). A canvas with a window refuses it, as the person's input is the
-//! person's.
+//! and types through a board's controls, clicks a styled text's links, scrolls its scrolling regions, writes notes,
+//! rates the board and sends lines in a feed's field, as the person would (`stand_in`). A canvas with a window refuses
+//! it, as the person's input is the person's.
 
 use serde::{Deserialize, Serialize};
 
 use crate::Id;
 
 /// One step of the stand-in's input, as `stand_in` carries it: an object of one key that names it, `click`, `drag`,
-/// `type`, `key`, `scroll`, `note` or `rate`, with what that step takes beside it; a `click` with `link` clicks a link
-/// of a styled text. A spot of a control is two fractions
-/// of its width and height, from its top left corner, each from 0 to 1; of an image with a `do`, of the image as it is
-/// drawn, without its title and caption, so that a click aims at a pixel, which the `send` it records carries. A note's
-/// spot is one of an image as it is drawn too, with a `do` or without.
+/// `type`, `key`, `scroll`, `note`, `rate` or `chat`, with what that step takes beside it; a `click` with `link` clicks
+/// a link of a styled text. A spot of a control is two fractions of its width and height, from its top left corner,
+/// each from 0 to 1; of an image with a `do`, of the image as it is drawn, without its title and caption, so that a
+/// click aims at a pixel, which the `send` it records carries. A note's spot is one of an image as it is drawn too,
+/// with a `do` or without.
 ///
 /// ```json
 /// {"click": "start"}
@@ -24,6 +24,7 @@ use crate::Id;
 /// {"scroll": "feed", "by": [0, 400]}
 /// {"note": "Less shine here.", "on": "photo", "at": [0.25, 0.5]}
 /// {"rate": "helpful"}
+/// {"chat": "chat", "text": "Yes, go ahead."}
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "StepWire", into = "StepWire")]
@@ -96,6 +97,16 @@ pub enum Step {
         /// Whether it is `helpful`; `not_helpful` when not.
         helpful: bool,
     },
+    /// A line written in a feed's field and sent, as the person sends one (canvas #45): a click into the field of the
+    /// feed `item`, a feed with `chat`, the words typed at its end, and Enter, through the page's input. It is an
+    /// entry by the stand-in, and a `chat` event by `stand_in`, as the person's is by the person; a blank line is not
+    /// sent, as the field sends none. `{"chat": "<item>", "text": "<words>"}` on the wire. Since 0.1.0.
+    Chat {
+        /// The feed.
+        item: Id,
+        /// The words: at most [`MAX_CHAT_LINE_BYTES`](crate::MAX_CHAT_LINE_BYTES) bytes, which is what the field takes.
+        text: String,
+    },
 }
 
 impl Step {
@@ -106,18 +117,19 @@ impl Step {
     pub const MOST_SCROLL: f64 = 100_000.0;
 
     /// The keys a step may give, as its wire form reads them: the one that names it, and what it takes beside it.
-    pub const KEYS: [&'static str; 15] = [
+    pub const KEYS: [&'static str; 17] = [
         "click", "at", "link", "drag", "from", "to", "type", "key", "ctrl", "shift", "scroll",
-        "by", "note", "on", "rate",
+        "by", "note", "on", "rate", "chat", "text",
     ];
 
-    /// The item it aims at, for a click, a drag or a scroll, or a note on an item.
+    /// The item it aims at, for a click, a drag, a scroll or a chat line, or a note on an item.
     pub fn item(&self) -> Option<&Id> {
         match self {
             Self::Click { item, .. }
             | Self::Link { item, .. }
             | Self::Drag { item, .. }
-            | Self::Scroll { item, .. } => Some(item),
+            | Self::Scroll { item, .. }
+            | Self::Chat { item, .. } => Some(item),
             Self::Note { on, .. } => on.as_ref(),
             Self::Type { .. } | Self::Key { .. } | Self::Rate { .. } => None,
         }
@@ -141,7 +153,7 @@ struct StepWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     to: Option<[f64; 2]>,
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
+    typed: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -158,6 +170,10 @@ struct StepWire {
     on: Option<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -194,11 +210,12 @@ impl TryFrom<StepWire> for Step {
         let given: Vec<&str> = [
             ("click", wire.click.is_some()),
             ("drag", wire.drag.is_some()),
-            ("type", wire.text.is_some()),
+            ("type", wire.typed.is_some()),
             ("key", wire.key.is_some()),
             ("scroll", wire.scroll.is_some()),
             ("note", wire.note.is_some()),
             ("rate", wire.rate.is_some()),
+            ("chat", wire.chat.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, here)| here.then_some(name))
@@ -214,7 +231,7 @@ impl TryFrom<StepWire> for Step {
                     .join(" and ")
             };
             return Err(format!(
-                "a step gives one of `click`, `drag`, `type`, `key`, `scroll`, `note` and `rate`, \
+                "a step gives one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate` and `chat`, \
                  and this one gives {has}"
             ));
         };
@@ -224,6 +241,7 @@ impl TryFrom<StepWire> for Step {
             "key" => &["ctrl", "shift"],
             "scroll" => &["by"],
             "note" => &["on", "at"],
+            "chat" => &["text"],
             _ => &[],
         };
         let others = [
@@ -235,6 +253,7 @@ impl TryFrom<StepWire> for Step {
             ("shift", wire.shift),
             ("by", wire.by.is_some()),
             ("on", wire.on.is_some()),
+            ("text", wire.text.is_some()),
         ];
         if let Some((other, _)) = others
             .iter()
@@ -251,6 +270,14 @@ impl TryFrom<StepWire> for Step {
                         .into(),
                 ),
             };
+        }
+        if let Some(item) = wire.chat {
+            return Ok(Self::Chat {
+                item,
+                text: wire
+                    .text
+                    .ok_or("a `chat` step needs `text`, the words it sends")?,
+            });
         }
         if let Some(item) = wire.scroll {
             return Ok(Self::Scroll {
@@ -281,7 +308,7 @@ impl TryFrom<StepWire> for Step {
             let item = wire.click.ok_or("a `link` is a `click` step's")?;
             return Ok(Self::Link { item, link });
         }
-        Ok(match (wire.click, wire.drag, wire.text, wire.key) {
+        Ok(match (wire.click, wire.drag, wire.typed, wire.key) {
             (Some(item), ..) => Self::Click {
                 item,
                 at: wire
@@ -310,7 +337,7 @@ impl TryFrom<StepWire> for Step {
             },
             (None, None, None, None) => {
                 return Err(
-                    "a step gives one of `click`, `drag`, `type`, `key`, `scroll`, `note` and `rate`"
+                    "a step gives one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate` and `chat`"
                         .into(),
                 );
             }
@@ -327,7 +354,7 @@ impl From<Step> for StepWire {
             drag: None,
             from: None,
             to: None,
-            text: None,
+            typed: None,
             key: None,
             ctrl: false,
             shift: false,
@@ -336,6 +363,8 @@ impl From<Step> for StepWire {
             note: None,
             on: None,
             rate: None,
+            chat: None,
+            text: None,
         };
         match step {
             Step::Click { item, at } => {
@@ -351,7 +380,7 @@ impl From<Step> for StepWire {
                 wire.from = Some(from);
                 wire.to = Some(to);
             }
-            Step::Type { text } => wire.text = Some(text),
+            Step::Type { text } => wire.typed = Some(text),
             Step::Key { key, ctrl, shift } => {
                 wire.key = Some(key);
                 wire.ctrl = ctrl;
@@ -368,6 +397,10 @@ impl From<Step> for StepWire {
             }
             Step::Rate { helpful } => {
                 wire.rate = Some(if helpful { "helpful" } else { "not_helpful" }.to_owned());
+            }
+            Step::Chat { item, text } => {
+                wire.chat = Some(item);
+                wire.text = Some(text);
             }
         }
         wire
@@ -470,6 +503,20 @@ mod tests {
             ),
             (Step::Rate { helpful: true }, json!({"rate": "helpful"})),
             (
+                Step::Chat {
+                    item: id("chat"),
+                    text: "Yes, go ahead.".into(),
+                },
+                json!({"chat": "chat", "text": "Yes, go ahead."}),
+            ),
+            (
+                Step::Chat {
+                    item: id("chat"),
+                    text: "  ".into(),
+                },
+                json!({"chat": "chat", "text": "  "}),
+            ),
+            (
                 Step::Rate { helpful: false },
                 json!({"rate": "not_helpful"}),
             ),
@@ -497,6 +544,11 @@ mod tests {
             link: id("open"),
         };
         assert_eq!(link.item(), Some(&id("intro")));
+        let chat = Step::Chat {
+            item: id("chat"),
+            text: "x".into(),
+        };
+        assert_eq!(chat.item(), Some(&id("chat")));
     }
 
     #[test]
@@ -602,6 +654,25 @@ mod tests {
                 "a `note` step has no `link`",
             ),
             (json!({"click": "a", "link": "a b"}), "not ' '"),
+            (
+                json!({"chat": "chat"}),
+                "a `chat` step needs `text`, the words it sends",
+            ),
+            (json!({"text": "hi"}), "gives none"),
+            (
+                json!({"type": "x", "text": "hi"}),
+                "a `type` step has no `text`",
+            ),
+            (
+                json!({"chat": "chat", "text": "hi", "at": [0.5, 0.5]}),
+                "a `chat` step has no `at`",
+            ),
+            (
+                json!({"chat": "chat", "type": "hi"}),
+                "gives `type` and `chat`",
+            ),
+            (json!({"chat": "a b", "text": "hi"}), "not ' '"),
+            (json!({"chat": "chat", "text": 3}), "invalid type"),
         ] {
             let error = serde_json::from_value::<Step>(wrong.clone())
                 .unwrap_err()

@@ -7,7 +7,7 @@ use crate::{Bytes, ContentHash, Event, HeldItem, Id, Keys, Node, Note, State, Wh
 /// What `status` answers. `app` and `protocol` keep their names and meanings in every version, since `status` is
 /// answered whatever the version. The other fields may change in a later version: they read as 0 when a canvas
 /// leaves them out, and fields a canvas adds are passed over.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     /// The canvas app's version.
     pub app: String,
@@ -28,6 +28,75 @@ pub struct Status {
     /// The canvas's process id, for a person who has to end a canvas that no longer answers.
     #[serde(default)]
     pub pid: u32,
+    /// Since 0.1.0: how each session whose event log the canvas holds listens, and what its agent was given, ordered by
+    /// session; empty for a canvas that holds none, and when a canvas leaves it out.
+    #[serde(default)]
+    pub listening: Vec<Listening>,
+    /// Since 0.1.0: what the canvas's window knows of its person (canvas #21), for an agent to judge whether a board
+    /// will be seen now; null when the canvas runs without a window, and when a canvas leaves it out.
+    #[serde(default)]
+    pub window: Option<WindowStatus>,
+}
+
+/// What the canvas's window knows of whether its person is there, as `status` reports it in `window` (canvas #21):
+/// where its keyboard focus is, whether the person can see it, when they last used it, and the board in front. Only
+/// the window's own input is read, nothing outside the canvas, and none of it is kept on disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WindowStatus {
+    /// Whether the window has the keyboard focus, where the person's keys go. The desktop may give it to the window
+    /// once, when it opens, with nobody there: while `last_input` is null, it says nothing of the person.
+    #[serde(default)]
+    pub focused: bool,
+    /// Whether the person can see the window, as far as the canvas can tell: false while the windowing system says
+    /// it is fully covered, whatever has the focus or the pointer; else true while it has the keyboard focus or the
+    /// pointer is over it; else null, as Wayland tells a window neither that it is covered nor that it is minimized.
+    #[serde(default)]
+    pub visible: Option<bool>,
+    /// When the person last used the window: a key or a mouse button pressed, the wheel turned, a touch, a touchpad
+    /// gesture, text from an input method, or the pointer moved over it; in seconds since the Unix epoch, to the
+    /// millisecond; null when not since the canvas started.
+    #[serde(default)]
+    pub last_input: Option<f64>,
+    /// The board in front: the one the window shows; null while there is none.
+    #[serde(default)]
+    pub front: Option<Front>,
+}
+
+/// The board in front of the window, as [`WindowStatus`] names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Front {
+    /// The session the board belongs to.
+    pub session: Id,
+    /// The board's id in its session.
+    pub board: Id,
+}
+
+/// How one session listens, as `status` reports it in `listening` (canvas #46). A session listens while a watch of it
+/// is open, while an `events` call of it waits, and for 10 seconds after it last looked: after the answer of an
+/// `events` call of it was written to its connection, after a watch of it wrote lines, and after a watch of it ended.
+/// A call or a watch whose client has gone counts no more. An event is given to the agent, and so read, once its line
+/// was written to the agent's connection: the canvas knows no more than that it reached the socket's buffer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Listening {
+    /// The session.
+    pub session: Id,
+    /// How many `watch` connections of it are open.
+    #[serde(default)]
+    pub watches: u32,
+    /// How many `events` calls of it wait for its next event.
+    #[serde(default)]
+    pub waiting: u32,
+    /// The number of the newest event the canvas gave its agent, written in an `events` page that was not a peek, or
+    /// as a watch's line; 0 for none.
+    #[serde(default)]
+    pub read: u64,
+    /// The number of its log's newest event; 0 before the first.
+    #[serde(default)]
+    pub newest: u64,
+    /// When it last looked: its last `events` answer written, the last lines a watch of it wrote, or a watch of it
+    /// that ended; in seconds since the Unix epoch, to the millisecond; null when it has not since the canvas started.
+    #[serde(default)]
+    pub looked: Option<f64>,
 }
 
 /// What `board_new` answers.
@@ -265,6 +334,28 @@ pub struct NoteAdded {
     pub note: u64,
 }
 
+/// What `say` answers: the number the feed gave the agent's entry, and where the session's log of events stood as the
+/// entry was made.
+///
+/// ```json
+/// {"board": "talk", "item": "chat", "entry": 4, "since": 17}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Said {
+    /// The board.
+    pub board: Id,
+    /// The feed.
+    pub item: Id,
+    /// The entry's number in the feed: from 1, one more for each entry, never given again while the board lasts, which
+    /// a `chat` event's `entry` counts on from. A board removed and made again numbers from 1.
+    pub entry: u64,
+    /// The number of the session's newest event as the entry was made, which is the `next` an `events` call would
+    /// have answered then: `events` with it as `since` reads exactly what came after the entry, such as the person's
+    /// reply. Read on from it with `canvas events --since`.
+    pub since: u64,
+}
+
 /// What `note_list` answers. Like a [`Note`], it serializes and never deserializes.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct NoteList {
@@ -314,8 +405,50 @@ mod tests {
                 boards: 5,
                 watchers: 1,
                 pid: 4242,
+                listening: vec![
+                    Listening {
+                        session: id("s1"),
+                        watches: 1,
+                        waiting: 0,
+                        read: 42,
+                        newest: 43,
+                        looked: Some(1_765_400_031.5),
+                    },
+                    Listening {
+                        session: id("s2"),
+                        watches: 0,
+                        waiting: 0,
+                        read: 0,
+                        newest: 0,
+                        looked: None,
+                    },
+                ],
+                window: Some(WindowStatus {
+                    focused: false,
+                    visible: None,
+                    last_input: Some(1_765_400_020.25),
+                    front: Some(Front {
+                        session: id("s1"),
+                        board: id("plan"),
+                    }),
+                }),
             },
-            json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5, "watchers": 1, "pid": 4242 }),
+            json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5, "watchers": 1, "pid": 4242,
+                    "listening": [
+                        {"session": "s1", "watches": 1, "waiting": 0, "read": 42, "newest": 43, "looked": 1_765_400_031.5},
+                        {"session": "s2", "watches": 0, "waiting": 0, "read": 0, "newest": 0, "looked": null}
+                    ],
+                    "window": {"focused": false, "visible": null, "last_input": 1_765_400_020.25,
+                               "front": {"session": "s1", "board": "plan"}} }),
+        );
+        round_trip(
+            &WindowStatus {
+                focused: true,
+                visible: Some(true),
+                last_input: None,
+                front: None,
+            },
+            json!({ "focused": true, "visible": true, "last_input": null, "front": null }),
         );
         round_trip(
             &Watching {
@@ -541,6 +674,8 @@ mod tests {
                 boards: 4,
                 watchers: 0,
                 pid: 0,
+                listening: Vec::new(),
+                window: None,
             }
         );
     }

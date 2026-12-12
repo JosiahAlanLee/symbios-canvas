@@ -260,6 +260,17 @@ pub enum Request {
         /// sees none is answered at the end of its wait with the page it would have had at once.
         #[serde(default)]
         wait_secs: u32,
+        /// Whether to read the page without giving its events to the agent (canvas #46): they stay unread, so that a
+        /// client that reads past events it does not hand on, such as `canvas say --wait` looking for the person's
+        /// reply, tells the person nothing false. A peek still counts for listening while it waits, and its answer
+        /// as a look. False when not given. Since 0.1.0.
+        #[serde(default, skip_serializing_if = "is_false")]
+        peek: bool,
+        /// The newest event the page may hold: the page ends with the event numbered `until`, or before it. A call
+        /// that waits, and whose `until` is the log's newest event or older, waits for nothing and is answered at
+        /// once. No end when not given. Since 0.1.0.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<u64>,
     },
     /// Follow the session's events as they come, on a connection that stays open: the first line back is the answer,
     /// [`Watching`](crate::Watching), and after it the canvas sends one line per event, each the
@@ -316,6 +327,25 @@ pub enum Request {
         /// The note's number.
         note: u64,
     },
+    /// Add a line of the agent's to a feed of a board (canvas #45): [`Said`](crate::Said), with the entry's number and
+    /// where the session's log of events stood as the entry was made, its `since`. The entry is kept beside the board,
+    /// by the feed's id, makes no revision and no event, and marks the board's tab, as an agent's note does, without
+    /// bringing it to the front. The canvas checks in this order: the spans
+    /// ([`check_say`](crate::check_say)), none [`Code::BadContent`], past
+    /// [`MAX_SAY_SPANS`](crate::MAX_SAY_SPANS) or [`MAX_SAY_BYTES`](crate::MAX_SAY_BYTES) [`Code::TooLarge`], a
+    /// blank line, a `link` or a span a styled text refuses [`Code::BadContent`] at its place; then the board,
+    /// [`Code::NoSuchBoard`]; then the item, [`Code::NoSuchItem`], and an item that is no feed, [`Code::BadRequest`].
+    /// A feed that holds [`MAX_FEED_ENTRIES`](crate::MAX_FEED_ENTRIES) lets its oldest entry go, and a board whose
+    /// entries pass [`MAX_FEEDS_BYTES`](crate::MAX_FEEDS_BYTES) its oldest, whichever feed holds them.
+    Say {
+        /// The board.
+        board: Id,
+        /// The feed, an item of the board of the kind `feed`.
+        item: Id,
+        /// The line's words, as a styled text's spans without `link`: 1 to [`MAX_SAY_SPANS`](crate::MAX_SAY_SPANS),
+        /// at most [`MAX_SAY_BYTES`](crate::MAX_SAY_BYTES) of words together.
+        spans: Vec<crate::Span>,
+    },
     /// Input in the person's place, for tests: the board's values after it, as
     /// [`StateRead`](crate::StateRead) gives them. Only a canvas started for tests (with `CANVAS_HEADLESS` set) takes
     /// it, and a canvas with a window refuses it with [`Code::BadRequest`], as the person's input is the person's.
@@ -363,6 +393,7 @@ impl Request {
         "note_add",
         "note_list",
         "note_remove",
+        "say",
         "stand_in",
     ];
 
@@ -392,6 +423,7 @@ impl Request {
             Self::NoteAdd { .. } => "note_add",
             Self::NoteList { .. } => "note_list",
             Self::NoteRemove { .. } => "note_remove",
+            Self::Say { .. } => "say",
             Self::StandIn { .. } => "stand_in",
         }
     }
@@ -1056,6 +1088,8 @@ mod tests {
         let events = |wait_secs| Request::Events {
             since: 0,
             wait_secs,
+            peek: false,
+            until: None,
         };
         assert_eq!(Request::Status.answer_within(), secs(MAX_ANSWER_SECS));
         assert_eq!(events(0).answer_within(), secs(MAX_ANSWER_SECS));
@@ -1225,8 +1259,19 @@ mod tests {
             Request::Events {
                 since: 41,
                 wait_secs: 100,
+                peek: false,
+                until: None,
             },
             json!({ "command": "events", "since": 41, "wait_secs": 100 }),
+        );
+        round_trip(
+            Request::Events {
+                since: 41,
+                wait_secs: 0,
+                peek: true,
+                until: Some(42),
+            },
+            json!({ "command": "events", "since": 41, "wait_secs": 0, "peek": true, "until": 42 }),
         );
         round_trip(
             Request::Watch { since: 41 },
@@ -1371,6 +1416,24 @@ mod tests {
                 note: 2,
             },
             json!({ "command": "note_remove", "board": "plan", "note": 2 }),
+        );
+        round_trip(
+            Request::Say {
+                board: id("talk"),
+                item: id("chat"),
+                spans: vec![
+                    crate::Span::plain("Done: "),
+                    crate::Span {
+                        strong: true,
+                        color: Some("green".into()),
+                        ..crate::Span::plain("3 files")
+                    },
+                ],
+            },
+            json!({
+                "command": "say", "board": "talk", "item": "chat",
+                "spans": [{"text": "Done: "}, {"text": "3 files", "color": "green", "strong": true}]
+            }),
         );
         round_trip(
             Request::StandIn {
@@ -1636,6 +1699,8 @@ mod tests {
             Request::Events {
                 since: 0,
                 wait_secs: 0,
+                peek: false,
+                until: None,
             },
             Request::Watch { since: 0 },
             Request::NoteAdd {
@@ -1649,6 +1714,11 @@ mod tests {
             Request::NoteRemove {
                 board: id("b"),
                 note: 1,
+            },
+            Request::Say {
+                board: id("b"),
+                item: id("c"),
+                spans: vec![crate::Span::plain("x")],
             },
         ];
         for request in requests {
@@ -1809,6 +1879,30 @@ mod tests {
             (
                 r#"{"protocol": 1, "request": {"command": "note_list"}}"#,
                 "missing field `board`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "say", "board": "a", "item": "c"}}"#,
+                "missing field `spans`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "say", "board": "a", "spans": []}}"#,
+                "missing field `item`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "say", "board": "a", "item": "c", "text": "hi"}}"#,
+                "unknown field `text`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "say", "board": "a", "item": "c", "spans": "hi"}}"#,
+                "invalid type",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "say", "board": "a", "item": "c", "spans": [{"words": "hi"}]}}"#,
+                "unknown field `words`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "say", "board": "a", "item": "c", "spans": [], "by": "person"}}"#,
+                "unknown field `by`",
             ),
             (
                 r#"{"protocol": 1, "request": {"command": "note_list", "board": "a", "since": 1}}"#,

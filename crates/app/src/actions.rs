@@ -438,7 +438,7 @@ mod tests {
             json!({"count": 3, "mode": "edit", "on": true})
         );
         assert!(
-            events.page(&id("s1"), 0).events.is_empty(),
+            events.page(&id("s1"), 0, None).events.is_empty(),
             "a set sends nothing"
         );
         assert!(
@@ -569,7 +569,7 @@ mod tests {
             &run(key("Ctrl+S"), json!([{"send": "save"}])),
         );
 
-        let page = events.page(&id("s1"), 0);
+        let page = events.page(&id("s1"), 0, None);
         assert_eq!(page.events.len(), 2);
         assert_eq!(page.events[0].by, By::StandIn);
         assert_eq!(
@@ -649,7 +649,7 @@ mod tests {
 
             follow_on(&mut boards, &mut events, source, &before);
 
-            let page = events.page(&id("s1"), 0);
+            let page = events.page(&id("s1"), 0, None);
             assert_eq!(page.events.len(), 1, "{source:?}");
             assert_eq!(page.events[0].by, by);
             assert_eq!(
@@ -677,7 +677,7 @@ mod tests {
         );
         follow_on(&mut boards, &mut events, Source::Person, &before);
 
-        let page = events.page(&id("s1"), 0);
+        let page = events.page(&id("s1"), 0, None);
         let sent: Vec<serde_json::Value> = page
             .events
             .iter()
@@ -694,7 +694,7 @@ mod tests {
     /// What the events of the session `s1` say, in their order: each kind, and a send's `what`.
     fn said(events: &mut EventLog) -> Vec<String> {
         events
-            .page(&id("s1"), 0)
+            .page(&id("s1"), 0, None)
             .events
             .iter()
             .map(|event| match &event.what {
@@ -750,7 +750,7 @@ mod tests {
         assert_eq!(said(&mut events), expected);
         assert!(budget.spent());
         assert_eq!(
-            events.page(&id("s1"), 0).dropped,
+            events.page(&id("s1"), 0, None).dropped,
             0,
             "no earlier event went"
         );

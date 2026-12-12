@@ -22,16 +22,17 @@ use symbios_canvas_protocol::{
     Answer, Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
     By, Code, Content, ContentKept, ContentLacking, Event, EventKind, EventPage, Id, ItemRemoved,
     ItemWritten, LayoutWritten, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS,
-    MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CODE_LINES,
-    MAX_CONTENT_BYTES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
-    MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_IMAGE_PIXELS,
-    MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES,
-    MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES,
-    MAX_SOCKET_PATH_BYTES, MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES,
-    MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
-    MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES,
-    MAX_WHENS, Node, Note, NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION, Request, Size,
-    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching, describe, read_call,
+    MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CHAT_LINE_BYTES,
+    MAX_CODE_LINES, MAX_CONTENT_BYTES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
+    MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES,
+    MAX_FEEDS_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
+    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES,
+    MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES,
+    MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
+    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES,
+    MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node, Note,
+    NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION, Request, Said, Size, SnapshotSaved,
+    SnapshotTaken, StateRead, StateWritten, Status, Watching, describe, read_call,
 };
 
 const PAGE: &str = include_str!("../../../docs/protocol.md");
@@ -115,6 +116,7 @@ fn check_result(command: &str, result: &Value) {
         "watch" => fits::<Watching>(result),
         "note_add" => fits::<NoteAdded>(result),
         "note_remove" => fits::<NoteRemoved>(result),
+        "say" => fits::<Said>(result),
         "note_list" => {
             let notes = result["notes"]
                 .as_array()
@@ -256,6 +258,11 @@ fn rebuild_event(event: &Value) -> Event {
                 .unwrap_or_else(|| panic!("{event}: `helpful` is not a boolean")),
             revision: whole(&payload["revision"]),
         },
+        Some("chat") => EventKind::Chat {
+            item: id(&payload["item"]),
+            entry: whole(&payload["entry"]),
+            text: text(&payload["text"]),
+        },
         Some("press") => EventKind::Press {
             item: id(&payload["item"]),
             label: text(&payload["label"]),
@@ -353,6 +360,11 @@ fn event_kinds() -> Vec<String> {
             helpful: true,
             revision: 1,
         },
+        EventKind::Chat {
+            item: item.clone(),
+            entry: 1,
+            text: String::new(),
+        },
         EventKind::Press {
             item: item.clone(),
             label: String::new(),
@@ -373,6 +385,7 @@ fn event_kinds() -> Vec<String> {
         match kind {
             EventKind::Note { .. }
             | EventKind::Rating { .. }
+            | EventKind::Chat { .. }
             | EventKind::Press { .. }
             | EventKind::Send { .. } => {}
         }
@@ -738,6 +751,20 @@ fn the_limits_on_the_page_are_the_crates() {
         (
             "A note's text",
             format!("{} bytes", thousands(MAX_NOTE_BYTES)),
+        ),
+        ("A feed's entries", thousands(MAX_FEED_ENTRIES)),
+        ("A board's entries over all its feeds", mib(MAX_FEEDS_BYTES)),
+        (
+            "A `say`",
+            format!(
+                "{} spans, and {} bytes of words",
+                thousands(MAX_SAY_SPANS),
+                thousands(MAX_SAY_BYTES)
+            ),
+        ),
+        (
+            "A line the person sends in a feed",
+            format!("{} bytes", thousands(MAX_CHAT_LINE_BYTES)),
         ),
         (
             "The socket's path",

@@ -56,8 +56,12 @@
 //!   writes one with `note_add` and reads them all with `note_list` ([`NoteList`]). A note of the person's reaches the
 //!   agent as a `note` event, and only the person removes it; `note_remove` removes one of the agent's.
 //!   [`check_note`] checks a note's own shape, for the canvas and the command line alike.
+//! - A board can hold a conversation (canvas #45): a `feed` item ([`Feed`]) shows its entries, oldest first, kept
+//!   beside the board by the feed's id, never in a revision. The session's agent adds a line with `say`, whose spans
+//!   [`check_say`] checks; the person writes one in the feed's own field, which no request fills, and each line of
+//!   theirs reaches the session as a `chat` event.
 //! - A canvas started for tests takes input in the person's place, `stand_in`, each a [`Step`]: a click, a drag, text
-//!   typed, a key, a turn of the mouse wheel or a note written. No other canvas takes it.
+//!   typed, a key, a turn of the mouse wheel, a note written or a chat line sent. No other canvas takes it.
 //! - An [`Event`] is something that happened on a board that its session's agent should hear about, such as a
 //!   button pressed, numbered in the session's log, with what set it off ([`By`]). `events` reads the log a page at
 //!   a time ([`EventPage`]), and waits for the next event when there is none. `watch` keeps its connection open
@@ -76,6 +80,7 @@ pub mod describe;
 mod document;
 mod event;
 pub mod expression;
+mod feed;
 mod hash;
 mod id;
 mod item;
@@ -97,6 +102,7 @@ pub use control::{Control, Shows, control_problems};
 pub use document::document_problems;
 pub use event::{By, Event, EventKind};
 pub use expression::{Expression, Live, Operator, board_expression_problem, live_problems};
+pub use feed::{Feed, check_chat_line, check_say};
 pub use hash::{ContentHash, HashError};
 pub use id::{Id, IdError};
 pub use item::{
@@ -111,9 +117,9 @@ pub use patch::{Change, ItemSet, check_layouts_len};
 pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_path, state_dir};
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
-    BoardSummary, ContentKept, ContentLacking, EventPage, ItemRemoved, ItemWritten, LayoutWritten,
-    NoteAdded, NoteList, NoteRemoved, SnapshotSaved, SnapshotTaken, StateRead, StateWritten,
-    Status, Watching,
+    BoardSummary, ContentKept, ContentLacking, EventPage, Front, ItemRemoved, ItemWritten,
+    LayoutWritten, Listening, NoteAdded, NoteList, NoteRemoved, Said, SnapshotSaved, SnapshotTaken,
+    StateRead, StateWritten, Status, Watching, WindowStatus,
 };
 pub use request::{Call, Request, Size, read_call};
 pub use span::{
@@ -279,6 +285,27 @@ pub const MAX_NOTE_BYTES: usize = 4_096;
 /// The most notes one board holds, the person's and the agents' together ([`Note`]). Past it, `note_add` is refused
 /// with [`Code::TooLarge`], and the window's field for a note is disabled until a note is removed.
 pub const MAX_NOTES: usize = 200;
+
+/// The most entries one feed keeps ([`Feed`]), the agent's and the person's together: a new one past it takes the
+/// place of the oldest, which goes.
+pub const MAX_FEED_ENTRIES: usize = 1_000;
+
+/// The most bytes of entries one board keeps over all its feeds together, each entry counted as the JSON the canvas
+/// keeps it in: past it, the board's oldest entries go, by when they were written, whichever feed holds them, as past
+/// [`MAX_FEED_ENTRIES`] of one feed. So that the file a board's entries are kept in, which each entry writes anew,
+/// stays small whatever the lines are.
+pub const MAX_FEEDS_BYTES: usize = 2 * 1024 * 1024;
+
+/// The most spans one `say` carries ([`check_say`]). Past it, the `say` is refused with [`Code::TooLarge`].
+pub const MAX_SAY_SPANS: usize = 1_000;
+
+/// The most bytes of words one `say` carries, its spans' `text` together ([`check_say`]). Past it, the `say` is
+/// refused with [`Code::TooLarge`].
+pub const MAX_SAY_BYTES: usize = 16 * 1024;
+
+/// The most bytes of a line the person writes in a feed's field, which takes no more ([`check_chat_line`]); a
+/// stand-in's `chat` step of more is refused with [`Code::TooLarge`].
+pub const MAX_CHAT_LINE_BYTES: usize = 4_096;
 
 /// The longest an `events` request waits for something to happen, in seconds: under the two minutes after which an
 /// agent harness typically gives up on a command.

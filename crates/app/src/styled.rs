@@ -410,10 +410,9 @@ impl ShownStyled {
     }
 }
 
-/// Draws a styled text as one wrapped flow, in the body font or the monospaced one, each span at its size, a link's
-/// underlined in its colour, and says how much more the store keeps. Gives back where the links' words went
-/// ([`Linked`]), when a span names one.
-pub fn draw_styled(ui: &mut egui::Ui, styled: &ShownStyled) -> Option<Linked> {
+/// The runs of a styled text as one flow of `ui`'s style, in the body font or the monospaced one, each span at its
+/// size and in its colours, for [`draw_styled`] or a feed's entry ([`crate::feeds`]) to lay out.
+pub fn styled_job(ui: &egui::Ui, styled: &ShownStyled) -> egui::text::LayoutJob {
     let style = ui.style();
     let (body, mono) = (
         egui::TextStyle::Body.resolve(style),
@@ -426,6 +425,14 @@ pub fn draw_styled(ui: &mut egui::Ui, styled: &ShownStyled) -> Option<Linked> {
         font.size *= run.size;
         job.append(&run.text, 0.0, run.format(font, visuals));
     }
+    job
+}
+
+/// Draws a styled text as one wrapped flow, in the body font or the monospaced one, each span at its size, a link's
+/// underlined in its colour, and says how much more the store keeps. Gives back where the links' words went
+/// ([`Linked`]), when a span names one.
+pub fn draw_styled(ui: &mut egui::Ui, styled: &ShownStyled) -> Option<Linked> {
+    let job = styled_job(ui, styled);
     let linked = if styled.links.is_empty() {
         ui.add(egui::Label::new(job).wrap());
         None
@@ -851,7 +858,7 @@ pub fn draw_code(ui: &mut egui::Ui, code: &ShownCode, salt: &str) -> Option<(egu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
@@ -1020,7 +1027,7 @@ mod tests {
     }
 
     /// The relative luminance of `color`, as WCAG 2 defines it.
-    fn luminance(color: egui::Color32) -> f64 {
+    pub(crate) fn luminance(color: egui::Color32) -> f64 {
         let linear = |channel: u8| {
             let channel = f64::from(channel) / 255.0;
             if channel <= 0.04045 {
@@ -1033,7 +1040,7 @@ mod tests {
     }
 
     /// The contrast ratio of two opaque colours, as WCAG 2 defines it: 1 to 21.
-    fn contrast(one: egui::Color32, other: egui::Color32) -> f64 {
+    pub(crate) fn contrast(one: egui::Color32, other: egui::Color32) -> f64 {
         let (one, other) = (luminance(one), luminance(other));
         (one.max(other) + 0.05) / (one.min(other) + 0.05)
     }

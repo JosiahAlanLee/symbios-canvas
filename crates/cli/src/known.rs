@@ -833,6 +833,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_feed_a_say_and_chat_events_sent_to_a_canvas_from_before_them_are_named_as_lacking() {
+        let mut before = describe::description();
+        before.build = "0.0.9".into();
+        before.kinds.retain(|info| info.kind != "feed");
+        before.requests.retain(|command| command != "say");
+        before.events.retain(|info| info.kind != "chat");
+        let feed: Content =
+            serde_json::from_value(serde_json::json!({"kind": "feed", "chat": true})).unwrap();
+        let say = Call::new(
+            Some(Id::new("s1").unwrap()),
+            Request::Say {
+                board: Id::new("talk").unwrap(),
+                item: Id::new("chat").unwrap(),
+                spans: vec![symbios_canvas_protocol::Span::plain("Hi")],
+            },
+        );
+
+        assert_eq!(
+            missing(&put(feed.clone(), None), &before),
+            ["the kind `feed`"]
+        );
+        assert_eq!(missing(&say, &before), ["the request `say`"]);
+        let own = describe::description();
+        assert!(missing(&put(feed, None), &own).is_empty());
+        assert!(missing(&say, &own).is_empty());
+        assert_eq!(
+            known_only_here(&before),
+            ["the request `say`", "the kind `feed`", "the event `chat`"]
+        );
+    }
+
+    #[test]
     fn a_document_names_once_what_its_items_and_its_layout_use_that_the_canvas_lacks() {
         let table = |id: &str| Item {
             links: Default::default(),

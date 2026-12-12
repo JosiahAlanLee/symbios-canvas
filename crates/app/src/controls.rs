@@ -28,6 +28,14 @@
 //! The board's notes (canvas #19) are read here too, by the item they are on, for the page to draw their pins and
 //! badges ([`Controls::with_notes`]); and while the person picks a spot for a note in the window, a click on an item
 //! picks it, and runs nothing ([`Controls::pickable`]).
+//!
+//! So are the board's feeds (canvas #45), by the feed item whose entries they are, with the board's session, which the
+//! field of a feed with `chat` names ([`Controls::with_feeds`]); the lines the person sends in such a field in a pass
+//! are collected as well ([`Drawn::said`]), for the caller to keep as the feed's entries after the pass.
+//!
+//! And how the board stands with the agent of its session (canvas #46), on the window's page and the stand-in's, not
+//! on a snapshot's: the mark of each item whose latest send waits or was just read, and whether each of the person's
+//! entries and notes was read ([`Controls::with_heard`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -42,6 +50,8 @@ use symbios_canvas_protocol::{
 };
 
 use crate::actions::{Run, Trigger};
+use crate::feeds::{Feed, Feeds};
+use crate::heard::{Heard, Mark, Owned};
 use crate::notes::{Note, Spot};
 use crate::shown::{SHOWN_LABEL_CHARS, cut};
 use crate::styled::Linked;
@@ -101,6 +111,14 @@ pub struct Controls<'v> {
     /// Where each image was drawn in the pass, its picture's own place with its size in pixels, by its item's id, and
     /// whether its picture was there.
     images: HashMap<Id, (Place, bool)>,
+    /// The board's session, which a feed's field names; none on a page drawn without feeds.
+    session: Option<&'v Id>,
+    /// The board's feeds, by their items' ids; none on a page drawn without them.
+    feeds: Option<&'v Feeds>,
+    /// The lines sent in the pass in the fields of feeds, in order, each with its feed's id.
+    said: Vec<(Id, String)>,
+    /// How the board stands with the agent of its session; none on a page that does not show it, as a snapshot's.
+    heard: Option<&'v Heard>,
 }
 
 /// What a guard, a live `shown`, `enabled` or `mark`, gives in a pass ([`Controls::shows`]).
@@ -200,6 +218,9 @@ pub struct Drawn {
     /// Where each image was drawn, its picture's own place with its size in pixels ([`Place::pixels`]), by its item's
     /// id, and whether its picture was there, for the stand-in's note at a spot of it.
     pub images: HashMap<Id, (Place, bool)>,
+    /// The lines sent in the fields of feeds, in order, each with its feed's id: the person's in the window, or the
+    /// stand-in's ([`Controls::say`]).
+    pub said: Vec<(Id, String)>,
 }
 
 impl<'v> Controls<'v> {
@@ -226,6 +247,10 @@ impl<'v> Controls<'v> {
             picking: false,
             picked: None,
             images: HashMap::new(),
+            session: None,
+            feeds: None,
+            said: Vec::new(),
+            heard: None,
         }
     }
 
@@ -260,6 +285,72 @@ impl<'v> Controls<'v> {
         }
     }
 
+    /// The controls, which show the board's `feeds`, each feed's entries, and name `session` in the field of a feed
+    /// with `chat` ([`crate::feeds::draw`]).
+    pub fn with_feeds(self, session: &'v Id, feeds: &'v Feeds) -> Self {
+        Self {
+            session: Some(session),
+            feeds: Some(feeds),
+            ..self
+        }
+    }
+
+    /// The controls, which show how the board stands with the agent of its session, `heard`: each item's mark, and
+    /// whether each of the person's entries was read ([`crate::heard`]). Only the window's page and the stand-in's
+    /// show it, never a snapshot's.
+    pub fn with_heard(self, heard: &'v Heard) -> Self {
+        Self {
+            heard: Some(heard),
+            ..self
+        }
+    }
+
+    /// The mark the item `item` shows of its latest send, on a page that shows how the board stands with its agent.
+    pub fn mark_of(&self, item: &Id) -> Option<Mark> {
+        self.heard?.marks.get(item).copied()
+    }
+
+    /// What `owned`, an entry or a note of the person's or the stand-in's that keeps the number of its event `event`,
+    /// says of itself, "sent" or "read", on a page that shows how the board stands with its agent, while the log keeps
+    /// that event as its own; none otherwise, and on another page.
+    pub fn receipt(&self, event: u64, owned: &Owned) -> Option<&'static str> {
+        self.heard?.receipt(event, owned)
+    }
+
+    /// Where the control of the item `item`, or the item's own place that a click reaches, was drawn in the pass so
+    /// far.
+    pub fn control_rect(&self, item: &Id) -> Option<egui::Rect> {
+        self.places.get(item).map(|place| place.rect)
+    }
+
+    /// The board's session, on a page drawn with its feeds.
+    pub fn session(&self) -> Option<&'v Id> {
+        self.session
+    }
+
+    /// The entries of the feed `item`; none for a feed that has none yet, or on a page drawn without feeds.
+    pub fn feed(&self, item: &Id) -> Option<&'v Feed> {
+        self.feeds.and_then(|feeds| feeds.get(item))
+    }
+
+    /// Notes the line `line` sent in the field of the feed `item`, on a page that takes input.
+    pub fn say(&mut self, item: &Id, line: String) {
+        if self.live {
+            self.said.push((item.clone(), line));
+        }
+    }
+
+    /// Notes where the field of the feed `item` was drawn, which answered `response`, in a `ui` whose clip is `clip`,
+    /// as a control's place, and whether a press at the pointer reaches it: the stand-in's `chat` step clicks into it
+    /// there.
+    pub fn field_placed(&mut self, item: &Id, response: &egui::Response, clip: egui::Rect) {
+        self.places
+            .insert(item.clone(), Place::of(response.rect, clip));
+        if reaches(response) {
+            self.pointed.insert(item.clone());
+        }
+    }
+
     /// The controls, while the person is picking a spot for a note in the window, or not ([`Controls::pickable`]).
     pub fn picking(self, picking: bool) -> Self {
         Self { picking, ..self }
@@ -281,6 +372,7 @@ impl<'v> Controls<'v> {
             no_value: self.no_value,
             picked: self.picked,
             images: self.images,
+            said: self.said,
         }
     }
 

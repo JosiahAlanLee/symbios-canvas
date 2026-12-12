@@ -16,6 +16,8 @@ the board's agent as a `rating` event, and what they press feeds this page.
   context rather than as two whole files.
 - **One question per board.** A board that asks one thing gets an answer; one that asks five gets an answer to the
   question the person happened to read.
+- **Say it in the chat, show it on a board.** A chat line is read as something said: keep it to what you would say
+  aloud, and put what is to be looked at, a plot, a table, a diff, on a board, which the line names.
 - **Look before you show.** Snapshot the board and read the picture before you tell the person it is there. What
   you would have to explain away, fix first.
 

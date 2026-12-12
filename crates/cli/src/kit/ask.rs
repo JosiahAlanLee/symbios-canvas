@@ -67,7 +67,9 @@ pub const DOES: &str = "put a question to the person on a board of its own, whic
                         events from --since, 0 when not given, and passes over a blank answer, as from Enter in an \
                         empty field; then it adds `answer`: the event as `canvas events` prints it, or null when none \
                         came in time. The question stays on its board either way, and its answer comes as an event \
-                        for `canvas events` too, as the command moves no event on. To take a question back, remove \
+                        for `canvas events` too, as the command moves no event on. The events it reads past stay \
+                        unread on the person's board, as it reads them as a peek; the answer it prints is read once \
+                        more on its own, and so shows as read. To take a question back, remove \
                         its board with `canvas board remove <board>`. With --show, the board's tab comes to the front \
                         inside the canvas; with --snapshot <path>, the board is drawn once it is applied, as for \
                         `board apply`";

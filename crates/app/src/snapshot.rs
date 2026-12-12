@@ -48,6 +48,7 @@ use symbios_canvas_protocol::{
 use crate::boards::{Boards, no_such_board};
 use crate::control::Waker;
 use crate::controls::Controls;
+use crate::feeds::Feeds;
 use crate::notes::Note;
 use crate::shown::{Loader, Shown};
 use crate::store::Store;
@@ -107,6 +108,9 @@ pub struct Page {
     pub values: State,
     /// The board's notes, which its items show as pins and badges, as the window does ([`crate::notes`]).
     pub notes: Vec<Note>,
+    /// The entries of the board's feeds, which its feeds show as the window does, with the field empty
+    /// ([`crate::feeds`]).
+    pub feeds: Feeds,
     /// The whole board, or one item of it.
     pub shows: Shows,
 }
@@ -286,6 +290,7 @@ fn asked(world: &mut World, call: &Call) -> Result<(Page, Size, Look), Failure> 
         revision: found.revision,
         values: found.values.clone(),
         notes: found.notes.list.clone(),
+        feeds: found.feeds.clone(),
         shows,
     };
     let look = Look::of_window(world);
@@ -504,10 +509,14 @@ fn draw(
                 revision: page.revision,
                 items,
                 layout: layout.as_ref(),
+                // A snapshot draws the board as it is, not how it stands with its agent now (canvas #46).
+                heard: None,
             },
             &mut taking.shown,
             &taking.loader,
-            &mut Controls::still(&page.values).with_notes(&page.notes),
+            &mut Controls::still(&page.values)
+                .with_notes(&page.notes)
+                .with_feeds(&page.session, &page.feeds),
         ),
         Shows::Item(item) => {
             taking.shown.draw(
@@ -515,7 +524,9 @@ fn draw(
                 std::slice::from_ref(item),
                 None,
                 &taking.loader,
-                &mut Controls::still(&page.values).with_notes(&page.notes),
+                &mut Controls::still(&page.values)
+                    .with_notes(&page.notes)
+                    .with_feeds(&page.session, &page.feeds),
             );
         }
     });

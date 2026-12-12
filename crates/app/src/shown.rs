@@ -53,6 +53,7 @@ use symbios_canvas_protocol::{
 
 use crate::control::Waker;
 use crate::controls::{Controls, Guard};
+use crate::feeds;
 use crate::items;
 use crate::markdown::{self, Block};
 use crate::notes::{Note, Spot};
@@ -224,7 +225,7 @@ impl Kind {
             HeldContent::Table { hash, .. } => (hash, Self::Table),
             HeldContent::Styled { hash, .. } => (hash, Self::Styled),
             HeldContent::Code { hash, .. } => (hash, Self::Code),
-            HeldContent::Control(_) => return None,
+            HeldContent::Control(_) | HeldContent::Feed { .. } => return None,
         })
     }
 }
@@ -495,12 +496,12 @@ impl Shown {
                 self.draw_node(ui, layout, room, path, &mut laying);
                 let named: HashSet<&Id> = layout.items().into_iter().collect();
                 for item in items.iter().filter(|item| !named.contains(&item.id)) {
-                    self.draw_placed(ui, item, loader, laying.controls);
+                    self.draw_placed(ui, item, None, loader, laying.controls);
                 }
             }
             None => {
                 for item in items {
-                    self.draw_placed(ui, item, loader, controls);
+                    self.draw_placed(ui, item, None, loader, controls);
                 }
             }
         }
@@ -537,7 +538,7 @@ impl Shown {
             // back from disk is not checked again, so an item it names that the board lacks is passed over.
             Part::Item(id) => {
                 if let Some(&item) = laying.items.get(id) {
-                    self.draw_placed(ui, item, laying.loader, laying.controls);
+                    self.draw_placed(ui, item, room, laying.loader, laying.controls);
                 }
             }
             Part::Column(children) => match room {
@@ -780,11 +781,13 @@ impl Shown {
     /// marks' words; and a styled text's links each take a click of their own, which runs the link's actions in place
     /// of the `do` ([`Controls::links`]). While the person picks a spot for a note, a click anywhere on the item picks
     /// it in place of all that ([`Controls::pickable`]). Over everything else go its notes' pins and badge
-    /// ([`draw_notes`]).
+    /// ([`draw_notes`]), and last, on a page that shows how the board stands with its agent, the mark of its latest
+    /// send at the top right corner of its control, or of its place ([`crate::heard::draw_mark`]).
     fn draw_placed(
         &mut self,
         ui: &mut egui::Ui,
         item: &HeldItem,
+        room: Option<f32>,
         loader: &Loader,
         controls: &mut Controls<'_>,
     ) {
@@ -796,7 +799,7 @@ impl Shown {
         }
         let top_left = ui.cursor().min;
         let width = ui.available_width().max(0.0);
-        let (image, over) = self.draw_item(ui, item, loader, controls);
+        let (image, over) = self.draw_item(ui, item, room, loader, controls);
         let bottom = ui.min_rect().bottom().max(top_left.y);
         let rect = egui::Rect::from_min_max(top_left, egui::pos2(top_left.x + width, bottom));
         controls.placed(&item.id, rect, ui.clip_rect());
@@ -851,6 +854,10 @@ impl Shown {
         if !controls.notes_on(&item.id).is_empty() {
             draw_notes(ui, item, rect, image.as_ref(), controls);
         }
+        if let Some(mark) = controls.mark_of(&item.id) {
+            let at = controls.control_rect(&item.id).unwrap_or(rect);
+            crate::heard::draw_mark(ui.painter(), at, mark, ui.visuals());
+        }
     }
 
     /// Draws one item: its title, its content or its control, and its caption, one under another, each as its live
@@ -863,10 +870,12 @@ impl Shown {
         &mut self,
         ui: &mut egui::Ui,
         item: &'i HeldItem,
+        room: Option<f32>,
         loader: &Loader,
         controls: &mut Controls<'_>,
     ) -> (Option<Picture<'i>>, Option<Over>) {
         let (mut image, mut over) = (None, None);
+        let top = ui.cursor().min.y;
         ui.add_space(8.0);
         if let Some(title) = &controls.title_of(item) {
             ui.add(
@@ -931,6 +940,11 @@ impl Shown {
                 });
             }
             HeldContent::Control(control) => controls.draw(ui, item, control),
+            // A feed takes the room its layout gives the item, what its title left of it.
+            HeldContent::Feed { chat, .. } => {
+                let left = room.map(|room| within(ui, room) - (ui.cursor().min.y - top));
+                feeds::draw(ui, controls, item, *chat, left);
+            }
             _ => {
                 if !self.draw_live(ui, item, controls) {
                     over = draw_entry(ui, self.kept(&item.content, loader), item);
@@ -1080,7 +1094,8 @@ impl Laying<'_, '_, '_> {
 /// Whether `node` takes the height it is given in a column that has one ([`Shown::draw_shared_column`]): a `scroll`
 /// node does, and a column, row, layers or pages that hold one where it takes the height given to them: anywhere in
 /// a column or a row, in a node of layers that fills their place, and in the page that shows, with the values
-/// `laying`'s controls show. An item takes the height its content needs.
+/// `laying`'s controls show. An item takes the height its content needs, but a feed, which takes it as a scrolling
+/// region does.
 fn takes_room(node: &Node, laying: &mut Laying<'_, '_, '_>) -> bool {
     if !laying.shows(node).holds() {
         // A node its `shown` hides draws nothing, and takes no room.
@@ -1100,7 +1115,11 @@ fn takes_room(node: &Node, laying: &mut Laying<'_, '_, '_>) -> bool {
                 pages.len(),
             ))
             .is_some_and(|child| takes_room(child, laying)),
-        Part::Item(_) => false,
+        // A feed takes it, as a scrolling region does (canvas #45).
+        Part::Item(id) => laying.items.get(id).is_some_and(|item| {
+            matches!(item.content, HeldContent::Feed { .. })
+                && laying.controls.shows(&item.live).holds()
+        }),
     }
 }
 
@@ -3060,6 +3079,7 @@ mod tests {
             point,
             to: None,
             text: text.into(),
+            event: None,
         }
     }
 

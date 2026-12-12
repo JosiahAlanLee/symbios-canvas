@@ -24,14 +24,15 @@ use crate::action::KEY_NAMES;
 use crate::span::{ColorName, MAX_LINE_NUMBER, MAX_SPAN_SIZE, MIN_SPAN_SIZE};
 use crate::{
     By, Id, Live, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_EXPRESSION_NODES,
-    MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CODE_LINES, MAX_CONTENT_BYTES, MAX_EVENTS_KEPT,
-    MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH,
-    MAX_EXPRESSION_NODES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES,
-    MAX_LAYOUT_DEPTH, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES,
-    MAX_NOTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_SPANS, MAX_STATE_BYTES,
-    MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
-    MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE,
-    MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
+    MAX_BOARD_ITEMS, MAX_BOARD_MARKS, MAX_CHAT_LINE_BYTES, MAX_CODE_LINES, MAX_CONTENT_BYTES,
+    MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES,
+    MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES, MAX_FEEDS_BYTES,
+    MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
+    MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES,
+    MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS, MAX_SMALL_LINE_BYTES, MAX_SPANS,
+    MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS,
+    MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS,
+    MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
 };
 
 /// The build of the canvas this crate belongs to, as `status` reports a running canvas's in `app`.
@@ -543,11 +544,10 @@ pub fn layout_fields() -> Vec<FieldInfo> {
 }
 
 /// The keys of a step of a `stand_in`, which only a canvas started for tests takes: `click`, `drag`, `type`, `key`,
-/// `scroll`, `note` and `rate`, of which a step has exactly one, and what each takes beside it, such as a `click`'s
-/// `link`.
+/// `scroll`, `note`, `rate` and `chat`, of which a step has exactly one, and what each takes beside it, such as a
+/// `click`'s `link`.
 pub fn step_fields() -> Vec<FieldInfo> {
-    let one =
-        "a step has exactly one of `click`, `drag`, `type`, `key`, `scroll`, `note` and `rate`";
+    let one = "a step has exactly one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate` and `chat`";
     vec![
         field(
             "click",
@@ -663,6 +663,25 @@ pub fn step_fields() -> Vec<FieldInfo> {
                 "the board rated as the person rates it with the pair in the window's tab bar, by `stand_in`: \
                  `helpful` or `not_helpful`, at the board's latest revision, which is a `rating` event as the \
                  person's is; the same pick as the last one at that revision records nothing; {one}"
+            ),
+        ),
+        field(
+            "chat",
+            "id",
+            false,
+            format!(
+                "a line sent in the field of a feed item with `chat`, as the person sends one: a click into the \
+                 field, `text` typed at its end and Enter, through the page's input, which is an entry by the \
+                 stand-in and a `chat` event by `stand_in`; a blank line is not sent, as the field sends none; {one}"
+            ),
+        ),
+        field(
+            "text",
+            "string",
+            true,
+            format!(
+                "with `chat`: the words, at most {} bytes, what the field takes",
+                thousands(MAX_CHAT_LINE_BYTES)
             ),
         ),
     ]
@@ -993,6 +1012,32 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     "whether the person found the board helpful",
                 ),
                 field("revision", "number", true, "the board's revision the person rated"),
+            ],
+        },
+        EventInfo {
+            kind: "chat".to_owned(),
+            means: "the person sent a line in the field of a feed item with `chat`, once it is the feed's entry; \
+                    the agent's own lines, which `say` adds, are no event"
+                .to_owned(),
+            since: FIRST.to_owned(),
+            payload: vec![
+                field("item", "id", true, "the feed"),
+                field(
+                    "entry",
+                    "number",
+                    true,
+                    "the entry's number in the feed, from 1, never given again while the board lasts; a board \
+                     removed and made again numbers from 1",
+                ),
+                field(
+                    "text",
+                    "string",
+                    true,
+                    format!(
+                        "what the person wrote, one line, not blank, at most {} bytes",
+                        thousands(MAX_CHAT_LINE_BYTES)
+                    ),
+                ),
             ],
         },
     ]
@@ -1535,6 +1580,45 @@ pub fn kinds() -> Vec<KindInfo> {
                 call,
             ],
         ),
+        kind(
+            "feed",
+            "a conversation: the feed's entries, oldest first, each the words of a line as a styled text's spans \
+             are drawn, under a quieter line that says who wrote it, \"You\", the stand-in or the agent with its \
+             session, and when, in the canvas's local time, and in the window, for a line of the person's, whether \
+             its `chat` event was given to the agent yet, \"sent\" or \"read\"; as tall as its entries up to the room \
+             the layout gives it, and scrolled past that, kept at the newest entry until the person scrolls up. The \
+             agent adds an entry with `say`; with `chat`, a field under them where the person writes a line and \
+             sends it with Enter or Send, which is the feed's entry and a `chat` event. The field's words are the \
+             canvas's own: no request, document or action reads or sets them. A feed's entries stay while its board \
+             lasts, kept beside it and not in it, whatever the board's document becomes; `board_get` gives their \
+             count, as `entries`",
+            vec![field(
+                "chat",
+                "boolean",
+                false,
+                "whether the feed has the field the person writes in; false when left out",
+            )],
+            vec![
+                format!(
+                    "a `say` of 1 to {} spans, at most {} of words together, and no `link`",
+                    thousands(MAX_SAY_SPANS),
+                    bytes(MAX_SAY_BYTES)
+                ),
+                format!(
+                    "at most {} entries a feed, of which the oldest goes when another comes",
+                    thousands(MAX_FEED_ENTRIES)
+                ),
+                format!(
+                    "at most {} of entries a board, over all its feeds, each entry counted as the JSON it is kept \
+                     in; past it, the board's oldest entries go, whichever feed holds them",
+                    bytes(MAX_FEEDS_BYTES)
+                ),
+                format!(
+                    "a line the person sends at most {} bytes",
+                    thousands(MAX_CHAT_LINE_BYTES)
+                ),
+            ],
+        ),
     ]
     .into_iter()
     .chain(control_kinds())
@@ -1588,6 +1672,11 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("board_expression_nodes", count(MAX_BOARD_EXPRESSION_NODES)),
         ("notes", count(MAX_NOTES)),
         ("note_bytes", count(MAX_NOTE_BYTES)),
+        ("feed_entries", count(MAX_FEED_ENTRIES)),
+        ("feeds_bytes", count(MAX_FEEDS_BYTES)),
+        ("say_spans", count(MAX_SAY_SPANS)),
+        ("say_bytes", count(MAX_SAY_BYTES)),
+        ("chat_line_bytes", count(MAX_CHAT_LINE_BYTES)),
     ]
     .into_iter()
     .map(|(name, cap)| (name.to_owned(), cap))
@@ -1741,6 +1830,7 @@ mod tests {
                 "lines": 3,
                 "placeholder": "a note"
             }),
+            "feed" => json!({"kind": "feed", "chat": true}),
             _ => panic!("the tests have no content of the kind `{kind}`: add one"),
         }
     }
@@ -1953,8 +2043,8 @@ mod tests {
                 .cloned()
                 .partition(|field| field.name == "hash");
             check_fields::<Content>(&what, &every_field(&info.kind), &["kind"], &own);
-            // A control holds no content, and so has no `hash`.
-            if crate::Control::KINDS.contains(&info.kind.as_str()) {
+            // A control holds no content, and so has no `hash`, and neither has a feed.
+            if crate::Control::KINDS.contains(&info.kind.as_str()) || info.kind == "feed" {
                 assert!(hash.is_empty(), "{what}");
                 assert!(
                     serde_json::from_value::<Content>(by_hash(&info.kind)).is_err(),
@@ -2263,6 +2353,7 @@ mod tests {
             json!({"scroll": "feed", "by": [0, 400]}),
             json!({"note": "Less shine here.", "on": "photo", "at": [0.5, 0.25]}),
             json!({"rate": "not_helpful"}),
+            json!({"chat": "chat", "text": "Yes, go ahead."}),
         ];
         for field in &fields {
             let sample = samples
@@ -2293,11 +2384,13 @@ mod tests {
             rate.means
         );
         for field in &fields {
-            if ["click", "drag", "type", "key", "scroll", "note", "rate"]
-                .contains(&field.name.as_str())
+            if [
+                "click", "drag", "type", "key", "scroll", "note", "rate", "chat",
+            ]
+            .contains(&field.name.as_str())
             {
                 assert!(
-                    field.means.ends_with("`scroll`, `note` and `rate`"),
+                    field.means.ends_with("`scroll`, `note`, `rate` and `chat`"),
                     "`{}` names every step: {}",
                     field.name,
                     field.means
@@ -2456,10 +2549,15 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 42);
+        assert_eq!(described.limits.len(), 47);
+        assert_eq!(described.limits["feed_entries"], 1_000);
+        assert_eq!(described.limits["feeds_bytes"], 2 * 1_048_576);
+        assert_eq!(described.limits["say_spans"], 1_000);
+        assert_eq!(described.limits["say_bytes"], 16_384);
+        assert_eq!(described.limits["chat_line_bytes"], 4_096);
         assert_eq!(described.limits["notes"], 200);
         assert_eq!(described.limits["note_bytes"], 4_096);
-        for command in ["note_add", "note_list", "note_remove"] {
+        for command in ["note_add", "note_list", "note_remove", "say"] {
             assert!(
                 described
                     .requests
@@ -2536,6 +2634,11 @@ mod tests {
                 helpful: false,
                 revision: 7,
             },
+            EventKind::Chat {
+                item: Id::new("chat").unwrap(),
+                entry: 2,
+                text: "Yes, go ahead.".into(),
+            },
             EventKind::Press {
                 item: item.clone(),
                 label: "Play".into(),
@@ -2560,6 +2663,7 @@ mod tests {
             match kind {
                 EventKind::Note { .. }
                 | EventKind::Rating { .. }
+                | EventKind::Chat { .. }
                 | EventKind::Press { .. }
                 | EventKind::Send { .. } => {}
             }
@@ -2620,7 +2724,7 @@ mod tests {
                 .iter()
                 .map(|info| info.kind.as_str())
                 .collect::<Vec<_>>(),
-            ["press", "send", "note", "rating"]
+            ["press", "send", "note", "rating", "chat"]
         );
         // This build sends every kind, and a question's answer is a `send`: no list has a kind `answer` any more.
         assert_eq!(listed.len(), described.len(), "{EVENTS_LATER:?}");
@@ -2746,7 +2850,7 @@ mod tests {
         assert_eq!(described.limits["board_expression_nodes"], 4_096);
         assert_eq!(described.operators, operators);
         let written = serde_json::to_value(&described).unwrap();
-        assert_eq!(written["kinds"][6]["live"][1]["name"], "enabled");
+        assert_eq!(written["kinds"][7]["live"][1]["name"], "enabled");
         let older: KindInfo = serde_json::from_value(json!({"kind": "text"})).unwrap();
         assert!(
             older.live.is_empty(),

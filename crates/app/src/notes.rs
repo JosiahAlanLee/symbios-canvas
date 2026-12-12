@@ -19,6 +19,7 @@ use symbios_canvas_protocol::{Failure, HeldItem, Id, MAX_NOTES};
 
 use crate::boards::{Boards, Source};
 use crate::events::{EventLog, Happened};
+use crate::heard::Heard;
 use crate::shown::cut;
 
 /// The most characters the panel's line takes: some 4,000 bytes at most, within a note's cap of
@@ -52,6 +53,11 @@ pub struct Note {
     pub to: Option<u64>,
     /// What it says.
     pub text: String,
+    /// The number of its `note` event in the log of the board's session, for a note of the person's or the
+    /// stand-in's, so that the panel says whether the agent was given it (canvas #46); none for an agent's note, and
+    /// for a note kept before the canvas kept it, which says neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<u64>,
 }
 
 impl Note {
@@ -115,7 +121,8 @@ pub struct Spot {
 
 /// Writes a note of `by`, the person in the window or the stand-in in the person's place, with `text` at `spot` on
 /// the session's board, and records its `note` event by `by` once the note is kept ([`Boards::add_note`]): a note that
-/// is not kept is no event, and fails. Answers the note's number.
+/// is not kept is no event, and fails. The note keeps the number its event takes, as a chat entry does
+/// ([`crate::feeds::send`]). Answers the note's number.
 pub fn write(
     by: Source,
     session: &Id,
@@ -124,9 +131,10 @@ pub fn write(
     boards: &mut Boards,
     events: &mut EventLog,
 ) -> Result<u64, Failure> {
-    let note = boards.add_note(session, board, by, text, spot, None)?;
+    let next = events.next_seq(session);
+    let note = boards.add_note_numbered(session, board, by, (text, spot, None), Some(next))?;
     let number = note.note;
-    events.append(
+    let seq = events.append(
         session,
         board,
         by,
@@ -137,6 +145,7 @@ pub fn write(
             text: note.text,
         },
     );
+    debug_assert_eq!(seq, next, "the note keeps the number of its event");
     Ok(number)
 }
 
@@ -258,12 +267,18 @@ impl Panel {
         }
     }
 
-    /// Draws the panel: the board's `notes`, oldest first, each with who wrote it, where it is among `items`, the note
-    /// an agent's answers, its words and a button that removes it; under them, where the next note goes, a button that
-    /// starts picking a spot for it, and the line the person writes it in, written with Enter or the Note button. A
-    /// board that holds [`MAX_NOTES`] takes no more, and the line says so. No time of day is shown, so that the panel
-    /// asks for no frame as time passes.
-    pub fn draw(&mut self, ui: &mut egui::Ui, notes: &[Note], items: &[HeldItem]) -> Asked {
+    /// Draws the panel: the board's `notes`, oldest first, each with who wrote it, for a note of the person's or the
+    /// stand-in's that keeps the number of its `note` event whether the agent was given it, "sent" or "read", as
+    /// `heard` says (canvas #46), where it is among `items`, the note an agent's answers, its words and a button that
+    /// removes it; under them, where the next note goes, a button that starts picking a spot for it, and the line the
+    /// person writes it in, written with Enter or the Note button. A board that holds [`MAX_NOTES`] takes no more, and
+    /// the line says so. No time of day is shown, so that the panel asks for no frame as time passes.
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        (notes, items): (&[Note], &[HeldItem]),
+        heard: Option<&Heard>,
+    ) -> Asked {
         let mut asked = Asked::default();
         ui.heading("Notes");
         let room = (ui.available_height() - WRITING_ROOM).max(60.0);
@@ -279,6 +294,13 @@ impl Panel {
                 for note in notes {
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(format!("{}. {}", note.note, note.who()));
+                        if let Some(heard) = heard
+                            && let Some(event) = note.event.filter(|_| note.by != Source::Agent)
+                            && let Some(receipt) =
+                                heard.receipt(event, &crate::heard::Owned::Note(note.note))
+                        {
+                            ui.weak(receipt);
+                        }
                         ui.weak(place_words(&note.spot(), items));
                         if let Some(to) = note.to {
                             ui.weak(format!("answers note {to}"));
@@ -412,6 +434,7 @@ mod tests {
             point: Some([240, 160]),
             to: Some(1),
             text: "Toned down.".into(),
+            event: None,
         };
 
         let kept = serde_json::to_string(&note).unwrap();
@@ -431,5 +454,68 @@ mod tests {
                 .is_err()
         );
         assert_eq!(Notes::default().next, 1, "the first note is number 1");
+    }
+
+    #[test]
+    fn a_note_written_keeps_the_number_of_its_note_event_across_a_restart_and_an_agents_note_none()
+    {
+        use std::time::Duration;
+
+        use crate::persist::Disk;
+
+        let dir = crate::control::tests::TestDir::new("notes-event-number");
+        let path = dir.join("boards");
+        let (s1, plan) = (id("s1"), id("plan"));
+        let open = || Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let mut events = EventLog::default();
+        {
+            let mut boards = open();
+            boards
+                .apply(
+                    &s1,
+                    &plan,
+                    crate::boards::document("Plan", Vec::new(), None),
+                    false,
+                )
+                .unwrap();
+            write(
+                Source::Person,
+                &s1,
+                &plan,
+                ("Mine.".into(), Spot::default()),
+                &mut boards,
+                &mut events,
+            )
+            .unwrap();
+            boards
+                .add_note(
+                    &s1,
+                    &plan,
+                    Source::Agent,
+                    "Theirs.".into(),
+                    Spot::default(),
+                    None,
+                )
+                .unwrap();
+        }
+        let back = open();
+        let notes = &back.find(&s1, &plan).unwrap().notes.list;
+
+        assert_eq!(
+            notes
+                .iter()
+                .map(|note| (note.by, note.event))
+                .collect::<Vec<_>>(),
+            [(Source::Person, Some(1)), (Source::Agent, None)]
+        );
+        let kept = serde_json::to_value(&notes[0]).unwrap();
+        assert_eq!(kept["event"], 1);
+        assert!(
+            serde_json::to_value(&notes[1])
+                .unwrap()
+                .get("event")
+                .is_none(),
+            "a note without one leaves it out, as a note kept before it did"
+        );
     }
 }

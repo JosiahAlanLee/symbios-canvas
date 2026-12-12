@@ -15,6 +15,7 @@
 //! and what it writes.
 
 pub mod ask;
+pub mod chat;
 pub mod code;
 pub mod colour;
 pub mod diff;
@@ -38,6 +39,8 @@ pub enum Kit {
     Code,
     /// `canvas diff`: what changed from one file to another, as a code view of a diff ([`diff`]).
     Diff,
+    /// `canvas chat`: a board of one feed the person writes in, a conversation with the agent ([`chat`]).
+    Chat,
 }
 
 impl Kit {
@@ -49,6 +52,7 @@ impl Kit {
             Self::Ask => ask::board(words),
             Self::Code => code::board(words),
             Self::Diff => diff::board(words),
+            Self::Chat => chat::board(words),
         }
     }
 
@@ -60,6 +64,7 @@ impl Kit {
             Self::Ask => ask::write(words, env),
             Self::Code => code::write(words, env),
             Self::Diff => diff::write(words, env),
+            Self::Chat => chat::write(words),
         }
     }
 }
@@ -86,7 +91,9 @@ pub struct Written {
 /// ask ([`Wait::is_answer`]), which the command line reads once the board is applied, from `since` on, page by page,
 /// for at most `secs` seconds from the command's start; once they are up, it still reads what the log holds by then.
 /// The answer adds the event, as `canvas events` prints it, or `null` when none came in time. The reading and the
-/// waiting move nothing on for the agent: the events stay for `canvas events` as they were.
+/// waiting move nothing on for the agent: the events stay for `canvas events` as they were, and those read past stay
+/// unread on the person's board, as the pages are read as peeks; the answer is read once more on its own, and so is
+/// given to the agent (canvas #46).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Wait {
     /// What the board's `send` action calls the event waited for, and the value of the board's state that holds the

@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use bevy::prelude::*;
 use symbios_canvas_protocol::{
-    Answer, BoardShown, Call, Code, Failure, Id, NoteAdded, PROTOCOL_VERSION, Request, Status,
-    check_label, describe,
+    Answer, BoardShown, Call, Code, Failure, Id, NoteAdded, PROTOCOL_VERSION, Request, Said,
+    Status, check_label, describe,
 };
 
 use super::{Envelope, Kept, Waiting, Watch};
@@ -68,12 +68,17 @@ pub fn answer_calls(world: &mut World) {
 }
 
 /// Answers an `events` call that asks to wait, as `wait` says: with its page at once when there are events after its
-/// `since`, or when its wait is over already; otherwise it leaves the empty page for the connection's thread, which
-/// answers it at the deadline, and the session's next event answers it on `reply` in its frame
-/// ([`EventLog::wait`]). The empty page is left before the deadline is looked at, so that a connection whose wait
-/// ends meanwhile finds it.
+/// `since`, when its wait is over already, or when its `until` is the newest event or older, so that no event can
+/// come for its page; otherwise it leaves the empty page for the connection's thread, which answers it at the
+/// deadline, and the session's next event answers it on `reply` in its frame ([`EventLog::wait`]). The empty page is
+/// left before the deadline is looked at, so that a connection whose wait ends meanwhile finds it. A call whose
+/// client went before the app took it waits too, and counts as waiting and listening no more
+/// ([`EventLog::caller_left`]): a client that closed only its sending side, as `socat` does, reads its page.
 fn answer_events(world: &mut World, call: &Call, wait: Waiting, reply: mpsc::Sender<Answer>) {
-    let Request::Events { since, .. } = call.request else {
+    let Request::Events {
+        since, until: upto, ..
+    } = call.request
+    else {
         // INTENTIONAL: the client may have stopped waiting; there is nobody left to tell.
         let _ = reply.send(answer(world, call, None));
         return;
@@ -89,12 +94,13 @@ fn answer_events(world: &mut World, call: &Call, wait: Waiting, reply: mpsc::Sen
             return;
         }
     };
-    let page = log.page(session, since);
+    let page = log.page(session, since, upto);
     if page.events.is_empty() {
         // INTENTIONAL: the app is the only one to set it, once.
         let _ = wait.empty.set(Answer::done(&page));
-        if Instant::now() < wait.until {
-            log.wait(session, since, wait.until, reply);
+        let more = upto.is_none_or(|upto| upto > log.newest(session));
+        if more && Instant::now() < wait.until {
+            log.wait(session, (since, upto), wait.until, reply, wait.caller);
             return;
         }
     }
@@ -335,9 +341,9 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             Answer::done(stand_in::answer(world, session, board, input, *size)?)
         }
         // A call that asks to wait comes with its wait, and is answered by `answer_events`.
-        Request::Events { since, .. } => {
+        Request::Events { since, until, .. } => {
             let session = call.require_session()?;
-            Answer::done(event_log(world)?.page(session, *since))
+            Answer::done(event_log(world)?.page(session, *since, *until))
         }
         // An agent's note is no event, and marks the board's tab without bringing it to the front.
         Request::NoteAdd {
@@ -364,6 +370,27 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             Answer::done(NoteAdded {
                 board: board.clone(),
                 note: note.note,
+            })
+        }
+        // An agent's line is no event, and marks the board's tab without bringing it to the front, as a note does. It
+        // answers where the session's log stood as the entry was made, read in this system, which no event of the
+        // person's comes between, so that the events after it are exactly those that came after the entry.
+        Request::Say { board, item, spans } => {
+            let session = call.require_session()?;
+            let entry = world.resource_mut::<Boards>().say(
+                session,
+                board,
+                item,
+                Source::Agent,
+                spans.clone(),
+            )?;
+            let since = event_log(world)?.newest(session);
+            world.resource_mut::<Tabs>().call(session, board);
+            Answer::done(Said {
+                board: board.clone(),
+                item: item.clone(),
+                entry,
+                since,
             })
         }
         Request::NoteList { board } => {
@@ -417,11 +444,15 @@ fn retab(world: &mut World, session: &Id, board: &Id) {
         .put(session, board, &title, revision);
 }
 
-/// The canvas's status, with the watches still open, those whose readers have gone dropped first.
+/// The canvas's status, with the watches still open, those whose readers have gone dropped first, how each session
+/// whose log the canvas holds listens (canvas #46), and what the window knows of its person (canvas #21).
 fn status(world: &mut World) -> Status {
-    let watchers = world
+    let (watchers, listening) = world
         .get_resource_mut::<EventLog>()
-        .map_or(0, |mut log| log.watchers());
+        .map_or((0, Vec::new()), |mut log| {
+            (log.watchers(), log.listening_all())
+        });
+    let window = crate::presence::window_status(world);
     let boards = world.resource::<Boards>();
     Status {
         app: env!("CARGO_PKG_VERSION").to_owned(),
@@ -431,6 +462,8 @@ fn status(world: &mut World) -> Status {
         boards: boards.count(),
         watchers: u32::try_from(watchers).unwrap_or(u32::MAX),
         pid: std::process::id(),
+        listening,
+        window,
     }
 }
 
@@ -579,6 +612,124 @@ mod tests {
     }
 
     #[test]
+    fn status_says_how_each_session_listens_before_and_after_a_page_a_waiting_call_and_a_watch() {
+        let (mut world, calls) = world_with_inbox();
+        let listening =
+            |world: &mut World| done(from(world, None, Request::Status))["listening"].clone();
+        let none = listening(&mut world);
+        for _ in 0..3 {
+            world.resource_mut::<EventLog>().press(
+                crate::boards::Source::StandIn,
+                &id("s1"),
+                &id("song"),
+                &id("play"),
+                "Play",
+            );
+        }
+        world.resource_mut::<EventLog>().press(
+            crate::boards::Source::StandIn,
+            &id("s0"),
+            &id("song"),
+            &id("play"),
+            "Play",
+        );
+        let unread = listening(&mut world);
+
+        let page = ask(
+            &calls,
+            Request::Events {
+                since: 1,
+                wait_secs: 0,
+                peek: false,
+                until: None,
+            },
+        );
+        answer_calls(&mut world);
+        let made = listening(&mut world);
+        let page = done(page.try_recv().unwrap());
+        // Its connection writes it, and tells the app so.
+        world
+            .resource_mut::<EventLog>()
+            .written(&super::super::Written {
+                session: id("s1"),
+                events: Some((2, 3)),
+            });
+        let paged = listening(&mut world);
+        world
+            .resource_mut::<EventLog>()
+            .rewind(crate::heard::LISTEN_AFTER);
+        let quiet = listening(&mut world);
+        let waits = ask_waiting(
+            &calls,
+            Request::Events {
+                since: 3,
+                wait_secs: 20,
+                peek: false,
+                until: None,
+            },
+            Some(waiting_for(20)),
+        );
+        answer_calls(&mut world);
+        let waiting = listening(&mut world);
+        let (reply, _answer) = mpsc::channel();
+        let (lines, _received) = mpsc::channel();
+        let state = std::sync::Arc::new(super::super::WatchState::default());
+        calls
+            .send(Envelope {
+                call: Call::new(Some(id("s1")), Request::Watch { since: 0 }),
+                kept: None,
+                reply,
+                wait: None,
+                watch: Some(Watch {
+                    lines,
+                    state: state.clone(),
+                }),
+            })
+            .unwrap();
+        answer_calls(&mut world);
+        let watched = listening(&mut world);
+
+        assert_eq!(
+            none,
+            serde_json::json!([]),
+            "a canvas that holds no session"
+        );
+        assert_eq!(
+            unread,
+            serde_json::json!([
+                {"session": "s0", "watches": 0, "waiting": 0, "read": 0, "newest": 1, "looked": null},
+                {"session": "s1", "watches": 0, "waiting": 0, "read": 0, "newest": 3, "looked": null}
+            ]),
+            "ordered by session"
+        );
+        assert_eq!(page["next"], 3);
+        assert_eq!(
+            (&made[1]["read"], &made[1]["looked"]),
+            (&serde_json::json!(0), &serde_json::Value::Null),
+            "a page made and not yet written gives nothing, and is no look"
+        );
+        let s1 = &paged[1];
+        assert_eq!(
+            (&s1["read"], &s1["newest"], &s1["waiting"]),
+            (
+                &serde_json::json!(3),
+                &serde_json::json!(3),
+                &serde_json::json!(0)
+            )
+        );
+        let looked = s1["looked"].as_f64().expect("looked, once answered");
+        assert!((looked - crate::events::now()).abs() < 5.0, "{looked}");
+        assert_eq!(quiet[1]["looked"], s1["looked"], "looked stays");
+        assert!(waits.try_recv().is_err(), "the call waits");
+        assert_eq!(waiting[1]["waiting"], 1);
+        assert_eq!(
+            (&watched[1]["watches"], &watched[1]["read"]),
+            (&serde_json::json!(1), &serde_json::json!(3))
+        );
+        assert_eq!(watched[0]["watches"], 0, "s0 has none");
+    }
+
+    #[test]
     fn stop_answers_null_and_ends_the_app_as_closing_its_window_does() {
         let (mut world, calls) = world_with_inbox();
         let answer = ask(&calls, Request::Stop);
@@ -596,6 +747,7 @@ mod tests {
         Waiting {
             until: Instant::now() + std::time::Duration::from_secs(secs),
             empty: std::sync::Arc::new(std::sync::OnceLock::new()),
+            caller: std::sync::Arc::default(),
         }
     }
 
@@ -603,7 +755,12 @@ mod tests {
     fn events_are_answered_at_once_when_there_are_some_and_a_call_that_waits_is_answered_by_the_next()
      {
         let (mut world, calls) = world_with_inbox();
-        let events = |since, wait_secs| Request::Events { since, wait_secs };
+        let events = |since, wait_secs| Request::Events {
+            since,
+            wait_secs,
+            peek: false,
+            until: None,
+        };
         let pressed = |world: &mut World| {
             world.resource_mut::<EventLog>().press(
                 crate::boards::Source::StandIn,
@@ -673,12 +830,15 @@ mod tests {
         let over = Waiting {
             until: Instant::now() - std::time::Duration::from_millis(1),
             empty: std::sync::Arc::new(std::sync::OnceLock::new()),
+            caller: std::sync::Arc::default(),
         };
         let answer = ask_waiting(
             &calls,
             Request::Events {
                 since: 0,
                 wait_secs: 20,
+                peek: false,
+                until: None,
             },
             Some(over.clone()),
         );
@@ -887,6 +1047,8 @@ mod tests {
             Request::Events {
                 since: 0,
                 wait_secs: 0,
+                peek: false,
+                until: None,
             },
             Request::Watch { since: 0 },
             Request::NoteAdd {
@@ -900,6 +1062,11 @@ mod tests {
             Request::NoteRemove {
                 board: id("plan"),
                 note: 1,
+            },
+            Request::Say {
+                board: id("plan"),
+                item: id("chat"),
+                spans: vec![symbios_canvas_protocol::Span::plain("hi")],
             },
             Request::StandIn {
                 board: id("plan"),
@@ -951,6 +1118,97 @@ mod tests {
                 .iter()
                 .any(|command| command == "describe")
         );
+    }
+
+    #[test]
+    fn an_agents_line_marks_its_boards_tab_without_bringing_it_to_the_front_and_is_no_event() {
+        let (mut world, _calls) = world_with_inbox();
+        done(from(&mut world, Some("s1"), board_new("plan", "Plan")));
+        let (s1, talk) = (id("s1"), id("talk"));
+        let document = Document {
+            title: "Talk".into(),
+            items: serde_json::from_value(serde_json::json!([
+                {"id": "chat", "content": {"kind": "feed", "chat": true}},
+                {"id": "go", "content": {"kind": "button", "label": "Go"}, "do": [{"send": "went"}]}
+            ]))
+            .unwrap(),
+            layout: None,
+            state: Default::default(),
+            keys: Default::default(),
+            when: Vec::new(),
+        };
+        world
+            .resource_mut::<Boards>()
+            .apply(&s1, &talk, document, false)
+            .unwrap();
+        world.resource_mut::<Tabs>().restore(&s1, &talk, "Talk", 1);
+        world.resource_mut::<Tabs>().look();
+        let say = |item: &str| Request::Say {
+            board: id("talk"),
+            item: id(item),
+            spans: vec![symbios_canvas_protocol::Span::plain("Ship it?")],
+        };
+        let marked = |world: &World| -> Vec<(String, bool)> {
+            world
+                .resource::<Tabs>()
+                .tabs()
+                .iter()
+                .map(|tab| (tab.board.to_string(), tab.is_marked()))
+                .collect()
+        };
+        let before = marked(&world);
+
+        let said = done(from(&mut world, Some("s1"), say("chat")));
+        let after = marked(&world);
+        let front = world.resource::<Tabs>().front_tab().unwrap().board.clone();
+        let not_feed = failed(from(&mut world, Some("s1"), say("go")));
+        let other_session = failed(from(&mut world, Some("s2"), say("chat")));
+        let no_session = failed(from(&mut world, None, say("chat")));
+        let got = done(from(
+            &mut world,
+            Some("s1"),
+            Request::BoardGet {
+                board: talk.clone(),
+                revision: None,
+            },
+        ));
+
+        assert_eq!(
+            before,
+            [("plan".to_owned(), false), ("talk".to_owned(), false)]
+        );
+        assert_eq!(
+            said,
+            serde_json::json!({"board": "talk", "item": "chat", "entry": 1, "since": 0}),
+            "the log of `s1` held no event as the line was made"
+        );
+        assert_eq!(
+            after,
+            [("plan".to_owned(), false), ("talk".to_owned(), true)]
+        );
+        assert_eq!(front, id("plan"), "the board in front stays there");
+        assert_eq!(not_feed.code, Code::BadRequest);
+        assert_eq!(other_session.code, Code::NoSuchBoard);
+        assert_eq!(no_session.code, Code::SessionRequired);
+        assert_eq!(got["items"][0]["content"]["entries"], 1);
+        assert_eq!(
+            world.resource_mut::<EventLog>().page(&s1, 0, None).events,
+            [],
+            "an agent's line is no event"
+        );
+        // An event of the session's comes, and the next line answers it as where the log stood.
+        world.resource_mut::<EventLog>().append(
+            &s1,
+            &talk,
+            Source::Person,
+            crate::events::Happened::Chat {
+                item: id("chat"),
+                entry: 2,
+                text: "Yes.".into(),
+            },
+        );
+        let again = done(from(&mut world, Some("s1"), say("chat")));
+        assert_eq!((&again["entry"], &again["since"]), (&2.into(), &1.into()));
     }
 
     #[test]
@@ -1016,7 +1274,7 @@ mod tests {
             Code::NoSuchBoard,
             "a session reaches its own boards"
         );
-        let events = world.resource_mut::<EventLog>().page(&id("s1"), 0);
+        let events = world.resource_mut::<EventLog>().page(&id("s1"), 0, None);
         assert!(events.events.is_empty(), "an agent's note is no event");
         assert_eq!(
             world
