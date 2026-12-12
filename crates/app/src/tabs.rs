@@ -1,5 +1,5 @@
 //! The tabs: one per board, in the order the boards were made, with the tab in front and the marks the person has
-//! not yet seen.
+//! not yet seen; and whether the window shows the board in front in the full view (canvas #52), without its tabs.
 
 use std::borrow::Cow;
 
@@ -77,10 +77,15 @@ impl Tab {
 ///
 /// The person looks at a tab by picking it, or by being in the window while it is in front: the window has the
 /// keyboard focus then. A tab in front of a window the person is not in keeps its mark until they come back.
+///
+/// The full view (canvas #52) shows the board in front, whichever it is, and is on only while there is one: it ends
+/// as the board in front goes ([`Tabs::remove`]). Every canvas keeps it, one without a window too, so that `board_show`
+/// and the stand-in turn it on and off alike; only the window draws it.
 #[derive(Resource, Debug, Default)]
 pub struct Tabs {
     tabs: Vec<Tab>,
     front: Option<usize>,
+    full: bool,
 }
 
 impl Tabs {
@@ -97,6 +102,22 @@ impl Tabs {
     /// The tab in front.
     pub fn front_tab(&self) -> Option<&Tab> {
         self.front.and_then(|front| self.tabs.get(front))
+    }
+
+    /// Whether the window shows the board in front in the full view (canvas #52).
+    pub fn full(&self) -> bool {
+        self.full
+    }
+
+    /// The tab the full view shows: the one in front, while the full view is on.
+    pub fn full_tab(&self) -> Option<&Tab> {
+        self.front_tab().filter(|_| self.full)
+    }
+
+    /// Turns the full view on or off. It turns on only while a board is in front; whether it is on now.
+    pub fn set_full(&mut self, on: bool) -> bool {
+        self.full = on && self.front.is_some();
+        self.full
     }
 
     /// Opens a tab for a board, at the end, or brings the board's tab up to date: its title and its revision. A new
@@ -132,11 +153,14 @@ impl Tabs {
     }
 
     /// Closes the board's tab. When it was in front, the tab to its right comes to the front, or else the one to its
-    /// left. Whether there was such a tab.
+    /// left, and the full view ends, as the board it showed went. Whether there was such a tab.
     pub fn remove(&mut self, session: &Id, board: &Id) -> bool {
         let Some(index) = self.find(session, board) else {
             return false;
         };
+        if self.front == Some(index) {
+            self.full = false;
+        }
         self.tabs.remove(index);
         self.front = match self.front {
             _ if self.tabs.is_empty() => None,
@@ -174,6 +198,16 @@ impl Tabs {
             self.front = Some(index);
             self.look();
         }
+    }
+
+    /// The board's tab comes to the front as the person's pick of it does ([`Tabs::pick`]): the stand-in's, which
+    /// looks at the board it was given (canvas #52). Whether there was such a tab.
+    pub fn pick_board(&mut self, session: &Id, board: &Id) -> bool {
+        let Some(index) = self.find(session, board) else {
+            return false;
+        };
+        self.pick(index);
+        true
     }
 
     /// The person is looking at the window: the tab in front is seen, as far as its latest revision.
@@ -359,6 +393,38 @@ mod tests {
         tabs.pick(1);
         assert_eq!(seen(&tabs).0, [("plan", false), ("review", false)]);
         assert!(!tabs.call(&id("s2"), &id("review")));
+    }
+
+    #[test]
+    fn the_full_view_shows_the_board_in_front_whichever_it_is_and_ends_as_that_board_goes() {
+        let mut tabs = Tabs::default();
+        assert!(!tabs.set_full(true), "no board, no full view");
+        assert_eq!(tabs.full_tab(), None);
+        for board in ["a", "b", "c"] {
+            tabs.put(&id("s1"), &id(board), board, 1);
+        }
+        assert!(tabs.set_full(true));
+        assert_eq!(tabs.full_tab().map(|tab| tab.board.as_str()), Some("a"));
+
+        // Another board brought to the front shows in it, and a board behind going leaves it on.
+        assert!(tabs.show(&id("s1"), &id("c")));
+        assert_eq!(tabs.full_tab().map(|tab| tab.board.as_str()), Some("c"));
+        assert!(tabs.remove(&id("s1"), &id("a")));
+        assert!(tabs.full());
+        assert_eq!(tabs.full_tab().map(|tab| tab.board.as_str()), Some("c"));
+
+        // The board it shows going ends it, though another comes to the front.
+        assert!(tabs.remove(&id("s1"), &id("c")));
+        assert!(!tabs.full());
+        assert_eq!(seen(&tabs).1, Some("b"));
+        assert_eq!(tabs.full_tab(), None);
+
+        assert!(tabs.set_full(true));
+        assert!(!tabs.set_full(false));
+        assert_eq!(tabs.full_tab(), None);
+        assert!(tabs.set_full(true));
+        assert!(tabs.remove(&id("s1"), &id("b")));
+        assert!(!tabs.full() && !tabs.set_full(true), "no board left");
     }
 
     #[test]

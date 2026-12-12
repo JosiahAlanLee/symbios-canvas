@@ -856,6 +856,21 @@ pub const CHARACTER_KEYS: [&str; 28] = [
 /// it bind Tab, with which egui moves the keyboard from one widget to the next.
 pub const EGUI_ZOOM_KEYS: [&str; 4] = ["Plus", "Equals", "Minus", "Num0"];
 
+/// The keys the canvas takes for itself (canvas #52), which a board therefore cannot bind, with or without Ctrl or
+/// Shift ([`read_key`]): F5 turns the full view on and off, and F6 opens and closes the panel of notes. Escape is the
+/// canvas's as well while the full view is on, which it leaves; a board's Escape runs in the normal view. A board
+/// kept from before binds one still, and the binding never runs.
+pub const CANVAS_KEYS: [&str; 2] = ["F5", "F6"];
+
+/// The names of [`KEY_NAMES`] a board may bind a key by, as `describe` lists them in `key_names`: all but the
+/// canvas's own ([`CANVAS_KEYS`]).
+pub fn bindable_key_names() -> impl Iterator<Item = &'static str> {
+    KEY_NAMES
+        .iter()
+        .copied()
+        .filter(|name| !CANVAS_KEYS.contains(name))
+}
+
 /// Whether the key named `name` ([`KEY_NAMES`]) is a character, a digit or punctuation, for which Shift is part of
 /// the character ([`CHARACTER_KEYS`]).
 pub fn is_character_key(name: &str) -> bool {
@@ -879,7 +894,8 @@ pub fn key_binding(ctrl: bool, shift: bool, name: &str) -> String {
 
 /// The key a document binds as `written`: whether it holds Ctrl, whether it holds Shift, and the key's name; or the
 /// failure that says why egui names no such key, or why a board cannot bind it: `Shift+` before a character, which
-/// is part of the character ([`CHARACTER_KEYS`]), and a key egui takes for itself ([`EGUI_ZOOM_KEYS`]).
+/// is part of the character ([`CHARACTER_KEYS`]), a key egui takes for itself ([`EGUI_ZOOM_KEYS`]), and a key the
+/// canvas takes for itself ([`CANVAS_KEYS`]).
 pub fn read_key(written: &str) -> Result<(bool, bool, &'static str), Failure> {
     let (ctrl, rest) = match written.strip_prefix("Ctrl+") {
         Some(rest) => (true, rest),
@@ -889,9 +905,17 @@ pub fn read_key(written: &str) -> Result<(bool, bool, &'static str), Failure> {
         Some(rest) => (true, rest),
         None => (false, rest),
     };
-    let hint = "name a key as egui does, such as ArrowRight, N, Space, Num1 or F5, with Ctrl+, Shift+ or Ctrl+Shift+ \
+    let hint = "name a key as egui does, such as ArrowRight, N, Space, Num1 or F2, with Ctrl+, Shift+ or Ctrl+Shift+ \
                 before it; `canvas kinds` lists every name under `key_names`";
     match KEY_NAMES.iter().find(|known| **known == name) {
+        Some(known) if CANVAS_KEYS.contains(known) => Err(Failure::new(
+            Code::BadDocument,
+            format!(
+                "the canvas takes {known}, which `{written}` binds, for itself: F5 turns the full view on and off, \
+                 and F6 opens and closes the panel of notes"
+            ),
+            "bind another key; F5 and F6 stay the canvas's, with or without Ctrl or Shift",
+        )),
         Some(&"Tab") => Err(Failure::new(
             Code::BadDocument,
             format!(
@@ -1525,7 +1549,7 @@ mod tests {
         );
         assert_eq!(read_key("Ctrl+N").unwrap(), (true, false, "N"));
         assert_eq!(read_key("Shift+Space").unwrap(), (false, true, "Space"));
-        assert_eq!(read_key("Ctrl+Shift+F5").unwrap(), (true, true, "F5"));
+        assert_eq!(read_key("Ctrl+Shift+F7").unwrap(), (true, true, "F7"));
         for (wrong, says) in [
             ("Right", "egui names no key `Right`"),
             ("n", "egui names no key `n`"),
@@ -1562,7 +1586,7 @@ mod tests {
         );
         assert_eq!(read_key("Ctrl+Num1").unwrap(), (true, false, "Num1"));
         assert_eq!(read_key("Shift+N").unwrap(), (false, true, "N"));
-        assert_eq!(read_key("Shift+F5").unwrap(), (false, true, "F5"));
+        assert_eq!(read_key("Shift+F4").unwrap(), (false, true, "F4"));
         assert_eq!(read_key("Ctrl+Plus").ok(), None);
         assert_eq!(read_key("Plus").unwrap(), (false, false, "Plus"));
         assert_eq!(read_key("Num0").unwrap(), (false, false, "Num0"));
@@ -1583,6 +1607,10 @@ mod tests {
             ("Ctrl+Equals", "to zoom the page"),
             ("Ctrl+Minus", "to zoom the page"),
             ("Ctrl+Num0", "to zoom the page"),
+            ("F5", "the canvas takes F5"),
+            ("Ctrl+F5", "F5 and F6 stay the canvas's"),
+            ("Shift+F6", "the canvas takes F6"),
+            ("Ctrl+Shift+F6", "opens and closes the panel of notes"),
         ] {
             let failure = read_key(refused).unwrap_err();
             assert_eq!(failure.code, Code::BadDocument, "{refused}");
@@ -1608,6 +1636,28 @@ mod tests {
         );
         let unique: HashSet<&str> = KEY_NAMES.into_iter().collect();
         assert_eq!(unique.len(), KEY_NAMES.len(), "each name once");
+        // The canvas's own keys are named, for the stand-in to press, and bound by no board.
+        assert!(CANVAS_KEYS.iter().all(|key| KEY_NAMES.contains(key)));
+        let bindable: Vec<&str> = bindable_key_names().collect();
+        assert_eq!(bindable.len(), KEY_NAMES.len() - CANVAS_KEYS.len());
+        assert!(!bindable.contains(&"F5") && !bindable.contains(&"F6"));
+        assert!(
+            bindable.contains(&"F4") && bindable.contains(&"F7") && bindable.contains(&"Escape")
+        );
+        let canvas: Keys = serde_json::from_value(json!({
+            "F5": [{"send": "full"}],
+            "Ctrl+F6": [{"send": "notes"}],
+            "Escape": [{"send": "out"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            told(&doing_problems(&canvas, &[])),
+            [
+                ("keys", None, Code::BadDocument),
+                ("keys", None, Code::BadDocument),
+            ],
+            "a board binds Escape, and neither F5 nor F6"
+        );
     }
 
     /// A problem as a test compares it: its place, its item, and its code.

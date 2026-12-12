@@ -3213,6 +3213,36 @@ mod tests {
     }
 
     #[test]
+    fn a_board_kept_with_a_binding_of_the_canvass_own_keys_still_loads_as_it_is_and_takes_changes()
+    {
+        // A board applied before F5 and F6 became the canvas's (canvas #52) binds them; its revision reads again.
+        let dir = TestDir::new("boards-canvas-keys");
+        let path = dir.join("boards");
+        let keys: Keys = serde_json::from_value(serde_json::json!({
+            "F5": [{"send": "full"}],
+            "Ctrl+F6": [{"send": "notes"}],
+            "Escape": [{"send": "out"}]
+        }))
+        .unwrap();
+        {
+            let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+            let mut kept = document("Old", vec![held("intro", "a")], None);
+            kept.keys = keys.clone();
+            boards.apply(&id("s1"), &id("old"), kept, false).unwrap();
+        }
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let old = boards.find(&id("s1"), &id("old")).expect("the board loads");
+        assert_eq!(old.keys, keys, "as it was kept");
+        assert_eq!(old.revision, 1);
+        // A change to it is taken, its keys as they are.
+        boards
+            .put_item(&id("s1"), &id("old"), held("intro", "b"))
+            .unwrap();
+        let changed = boards.find(&id("s1"), &id("old")).unwrap();
+        assert_eq!((changed.revision, &changed.keys), (2, &keys));
+    }
+
+    #[test]
     fn every_revision_is_kept_on_disk_and_the_boards_come_back_at_their_latest_in_their_order() {
         let dir = TestDir::new("boards-disk");
         let path = dir.join("boards");

@@ -203,7 +203,8 @@ static COMMANDS: [Command; 39] = [
                listens: its watches, its waiting `events` calls, the newest event its agent was given and when it \
                last looked; and in `window`, null without one, what the window knows of whether the person is \
                there: whether it has the keyboard focus, whether the person can see it, when they last used it, \
-               and the board in front",
+               the board in front, and since 0.1.0 in `full` the board the full view shows, null while the window \
+               shows its tabs (`canvas board show --full`)",
         example: "canvas status",
         runs: Runs::Status,
     },
@@ -450,15 +451,23 @@ static COMMANDS: [Command; 39] = [
     Command {
         takes: Takes {
             name: "board show",
-            usage: "canvas board show <board> [--session <session>]",
+            usage: "canvas board show <board> [--full | --no-full] [--session <session>]",
             arguments: &["<board>"],
             values: &[SESSION],
-            flags: &[],
+            flags: &["full", "no-full"],
             repeats: &[],
         },
         does: "bring the board's tab to the front inside the canvas and mark it, without raising the window over the \
-               person's work",
-        example: "canvas board show plan",
+               person's work. Since 0.1.0, --full shows it in the full view as well, and --no-full leaves the full \
+               view; without either, the view stays as it is. The full view hides the tab bar and fills the canvas's \
+               window with the board: a board whose layout has a `pages` node with a `size`, as `canvas slides` \
+               writes one, shows that node's page alone, laid out at its size and scaled to fit the window, \
+               letterboxed; any other board shows its page as the window always draws it. The person turns it on \
+               with F5 or the \"Full view\" button at the right end of the tab bar, leaves it with Escape or F5, and \
+               opens the notes with F6; the zoom keys do nothing while a page is fitted. Another board shown with \
+               `board show` while it is on shows in it. A canvas too old for the full view says so, and nothing is \
+               sent. The answer adds `full`, whether the window shows the board in the full view now",
+        example: "canvas board show talk --full",
         runs: Runs::Board(OnBoard::Show),
     },
     Command {
@@ -923,8 +932,17 @@ fn find(args: &[String]) -> Result<(&'static Command, &[String]), Failure> {
 }
 
 /// Sends `call` to the canvas on `socket`, and gives its answer as it came; or, when the canvas refused the call for
-/// something it lacks, the failure that says what, and how to get a canvas that has it ([`known::lacking`]).
+/// something it lacks, the failure that says what, and how to get a canvas that has it ([`known::lacking`]). A call
+/// that uses the full view is not sent to a canvas that lacks it, which says so ([`known::older_before`]).
 fn ask(socket: &Path, call: &Call) -> Result<Reply, Failure> {
+    if let Some(older) = known::older_before(socket, call) {
+        return Err(older);
+    }
+    sent(socket, call)
+}
+
+/// [`ask()`], with no question asked of the canvas before the call goes.
+fn sent(socket: &Path, call: &Call) -> Result<Reply, Failure> {
     let reply = client::call(socket, call)?;
     if let Answer::Failed(refusal) = &reply.answer
         && let Some(lacking) = known::lacking(socket, call, refusal)
@@ -987,7 +1005,21 @@ fn board(on: OnBoard, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, 
                 .transpose()?,
         },
         OnBoard::Remove => Request::BoardRemove { board: board()? },
-        OnBoard::Show => Request::BoardShow { board: board()? },
+        OnBoard::Show => Request::BoardShow {
+            board: board()?,
+            full: match (words.flag("full"), words.flag("no-full")) {
+                (true, true) => {
+                    return Err(refused(
+                        takes,
+                        "`--full` shows the board in the full view and `--no-full` leaves it: give one of them"
+                            .to_owned(),
+                    ));
+                }
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => None,
+            },
+        },
     };
     let session = match on {
         // Every session's boards need no session: one the surroundings name is not read, so that a stale
@@ -1328,7 +1360,8 @@ fn apply_session(board: &Id, words: &Words, env: &Env) -> Result<Id, Failure> {
 /// `board` made what `document` says, for `session`, as `board apply` makes it: the contents the canvas's store lacks
 /// put there, each once, and no other, and the board applied in one call, with what `asks` says, with the canvas's
 /// answer as it came. A refusal on the way, such as a store that is full, is the answer, and the board is left as it
-/// was.
+/// was. A board that uses the full view, which a canvas that lacks it would refuse, sends nothing to one
+/// ([`known::older_before`]).
 fn apply_read(
     socket: &Path,
     session: Id,
@@ -1337,9 +1370,7 @@ fn apply_read(
     asks: Asks,
     env: &Env,
 ) -> Result<Reply, Failure> {
-    if let Some(refusal) = put_lacking(socket, &document.files, env, Failure::document)? {
-        return Ok(refusal);
-    }
+    let files = document.files;
     let request = Request::BoardApply {
         board,
         title: document.title,
@@ -1354,7 +1385,14 @@ fn apply_read(
         show: asks.show,
         reset_state: asks.reset_state,
     };
-    ask(socket, &Call::new(Some(session), request))
+    let call = Call::new(Some(session), request);
+    if let Some(older) = known::older_before(socket, &call) {
+        return Err(older);
+    }
+    if let Some(refusal) = put_lacking(socket, &files, env, Failure::document)? {
+        return Ok(refusal);
+    }
+    sent(socket, &call)
 }
 
 /// `canvas board patch`: the patch read and checked as far as that can be told without the board, with the files its
@@ -2577,7 +2615,7 @@ fn help(named: &[&str]) -> Answer {
 
 #[cfg(test)]
 mod tests {
-    use symbios_canvas_protocol::action::KEY_NAMES;
+    use symbios_canvas_protocol::action::bindable_key_names;
     use symbios_canvas_protocol::describe;
 
     use super::*;
@@ -3138,6 +3176,120 @@ mod tests {
     }
 
     #[test]
+    fn board_show_full_and_no_full_ask_for_the_full_view_and_neither_leaves_it_as_it_is() {
+        let dir = TestDir::new("board-show-full");
+        let socket = dir.join("c.sock");
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.clone()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+        // A call that gives `full` asks the canvas whether it has the full view first.
+        let own = described(&describe::description());
+        let canvas = canvas_by_command(&socket, 5, move |call| {
+            if call["request"]["command"] == "describe" {
+                return own.clone();
+            }
+            let full = call["request"]["full"].as_bool().unwrap_or(false);
+            json!({"ok": true, "result": {"board": "talk", "full": full}}).to_string()
+        });
+        let answers: Vec<Value> = [&["--full"][..], &["--no-full"][..], &[][..]]
+            .iter()
+            .map(|flags| {
+                let line: Vec<&str> = ["board", "show", "talk"]
+                    .iter()
+                    .chain(flags.iter())
+                    .copied()
+                    .collect();
+                let output = run(&args(&line), &env);
+                assert!(output.is_ok(), "{line:?}: {:?}", output.answer());
+                serde_json::from_str::<Value>(&output.line().unwrap()).unwrap()["result"].clone()
+            })
+            .collect();
+        let calls = canvas.join().unwrap();
+        let sent: Vec<&Value> = calls.iter().map(|call| &call["request"]).collect();
+        assert_eq!(
+            sent,
+            [
+                &json!({"command": "describe"}),
+                &json!({"command": "board_show", "board": "talk", "full": true}),
+                &json!({"command": "describe"}),
+                &json!({"command": "board_show", "board": "talk", "full": false}),
+                &json!({"command": "board_show", "board": "talk"}),
+            ]
+        );
+        assert_eq!(answers[0], json!({"board": "talk", "full": true}));
+
+        let both = run(
+            &args(&["board", "show", "talk", "--full", "--no-full"]),
+            &env,
+        );
+        let failure = failure(&both);
+        assert_eq!(failure.code, Code::BadArguments);
+        assert!(
+            failure.message.contains("give one of them"),
+            "{}",
+            failure.message
+        );
+    }
+
+    #[test]
+    fn board_show_full_and_slides_say_that_a_canvas_without_the_full_view_is_too_old_and_send_nothing()
+     {
+        let dir = TestDir::new("full-older");
+        let socket = dir.join("c.sock");
+        let deck = dir.join("deck.md");
+        fs::write(&deck, "# One\n\n---\n\n# Two\n").unwrap();
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.clone()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+        // A canvas from before the full view: its limits lack `page_points`.
+        let mut before = describe::description();
+        before.build = "0.0.9".into();
+        before.limits.remove("page_points");
+        let before = described(&before);
+        let canvas = canvas_by_command(&socket, 3, move |call| {
+            assert_eq!(
+                call["request"]["command"], "describe",
+                "nothing else is sent"
+            );
+            before.clone()
+        });
+
+        let shown = run(&args(&["board", "show", "talk", "--full"]), &env);
+        let left = run(&args(&["board", "show", "talk", "--no-full"]), &env);
+        let slides = run(
+            &args(&["slides", "talk", "--file", deck.to_str().unwrap()]),
+            &env,
+        );
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(calls.len(), 3);
+        for (output, lacks) in [
+            (&shown, "the field `full` of `board_show`"),
+            (&left, "the field `full` of `board_show`"),
+            (&slides, "a `pages` node's `size` (the full view)"),
+        ] {
+            let failure = failure(output);
+            assert_eq!(failure.code, Code::OlderCanvas, "{failure:?}");
+            assert!(
+                failure.message.contains("build 0.0.9")
+                    && failure.message.contains(lacks)
+                    && failure.message.ends_with("nothing was sent"),
+                "{}",
+                failure.message
+            );
+            assert!(failure.hint.contains("canvas restart"), "{failure:?}");
+        }
+    }
+
+    #[test]
     fn a_board_command_line_that_makes_no_request_is_refused_before_any_call() {
         // No canvas: a call would fail with `not_running`.
         let dir = TestDir::new("board-refused");
@@ -3478,7 +3630,10 @@ mod tests {
         assert_eq!(result["operators"], json!(describe::operator_fields()));
         assert_eq!(result["actions"], json!(describe::action_fields()));
         assert_eq!(result["triggers"], json!(describe::trigger_fields()));
-        assert_eq!(result["key_names"], json!(KEY_NAMES.as_slice()));
+        assert_eq!(
+            result["key_names"],
+            json!(bindable_key_names().collect::<Vec<_>>())
+        );
         let kinds = result["kinds"].as_array().unwrap();
         let names: Vec<&str> = kinds
             .iter()

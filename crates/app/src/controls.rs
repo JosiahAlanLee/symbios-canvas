@@ -56,7 +56,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy_egui::egui;
-use symbios_canvas_protocol::action::key_binding;
+use symbios_canvas_protocol::action::{CANVAS_KEYS, key_binding};
 use symbios_canvas_protocol::clock::ClockNow;
 use symbios_canvas_protocol::control::{
     Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, TransportControl, shown,
@@ -100,6 +100,9 @@ pub struct Controls<'v> {
     pressed: Vec<Press>,
     /// The keys the board binds, whose actions a key pressed in the pass runs; none for a page that takes no keys.
     keys: Option<&'v Keys>,
+    /// Whether the page is drawn in the full view (canvas #52), where Escape is the canvas's, which leaves it, and so
+    /// runs no binding of the board.
+    full: bool,
     /// The lists of actions set off in the pass, in order: items' `do` and keys'.
     runs: Vec<Run>,
     /// Where each control was drawn in the pass, by its item's id, and each other item with a `do`: an image's own
@@ -314,6 +317,7 @@ impl<'v> Controls<'v> {
             changed: State::new(),
             pressed: Vec::new(),
             keys: None,
+            full: false,
             runs: Vec::new(),
             places: HashMap::new(),
             items: HashMap::new(),
@@ -353,6 +357,12 @@ impl<'v> Controls<'v> {
             keys: Some(keys),
             ..self
         }
+    }
+
+    /// The controls of a page drawn in the full view (canvas #52) when `full` says so, where Escape is the canvas's,
+    /// which leaves the view: it runs none of the keys the board binds ([`Controls::press_keys`]).
+    pub fn in_full_view(self, full: bool) -> Self {
+        Self { full, ..self }
     }
 
     /// The controls, which show the board's `notes` on its items, as pins and badges, as the page draws them.
@@ -1051,7 +1061,8 @@ impl<'v> Controls<'v> {
     /// for a character, which comes with Shift as the layout needs it ([`key_binding`]). The caller asks only when no
     /// widget had the keyboard as the pass began, so that a key typed into a field, the Enter that sends from it, or
     /// a key a focused button or slider takes, runs nothing more. A key held down runs its actions once, not again as
-    /// it repeats.
+    /// it repeats. The canvas's own keys, F5 and F6, run no binding, which a board kept from before them may hold
+    /// ([`CANVAS_KEYS`]); nor does Escape in the full view, which the canvas takes to leave it.
     pub fn press_keys(&mut self, ctx: &egui::Context) {
         let Some(keys) = self.keys.filter(|keys| self.live && !keys.is_empty()) else {
             return;
@@ -1067,11 +1078,12 @@ impl<'v> Controls<'v> {
                         repeat: false,
                         modifiers,
                         ..
-                    } if !modifiers.alt => Some(key_binding(
-                        modifiers.ctrl,
-                        modifiers.shift,
-                        &format!("{key:?}"),
-                    )),
+                    } if !modifiers.alt => {
+                        let name = format!("{key:?}");
+                        let canvas = CANVAS_KEYS.contains(&name.as_str())
+                            || (self.full && *key == egui::Key::Escape);
+                        (!canvas).then(|| key_binding(modifiers.ctrl, modifiers.shift, &name))
+                    }
                     _ => None,
                 })
                 .collect()

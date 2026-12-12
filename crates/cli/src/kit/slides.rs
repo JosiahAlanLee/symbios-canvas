@@ -27,10 +27,10 @@ use crate::words::{Takes, Words, id, refused};
 /// What `canvas slides` takes.
 pub const TAKES: Takes = Takes {
     name: "slides",
-    usage: "canvas slides <board> (--file <path> | --stdin) [--title <title>] [--show] [--snapshot <path>] \
-            [--session <session>]",
+    usage: "canvas slides <board> (--file <path> | --stdin) [--title <title>] [--size <w>x<h>] [--show] \
+            [--snapshot <path>] [--session <session>]",
     arguments: &["<board>"],
-    values: &["file", "title", SNAPSHOT, SESSION],
+    values: &["file", "title", "size", SNAPSHOT, SESSION],
     flags: &["stdin", "show"],
     repeats: &[],
 };
@@ -70,13 +70,19 @@ pub const DOES: &str = "write a board of a deck of pages from Markdown, read fro
                         deck's first heading that has some, without the marks the canvas draws as style: a code \
                         span's backticks, ** and *, and a link's target; underscores stay. The same file again \
                         changes nothing and makes no revision; an edited file changes the pages it changed, and \
-                        `slide` keeps its value, so that the person stays on the same page and build. At most 200 \
-                        pages, 32 builds a page, 200 builds and 32 pages with builds in all, and 1000 items, images \
-                        and the three controls counted: a deck past one is refused with what to do, and nothing is \
-                        applied. --show brings its tab to the front inside the canvas, and with --snapshot <path> the \
-                        board is drawn to that file once it is applied. The answer adds `cut`, and `pages`: for each \
-                        page, in order, `heading`, the words of its first heading that has some, as the title takes \
-                        them, or null, `builds`, how many it has, and `items`, its items' ids in order";
+                        `slide` keeps its value, so that the person stays on the same page and build. The pages node \
+                        gives the size of its page, 1280x720 points, or --size <w>x<h>, each side from 320 to 3840: \
+                        `canvas board show <board> --full` shows the page alone in the full view, laid out at that \
+                        size and scaled to fit the window, letterboxed, so that the deck looks the same on any \
+                        screen; a smaller size makes the words larger there. Escape leaves the full view, F6 shows \
+                        the notes, and the zoom keys do nothing while the page is fitted. At most 200 pages, 32 \
+                        builds a page, 200 builds and 32 pages with builds in all, and 1000 items, images and the \
+                        three controls counted: a deck past one is refused with what to do, and nothing is applied. \
+                        --show brings its tab to the front inside the canvas, and with --snapshot <path> the board is \
+                        drawn to that file once it is applied. The answer adds `cut`, `size`, the page's size as \
+                        [w, h], and `pages`: for each page, in order, `heading`, the words of its first heading that \
+                        has some, as the title takes them, or null, `builds`, how many it has, and `items`, its \
+                        items' ids in order";
 
 /// An example of `canvas slides`, as a shell takes it.
 pub const EXAMPLE: &str = "canvas slides talk --file talk.md --show";
@@ -112,6 +118,16 @@ pub const MOST_BUILDS: usize = 200;
 /// The most pages of a deck that have builds: Next's expression grows by 7 nodes for each, 246 at 32, and one
 /// expression holds at most 256.
 pub const MOST_BUILT_PAGES: usize = 32;
+
+/// The size of a deck's page in points, which the full view lays it out at and scales to fit the window (canvas
+/// #52), when `--size` gives none: 1280 by 720, the owner's.
+pub const PAGE_SIZE: [u32; 2] = [1280, 720];
+
+/// The fewest points `--size` gives a side of the page.
+pub const LEAST_PAGE_SIDE: u32 = 320;
+
+/// The most points `--size` gives a side of the page.
+pub const MOST_PAGE_SIDE: u32 = 3840;
 
 /// The keys that run Next.
 pub const NEXT_KEYS: [&str; 3] = ["ArrowRight", "Space", "PageDown"];
@@ -160,6 +176,11 @@ pub fn write(words: &Words, env: &Env) -> Result<Written, Failure> {
         }
         (path, _) => path,
     };
+    let size = words
+        .value("size")
+        .map(page_size)
+        .transpose()?
+        .unwrap_or(PAGE_SIZE);
     let text = read(path, env)?;
     // An image's path is read from the Markdown file's folder, or from the current one for stdin.
     let base = path.map(|path| Path::new(path).parent().unwrap_or(Path::new("")));
@@ -171,7 +192,7 @@ pub fn write(words: &Words, env: &Env) -> Result<Written, Failure> {
         .or_else(|| deck.title.clone())
         .or_else(|| deck.pages.iter().find_map(|page| page.heading.clone()))
         .map(|title| cut(&title, MAX_LABEL_BYTES).to_owned());
-    let (document, adds) = deck.board(title);
+    let (document, adds) = deck.board_at(title, size);
     Ok(Written {
         document,
         show: words.flag("show"),
@@ -179,6 +200,28 @@ pub fn write(words: &Words, env: &Env) -> Result<Written, Failure> {
         wait: None,
         adds,
     })
+}
+
+/// The size of the page that `--size` gives as `written`, such as `1024x768`: two whole numbers of points, each from
+/// [`LEAST_PAGE_SIDE`] to [`MOST_PAGE_SIDE`].
+fn page_size(written: &str) -> Result<[u32; 2], Failure> {
+    let side = |word: &str| {
+        word.bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| word.parse::<u32>().ok())
+            .flatten()
+            .filter(|side| (LEAST_PAGE_SIDE..=MOST_PAGE_SIDE).contains(side))
+    };
+    match written.split_once('x').map(|(w, h)| (side(w), side(h))) {
+        Some((Some(width), Some(height))) => Ok([width, height]),
+        _ => Err(refused(
+            &TAKES,
+            format!(
+                "`--size` is the size of a page in points, a width and a height each from {LEAST_PAGE_SIDE} to \
+                 {MOST_PAGE_SIDE}, such as 1280x720, not `{written}`"
+            ),
+        )),
+    }
 }
 
 /// The Markdown at `path`, or on stdin when there is none: UTF-8 of at most [`MAX_SOURCE_BYTES`].
@@ -410,8 +453,17 @@ impl Deck {
             .sum::<usize>()
     }
 
-    /// The board of the deck, titled `title` when it is given, and what the answer adds: `cut` and `pages`.
+    /// The board of the deck, titled `title` when it is given, its page of [`PAGE_SIZE`], and what the answer adds:
+    /// `cut`, `size` and `pages`.
+    #[cfg(test)]
     pub fn board(&self, title: Option<String>) -> (Value, Map<String, Value>) {
+        self.board_at(title, PAGE_SIZE)
+    }
+
+    /// The board of the deck, titled `title` when it is given, and what the answer adds: `cut`, `size` and `pages`.
+    /// Its pages node gives `size`, the size of its page in points, which the full view lays the page out at and
+    /// scales to fit the window (canvas #52).
+    pub fn board_at(&self, title: Option<String>, size: [u32; 2]) -> (Value, Map<String, Value>) {
         let builds: Vec<usize> = self.pages.iter().map(Page::builds).collect();
         let pages = self.pages.len();
         let end = place(pages - 1, builds[pages - 1]);
@@ -488,7 +540,7 @@ impl Deck {
             "layout".to_owned(),
             json!({"column": [
                 {"row": [{"item": BACK}, {"item": NEXT}, {"item": COUNT, "weight": 4}]},
-                {"pages": page_nodes, "page": SLIDE, "id": DECK}
+                {"pages": page_nodes, "page": SLIDE, "id": DECK, "size": size}
             ]}),
         );
         document.insert("state".to_owned(), json!({SLIDE: 0}));
@@ -498,6 +550,7 @@ impl Deck {
             Value::Object(document),
             Map::from_iter([
                 ("cut".to_owned(), json!(self.cut.name())),
+                ("size".to_owned(), json!(size)),
                 ("pages".to_owned(), Value::Array(answered)),
             ]),
         )
@@ -1266,6 +1319,7 @@ mod tests {
         let deck_node = &document["layout"]["column"][1];
         assert_eq!(deck_node["id"], DECK);
         assert_eq!(deck_node["page"], SLIDE);
+        assert_eq!(deck_node["size"], json!([1280, 720]), "the owner's size");
         assert_eq!(
             deck_node["pages"][0],
             json!({"id": "p0", "column": [
@@ -1318,7 +1372,7 @@ mod tests {
         assert_eq!(document["keys"]["End"], json!([{"set": {"slide": 1}}]));
         assert_eq!(
             Value::Object(adds),
-            json!({"cut": "rules", "pages": [
+            json!({"cut": "rules", "size": [1280, 720], "pages": [
                 {"heading": "Intro", "builds": 1, "items": ["p0-0", "p0-1", "p0-1-2", "p0-1-3"]},
                 {"heading": "Second", "builds": 0, "items": ["p1-0"]}
             ]})
@@ -1384,6 +1438,50 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(refused.code, Code::BadArguments);
+    }
+
+    #[test]
+    fn the_page_is_1280_by_720_points_unless_size_gives_another_within_its_bounds() {
+        let input = || Env::default().with_input(b"# One\n\n---\n\n# Two\n".to_vec());
+        let written = |line: &[&str]| write(&words(line), &input());
+        let plain = written(&["d", "--stdin"]).unwrap();
+        assert_eq!(
+            plain.document["layout"]["column"][1]["size"],
+            json!([1280, 720])
+        );
+        assert_eq!(plain.adds["size"], json!([1280, 720]));
+
+        for (given, size) in [("1024x768", [1024, 768]), ("320x3840", [320, 3840])] {
+            let sized = written(&["d", "--stdin", "--size", given]).unwrap();
+            assert_eq!(
+                sized.document["layout"]["column"][1]["size"],
+                json!(size),
+                "{given}"
+            );
+            assert_eq!(sized.adds["size"], json!(size), "{given}");
+        }
+        for wrong in [
+            "319x720",
+            "1280x3841",
+            "1280",
+            "1280x",
+            "x720",
+            "+1280x720",
+            "1280.5x720",
+            "1280X720",
+        ] {
+            let refused = written(&["d", "--stdin", "--size", wrong]).unwrap_err();
+            assert_eq!(refused.code, Code::BadArguments, "{wrong}");
+            assert!(
+                refused.message.contains("from 320 to 3840") && refused.message.contains(wrong),
+                "{wrong}: {}",
+                refused.message
+            );
+        }
+        // The size the canvas checks a page's against.
+        let side = |sides: u32| f64::from(sides);
+        assert!(side(LEAST_PAGE_SIDE) >= symbios_canvas_protocol::Node::LEAST_PAGE_POINTS);
+        assert!(side(MOST_PAGE_SIDE) <= symbios_canvas_protocol::Node::MOST_PAGE_POINTS);
     }
 
     #[test]

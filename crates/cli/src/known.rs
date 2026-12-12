@@ -69,7 +69,9 @@ fn describe_within(socket: &Path, within: Duration) -> Described {
 /// starting values; for a `board_patch`, each change's key, the same of each item it puts and each layout it sets, the
 /// fields each `set` gives, and the types of the starting values it declares; for a `layout_set`, the keys its nodes
 /// use; for a `state_set`, the types of its values; for a `snapshot` with `moments`, those, which a canvas that
-/// describes no `snapshot_moments` among its limits lacks (canvas #51). Each is read from
+/// describes no `snapshot_moments` among its limits lacks (canvas #51); and the full view (canvas #52), which a canvas
+/// that describes no `page_points` among its limits lacks: a `board_show`'s `full`, and a layout's `pages` node that
+/// gives the size of its page ([`Node::sized_pages`]). Each is read from
 /// the call as it goes out, so nothing the canvas reads goes unchecked. A list the description leaves empty says
 /// nothing, as a description of another build may lack it, and is not checked against.
 ///
@@ -133,6 +135,9 @@ pub fn missing(call: &Call, canvas: &Description) -> Vec<String> {
             }
         }
         Request::StateSet { values, .. } => values_lack(values.values(), canvas, &mut lacks),
+        Request::BoardShow { full: Some(_), .. } if lacks_full_view(canvas) => {
+            push_once(&mut lacks, "the field `full` of `board_show`".to_owned());
+        }
         Request::Snapshot {
             moments: Some(_), ..
         } if !canvas.limits.is_empty() && !canvas.limits.contains_key("snapshot_moments") => {
@@ -243,6 +248,9 @@ fn values_lack<'v>(
 
 /// The keys of `layout`'s nodes that `canvas` lacks, added to `lacks`.
 fn layout_lacks(layout: &Node, canvas: &Description, lacks: &mut Vec<String>) {
+    if layout.sized_pages().is_some() && lacks_full_view(canvas) {
+        push_once(lacks, PAGE_SIZE_LACKED.to_owned());
+    }
     let Ok(sent) = serde_json::to_value(layout) else {
         return;
     };
@@ -253,6 +261,72 @@ fn layout_lacks(layout: &Node, canvas: &Description, lacks: &mut Vec<String>) {
             push_once(lacks, format!("the layout's key `{key}`"));
         }
     }
+}
+
+/// How [`missing`] names a layout's `pages` node that gives the size of its page, which a canvas without the full view
+/// reads as the `size` of a child of layers, and refuses as `bad_layout`.
+const PAGE_SIZE_LACKED: &str = "a `pages` node's `size` (the full view)";
+
+/// Whether `canvas` says that it lacks the full view (canvas #52): it describes limits, and `page_points`, the most
+/// points of a side of a page in the full view, is not among them. A description without limits says nothing.
+fn lacks_full_view(canvas: &Description) -> bool {
+    !canvas.limits.is_empty() && !canvas.limits.contains_key("page_points")
+}
+
+/// Whether `call` uses the full view (canvas #52): a `board_show` that gives `full`, or a layout with a `pages` node
+/// that gives the size of its page, in a `board_apply`, a `board_patch` or a `layout_set`. A canvas from before it
+/// refuses the first as a call it cannot read, but the second as a bad layout, as it reads such a `size` as a child of
+/// layers' ([`older_before`]).
+fn uses_full_view(request: &Request) -> bool {
+    let sized = |layout: &Option<Node>| {
+        layout
+            .as_ref()
+            .is_some_and(|node| node.sized_pages().is_some())
+    };
+    match request {
+        Request::BoardShow { full, .. } => full.is_some(),
+        Request::BoardApply { layout, .. } | Request::LayoutSet { layout, .. } => sized(layout),
+        Request::BoardPatch { changes, .. } => changes
+            .iter()
+            .any(|change| matches!(change, Change::Layout(layout) if sized(layout))),
+        _ => false,
+    }
+}
+
+/// Before `call` is sent to the canvas on `socket`, when it uses the full view ([`uses_full_view`]), the failure that
+/// says that the canvas is too old for it, with what it lacks ([`missing`]) and how to get a canvas that has it; so
+/// that `canvas slides` and `canvas board show --full` say so, and send nothing, rather than pass on a refusal that
+/// names something else, such as a layout's `size` on a node outside `layers`. `None`, and the canvas is not asked,
+/// for any other call; and when the canvas has the full view, or no canvas answers, or asking fails, so that the call
+/// goes and its answer stands. The description is waited for at most a few seconds.
+pub fn older_before(socket: &Path, call: &Call) -> Option<Failure> {
+    if !uses_full_view(&call.request) {
+        return None;
+    }
+    let said = match describe(socket) {
+        Described::Canvas(canvas) => {
+            let lacks = missing(call, &canvas);
+            if lacks.is_empty() {
+                return None;
+            }
+            format!(
+                "the running canvas, build {}, lacks what this call uses: {}",
+                canvas.build,
+                lacks.join(", ")
+            )
+        }
+        Described::Older => {
+            "the running canvas is of a build from before `describe`, and lacks what this call \
+                             uses: the full view"
+                .to_owned()
+        }
+        Described::NoCanvas | Described::Failed(_) => return None,
+    };
+    Some(Failure::new(
+        Code::OlderCanvas,
+        format!("{said}; nothing was sent"),
+        restart_hint(),
+    ))
 }
 
 /// Adds `lack` to `lacks` unless it is there: a document of many items names what they lack once.
@@ -725,6 +799,7 @@ pub(crate) mod tests {
             Some(Id::new("s1").unwrap()),
             Request::BoardShow {
                 board: Id::new("plan").unwrap(),
+                full: None,
             },
         );
 
@@ -951,6 +1026,73 @@ pub(crate) mod tests {
         // A description that gives no limits says nothing of them.
         before.limits.clear();
         assert!(missing(&at, &before).is_empty());
+    }
+
+    #[test]
+    fn the_full_view_sent_to_a_canvas_from_before_it_is_named_as_lacking() {
+        let mut before = describe::description();
+        before.build = "0.0.9".into();
+        before.limits.remove("page_points");
+        let call = |request| Call::new(Some(Id::new("s1").unwrap()), request);
+        let show = |full| {
+            call(Request::BoardShow {
+                board: Id::new("talk").unwrap(),
+                full,
+            })
+        };
+        let deck: Node = serde_json::from_value(json!({"column": [
+            {"item": "count"},
+            {"pages": [{"item": "one"}, {"item": "two"}], "page": "slide", "size": [1280, 720]}
+        ]}))
+        .unwrap();
+        // A `size` on a child of layers places it, as every canvas reads it: no page size.
+        let placed: Node = serde_json::from_value(json!({"layers": [
+            {"item": "map"},
+            {"pages": [{"item": "one"}], "page": "slide", "at": [0, 0], "size": [100, 100]}
+        ]}))
+        .unwrap();
+        let set = |layout: &Node| {
+            call(Request::LayoutSet {
+                board: Id::new("talk").unwrap(),
+                layout: Some(layout.clone()),
+            })
+        };
+        let patch = call(Request::BoardPatch {
+            board: Id::new("talk").unwrap(),
+            changes: vec![Change::Layout(Some(deck.clone()))],
+            show: false,
+        });
+
+        for full in [true, false] {
+            assert_eq!(
+                missing(&show(Some(full)), &before),
+                ["the field `full` of `board_show`"]
+            );
+        }
+        assert!(missing(&show(None), &before).is_empty());
+        assert_eq!(
+            missing(&set(&deck), &before),
+            ["a `pages` node's `size` (the full view)"]
+        );
+        assert_eq!(
+            missing(&patch, &before),
+            ["a `pages` node's `size` (the full view)"]
+        );
+        assert!(missing(&set(&placed), &before).is_empty());
+        let own = describe::description();
+        assert!(missing(&show(Some(true)), &own).is_empty());
+        assert!(missing(&set(&deck), &own).is_empty());
+        // A description that gives no limits says nothing of them.
+        before.limits.clear();
+        assert!(missing(&show(Some(true)), &before).is_empty());
+        assert!(missing(&set(&deck), &before).is_empty());
+
+        // Only a call that uses the full view asks the canvas first.
+        assert!(uses_full_view(&show(Some(false)).request));
+        assert!(!uses_full_view(&show(None).request));
+        assert!(uses_full_view(&set(&deck).request));
+        assert!(uses_full_view(&patch.request));
+        assert!(!uses_full_view(&set(&placed).request));
     }
 
     #[test]

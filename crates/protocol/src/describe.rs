@@ -3,8 +3,8 @@
 //! `board_apply`, the changes of a `board_patch`, and the types of a board's state; the fields of an event and the
 //! kinds of event it sends, each with its payload; the requests it answers and its limits by name ([`Description`]). A
 //! canvas describes too what a board does by itself: the keys of an action ([`action_fields`]), what runs a list of
-//! them ([`trigger_fields`]) and the keys a document may bind ([`KEY_NAMES`]); and the operators of an expression
-//! ([`operator_fields`]), with each kind's live properties ([`live_fields`]). A
+//! them ([`trigger_fields`]) and the keys a document may bind ([`bindable_key_names`]); and the operators of an
+//! expression ([`operator_fields`]), with each kind's live properties ([`live_fields`]). A
 //! canvas started for tests lists the requests for tests ([`FOR_TESTS`]) among those it answers; a canvas with a window
 //! does not answer them. A canvas answers `describe` with it, and `canvas kinds` prints the running canvas's, or the
 //! command line's own when none answers. Its tests read and write every field it names through the types it describes,
@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::action::KEY_NAMES;
+use crate::action::bindable_key_names;
 use crate::draw::{MAX_GROUP_DEPTH, TEXT_SIZE};
 use crate::span::{ColorName, MAX_LINE_NUMBER, MAX_SPAN_SIZE, MIN_SPAN_SIZE};
 use crate::track::{
@@ -183,7 +183,7 @@ pub struct Description {
     #[serde(default)]
     pub triggers: Vec<FieldInfo>,
     /// The names of the keys a document's `keys` may bind, as egui names them, each with `Ctrl+`, `Shift+` or
-    /// `Ctrl+Shift+` before it or none.
+    /// `Ctrl+Shift+` before it or none: all but the canvas's own, F5 and F6 (canvas #52).
     #[serde(default)]
     pub key_names: Vec<String>,
     /// The operators of an expression ([`operator_fields`]), each named by its key, with what it takes and gives.
@@ -572,8 +572,12 @@ pub fn layout_fields() -> Vec<FieldInfo> {
             "number[]",
             false,
             format!(
-                "on a child of `layers`, and only there: [width, height] in points, each above 0 and at most \
-                 {most}; its content's size when only `at` is given"
+                "on a child of `layers`: [width, height] in points, each above 0 and at most {most}; its content's \
+                 size when only `at` is given. On a `pages` node elsewhere, since 0.1.0: the size its page is laid \
+                 out at in the full view, [width, height] in points, each from {} to {}, which the full view scales \
+                 to fit the window, letterboxed; the normal view lays the page out as before. On no other node",
+                thousands(Node::LEAST_PAGE_POINTS),
+                thousands(Node::MOST_PAGE_POINTS)
             ),
         ),
     ]
@@ -2105,7 +2109,8 @@ pub fn kinds() -> Vec<KindInfo> {
 }
 
 /// The limits of this build by name, each the cap past which a request is refused: the crate's constants without
-/// their `MAX_`, in lower case, and `id_bytes`, the longest id.
+/// their `MAX_`, in lower case, `id_bytes`, the longest id, and `page_points`, the most points of a side of a `pages`
+/// node's page in the full view, whose presence says that the canvas has the full view (canvas #52).
 pub fn limits() -> BTreeMap<String, u64> {
     let count = |number: usize| u64::try_from(number).unwrap_or(u64::MAX);
     [
@@ -2174,6 +2179,10 @@ pub fn limits() -> BTreeMap<String, u64> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         ("transition_secs", MAX_TRANSITION_SECS as u64),
         ("snapshot_moments", count(crate::MAX_MOMENTS)),
+        // The most points of a side of a `pages` node's page in the full view (canvas #52): a canvas that describes it
+        // has the full view.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        ("page_points", Node::MOST_PAGE_POINTS as u64),
     ]
     .into_iter()
     .map(|(name, cap)| (name.to_owned(), cap))
@@ -2222,7 +2231,7 @@ pub fn description_when(for_tests: bool) -> Description {
         events: event_kinds(),
         actions: action_fields(),
         triggers: trigger_fields(),
-        key_names: KEY_NAMES.iter().map(|name| (*name).to_owned()).collect(),
+        key_names: bindable_key_names().map(str::to_owned).collect(),
         operators: operator_fields(),
         tracks: track_fields(),
         transitions: transition_fields(),
@@ -3119,8 +3128,9 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 62);
+        assert_eq!(described.limits.len(), 63);
         assert_eq!(described.limits["snapshot_moments"], 16);
+        assert_eq!(described.limits["page_points"], 10_000);
         assert_eq!(described.moments, moment_fields());
         assert_eq!(described.limits["tracks"], 256);
         assert_eq!(described.limits["track_keys"], 1_000);
@@ -3513,7 +3523,19 @@ mod tests {
         let described = description();
         assert_eq!(described.actions, fields);
         assert_eq!(described.triggers, triggers);
-        assert_eq!(described.key_names, KEY_NAMES);
+        // Every key egui names but the canvas's own, F5 and F6, in egui's order.
+        let bindable: Vec<&str> = crate::action::KEY_NAMES
+            .iter()
+            .copied()
+            .filter(|name| !crate::action::CANVAS_KEYS.contains(name))
+            .collect();
+        assert_eq!(described.key_names, bindable);
+        assert!(
+            !described
+                .key_names
+                .iter()
+                .any(|name| name == "F5" || name == "F6")
+        );
         assert_eq!(described.limits["actions"], 32);
         assert_eq!(described.limits["keys"], 100);
         assert_eq!(described.limits["whens"], 100);

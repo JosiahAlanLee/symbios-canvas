@@ -7425,3 +7425,98 @@ fn slides_turns_a_ten_page_deck_by_keys_and_buttons_through_its_builds_and_an_ed
         "{same}"
     );
 }
+
+#[test]
+fn the_full_view_follows_board_show_full_and_the_stand_ins_f5_and_escape_and_leaves_the_decks_keys_and_pictures_be()
+ {
+    let place = Place::rendering("full");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    let file = place.dir.join("deck.md");
+    fs::write(
+        &file,
+        "# One\n\nThe first page.\n\n---\n\n# Two\n\nThe second page.\n",
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+
+    // `canvas slides` gives its deck the owner's page, or the one `--size` names, and says which.
+    let applied = result(&s1(&["slides", "deck", "--file", file])).clone();
+    assert_eq!(applied["size"], json!([1280, 720]), "{applied}");
+    let sized = result(&s1(&[
+        "slides", "square", "--file", file, "--size", "800x800",
+    ]))
+    .clone();
+    assert_eq!(sized["size"], json!([800, 800]), "{sized}");
+    let board = result(&s1(&["board", "get", "square"])).clone();
+    assert_eq!(
+        board["layout"]["column"][1]["size"],
+        json!([800.0, 800.0]),
+        "{board}"
+    );
+    let wrong = s1(&["slides", "deck", "--file", file, "--size", "100x100"]);
+    assert_eq!(code(&wrong), Code::BadArguments);
+    assert!(result(&s1(&["board", "new", "plan", "--title", "Plan"])).is_object());
+
+    // `board show` leaves the view as it is without a flag, and answers whether the full view is on.
+    let full_of = |line: &[&str]| {
+        let mut words = vec!["board", "show"];
+        words.extend(line);
+        let shown = result(&s1(&words)).clone();
+        shown["full"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("no full in {shown}"))
+    };
+    assert!(!full_of(&["deck"]));
+    let normal = board_shot(&place, "deck", "normal.png");
+    assert!(full_of(&["deck", "--full"]));
+    assert!(full_of(&["deck"]), "a bare show keeps the full view on");
+    let both = s1(&["board", "show", "deck", "--full", "--no-full"]);
+    assert_eq!(code(&both), Code::BadArguments);
+    // A snapshot draws the board as the normal view does, whichever view the window shows.
+    let in_full = board_shot(&place, "deck", "in-full.png");
+    assert!(
+        differ(&normal, &in_full) < 10,
+        "{} pixels differ",
+        differ(&normal, &in_full)
+    );
+    // The deck's own keys still turn its pages in the full view.
+    let turned = stand_in(&place, "deck", json!([{"key": "ArrowRight"}]));
+    assert_eq!(turned["slide"].as_f64(), Some(1.0), "{turned}");
+    // Another board shown while the full view is on shows in it; `--no-full` leaves it.
+    assert!(full_of(&["plan"]));
+    assert!(!full_of(&["plan", "--no-full"]));
+    assert!(!full_of(&["plan"]));
+
+    // The stand-in's F5 brings its board to the front in the full view, and a second F5 leaves it; its Escape leaves
+    // it too, and neither key, nor F6, runs one of the deck's bindings or changes its values.
+    let before = stand_in(&place, "deck", json!([{"key": "F5"}]));
+    assert_eq!(before["slide"].as_f64(), Some(1.0), "{before}");
+    assert!(full_of(&["deck"]), "F5 turned the full view on");
+    stand_in(&place, "deck", json!([{"key": "F5"}]));
+    assert!(!full_of(&["deck"]), "a second F5 turned it off");
+    stand_in(&place, "deck", json!([{"key": "F5"}]));
+    let after = stand_in(&place, "deck", json!([{"key": "Escape"}, {"key": "F6"}]));
+    assert_eq!(after["slide"].as_f64(), Some(1.0), "{after}");
+    assert!(!full_of(&["deck"]), "Escape left the full view");
+    // An Escape on a board the full view does not show leaves it be.
+    assert!(full_of(&["plan", "--full"]));
+    stand_in(&place, "deck", json!([{"key": "Escape"}]));
+    assert!(
+        full_of(&["plan"]),
+        "the deck's Escape left the plan's full view"
+    );
+
+    // A canvas that renders without a window has no window to tell of, full view or not.
+    assert_eq!(
+        result(&place.run(&["status"])).get("window"),
+        Some(&Value::Null)
+    );
+    // The board the full view shows goes, and the full view with it.
+    assert!(s1(&["board", "remove", "plan"]).is_ok());
+    assert!(!full_of(&["deck"]), "the full view ended with its board");
+}

@@ -180,6 +180,11 @@ pub enum Request {
     BoardShow {
         /// The board.
         board: Id,
+        /// Since 0.1.0 (canvas #52): whether the window shows the board in the full view, which hides the tab bar
+        /// and fills the window with the board: true brings it to the front and into the full view, false leaves
+        /// the full view; none, when not given, leaves the view as it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        full: Option<bool>,
     },
     /// Put an item on a board, replacing the item of the same id, which keeps its place:
     /// [`ItemWritten`](crate::ItemWritten).
@@ -1255,8 +1260,25 @@ mod tests {
             json!({ "command": "board_remove", "board": "plan" }),
         );
         round_trip(
-            Request::BoardShow { board: id("plan") },
+            Request::BoardShow {
+                board: id("plan"),
+                full: None,
+            },
             json!({ "command": "board_show", "board": "plan" }),
+        );
+        round_trip(
+            Request::BoardShow {
+                board: id("plan"),
+                full: Some(true),
+            },
+            json!({ "command": "board_show", "board": "plan", "full": true }),
+        );
+        round_trip(
+            Request::BoardShow {
+                board: id("plan"),
+                full: Some(false),
+            },
+            json!({ "command": "board_show", "board": "plan", "full": false }),
         );
         round_trip(
             Request::ItemPut {
@@ -2645,7 +2667,13 @@ mod tests {
         );
         assert!(!Request::ContentHas { hashes: vec![] }.needs_session());
         assert!(Request::BoardList { all: false }.needs_session());
-        assert!(Request::BoardShow { board: id("b") }.needs_session());
+        assert!(
+            Request::BoardShow {
+                board: id("b"),
+                full: None,
+            }
+            .needs_session()
+        );
         assert!(Request::NoteList { board: id("b") }.needs_session());
         assert!(
             Request::NoteRemove {
@@ -2681,7 +2709,13 @@ mod tests {
             }
             .needs_session()
         );
-        let call = Call::new(None, Request::BoardShow { board: id("b") });
+        let call = Call::new(
+            None,
+            Request::BoardShow {
+                board: id("b"),
+                full: None,
+            },
+        );
         let failure = call.require_session().unwrap_err();
         assert_eq!(failure.code, Code::SessionRequired);
         assert!(failure.hint.contains("CANVAS_SESSION"), "{}", failure.hint);

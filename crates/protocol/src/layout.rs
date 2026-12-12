@@ -15,12 +15,14 @@ use crate::{
 ///
 /// On the wire a node is an object with exactly one of `row`, `column`, `pages`, `scroll`, `layers` or `item`, and
 /// optionally a `weight`, an `id` and `live`, whose `shown` hides the node and every item in it while it is false; a
-/// `pages` node names its value in `page`, and a child of `layers` may give `at` and `size`:
+/// `pages` node names its value in `page`, and may give the `size` its page is laid out at in the full view, and a
+/// child of `layers` may give `at` and `size`:
 ///
 /// ```json
 /// {"row": [{"item": "before"}, {"item": "after"}]}
 /// {"column": [{"item": "intro"}, {"row": [{"item": "a", "weight": 2}, {"item": "b"}]}]}
 /// {"pages": [{"item": "one"}, {"item": "two"}], "page": "slide", "id": "deck"}
+/// {"pages": [{"item": "one"}, {"item": "two"}], "page": "slide", "size": [1280, 720]}
 /// {"column": [{"item": "head"}, {"scroll": {"column": [{"item": "feed"}]}}, {"item": "foot"}]}
 /// {"layers": [{"item": "map"}, {"item": "pin", "at": [120, 40], "size": [24, 24]}]}
 /// {"row": [{"item": "tools"}], "live": {"shown": {"value": "editing"}}}
@@ -45,7 +47,9 @@ pub struct Node {
     /// place; none for a node that fills the place.
     pub at: Option<[f64; 2]>,
     /// For a child of layers: its width and height in points; none for its content's size, or the place's when it
-    /// has no `at` either.
+    /// has no `at` either. For a `pages` node elsewhere, since 0.1.0 (canvas #52): the size its page is laid out at
+    /// in the full view, which scales it to fit the window, each side from [`Node::LEAST_PAGE_POINTS`] to
+    /// [`Node::MOST_PAGE_POINTS`]; the normal view lays the page out as it lays out any node.
     pub size: Option<[f64; 2]>,
     /// Its live properties, `live` on the wire: `shown` alone, which hides the node, and every item in it, while it
     /// is false, so that it takes no room ([`Live`]). None when not given.
@@ -110,6 +114,12 @@ impl Part {
 impl Node {
     /// The most points an `at` or a `size` may give on either axis.
     pub const MOST_POINTS: f64 = 100_000.0;
+
+    /// The fewest points a `pages` node's `size`, the size of its page in the full view, gives on either axis.
+    pub const LEAST_PAGE_POINTS: f64 = 100.0;
+
+    /// The most points a `pages` node's `size`, the size of its page in the full view, gives on either axis.
+    pub const MOST_PAGE_POINTS: f64 = 10_000.0;
 
     /// A node of weight 1, with no id and no place of its own.
     pub fn new(part: Part) -> Self {
@@ -269,6 +279,24 @@ impl Node {
         1 + self.children().iter().map(Self::nodes).sum::<usize>()
     }
 
+    /// The first `pages` node of the layout that gives the size of its page, in the layout's order, depth first,
+    /// the node itself first (canvas #52): the node the full view draws alone, its page laid out at that size and
+    /// scaled to fit the window. A `pages` node in `layers` is placed by its `size`, and gives no page size.
+    pub fn sized_pages(&self) -> Option<&Node> {
+        self.sized_pages_in(false)
+    }
+
+    /// [`Node::sized_pages`] of the node, which is a child of layers when `in_layers` says so.
+    fn sized_pages_in(&self, in_layers: bool) -> Option<&Node> {
+        if !in_layers && self.size.is_some() && matches!(self.part, Part::Pages { .. }) {
+            return Some(self);
+        }
+        let layers = matches!(self.part, Part::Layers(_));
+        self.children()
+            .iter()
+            .find_map(|child| child.sized_pages_in(layers))
+    }
+
     /// How deep the layout goes: its nodes from the outermost to an item, both counted, on the longest way down.
     pub fn depth(&self) -> usize {
         1 + self.children().iter().map(Self::depth).max().unwrap_or(0)
@@ -276,11 +304,12 @@ impl Node {
 
     /// Whether the layout's shape holds: at most [`MAX_LAYOUT_NODES`] nodes and [`MAX_LAYOUT_DEPTH`] deep, no empty
     /// row, column, pages or layers, every weight a positive number, the weights of each row and column adding up to
-    /// a number, `at` and `size` only on a child of layers, each within [`Node::MOST_POINTS`] and a size above 0, a
-    /// `live` of `shown` alone that keeps its own rules, no item named twice and no node id given twice. Whether
-    /// every item it names is on the board, whether each `pages` node turns on a number its state declares
-    /// ([`Node::check_pages`]), and whether each `shown` reads values it declares ([`Node::check_shown`]), the canvas
-    /// checks against the board.
+    /// a number, `at` and `size` only on a child of layers, each within [`Node::MOST_POINTS`] and a size above 0, or
+    /// a `size` on a `pages` node elsewhere, each side from [`Node::LEAST_PAGE_POINTS`] to
+    /// [`Node::MOST_PAGE_POINTS`], a `live` of `shown` alone that keeps its own rules, no item named twice and no node
+    /// id given twice. Whether every item it names is on the board, whether each `pages` node turns on a number its
+    /// state declares ([`Node::check_pages`]), and whether each `shown` reads values it declares
+    /// ([`Node::check_shown`]), the canvas checks against the board.
     pub fn check(&self) -> Result<(), Failure> {
         let nodes = self.nodes();
         if nodes > MAX_LAYOUT_NODES {
@@ -444,18 +473,35 @@ impl Node {
         self.live.shown.is_some() || self.children().iter().any(Self::has_shown)
     }
 
-    /// Whether the node's `at` and `size` are where they may be, on a child of layers, and within their bounds.
+    /// Whether the node's `at` and `size` are where they may be, on a child of layers, and within their bounds; or a
+    /// `size` on a `pages` node that is no child of layers, the size of its page in the full view (canvas #52), within
+    /// its own.
     fn check_place(&self, place: &str, in_layers: bool) -> Result<(), Failure> {
+        let page = !in_layers && matches!(self.part, Part::Pages { .. });
         let given = [("at", self.at), ("size", self.size)];
         for (key, value) in given {
             let Some(value) = value else {
                 continue;
             };
+            if page && key == "size" {
+                let (least, most) = (Self::LEAST_PAGE_POINTS, Self::MOST_PAGE_POINTS);
+                if !value.iter().all(|number| (least..=most).contains(number)) {
+                    return Err(bad_layout_hinted(
+                        format!(
+                            "the pages node at {place} gives `size` as {value:?}, and a page's size is two numbers \
+                             from {least} to {most} points"
+                        ),
+                        "give `size` as [width, height] in points, such as [1280, 720]: the size the full view lays \
+                         the page out at, scaled to fit the window",
+                    ));
+                }
+                continue;
+            }
             if !in_layers {
                 return Err(bad_layout_hinted(
                     format!(
                         "the node at {place} gives `{key}`, and only a child of a `layers` node is placed by `at` \
-                         and `size`"
+                         and `size`, and only a `pages` node takes `size` as the size of its page"
                     ),
                     "put the node in a `layers` node to place it by coordinates, or leave out `at` and `size`",
                 ));
@@ -1160,6 +1206,82 @@ mod tests {
             )
             .check(),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn a_pages_node_gives_the_size_of_its_page_within_its_bounds_and_the_first_such_node_is_found()
+    {
+        let deck = json!({ "pages": [{ "item": "a" }, { "item": "b" }], "page": "slide", "id": "deck",
+                           "size": [1280.0, 720.0] });
+        let layout = read(json!({ "column": [{ "item": "count" }, deck.clone()] }));
+        assert_eq!(serde_json::to_value(&layout).unwrap()["column"][1], deck);
+        assert_eq!(layout.check(), Ok(()));
+        let sized = layout
+            .sized_pages()
+            .expect("the deck gives its page's size");
+        assert_eq!(
+            (sized.id.as_ref().map(Id::as_str), sized.size),
+            (Some("deck"), Some([1280.0, 720.0]))
+        );
+        // Each side from 100 to 10,000 points, the ends among them.
+        let ends = read(json!({ "pages": [{ "item": "a" }], "page": "p", "size": [100, 10_000] }));
+        assert_eq!(ends.check(), Ok(()));
+        assert_eq!(ends.sized_pages(), Some(&ends));
+        for wrong in [
+            json!([99, 720]),
+            json!([1280, 10_001]),
+            json!([0, 720]),
+            json!([-1280, 720]),
+        ] {
+            let failure = refused(json!({ "column": [{ "item": "x" },
+                { "pages": [{ "item": "a" }], "page": "p", "size": wrong }] }));
+            assert!(
+                failure
+                    .message
+                    .starts_with("the pages node at layout.column[1] gives `size` as")
+                    && failure.message.contains("from 100 to 10000 points"),
+                "{wrong}: {}",
+                failure.message
+            );
+        }
+        // On any other node it is refused as before; in layers it places the pages node, and gives no page's size.
+        let item = refused(json!({ "column": [{ "item": "a", "size": [1280, 720] }] }));
+        assert!(
+            item.message
+                .starts_with("the node at layout.column[0] gives `size`, and only a child"),
+            "{}",
+            item.message
+        );
+        let placed = read(json!({ "layers": [{ "item": "map" },
+            { "pages": [{ "item": "a" }], "page": "p", "size": [50, 50] }] }));
+        assert_eq!(placed.check(), Ok(()));
+        assert_eq!(placed.sized_pages(), None);
+        // The first in the layout's order, depth first; a pages node inside a placed one counts.
+        let nested = read(json!({ "row": [
+            { "column": [{ "pages": [{ "item": "a" }], "page": "p", "id": "first", "size": [400, 300] }] },
+            { "pages": [{ "item": "b" }], "page": "q", "id": "second", "size": [800, 600] }
+        ] }));
+        assert_eq!(
+            nested
+                .sized_pages()
+                .and_then(|node| node.id.as_ref())
+                .map(Id::as_str),
+            Some("first")
+        );
+        let inside = read(json!({ "layers": [{ "item": "map" }, { "column": [
+            { "pages": [{ "item": "a" }], "page": "p", "id": "inner", "size": [400, 300] }
+        ] }] }));
+        assert_eq!(
+            inside
+                .sized_pages()
+                .and_then(|node| node.id.as_ref())
+                .map(Id::as_str),
+            Some("inner")
+        );
+        assert_eq!(
+            read(json!({ "pages": [{ "item": "a" }], "page": "p" })).sized_pages(),
+            None
         );
     }
 

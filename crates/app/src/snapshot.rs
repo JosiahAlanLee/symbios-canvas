@@ -381,7 +381,8 @@ impl Look {
             .next()
             .map_or((1.0, egui::Theme::Dark), |mut context| {
                 let ctx = context.get_mut();
-                (ctx.pixels_per_point(), ctx.theme())
+                // The person's, while the full view fits the window's zoom to a page (canvas #52).
+                (crate::full::person_pixels_per_point(ctx), ctx.theme())
             });
         Self {
             size,

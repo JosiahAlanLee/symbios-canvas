@@ -29,6 +29,12 @@
 //! field, the End key, the words typed and Enter, through the page's input, so that the field itself sends the line,
 //! which is kept as the feed's entry by the stand-in and recorded as a `chat` event by the stand-in ([`feeds::send`]).
 //! The spaces at a line's two ends are dropped, and a line that is blank then is not sent, as the field sends none.
+//!
+//! A `key` step of the canvas's own keys (canvas #52) does what the person's does in the window, for the board it
+//! was given: F5 turns the full view on with the board in front, or off when it shows the board, and Escape leaves
+//! it; F6 opens the window's panel of notes, which the page has not, and so does nothing. None runs a binding of the
+//! board, nor does Escape while the full view shows it. The page itself stays as the normal view draws the board:
+//! only the window draws the full view.
 
 use std::collections::{HashMap, HashSet, hash_map};
 use std::thread;
@@ -201,6 +207,7 @@ impl Pass<'_> {
                 .heard(self.session, self.board, Instant::now(), &owned)
                 .0
         });
+        let full = self.shown_full(world);
         let boards = world.resource::<Boards>();
         let found = boards
             .find(self.session, self.board)
@@ -233,6 +240,7 @@ impl Pass<'_> {
         .with_clocks(found.clocks_shown(Instant::now()))
         .with_tracks(&found.tracks)
         .with_keys(&found.keys)
+        .in_full_view(full)
         .with_notes(&found.notes.list)
         .with_feeds(self.session, &found.feeds);
         if let Some(heard) = &heard {
@@ -296,6 +304,41 @@ impl Pass<'_> {
             );
         });
         Ok(())
+    }
+
+    /// Whether the full view shows the board (canvas #52): it is in front, and the window shows it without its tabs.
+    fn shown_full(&self, world: &World) -> bool {
+        world
+            .get_resource::<tabs::Tabs>()
+            .and_then(tabs::Tabs::full_tab)
+            .is_some_and(|tab| tab.session == *self.session && tab.board == *self.board)
+    }
+
+    /// Takes a key of the canvas's own that a `key` step pressed, as the window takes the person's (canvas #52),
+    /// the board looked at being the one the step was given: F5 turns the full view off when it shows the board, and
+    /// else brings the board to the front as the person's pick of its tab does and turns it on; Escape leaves the full
+    /// view that shows the board, when no widget had the keyboard as the step began, as a board's key would run then.
+    /// F6 opens and closes the window's panel of notes, which the stand-in's page has not: it does nothing here, and
+    /// runs no binding of the board, as no canvas key does.
+    fn canvas_key(&self, world: &mut World, key: egui::Key, keyboard_free: bool) {
+        let shown_full = self.shown_full(world);
+        let Some(mut tabs) = world.get_resource_mut::<tabs::Tabs>() else {
+            return;
+        };
+        match key {
+            egui::Key::F5 if shown_full => {
+                tabs.set_full(false);
+            }
+            egui::Key::F5 => {
+                if tabs.pick_board(self.session, self.board) {
+                    tabs.set_full(true);
+                }
+            }
+            egui::Key::Escape if shown_full && keyboard_free => {
+                tabs.set_full(false);
+            }
+            _ => {}
+        }
     }
 
     /// Draws the page until every content it shows is ready, at least [`SETTLE_PASSES`] times, and at most for
@@ -436,6 +479,7 @@ impl Pass<'_> {
             }
             Step::Key { key, ctrl, shift } => {
                 let named = key_named(index, key)?;
+                let keyboard_free = page.ctx.memory(|memory| memory.focused()).is_none();
                 let held = egui::Modifiers {
                     ctrl: *ctrl,
                     shift: *shift,
@@ -462,6 +506,7 @@ impl Pass<'_> {
                         egui::Event::ModifiersChanged(egui::Modifiers::NONE),
                     ],
                 )?;
+                self.canvas_key(world, named, keyboard_free);
             }
         }
         // A pass after the step, so that what the step asked for, such as the keyboard focus, has come.

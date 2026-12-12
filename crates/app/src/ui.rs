@@ -2,6 +2,7 @@
 //! the board's notes, where the person writes one (canvas #19); and the pair with which the person rates the board,
 //! Helpful or Not helpful (canvas #20). The board in front shows how it stands with the agent of its session (canvas
 //! #46): whether it listens, on the line under its title, and whether what the person sent was read ([`crate::heard`]).
+//! In the full view (canvas #52) the board in front fills the window, without the tab bar ([`crate::full`]).
 
 use std::time::Instant;
 
@@ -16,6 +17,7 @@ use crate::boards::{Boards, Source};
 use crate::controls::{ClockMove, Controls, Press};
 use crate::events::EventLog;
 use crate::feeds::{self, Feeds};
+use crate::full::{self, CanvasKeys};
 use crate::heard::Heard;
 use crate::notes::{self, Note, Panel};
 use crate::rating;
@@ -76,6 +78,14 @@ pub fn draw(
 /// gives it up, so that a key typed into the line, or the Enter that writes from it, runs none of them; and not while
 /// the person picks a spot, which Esc, or a click outside every item, ends.
 ///
+/// The canvas's own keys (canvas #52) are taken as the pass begins, so that the pass draws what they ask for: F5 turns
+/// the full view on, with the board in front, and off; F6 opens and closes the panel of notes, in either view; and
+/// Escape leaves the full view when the board's keys would run, so that an Escape that ends picking or takes the
+/// keyboard from a widget does only that. The "Full view" button at the right end of the tab bar turns it on for the
+/// next frame. In the full view the tab bar is not drawn, and the board in front fills the window, its page alone
+/// when its layout gives one a size ([`full::page`]), at the zoom that fits it ([`full::fit`]); the person's zoom
+/// comes back as it ends ([`full::give_back`]). The panel of notes keeps its room at the right.
+///
 /// The board in front shows how it stands with the agent of its session as the pass begins ([`EventLog::heard`]):
 /// on the line under its title, on its items, its chat entries and its notes. A pass in which that changed, as the
 /// person sent something, asks for another frame; the log is told when the window next needs one as time passes, a
@@ -91,8 +101,19 @@ fn window(
         .front_tab()
         .map(|tab| (tab.session.clone(), tab.board.clone()));
     panel.follow(front.as_ref().map(|(session, board)| (session, board)));
+    let canvas_keys = CanvasKeys::pressed(ctx);
+    if canvas_keys.notes {
+        panel.flip();
+    }
     let picking = panel.picking();
     let keys_run = !picking && ctx.memory(|memory| memory.focused()).is_none();
+    let was_full = tabs.full();
+    if canvas_keys.full {
+        tabs.set_full(!was_full);
+    } else if canvas_keys.escape && keys_run && !full::had_keyboard(ctx) && was_full {
+        tabs.set_full(false);
+    }
+    let in_full = tabs.full();
     let changes = events.changes();
     let in_front = front
         .as_ref()
@@ -124,12 +145,13 @@ fn window(
     let mut asked = notes::Asked::default();
     let mut rated = None;
     let mut said = None;
-    if !tabs.tabs().is_empty() {
+    let mut full_asked = false;
+    if !tabs.tabs().is_empty() && !in_full {
         egui::Panel::top("tabs")
             .resizable(false)
             .show(&mut root, |ui| {
-                // The toggle at the right end of the bar's first row, the pair left of it while a board is in front,
-                // and the tabs in the room to their left.
+                // The button of the full view at the right end of the bar's first row, the toggle left of it, the
+                // pair left of that while a board is in front, and the tabs in the room to their left.
                 let bar = ui.available_rect_before_wrap();
                 let row = bar.with_max_y(bar.top() + ui.spacing().interact_size.y);
                 let mut right = ui.new_child(
@@ -137,6 +159,13 @@ fn window(
                         .max_rect(row)
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                 );
+                full_asked = right
+                    .button("Full view")
+                    .on_hover_text(
+                        "the board in front fills the window: F5 turns it on and off, Escape leaves it, and F6 shows \
+                         the notes",
+                    )
+                    .clicked();
                 panel.toggle(&mut right, notes.len());
                 if let Some(found) = found {
                     rated = rating::pair(&mut right, found.rated);
@@ -159,15 +188,34 @@ fn window(
                 ui.advance_cursor_after_rect(left.min_rect().union(toggle));
             });
     }
+    let mut beside = 0.0;
     if let Some(found) = found.filter(|_| panel.open) {
-        egui::Panel::right("notes")
+        beside = egui::Panel::right("notes")
             .resizable(true)
             .default_size(300.0)
             .show(&mut root, |ui| {
                 asked = panel.draw(ui, (notes, &found.items), heard.as_ref());
-            });
+            })
+            .response
+            .rect
+            .width();
     }
-    egui::CentralPanel::default().show(&mut root, |ui| match tabs.front_tab() {
+    // The page the full view scales to fit the window: the board's `pages` node that gives its size.
+    let sized = found
+        .filter(|_| in_full)
+        .and_then(|board| board.layout.as_ref())
+        .and_then(Node::sized_pages)
+        .and_then(|node| node.size.map(|size| (node, size)));
+    match sized {
+        Some((_, size)) => full::fit(ctx, size, beside),
+        None => full::give_back(ctx),
+    }
+    let central = match sized {
+        // The page draws the window's fill round it itself.
+        Some(_) => egui::CentralPanel::default().frame(egui::Frame::NONE),
+        None => egui::CentralPanel::default(),
+    };
+    central.show(&mut root, |ui| match tabs.front_tab() {
         Some(tab) => {
             let none = State::new();
             let no_keys = Keys::default();
@@ -188,28 +236,29 @@ fn window(
                 .with_feeds(&tab.session, found.map_or(&no_feeds, |board| &board.feeds))
                 .picking(picking);
             if keys_run {
-                controls = controls.with_keys(found.map_or(&no_keys, |board| &board.keys));
+                controls = controls
+                    .with_keys(found.map_or(&no_keys, |board| &board.keys))
+                    // An Escape that left the full view in this pass is the canvas's as well.
+                    .in_full_view(in_full || was_full);
             }
             if let Some(heard) = &heard {
                 controls = controls.with_heard(heard);
             }
-            page(
-                ui,
-                &Page {
-                    heading: &tab.heading(),
-                    session: &tab.session,
-                    board: &tab.board,
-                    revision: tab.revision,
-                    items: found
-                        .map(|board| board.items.as_slice())
-                        .unwrap_or_default(),
-                    layout: found.and_then(|board| board.layout.as_ref()),
-                    heard: heard.as_ref(),
-                },
-                shown,
-                loader,
-                &mut controls,
-            );
+            let shows = Page {
+                heading: &tab.heading(),
+                session: &tab.session,
+                board: &tab.board,
+                revision: tab.revision,
+                items: found
+                    .map(|board| board.items.as_slice())
+                    .unwrap_or_default(),
+                layout: found.and_then(|board| board.layout.as_ref()),
+                heard: heard.as_ref(),
+            };
+            match sized {
+                Some(sized) => full::page(ui, sized, &shows, shown, loader, &mut controls),
+                None => page(ui, &shows, shown, loader, &mut controls),
+            }
             let drawn = controls.finish();
             spot = drawn.picked;
             if !drawn.moved.is_empty() {
@@ -236,6 +285,11 @@ fn window(
     });
     if let Some(index) = tab_picked {
         tabs.pick(index);
+    }
+    if full_asked {
+        tabs.set_full(true);
+        // The board fills the window in the next frame.
+        ctx.request_repaint();
     }
     match spot {
         Some(spot) => panel.pick(spot),
@@ -325,6 +379,7 @@ fn window(
         // What the person sent shows its ring, and the count on the line under the title, in the next frame.
         ctx.request_repaint();
     }
+    full::note_keyboard(ctx);
 }
 
 /// Takes what `source`, the person in the window or the stand-in in the person's place, did through the controls of
@@ -1380,7 +1435,8 @@ mod tests {
 
         /// The window of a board whose document is `document`, as a `board_apply` gives one, its items kept in the
         /// store in `dir` and the whole checked as the canvas keeps a document ([`crate::items::keep_document`]),
-        /// drawn until each content its items show is ready.
+        /// drawn until each content its items show is ready. Its `keys` are taken as they are, unchecked, as a board
+        /// kept from before a key became the canvas's may bind it.
         fn applied(dir: crate::control::tests::TestDir, document: serde_json::Value) -> Self {
             let store = crate::store::Store::open(
                 &dir.join("store"),
@@ -1400,6 +1456,7 @@ mod tests {
                 serde_json::from_value(part("tracks", json!([]))).unwrap();
             let transitions: Vec<symbios_canvas_protocol::Transition> =
                 serde_json::from_value(part("transitions", json!([]))).unwrap();
+            let keys: Keys = serde_json::from_value(part("keys", json!({}))).unwrap();
             let held = crate::items::keep_document(
                 &store,
                 None,
@@ -1418,7 +1475,7 @@ mod tests {
                     items: held,
                     layout,
                     state,
-                    keys: Keys::default(),
+                    keys,
                     when: Vec::new(),
                     clocks,
                     tracks,
@@ -3885,7 +3942,8 @@ mod tests {
     /// The last frame of the window `windowed` draws in a fresh egui context of `theme`, at `scale` pixels a point and
     /// `size` points, painted into a picture for a person to look at: egui's triangles filled one by one, each texel
     /// the nearest, blended in sRGB as egui's own painters blend. It is not the window's renderer, and is close enough
-    /// to look at, not to compare pixels with.
+    /// to look at, not to compare pixels with. The picture keeps its pixels when the full view changes the zoom
+    /// (canvas #52): the window's size in points follows the pixels a point of the frame before, as bevy_egui's does.
     fn painted(
         windowed: &mut Windowed,
         theme: egui::Theme,
@@ -3900,6 +3958,7 @@ mod tests {
         let mut last = Vec::new();
         for _ in 0..4 {
             windowed.time += 1.0 / 60.0;
+            let points = size * scale / windowed.ctx.pixels_per_point();
             let (tabs, boards, events, shown, loader, panel) = (
                 &mut windowed.tabs,
                 &mut windowed.boards,
@@ -3910,7 +3969,7 @@ mod tests {
             );
             let mut output = windowed.ctx.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
                     time: Some(windowed.time),
                     ..egui::RawInput::default()
                 },
@@ -3939,7 +3998,8 @@ mod tests {
             output.textures_delta.clear();
             last = output.shapes;
         }
-        let primitives = windowed.ctx.tessellate(last, scale);
+        let drawn_at = windowed.ctx.pixels_per_point();
+        let primitives = windowed.ctx.tessellate(last, drawn_at);
         let (width, height) = ((size.x * scale) as usize, (size.y * scale) as usize);
         let mut pixels = vec![[0.0_f32; 4]; width * height];
         let colour =
@@ -3952,7 +4012,7 @@ mod tests {
             let clip = primitive.clip_rect;
             for triangle in mesh.indices.as_chunks::<3>().0 {
                 let corners = triangle.map(|index| mesh.vertices[index as usize]);
-                let at = corners.map(|vertex| vertex.pos * scale);
+                let at = corners.map(|vertex| vertex.pos * drawn_at);
                 let edge = |a: egui::Pos2, b: egui::Pos2, p: egui::Pos2| {
                     (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
                 };
@@ -3964,25 +4024,25 @@ mod tests {
                     .iter()
                     .map(|p| p.x)
                     .fold(f32::MAX, f32::min)
-                    .max(clip.left() * scale)
+                    .max(clip.left() * drawn_at)
                     .max(0.0);
                 let high_x = at
                     .iter()
                     .map(|p| p.x)
                     .fold(f32::MIN, f32::max)
-                    .min(clip.right() * scale)
+                    .min(clip.right() * drawn_at)
                     .min(width as f32);
                 let low_y = at
                     .iter()
                     .map(|p| p.y)
                     .fold(f32::MAX, f32::min)
-                    .max(clip.top() * scale)
+                    .max(clip.top() * drawn_at)
                     .max(0.0);
                 let high_y = at
                     .iter()
                     .map(|p| p.y)
                     .fold(f32::MIN, f32::max)
-                    .min(clip.bottom() * scale)
+                    .min(clip.bottom() * drawn_at)
                     .min(height as f32);
                 for y in (low_y.floor() as usize)..(high_y.ceil() as usize).min(height) {
                     for x in (low_x.floor() as usize)..(high_x.ceil() as usize).min(width) {
@@ -4599,5 +4659,591 @@ mod tests {
                 "{name}: its room goes once it has faded"
             );
         }
+    }
+
+    impl Windowed {
+        /// One frame of a window of `pixels`, at a native scale of 1, with `input`, as bevy_egui runs one: the
+        /// window's size in points is its pixels at the pixels a point of the frame before, so that a zoom the full
+        /// view fits keeps the window's pixels (canvas #52). How many passes it ran, and what the last drew.
+        fn window_frame(
+            &mut self,
+            pixels: egui::Vec2,
+            input: Vec<egui::Event>,
+        ) -> (usize, Vec<egui::epaint::ClippedShape>) {
+            let points = pixels / self.ctx.pixels_per_point();
+            self.frame_sized(points, input)
+        }
+
+        /// Frames of a window of `pixels` until every content the board asked for is ready, as
+        /// [`Windowed::made_ready`] passes.
+        fn ready_in(&mut self, pixels: egui::Vec2) {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while self.shown.waiting() {
+                assert!(
+                    std::time::Instant::now() < until,
+                    "the contents are made ready"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.window_frame(pixels, Vec::new());
+            }
+        }
+
+        /// A click at `spot`, in points, over three frames of a window of `pixels`, as the person's.
+        fn click_window(&mut self, pixels: egui::Vec2, spot: egui::Pos2) {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: spot,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.window_frame(pixels, vec![egui::Event::PointerMoved(spot)]);
+            self.window_frame(pixels, vec![button(true)]);
+            self.window_frame(pixels, vec![button(false)]);
+        }
+
+        /// A click on the words `words`, where a frame of a window of `pixels` draws them.
+        fn click_words_in(&mut self, pixels: egui::Vec2, words: &str) {
+            let (_, shapes) = self.window_frame(pixels, Vec::new());
+            let drawn = texts(&shapes);
+            let (_, rect) = drawn
+                .iter()
+                .find(|(text, _)| text == words)
+                .unwrap_or_else(|| panic!("`{words}` is drawn: {drawn:?}"));
+            self.click_window(pixels, rect.center());
+        }
+    }
+
+    /// A deck as `canvas slides` writes one, smaller (canvas #52): a count above a pages node of two pages whose page
+    /// is `size` points, and an item the layout leaves out. ArrowRight turns the page and Escape counts `outs`; the
+    /// canvas's own keys, which a board kept from before them may bind, count `canvas`.
+    fn deck(name: &str, size: [u32; 2]) -> Windowed {
+        Windowed::applied(
+            crate::control::tests::TestDir::new(name),
+            json!({
+                "items": [
+                    {"id": "count", "content": {"kind": "text", "text": "Page count"}},
+                    {"id": "first", "content": {"kind": "text", "text": "The first page"}},
+                    {"id": "second", "content": {"kind": "text", "text": "The second page"}},
+                    {"id": "aside", "content": {"kind": "text", "text": "An aside"}}
+                ],
+                "layout": {"column": [
+                    {"item": "count"},
+                    {"pages": [{"item": "first"}, {"item": "second"}], "page": "slide", "id": "deck", "size": size}
+                ]},
+                "state": {"slide": 0, "outs": 0, "canvas": 0},
+                "keys": {
+                    "ArrowRight": [{"set": {"slide": 1}}],
+                    "Escape": [{"step": "outs"}],
+                    "F5": [{"step": "canvas"}],
+                    "Ctrl+F5": [{"step": "canvas"}],
+                    "F6": [{"step": "canvas"}]
+                }
+            }),
+        )
+    }
+
+    /// The words `shapes` draws, in order.
+    fn words_of(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        texts(shapes).into_iter().map(|(text, _)| text).collect()
+    }
+
+    /// The rect filled with the panels' fill, of the dark theme, that is `size` points: the full view's page.
+    fn page_in(shapes: &[egui::epaint::ClippedShape], size: [f32; 2]) -> egui::Rect {
+        let fill = egui::Visuals::dark().panel_fill;
+        shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == fill
+                        && (rect.rect.width() - size[0]).abs() < 0.01
+                        && (rect.rect.height() - size[1]).abs() < 0.01 =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("a page of {size:?} points is drawn"))
+    }
+
+    /// `rect`, in points, in the pixels of a window drawn at `pixels_per_point`.
+    fn in_pixels(rect: egui::Rect, pixels_per_point: f32) -> [f32; 4] {
+        [rect.left(), rect.top(), rect.right(), rect.bottom()].map(|side| side * pixels_per_point)
+    }
+
+    /// Whether two lists of sides are the same to half a pixel.
+    fn near(sides: [f32; 4], expected: [f32; 4]) -> bool {
+        sides
+            .iter()
+            .zip(expected)
+            .all(|(side, expected)| (side - expected).abs() < 0.5)
+    }
+
+    #[test]
+    fn the_full_view_draws_a_decks_page_alone_at_the_zoom_that_fits_a_wide_or_a_tall_window_centred()
+     {
+        let mut windowed = deck("ui-full-fit", [1280, 720]);
+        let (_, normal) = windowed.window_frame(egui::vec2(1600.0, 900.0), Vec::new());
+        let words = words_of(&normal);
+        for shown in [
+            "Board",
+            "Page count",
+            "The first page",
+            "An aside",
+            "Full view",
+            "Notes (0)",
+        ] {
+            assert!(
+                words.iter().any(|word| word == shown),
+                "{shown} in {words:?}"
+            );
+        }
+        windowed.tabs.set_full(true);
+
+        // A wide window: the page as tall as the window, 1080 pixels for its 720 points, and centred across it.
+        let wide = egui::vec2(2560.0, 1080.0);
+        let (passes, shapes) = windowed.window_frame(wide, Vec::new());
+        assert_eq!(passes, 2, "the zoom is fitted in the same frame");
+        let zoom = windowed.ctx.zoom_factor();
+        assert!((zoom - 1.5).abs() < 1e-4, "{zoom}");
+        assert_eq!(words_of(&shapes), ["The first page"], "the page alone");
+        let page = in_pixels(
+            page_in(&shapes, [1280.0, 720.0]),
+            windowed.ctx.pixels_per_point(),
+        );
+        assert!(near(page, [320.0, 0.0, 2240.0, 1080.0]), "{page:?}");
+        let (_, first) = &texts(&shapes)[0];
+        let first = in_pixels(*first, windowed.ctx.pixels_per_point());
+        assert!(
+            first[0] >= page[0] && first[1] >= page[1] && first[0] - page[0] < 40.0,
+            "the words at the page's top left: {first:?} in {page:?}"
+        );
+        let (passes, _) = windowed.window_frame(wide, Vec::new());
+        assert_eq!(passes, 1, "fitted, a frame takes one pass");
+
+        // A tall window: as wide as the window, 900 pixels for its 1280 points, and centred up and down. A new size
+        // takes the zoom that fits it for the next frame, without a pass discarded, as a drag of the window's edge
+        // gives a new size each frame.
+        let tall = egui::vec2(900.0, 1600.0);
+        let (passes, _) = windowed.window_frame(tall, Vec::new());
+        assert_eq!(passes, 1, "a new size is no discard");
+        let (passes, shapes) = windowed.window_frame(tall, Vec::new());
+        assert_eq!(passes, 1);
+        let zoom = windowed.ctx.zoom_factor();
+        assert!((zoom - 900.0 / 1280.0).abs() < 1e-4, "{zoom}");
+        let page = in_pixels(
+            page_in(&shapes, [1280.0, 720.0]),
+            windowed.ctx.pixels_per_point(),
+        );
+        let height = 720.0 * 900.0 / 1280.0;
+        let top = (1600.0 - height) / 2.0;
+        assert!(near(page, [0.0, top, 900.0, top + height]), "{page:?}");
+
+        // A smaller page is scaled up to fill the window as well.
+        let mut small = deck("ui-full-fit-small", [640, 360]);
+        small.tabs.set_full(true);
+        small.window_frame(wide, Vec::new());
+        assert!((small.ctx.zoom_factor() - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn f5_enters_escape_leaves_with_the_persons_zoom_back_f6_opens_the_notes_and_no_canvas_key_runs_a_binding()
+     {
+        let mut windowed = deck("ui-full-keys", [1280, 720]);
+        let pixels = egui::vec2(1920.0, 1200.0);
+        windowed.ctx.set_zoom_factor(1.25);
+        windowed.window_frame(pixels, Vec::new());
+        assert_eq!(windowed.ctx.zoom_factor(), 1.25, "the person's zoom");
+        // In the normal view the board's Escape runs.
+        windowed.window_frame(pixels, tap(egui::Key::Escape));
+        assert_eq!(windowed.value("outs"), StateValue::Number(1.0));
+
+        let (passes, shapes) = windowed.window_frame(pixels, tap(egui::Key::F5));
+        assert!(windowed.tabs.full(), "F5 turns it on");
+        assert_eq!(passes, 2);
+        assert!((windowed.ctx.zoom_factor() - 1.5).abs() < 1e-4);
+        assert_eq!(words_of(&shapes), ["The first page"]);
+        // The board's keys run as in the normal view, and turn the page.
+        windowed.window_frame(pixels, tap(egui::Key::ArrowRight));
+        windowed.window_frame(pixels, Vec::new());
+        windowed.ready_in(pixels);
+        let (_, turned) = windowed.window_frame(pixels, Vec::new());
+        assert_eq!(windowed.value("slide"), StateValue::Number(1.0));
+        assert_eq!(words_of(&turned), ["The second page"]);
+
+        // F6 opens the panel of notes, and the page fits the room it leaves.
+        let (_, open) = windowed.window_frame(pixels, tap(egui::Key::F6));
+        assert!(windowed.panel.open, "F6 opens the panel");
+        let zoom = windowed.ctx.zoom_factor();
+        assert!(zoom < 1.5, "{zoom}");
+        let page = page_in(&open, [1280.0, 720.0]);
+        let (_, notes) = texts(&open)
+            .into_iter()
+            .find(|(text, _)| text == "Notes")
+            .expect("the panel's heading");
+        assert!(page.right() <= notes.left(), "{page:?} left of {notes:?}");
+        assert!(
+            page.left().abs() < 0.01,
+            "as wide as the room left: {page:?}"
+        );
+        assert!(page.bottom() * zoom <= pixels.y + 0.5);
+        windowed.window_frame(pixels, tap(egui::Key::F6));
+        assert!(!windowed.panel.open, "and closes it");
+        let (passes, _) = windowed.window_frame(pixels, Vec::new());
+        assert!((windowed.ctx.zoom_factor() - 1.5).abs() < 1e-4 && passes == 1);
+
+        // Escape leaves it, the person's zoom back in the same frame, and runs no binding there.
+        let (passes, shapes) = windowed.window_frame(pixels, tap(egui::Key::Escape));
+        assert!(!windowed.tabs.full(), "Escape leaves it");
+        assert_eq!(passes, 2);
+        assert_eq!(windowed.ctx.zoom_factor(), 1.25, "the person's zoom");
+        let words = words_of(&shapes);
+        assert!(
+            words.iter().any(|word| word == "Full view")
+                && words.iter().any(|word| word == "An aside")
+        );
+        assert_eq!(
+            windowed.value("outs"),
+            StateValue::Number(1.0),
+            "Escape was the canvas's"
+        );
+
+        // F5 on and off again; F5, Ctrl+F5 and F6 never run the bindings a board kept from before holds.
+        windowed.window_frame(pixels, tap(egui::Key::F5));
+        assert!(windowed.tabs.full());
+        windowed.window_frame(pixels, tap(egui::Key::F5));
+        assert!(!windowed.tabs.full(), "F5 turns it off");
+        assert_eq!(windowed.ctx.zoom_factor(), 1.25);
+        windowed.window_frame(
+            pixels,
+            vec![
+                key(egui::Key::F5, true, egui::Modifiers::CTRL, false),
+                key(egui::Key::F5, false, egui::Modifiers::CTRL, false),
+            ],
+        );
+        assert!(windowed.tabs.full(), "with Ctrl held as well");
+        windowed.window_frame(pixels, tap(egui::Key::Escape));
+        windowed.window_frame(pixels, tap(egui::Key::F6));
+        windowed.window_frame(pixels, tap(egui::Key::F6));
+        assert_eq!(windowed.value("canvas"), StateValue::Number(0.0));
+        assert_eq!(windowed.value("outs"), StateValue::Number(1.0));
+        assert!(
+            windowed.events().is_empty(),
+            "no event: {:?}",
+            windowed.events()
+        );
+    }
+
+    #[test]
+    fn in_the_full_view_an_escape_that_ends_picking_or_takes_the_keyboard_from_the_notes_line_does_only_that()
+     {
+        let mut windowed = deck("ui-full-escape", [1280, 720]);
+        let pixels = egui::vec2(1920.0, 1200.0);
+        windowed.window_frame(pixels, tap(egui::Key::F5));
+        windowed.window_frame(pixels, tap(egui::Key::F6));
+        windowed.click_words_in(pixels, "Pick a spot");
+        assert!(windowed.panel.picking(), "picking a spot");
+
+        windowed.window_frame(pixels, tap(egui::Key::Escape));
+        assert!(!windowed.panel.picking(), "Escape ends picking");
+        assert!(windowed.tabs.full(), "and only that");
+
+        let field = windowed.ctx.read_response(notes::field_id()).unwrap().rect;
+        windowed.click_window(pixels, field.center());
+        assert_eq!(
+            windowed.ctx.memory(|memory| memory.focused()),
+            Some(notes::field_id())
+        );
+        windowed.window_frame(pixels, tap(egui::Key::Escape));
+        assert_eq!(windowed.ctx.memory(|memory| memory.focused()), None);
+        assert!(
+            windowed.tabs.full(),
+            "Escape took the keyboard from the line, and only that"
+        );
+
+        windowed.window_frame(pixels, tap(egui::Key::Escape));
+        assert!(!windowed.tabs.full(), "the next leaves");
+        assert!(windowed.panel.open, "the panel stays open");
+        assert_eq!(windowed.value("outs"), StateValue::Number(0.0));
+    }
+
+    /// The zoom that fits a page of `size` points in a window of `pixels`, beside a panel `beside` points wide, at a
+    /// native scale of 1.
+    fn fitting_in(pixels: egui::Vec2, beside: f32, size: [f32; 2]) -> f32 {
+        (pixels.x / (size[0] + beside)).min(pixels.y / size[1])
+    }
+
+    #[test]
+    fn in_the_full_view_dragging_the_window_or_the_notes_panel_takes_one_pass_a_frame_and_zoom_keys_do_nothing()
+     {
+        let mut windowed = deck("ui-full-drag", [1280, 720]);
+        let mut pixels = egui::vec2(1920.0, 1200.0);
+        windowed.ctx.set_zoom_factor(1.25);
+        windowed.window_frame(pixels, Vec::new());
+        let (passes, _) = windowed.window_frame(pixels, tap(egui::Key::F5));
+        assert_eq!(
+            passes, 2,
+            "entering keeps its discard, so that its first frame is right"
+        );
+
+        // The window's edge dragged, a new size each frame: one pass each, the zoom for the size taken for the next.
+        for step in 1..=12 {
+            pixels -= egui::vec2(41.0, 17.0);
+            let (passes, _) = windowed.window_frame(pixels, Vec::new());
+            assert_eq!(passes, 1, "frame {step} of the drag");
+        }
+        // Once the drag stops, the next frame is at the zoom that fits, centred, in one pass.
+        windowed.window_frame(pixels, Vec::new());
+        let (passes, shapes) = windowed.window_frame(pixels, Vec::new());
+        assert_eq!(passes, 1);
+        let zoom = windowed.ctx.zoom_factor();
+        let fits = fitting_in(pixels, 0.0, [1280.0, 720.0]);
+        assert!((zoom - fits).abs() < 1e-4, "{zoom} for {fits}");
+        let page = in_pixels(
+            page_in(&shapes, [1280.0, 720.0]),
+            windowed.ctx.pixels_per_point(),
+        );
+        let (left, top) = (
+            (pixels.x - 1280.0 * fits) / 2.0,
+            (pixels.y - 720.0 * fits) / 2.0,
+        );
+        assert!(
+            near(page, [left, top, pixels.x - left, pixels.y - top]),
+            "{page:?}"
+        );
+
+        // The zoom keys do nothing while the page is fitted: no zoom, no pass discarded.
+        let ctrl_plus = vec![
+            key(egui::Key::Plus, true, egui::Modifiers::COMMAND, false),
+            key(egui::Key::Plus, false, egui::Modifiers::COMMAND, false),
+        ];
+        for _ in 0..2 {
+            let (passes, _) = windowed.window_frame(pixels, ctrl_plus.clone());
+            assert_eq!(passes, 1);
+            assert!((windowed.ctx.zoom_factor() - zoom).abs() < 1e-6);
+        }
+
+        // The notes panel opened, and its edge dragged to the left: after the frame that opens it, one pass a frame.
+        windowed.window_frame(pixels, tap(egui::Key::F6));
+        windowed.window_frame(pixels, Vec::new());
+        let (_, open) = windowed.window_frame(pixels, Vec::new());
+        let before = windowed.ctx.zoom_factor();
+        // The page is as wide as the room the panel leaves, so the panel's edge is at the page's right side: the press
+        // is just inside the panel, within the reach of its edge.
+        let edge = page_in(&open, [1280.0, 720.0]).right() * windowed.ctx.pixels_per_point() + 2.0;
+        let spot = |x: f32, ctx: &egui::Context| egui::pos2(x, 600.0) / ctx.pixels_per_point();
+        let at = spot(edge, &windowed.ctx);
+        windowed.window_frame(pixels, vec![egui::Event::PointerMoved(at)]);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (passes, _) = windowed.window_frame(pixels, vec![press(at, true)]);
+        assert_eq!(passes, 1);
+        let mut x = edge;
+        for step in 1..=10 {
+            x -= 15.0;
+            let to = spot(x, &windowed.ctx);
+            let (passes, _) = windowed.window_frame(pixels, vec![egui::Event::PointerMoved(to)]);
+            assert_eq!(passes, 1, "frame {step} of the panel's drag");
+        }
+        let to = spot(x, &windowed.ctx);
+        let (passes, _) = windowed.window_frame(pixels, vec![press(to, false)]);
+        assert_eq!(passes, 1);
+        windowed.window_frame(pixels, Vec::new());
+        let after = windowed.ctx.zoom_factor();
+        assert!(
+            after < before - 1e-3,
+            "a wider panel leaves the page less room: {after} after {before}"
+        );
+
+        // Leaving gives the person's zoom back, and the zoom keys with it.
+        windowed.window_frame(pixels, tap(egui::Key::Escape));
+        assert!(!windowed.tabs.full());
+        assert_eq!(windowed.ctx.zoom_factor(), 1.25);
+        windowed.window_frame(pixels, ctrl_plus);
+        windowed.window_frame(pixels, Vec::new());
+        assert!(
+            windowed.ctx.zoom_factor() > 1.25,
+            "the zoom keys zoom again"
+        );
+    }
+
+    #[test]
+    fn in_the_full_view_a_frame_with_the_notes_panel_open_takes_one_pass() {
+        let mut windowed = deck("ui-full-notes-pass", [1280, 720]);
+        let pixels = egui::vec2(1920.0, 1200.0);
+        windowed.window_frame(pixels, tap(egui::Key::F5));
+        let (passes, _) = windowed.window_frame(pixels, tap(egui::Key::F6));
+        assert!(windowed.panel.open);
+        assert_eq!(
+            passes, 2,
+            "opening the panel refits the page in the same frame"
+        );
+        for frame in 1..=4 {
+            let (passes, shapes) = windowed.window_frame(pixels, Vec::new());
+            assert_eq!(passes, 1, "frame {frame} with the panel open");
+            assert!(words_of(&shapes).iter().any(|word| word == "Notes"));
+        }
+        let zoom = windowed.ctx.zoom_factor();
+        assert!(
+            zoom < 1.5,
+            "the page fits the room the panel leaves: {zoom}"
+        );
+    }
+
+    #[test]
+    fn the_full_view_shows_whichever_board_is_in_front_one_without_a_sized_page_whole_and_ends_as_it_goes()
+     {
+        let mut windowed = deck("ui-full-front", [1280, 720]);
+        let pixels = egui::vec2(1600.0, 1000.0);
+        // The button at the right end of the tab bar turns it on.
+        let (_, bar) = windowed.window_frame(pixels, Vec::new());
+        let drawn = texts(&bar);
+        let right = |words: &str| {
+            drawn
+                .iter()
+                .find(|(text, _)| text == words)
+                .map(|(_, rect)| rect.right())
+                .unwrap_or_else(|| panic!("{words} in {drawn:?}"))
+        };
+        assert!(right("Full view") > right("Notes (0)"), "at the right end");
+        windowed.click_words_in(pixels, "Full view");
+        let (_, shapes) = windowed.window_frame(pixels, Vec::new());
+        assert!(windowed.tabs.full());
+        assert_eq!(words_of(&shapes), ["The first page"]);
+
+        // Another board brought to the front shows in it whole, heading and all, at the person's zoom.
+        let (s1, other) = (id("s1"), id("other"));
+        windowed
+            .boards
+            .apply(
+                &s1,
+                &other,
+                crate::boards::document("Other", Vec::new(), None),
+                false,
+            )
+            .unwrap();
+        windowed.tabs.put(&s1, &other, "Other", 1);
+        assert!(windowed.tabs.show(&s1, &other));
+        let (passes, shapes) = windowed.window_frame(pixels, Vec::new());
+        assert_eq!(passes, 2, "the person's zoom back in the same frame");
+        assert_eq!(windowed.ctx.zoom_factor(), 1.0);
+        let words = words_of(&shapes);
+        assert!(words.iter().any(|word| word == "Other"), "{words:?}");
+        assert!(
+            words.iter().any(|word| word.starts_with("No items yet")),
+            "{words:?}"
+        );
+        assert!(
+            !words
+                .iter()
+                .any(|word| word == "Full view" || word == "Board"),
+            "no tab bar: {words:?}"
+        );
+
+        // The board it shows goes: the full view ends, and the tabs come back.
+        windowed.boards.remove(&s1, &other).unwrap();
+        windowed.tabs.remove(&s1, &other);
+        let (_, shapes) = windowed.window_frame(pixels, Vec::new());
+        assert!(!windowed.tabs.full());
+        assert!(words_of(&shapes).iter().any(|word| word == "Full view"));
+    }
+
+    /// A deck and a board without a sized page in the full view, drawn to pictures for a person to look at in the
+    /// directory `CANVAS_EXPORT` names (canvas #52): the deck's page in a wide and in a tall window, with the panel of
+    /// notes open, each in the dark and the light theme, and in the normal view with the button; and a board without a
+    /// sized page filling the window. Run
+    /// it by hand: `CANVAS_EXPORT=$PWD/exports/52b cargo test -p symbios-canvas --bin symbios-canvas -- --ignored
+    /// full_view_painted`.
+    #[test]
+    #[ignore = "draws pictures for a person to look at, by hand"]
+    fn the_full_view_painted_shows_the_page_letterboxed_in_a_wide_and_a_tall_window() {
+        let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(std::path::PathBuf::from) else {
+            panic!("CANVAS_EXPORT names the directory the pictures go to");
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let page = |text: &str| json!({"kind": "markdown", "markdown": text});
+        let mut windowed = Windowed::applied(
+            crate::control::tests::TestDir::new("ui-full-painted"),
+            json!({
+                "items": [
+                    {"id": "count", "content": page("1 / 2")},
+                    {"id": "first", "content": page(
+                        "# The full view\n\nA deck's page alone, laid out at 1280 by 720 points and scaled to fit \
+                         the window.\n\n- letterboxed and centred\n- at the window's zoom, so the words stay sharp\n\
+                         - Escape leaves, F6 shows the notes"
+                    )},
+                    {"id": "second", "content": page("# The second page")},
+                    {"id": "aside", "content": page("An item the layout leaves out")}
+                ],
+                "layout": {"column": [
+                    {"item": "count"},
+                    {"pages": [{"item": "first"}, {"item": "second"}], "page": "slide", "id": "deck",
+                     "size": [1280, 720]}
+                ]},
+                "state": {"slide": 0}
+            }),
+        );
+        notes::write(
+            Source::Person,
+            &id("s1"),
+            &id("board"),
+            (
+                "Larger words on this page?".into(),
+                crate::notes::Spot::default(),
+            ),
+            &mut windowed.boards,
+            &mut windowed.events,
+        )
+        .unwrap();
+        painted(
+            &mut windowed,
+            egui::Theme::Dark,
+            1.0,
+            egui::vec2(1000.0, 640.0),
+        )
+        .save(dir.join("deck-normal-view.png"))
+        .unwrap();
+        windowed.tabs.set_full(true);
+        // Each theme: the letterbox darker than the page, and a line round the page.
+        for (theme, suffix) in [(egui::Theme::Dark, ""), (egui::Theme::Light, "-light")] {
+            windowed.panel.open = false;
+            for (name, size) in [
+                ("deck-wide", egui::vec2(1600.0, 600.0)),
+                ("deck-tall", egui::vec2(600.0, 900.0)),
+            ] {
+                painted(&mut windowed, theme, 1.0, size)
+                    .save(dir.join(format!("{name}{suffix}.png")))
+                    .unwrap();
+            }
+            windowed.panel.open = true;
+            painted(&mut windowed, theme, 1.0, egui::vec2(1600.0, 900.0))
+                .save(dir.join(format!("deck-notes-open{suffix}.png")))
+                .unwrap();
+        }
+
+        let mut board = Windowed::applied(
+            crate::control::tests::TestDir::new("ui-full-painted-board"),
+            json!({
+                "items": [
+                    {"id": "intro", "title": "Where we are", "content": page(
+                        "A board without a sized page fills the window as the normal view draws it, heading and \
+                         all, at the person's zoom."
+                    )},
+                    {"id": "go", "content": {"kind": "button", "label": "Go"}, "do": [{"send": "went"}]}
+                ]
+            }),
+        );
+        board.tabs.set_full(true);
+        painted(
+            &mut board,
+            egui::Theme::Dark,
+            1.0,
+            egui::vec2(1000.0, 640.0),
+        )
+        .save(dir.join("board-full.png"))
+        .unwrap();
     }
 }

@@ -762,6 +762,14 @@ fn the_limits_on_the_page_are_the_crates() {
         ("A board's items", thousands(MAX_BOARD_ITEMS)),
         ("A layout's nodes", thousands(MAX_LAYOUT_NODES)),
         ("A layout's depth", thousands(MAX_LAYOUT_DEPTH)),
+        (
+            "The size of a `pages` node's page",
+            format!(
+                "{} to {} points a side",
+                Node::LEAST_PAGE_POINTS,
+                thousands(Node::MOST_PAGE_POINTS)
+            ),
+        ),
         ("A patch's changes", thousands(MAX_PATCH_CHANGES)),
         ("A list of actions", thousands(MAX_ACTIONS)),
         ("The values one action names", thousands(MAX_ACTION_NAMES)),

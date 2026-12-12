@@ -23,6 +23,7 @@ mod controls;
 mod draw;
 mod events;
 mod feeds;
+mod full;
 mod heard;
 mod items;
 mod markdown;
@@ -49,7 +50,7 @@ use bevy::prelude::*;
 use bevy::render::RenderPlugin;
 use bevy::window::{ExitCondition, ExitSystems, WindowFocused};
 use bevy::winit::{UpdateMode, WinitPlugin, WinitSettings};
-use bevy_egui::{EguiGlobalSettings, EguiPlugin, EguiPrimaryContextPass};
+use bevy_egui::{EguiGlobalSettings, EguiInputSet, EguiPlugin, EguiPrimaryContextPass};
 use symbios_canvas_protocol::{
     MAX_STORE_BYTES, PROTOCOL_VERSION, data_dir, socket_path, state_dir,
 };
@@ -227,6 +228,13 @@ fn with_window(
         since: Instant::now(),
     })
     .add_systems(Startup, (say_versions, spawn_camera))
+    // The pointer brought to a changed zoom before the frame's moves and presses reach egui (canvas #52).
+    .add_systems(
+        PreUpdate,
+        full::pointer_follows_zoom
+            .after(bevy_egui::input::read_egui_zoom_factor_system)
+            .before(EguiInputSet::FocusContext),
+    )
     .add_systems(EguiPrimaryContextPass, ui::draw)
     .add_plugins((window_state::plugin, snapshot::plugin, presence::plugin))
     .add_systems(Update, say_focus)

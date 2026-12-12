@@ -76,7 +76,8 @@ fn notice(mut presence: ResMut<Presence>, mut events: MessageReader<WindowEvent>
 }
 
 /// What `status` reports in `window` (canvas #21): whether the window has the keyboard focus, whether the person can
-/// see it ([`visible`]), when they last used it, and the board in front; none when the canvas has no window.
+/// see it ([`visible`]), when they last used it, the board in front, and the board the full view shows (canvas #52);
+/// none when the canvas has no window.
 pub fn window_status(world: &mut World) -> Option<WindowStatus> {
     let presence = world.get_resource::<Presence>()?;
     let (last_input, occluded) = (presence.last_input, presence.occluded);
@@ -84,18 +85,17 @@ pub fn window_status(world: &mut World) -> Option<WindowStatus> {
     let (focused, pointer) = windows.iter(world).next().map_or((false, false), |window| {
         (window.focused, window.physical_cursor_position().is_some())
     });
-    let front = world
-        .get_resource::<Tabs>()
-        .and_then(Tabs::front_tab)
-        .map(|tab| Front {
-            session: tab.session.clone(),
-            board: tab.board.clone(),
-        });
+    let tabs = world.get_resource::<Tabs>();
+    let named = |tab: &crate::tabs::Tab| Front {
+        session: tab.session.clone(),
+        board: tab.board.clone(),
+    };
     Some(WindowStatus {
         focused,
         visible: visible(focused, pointer, occluded),
         last_input,
-        front,
+        front: tabs.and_then(Tabs::front_tab).map(named),
+        full: tabs.and_then(Tabs::full_tab).map(named),
     })
 }
 
@@ -303,6 +303,7 @@ mod tests {
                 visible: Some(false),
                 last_input: Some(1_765_400_020.25),
                 front: None,
+                full: None,
             }),
             "covered, and no board in front"
         );
@@ -344,5 +345,29 @@ mod tests {
             Some(false),
             "covered, whatever has the focus"
         );
+        assert_eq!(covered.full, None, "the window shows its tabs");
+
+        // The full view shows the board in front (canvas #52), and the status names it until it ends.
+        assert!(world.resource_mut::<Tabs>().set_full(true));
+        let full = window_status(&mut world).unwrap();
+        assert_eq!(
+            full.full,
+            Some(Front {
+                session: id("s1"),
+                board: id("plan"),
+            })
+        );
+        assert_eq!(full.full, full.front);
+        world.resource_mut::<Tabs>().show(&id("s2"), &id("other"));
+        assert_eq!(
+            window_status(&mut world).unwrap().full,
+            Some(Front {
+                session: id("s2"),
+                board: id("other"),
+            }),
+            "another board brought to the front shows in it"
+        );
+        world.resource_mut::<Tabs>().set_full(false);
+        assert_eq!(window_status(&mut world).unwrap().full, None);
     }
 }

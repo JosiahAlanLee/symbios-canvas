@@ -491,7 +491,7 @@ impl Shown {
         loader: &Loader,
         controls: &mut Controls<'_>,
     ) {
-        self.draw_in(ui, items, layout, None, loader, controls);
+        self.draw_in(ui, items, layout, None, loader, controls, true);
     }
 
     /// Draws a board's items as [`Shown::draw`] does, the layout's root given `room` points of height, as the window
@@ -508,7 +508,22 @@ impl Shown {
         loader: &Loader,
         controls: &mut Controls<'_>,
     ) {
-        self.draw_in(ui, items, Some(layout), Some(room), loader, controls);
+        self.draw_in(ui, items, Some(layout), Some(room), loader, controls, true);
+    }
+
+    /// Draws the layout's node `node` alone, as [`Shown::draw_filling`] draws a layout, given `room` points of height,
+    /// without the items it does not name: the full view's page (canvas #52), a `pages` node that gives the size of
+    /// its page, of a board whose other items stay out of it.
+    pub fn draw_node_alone(
+        &mut self,
+        ui: &mut egui::Ui,
+        items: &[HeldItem],
+        node: &Node,
+        room: f32,
+        loader: &Loader,
+        controls: &mut Controls<'_>,
+    ) {
+        self.draw_in(ui, items, Some(node), Some(room), loader, controls, false);
     }
 
     /// Draws one item alone, as [`Shown::draw`] draws a board of that one item and no layout, but given `room` points
@@ -527,6 +542,9 @@ impl Shown {
         self.trim();
     }
 
+    /// Draws the board's items as its `layout` places them, given `room`, and, when `others` says so, the items it
+    /// does not name below it.
+    #[allow(clippy::too_many_arguments)]
     fn draw_in(
         &mut self,
         ui: &mut egui::Ui,
@@ -535,6 +553,7 @@ impl Shown {
         room: Option<f32>,
         loader: &Loader,
         controls: &mut Controls<'_>,
+        others: bool,
     ) {
         self.frame += 1;
         match layout {
@@ -553,9 +572,11 @@ impl Shown {
                     ctx: ui.ctx().clone(),
                 };
                 self.draw_node(ui, layout, room, path, &mut laying);
-                let named: HashSet<&Id> = layout.items().into_iter().collect();
-                for item in items.iter().filter(|item| !named.contains(&item.id)) {
-                    self.draw_placed(ui, item, None, loader, laying.controls);
+                if others {
+                    let named: HashSet<&Id> = layout.items().into_iter().collect();
+                    for item in items.iter().filter(|item| !named.contains(&item.id)) {
+                        self.draw_placed(ui, item, None, loader, laying.controls);
+                    }
                 }
             }
             None => {

@@ -331,14 +331,19 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             }
             Answer::done(removed)
         }
-        Request::BoardShow { board } => {
+        Request::BoardShow { board, full } => {
             let session = call.require_session()?;
             if world.resource::<Boards>().find(session, board).is_none() {
                 return Err(no_such_board(board));
             }
-            world.resource_mut::<Tabs>().show(session, board);
+            let mut tabs = world.resource_mut::<Tabs>();
+            tabs.show(session, board);
+            if let Some(full) = full {
+                tabs.set_full(*full);
+            }
             Answer::done(BoardShown {
                 board: board.clone(),
+                full: tabs.full(),
             })
         }
         Request::ContentPut { .. } | Request::ContentHas { .. } => {
@@ -1042,7 +1047,10 @@ mod tests {
                 revision: None,
             },
             Request::BoardRemove { board: id("plan") },
-            Request::BoardShow { board: id("plan") },
+            Request::BoardShow {
+                board: id("plan"),
+                full: None,
+            },
             Request::ItemPut {
                 board: id("plan"),
                 item,
@@ -1382,7 +1390,10 @@ mod tests {
         let shown = from(
             &mut world,
             Some("s2"),
-            Request::BoardShow { board: id("plan") },
+            Request::BoardShow {
+                board: id("plan"),
+                full: None,
+            },
         );
         let removed = done(from(
             &mut world,
@@ -1392,7 +1403,10 @@ mod tests {
         let not_shown = failed(from(
             &mut world,
             Some("s2"),
-            Request::BoardShow { board: id("plan") },
+            Request::BoardShow {
+                board: id("plan"),
+                full: None,
+            },
         ));
         let not_got = failed(from(
             &mut world,
@@ -1712,17 +1726,64 @@ mod tests {
         done(from(&mut world, Some("s1"), board_new("notes", "Notes")));
         world.resource_mut::<Tabs>().pick(0);
 
-        let shown = done(from(
-            &mut world,
-            Some("s1"),
-            Request::BoardShow { board: id("notes") },
-        ));
+        let show = |full| Request::BoardShow {
+            board: id("notes"),
+            full,
+        };
+        let shown = done(from(&mut world, Some("s1"), show(None)));
 
-        assert_eq!(shown["board"], "notes");
+        assert_eq!(shown, serde_json::json!({"board": "notes", "full": false}));
         let tabs = world.resource::<Tabs>();
         let front = tabs.front_tab().unwrap();
         assert_eq!(front.board, id("notes"));
         assert!(front.is_marked());
+
+        // `full` turns the full view on and off, with the board in front; left out, it leaves the view as it is.
+        assert_eq!(
+            done(from(&mut world, Some("s1"), show(Some(true))))["full"],
+            true
+        );
+        assert_eq!(done(from(&mut world, Some("s1"), show(None)))["full"], true);
+        let plan = Request::BoardShow {
+            board: id("plan"),
+            full: None,
+        };
+        assert_eq!(
+            done(from(&mut world, Some("s1"), plan)),
+            serde_json::json!({"board": "plan", "full": true}),
+            "another board shows in the full view"
+        );
+        assert_eq!(
+            world
+                .resource::<Tabs>()
+                .full_tab()
+                .map(|tab| tab.board.as_str()),
+            Some("plan")
+        );
+        assert_eq!(
+            done(from(&mut world, Some("s1"), show(Some(false))))["full"],
+            false
+        );
+        assert!(!world.resource::<Tabs>().full());
+        done(from(&mut world, Some("s1"), show(Some(true))));
+        // The board it shows removed, it ends.
+        done(from(
+            &mut world,
+            Some("s1"),
+            Request::BoardRemove { board: id("notes") },
+        ));
+        assert!(!world.resource::<Tabs>().full());
+        assert_eq!(
+            done(from(
+                &mut world,
+                Some("s1"),
+                Request::BoardShow {
+                    board: id("plan"),
+                    full: None,
+                },
+            ))["full"],
+            false
+        );
     }
 
     #[test]
@@ -2056,7 +2117,10 @@ mod tests {
                 revision: None,
             },
             Request::BoardRemove { board: id("plan") },
-            Request::BoardShow { board: id("plan") },
+            Request::BoardShow {
+                board: id("plan"),
+                full: None,
+            },
             Request::StateGet {
                 board: id("plan"),
                 names: vec![],

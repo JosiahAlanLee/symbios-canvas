@@ -65,6 +65,10 @@ pub struct WindowStatus {
     /// The board in front: the one the window shows; null while there is none.
     #[serde(default)]
     pub front: Option<Front>,
+    /// Since 0.1.0 (canvas #52): the board the full view shows, which hides the tab bar and fills the window with
+    /// it; null while the window shows its tabs, and when a canvas leaves it out.
+    #[serde(default)]
+    pub full: Option<Front>,
 }
 
 /// The board in front of the window, as [`WindowStatus`] names it.
@@ -216,6 +220,10 @@ pub struct BoardRemoved {
 pub struct BoardShown {
     /// The board whose tab is now in front.
     pub board: Id,
+    /// Since 0.1.0 (canvas #52): whether the window shows it in the full view now, as the call left the view; false
+    /// when a canvas leaves it out.
+    #[serde(default)]
+    pub full: bool,
 }
 
 /// What `item_put` answers.
@@ -516,6 +524,10 @@ mod tests {
                         session: id("s1"),
                         board: id("plan"),
                     }),
+                    full: Some(Front {
+                        session: id("s1"),
+                        board: id("plan"),
+                    }),
                 }),
             },
             json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5, "watchers": 1, "pid": 4242,
@@ -524,7 +536,8 @@ mod tests {
                         {"session": "s2", "watches": 0, "waiting": 0, "read": 0, "newest": 0, "looked": null}
                     ],
                     "window": {"focused": false, "visible": null, "last_input": 1_765_400_020.25,
-                               "front": {"session": "s1", "board": "plan"}} }),
+                               "front": {"session": "s1", "board": "plan"},
+                               "full": {"session": "s1", "board": "plan"}} }),
         );
         round_trip(
             &WindowStatus {
@@ -532,8 +545,16 @@ mod tests {
                 visible: Some(true),
                 last_input: None,
                 front: None,
+                full: None,
             },
-            json!({ "focused": true, "visible": true, "last_input": null, "front": null }),
+            json!({ "focused": true, "visible": true, "last_input": null, "front": null, "full": null }),
+        );
+        // A canvas from before the full view leaves `full` out.
+        assert_eq!(
+            serde_json::from_value::<WindowStatus>(json!({ "focused": true, "front": null }))
+                .unwrap()
+                .full,
+            None
         );
         round_trip(
             &Watching {
@@ -617,8 +638,19 @@ mod tests {
             json!({ "board": "plan", "removed": false }),
         );
         round_trip(
-            &BoardShown { board: id("plan") },
-            json!({ "board": "plan" }),
+            &BoardShown {
+                board: id("plan"),
+                full: true,
+            },
+            json!({ "board": "plan", "full": true }),
+        );
+        // A canvas from before the full view leaves `full` out.
+        assert_eq!(
+            serde_json::from_value::<BoardShown>(json!({ "board": "plan" })).unwrap(),
+            BoardShown {
+                board: id("plan"),
+                full: false,
+            }
         );
         round_trip(
             &ItemWritten {

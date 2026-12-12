@@ -261,10 +261,15 @@ impl Panel {
             .selectable_label(self.open, format!("Notes ({count})"))
             .on_hover_text("the notes of the board in front: yours, and its agent's");
         if response.clicked() {
-            self.open = !self.open;
-            if !self.open {
-                self.picking = false;
-            }
+            self.flip();
+        }
+    }
+
+    /// Opens the panel, or closes it, as its toggle and F6 do (canvas #52): closing it stops picking.
+    pub fn flip(&mut self) {
+        self.open = !self.open;
+        if !self.open {
+            self.picking = false;
         }
     }
 
