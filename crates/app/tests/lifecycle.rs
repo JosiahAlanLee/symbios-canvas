@@ -7119,3 +7119,309 @@ fn guitar_progression_of_two_parts_loops_the_part_picked_and_the_whole_song_seek
     );
     assert!(came_back(&verse), "{verse:?}");
 }
+
+/// The pink of the block the slides test writes, a colour no theme draws.
+fn block_pink([red, green, blue]: [u8; 3]) -> bool {
+    red > 200 && green < 80 && blue > 160
+}
+
+/// The Markdown of the ten-page deck of the slides test: builds on the second page (2), the fifth (3) and the eighth
+/// (1), and a PNG on the sixth, with `fifth` as the words of the fifth page's first step.
+fn ten_pages(fifth: &str) -> String {
+    let mut deck = String::from("---\ntitle: Ten pages\n---\n");
+    for page in 0..10 {
+        let words = match page {
+            4 => fifth.to_owned(),
+            5 => "![a pink block](block.png)\n\nUnder the block.".to_owned(),
+            _ => format!("The words of page {}.", page + 1),
+        };
+        deck.push_str(&format!("\n# Page {}\n\n{words}\n", page + 1));
+        let builds = match page {
+            1 => 2,
+            4 => 3,
+            7 => 1,
+            _ => 0,
+        };
+        for build in 1..=builds {
+            deck.push_str(&format!(
+                "\n. . .\n\n- build {build} of page {}, with words long enough to see\n",
+                page + 1
+            ));
+        }
+        if page < 9 {
+            deck.push_str("\n---\n");
+        }
+    }
+    deck
+}
+
+#[test]
+fn slides_turns_a_ten_page_deck_by_keys_and_buttons_through_its_builds_and_an_edit_between_two_steps_keeps_the_place()
+ {
+    use symbios_canvas_protocol::{ContentHash, Expression, StateValue};
+
+    let place = Place::rendering("slides");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    let block = image::RgbImage::from_pixel(240, 120, image::Rgb([230, 30, 200]));
+    fs::write(place.dir.join("block.png"), png_of(&block)).unwrap();
+    let file = place.dir.join("deck.md");
+    let fifth = "The words of page 5.";
+    fs::write(&file, ten_pages(fifth)).unwrap();
+    let file = file.to_str().unwrap();
+    let start_png = place.dir.join("start.png");
+    let applied = s1(&[
+        "slides",
+        "deck",
+        "--file",
+        file,
+        "--show",
+        "--snapshot",
+        start_png.to_str().unwrap(),
+    ]);
+    let applied = result(&applied).clone();
+    assert_eq!(applied["revision"], 1, "{applied}");
+    assert_eq!(applied["snapshot"]["ok"], true, "{applied}");
+    let builds: Vec<u64> = applied["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|page| page["builds"].as_u64().unwrap())
+        .collect();
+    assert_eq!(builds, [0, 2, 0, 0, 3, 0, 0, 1, 0, 0]);
+    assert_eq!(applied["cut"], "rules");
+    assert_eq!(
+        applied["pages"][5]["items"],
+        json!(["p5-0", "p5-0-2", "p5-0-3"])
+    );
+    assert_eq!(applied["pages"][3]["heading"], "Page 4");
+    let board = result(&s1(&["board", "get", "deck"])).clone();
+    assert_eq!(board["title"], "Ten pages");
+
+    // The count's words, as the canvas works them out from its live Markdown, at each value of `slide`.
+    let count = board["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "count")
+        .unwrap();
+    let words: Expression = serde_json::from_value(count["live"]["markdown"].clone()).unwrap();
+    let says = |slide: f64| {
+        let value = StateValue::Number(slide);
+        match words.eval(&|_| Some(&value)) {
+            Some(StateValue::Text(text)) => text,
+            other => panic!("{other:?}"),
+        }
+    };
+    let count_shot = |name: &str| {
+        let out = place.dir.join(name);
+        let taken = s1(&[
+            "snapshot",
+            "deck",
+            "--item",
+            "count",
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        assert!(taken.is_ok(), "{:?}", taken.answer());
+        image::open(&out).unwrap().to_rgb8()
+    };
+    let slide_of = |state: &Value| state["slide"].as_f64().unwrap();
+
+    // Every place, in order: each page's start, and its builds.
+    let places: Vec<f64> = builds
+        .iter()
+        .enumerate()
+        .flat_map(|(page, count)| (0..=*count).map(move |build| page as f64 + build as f64 / 64.0))
+        .collect();
+    assert_eq!(places.len(), 16);
+    let mut shots = std::collections::HashMap::new();
+    let mut counts = Vec::new();
+    let shoot = |name: &str| board_shot(&place, "deck", &format!("{name}.png"));
+    shots.insert("start", shoot("start-again"));
+    counts.push(count_shot("count-1.png"));
+
+    // 1. Forward by the keys and the button in turn, to the end: `slide` and the count after each press.
+    let forward = [
+        json!({"key": "ArrowRight"}),
+        json!({"click": "next"}),
+        json!({"key": "Space"}),
+        json!({"key": "PageDown"}),
+    ];
+    for (press, want) in places.iter().enumerate().skip(1) {
+        let input = &forward[press % forward.len()];
+        let state = stand_in(&place, "deck", json!([input]));
+        let at = slide_of(&state);
+        assert_eq!(at, *want, "press {press}, {input}");
+        assert_eq!(says(at), format!("{} / 10", want.floor() + 1.0), "at {at}");
+        if want.fract() == 0.0 {
+            counts.push(count_shot(&format!("count-{}.png", want + 1.0)));
+        }
+        match press {
+            2 => shots.insert("page2-build1", shoot("page2-build1")),
+            3 => shots.insert("page2-built", shoot("page2-built")),
+            10 => shots.insert("page6", shoot("page6")),
+            _ => None,
+        };
+        if press == 1 {
+            shots.insert("page2", shoot("page2"));
+        }
+    }
+    let end = *places.last().unwrap();
+    // On the last page, Next's key leaves the value as it is, and its button is greyed.
+    let stays = stand_in(&place, "deck", json!([{"key": "ArrowRight"}]));
+    assert_eq!(slide_of(&stays), end);
+    let greyed = stand_in_fails(&place, "deck", json!([{"click": "next"}]));
+    assert_eq!(greyed.code, Code::BadRequest, "{greyed:?}");
+
+    // 2. Back by the keys and the button in turn, to the start: a page's start goes to the page before, fully built.
+    let backward = [
+        json!({"key": "ArrowLeft"}),
+        json!({"click": "back"}),
+        json!({"key": "PageUp"}),
+    ];
+    for (press, want) in places.iter().rev().enumerate().skip(1) {
+        let input = &backward[press % backward.len()];
+        let state = stand_in(&place, "deck", json!([input]));
+        let at = slide_of(&state);
+        assert_eq!(at, *want, "back press {press}, {input}");
+        assert_eq!(says(at), format!("{} / 10", want.floor() + 1.0), "at {at}");
+        let page = want.floor() as usize;
+        // The count drawn at a page's last place going back, the place it shows the page's number from, is the one
+        // drawn going forward.
+        if *want
+            == places
+                .iter()
+                .rev()
+                .find(|place| place.floor() as usize == page)
+                .copied()
+                .unwrap()
+        {
+            let drawn = count_shot(&format!("count-{}-back.png", page + 1));
+            let (same, other) = (
+                differ(&drawn, &counts[page]),
+                counts
+                    .get(page + 1)
+                    .map_or(usize::MAX, |next| differ(&drawn, next)),
+            );
+            assert!(
+                same < 10 && other > 20,
+                "the count on page {}: {same} pixels from its forward picture, {other} from the next page's",
+                page + 1
+            );
+        }
+        if *want == 1.0 + 1.0 / 64.0 {
+            shots.insert("page2-back", shoot("page2-back"));
+        }
+    }
+    let greyed = stand_in_fails(&place, "deck", json!([{"click": "back"}]));
+    assert_eq!(greyed.code, Code::BadRequest, "{greyed:?}");
+    let ended = stand_in(&place, "deck", json!([{"key": "End"}]));
+    let home = stand_in(&place, "deck", json!([{"key": "Home"}]));
+    assert_eq!((slide_of(&ended), slide_of(&home)), (end, 0.0));
+
+    // 3. What the snapshots show: a page's start, its builds as they come, and a Back to the first build as it was.
+    let start = image::open(&start_png).unwrap().to_rgb8();
+    assert!(
+        differ(&start, &shots["start"]) < 10,
+        "the board at its start"
+    );
+    let (page2, build1, built, back) = (
+        &shots["page2"],
+        &shots["page2-build1"],
+        &shots["page2-built"],
+        &shots["page2-back"],
+    );
+    let (turned, first_build, second_build, same_back) = (
+        differ(&start, page2),
+        differ(page2, build1),
+        differ(build1, built),
+        differ(build1, back),
+    );
+    eprintln!(
+        "slides: {turned} pixels differ from page 1 to page 2, {first_build} with its first build, \
+         {second_build} with its second, and {same_back} between the first build and the Back to it"
+    );
+    assert!(turned > 200 && first_build > 200 && second_build > 200);
+    assert!(same_back < 10, "the Back hid the second build");
+    // A build shows below what came before it: the rows above the first build are the page's as it started.
+    let (_, rows) = page2.dimensions();
+    let first_row = (0..rows)
+        .find(|row| {
+            (0..page2.width()).any(|x| page2.get_pixel(x, *row) != build1.get_pixel(x, *row))
+        })
+        .unwrap();
+    assert!(first_row > 100, "the first build starts at row {first_row}");
+    let (pink, _) = centre_of(&shots["page6"], block_pink);
+    let (no_pink, _) = centre_of(&start, block_pink);
+    assert!(
+        pink > 20_000 && no_pink == 0,
+        "{pink} pink pixels on page 6, {no_pink} on page 1"
+    );
+    if let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from) {
+        fs::create_dir_all(&dir).unwrap();
+        for (name, shot) in &shots {
+            shot.save(dir.join(format!("slides-{name}.png"))).unwrap();
+        }
+    }
+
+    // 4. The agent sends the person to the fifth page, who steps to its first build; the agent edits the page's words
+    // and runs the command again: the page shows the new words, and `slide` stays, so that Next goes on from there.
+    assert!(s1(&["state", "set", "deck", "slide=4"]).is_ok());
+    let stepped = stand_in(&place, "deck", json!([{"key": "ArrowRight"}]));
+    assert_eq!(slide_of(&stepped), 4.0 + 1.0 / 64.0);
+    let before = shoot("page5-before");
+    let changed = "The words of page 5, changed by the agent between two steps.";
+    fs::write(place.dir.join("deck.md"), ten_pages(changed)).unwrap();
+    let again = result(&s1(&["slides", "deck", "--file", file])).clone();
+    assert_eq!(
+        (&again["revision"], &again["changed"]),
+        (&json!(2), &json!(true)),
+        "{again}"
+    );
+    let after = shoot("page5-after");
+    let state = result(&s1(&["state", "get", "deck"])).clone();
+    assert_eq!(
+        state["state"]["slide"].as_f64(),
+        Some(4.0 + 1.0 / 64.0),
+        "{state}"
+    );
+    let board = result(&s1(&["board", "get", "deck"])).clone();
+    let hash = |id: &str| {
+        board["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == id)
+            .unwrap()["content"]["hash"]
+            .clone()
+    };
+    assert_eq!(
+        hash("p4-0"),
+        json!(ContentHash::of(format!("# Page 5\n\n{changed}").as_bytes()).to_string())
+    );
+    assert_eq!(
+        hash("p3-0"),
+        json!(ContentHash::of(b"# Page 4\n\nThe words of page 4.").to_string())
+    );
+    let edited = differ(&before, &after);
+    assert!(edited > 100, "{edited} pixels show the edit");
+    if let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from) {
+        before.save(dir.join("slides-page5-before.png")).unwrap();
+        after.save(dir.join("slides-page5-after.png")).unwrap();
+    }
+    let next = stand_in(&place, "deck", json!([{"click": "next"}]));
+    assert_eq!(slide_of(&next), 4.0 + 2.0 / 64.0);
+
+    // 5. The same file again makes no revision.
+    let same = result(&s1(&["slides", "deck", "--file", file])).clone();
+    assert_eq!(
+        (&same["revision"], &same["changed"]),
+        (&json!(2), &json!(false)),
+        "{same}"
+    );
+}

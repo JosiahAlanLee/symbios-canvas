@@ -9,8 +9,8 @@ prints what the running canvas has: its kinds of item, the requests it answers a
 
 **What works today (2026-12-12: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
 scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts and whether
-the person is there, and of M3 drawings, charts, clocks, tracks, transitions, snapshots at a moment and the guitar
-boards):** `canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board new`, `apply`, `patch`,
+the person is there, and of M3 drawings, charts, slides, clocks, tracks, transitions, snapshots at a moment and the
+guitar boards):** `canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board new`, `apply`, `patch`,
 `list`, `get`, `remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG or JPEG image, a table
 (CSV or JSON), or a styled text or a code view (JSON), or a drawing (JSON), from a file or stdin, `item remove`, `canvas
 kinds`, which asks the running canvas what it has, `layout set`, which arranges a board's items in rows, columns, pages,
@@ -35,7 +35,8 @@ what changed between two files; a `styled` item shows words in colours, with lin
 a conversation on a board, where `canvas say` adds your lines and the person writes theirs, which reach you as events.
 The person sees which of their sends you have read, and whether you listen, and `canvas status` tells you what the
 window knows of whether the person is there. A `draw` item shows shapes you place in units of your own, and a click on
-one names it. `canvas chart` draws a line, bar or scatter chart of a table's columns as one. A board keeps time by
+one names it. `canvas chart` draws a line, bar or scatter chart of a table's columns as one. `canvas slides` makes a
+deck of a Markdown file, with pages that turn by key and button and build steps that fade in. A board keeps time by
 itself: a clock with a tempo runs actions on its beats and moves properties along tracks, and `canvas snapshot --at`
 draws the board as it would stand at a moment. `canvas guitar` writes boards for practising guitar: chord boxes, a scale
 on a fretboard, the circle of fifths, and a song's chords that play at a tempo the person sets. `canvas` refuses the
@@ -446,6 +447,23 @@ pick does. The answer gives `beats_per_bar`, the `parts` with the beats each goe
 theirs, so that `canvas snapshot blues --out bars.png --at 0 --at 16 --at 32` shows the board at bars 1, 5 and 9 without
 moving what the person sees. The same command again keeps the person's tempo, part and clock: `--tempo` gives a new
 board its tempo, and `state set` changes it on a board in use.
+
+## Slides
+
+`canvas slides talk --file talk.md --show` makes a deck of a Markdown file: a board whose pages turn by key and by
+button. Lines of `---` part the pages, as Marp and pandoc read a deck; a file without them, such as a plan or a README,
+gets a page at each `#` and `##` heading, and one `---` anywhere cuts the whole file at its rules, which the answer's
+`cut` tells you. A line `. . .` is a pause: what follows it on the page shows at the next build step, fading in. A
+paragraph that is only an image, `![alt](figure.png)`, becomes an image item, its path read beside the Markdown file.
+The person steps with the arrow keys, Space, PageUp and PageDown, Home and End, or with the Back and Next buttons above
+the page; a page slides in, and Back at a page's start goes to the page before, fully built.
+
+The person's place is one value of the board's state, `slide`: the page's index from 0, plus 1/64 for each build step
+shown. `canvas state get talk` reads it, and `canvas state set talk slide=4` sends the person to the fifth page, at its
+start. To change a page while the person looks at it, edit the file and run the command again: the pages that changed
+change, and the person stays on the same page and build. The answer's `pages` gives each page's heading, its builds and
+its item ids, for a `board patch` of one item. At most 200 pages, 32 builds a page, 200 builds in all and 32 pages with
+builds.
 
 ## A canvas older than your command line
 

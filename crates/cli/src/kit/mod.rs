@@ -22,6 +22,7 @@ pub mod colour;
 pub mod diff;
 pub mod guitar;
 pub mod show;
+pub mod slides;
 pub mod source;
 
 use serde_json::{Map, Value};
@@ -45,6 +46,9 @@ pub enum Kit {
     Chat,
     /// `canvas chart`: a table's columns as a line, bar or scatter chart ([`chart`]).
     Chart,
+    /// `canvas slides`: a Markdown file as a deck of pages that turn by key and by button, with build steps
+    /// ([`slides`]).
+    Slides,
     /// `canvas guitar chord`: a box for each chord, with its fingering ([`guitar::chord`]).
     GuitarChord,
     /// `canvas guitar scale`: a scale's notes on a fretboard ([`guitar::scale`]).
@@ -67,6 +71,7 @@ impl Kit {
             Self::Diff => diff::board(words),
             Self::Chat => chat::board(words),
             Self::Chart => chart::board(words),
+            Self::Slides => slides::board(words),
             Self::GuitarChord
             | Self::GuitarScale
             | Self::GuitarCircle
@@ -84,6 +89,7 @@ impl Kit {
             Self::Diff => diff::write(words, env),
             Self::Chat => chat::write(words),
             Self::Chart => chart::write(words, env),
+            Self::Slides => slides::write(words, env),
             Self::GuitarChord => guitar::chord::write(words),
             Self::GuitarScale => guitar::scale::write(words),
             Self::GuitarCircle => guitar::circle::write(words),

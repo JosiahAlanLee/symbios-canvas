@@ -18,7 +18,7 @@ use symbios_canvas_protocol::{
 use crate::Env;
 use crate::client::{self, Refusal, Reply};
 use crate::document::Document;
-use crate::kit::{Kit, Wait, Written, ask, chart, chat, code, diff, guitar, show};
+use crate::kit::{Kit, Wait, Written, ask, chart, chat, code, diff, guitar, show, slides};
 use crate::known::{self, Described};
 use crate::words::{Takes, Words, id, refused};
 use crate::{content, document, launch};
@@ -161,7 +161,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 38] = [
+static COMMANDS: [Command; 39] = [
     Command {
         takes: Takes {
             name: "help",
@@ -269,6 +269,12 @@ static COMMANDS: [Command; 38] = [
         does: chart::DOES,
         example: chart::EXAMPLE,
         runs: Runs::Kit(Kit::Chart),
+    },
+    Command {
+        takes: slides::TAKES,
+        does: slides::DOES,
+        example: slides::EXAMPLE,
+        runs: Runs::Kit(Kit::Slides),
     },
     Command {
         takes: guitar::CHORD_TAKES,
@@ -2618,6 +2624,7 @@ mod tests {
                     "diff",
                     "chat",
                     "chart",
+                    "slides",
                     "guitar chord",
                     "guitar scale",
                     "guitar circle",
@@ -4642,6 +4649,49 @@ mod tests {
             assert!(text.contains(takes), "{name}: {text}");
             assert!(text.contains(&format!("canvas {name} ")), "{name}: {text}");
         }
+    }
+
+    #[test]
+    fn help_slides_says_how_a_deck_is_cut_and_turned_and_slides_without_a_session_applies_nothing()
+    {
+        let Answer::Done(help) = help(&["slides"]) else {
+            panic!("no help for `slides`");
+        };
+        assert_eq!(help["commands"].as_array().unwrap().len(), 1);
+        let text = help.to_string();
+        for says in [
+            "canvas slides <board> (--file <path> | --stdin)",
+            "`. . .`",
+            "ArrowRight",
+            "`slide`",
+            "slide=4",
+            "The same file again changes nothing",
+            "At most 200 pages",
+            "the answer's `cut`",
+            "stays in the page, drawn as a rule",
+            "Back takes a press for each 64th it is past them",
+            "canvas slides talk --file talk.md --show",
+        ] {
+            assert!(text.contains(says), "{says}: {text}");
+        }
+
+        let dir = TestDir::new("slides-run");
+        let deck = dir.join("deck.md");
+        fs::write(&deck, "# One\n\n---\n\n# Two\n").unwrap();
+        let env = Env::new(
+            [("XDG_RUNTIME_DIR", dir.join("none").into_os_string())],
+            None,
+        );
+        let unapplied = run(
+            &args(&["slides", "talk", "--file", deck.to_str().unwrap()]),
+            &env,
+        );
+        assert!(!unapplied.is_ok(), "the board needs a session");
+        let refused = run(&args(&["slides", "--file", deck.to_str().unwrap()]), &env);
+        let Answer::Failed(failure) = refused.answer() else {
+            panic!("{:?}", refused.answer());
+        };
+        assert_eq!(failure.code, Code::BadArguments, "{failure:?}");
     }
 
     #[test]
