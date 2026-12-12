@@ -7520,3 +7520,655 @@ fn the_full_view_follows_board_show_full_and_the_stand_ins_f5_and_escape_and_lea
     assert!(s1(&["board", "remove", "plan"]).is_ok());
     assert!(!full_of(&["deck"]), "the full view ended with its board");
 }
+
+/// The session a chord quiz of the agent session `s1` works in (canvas #54): a session of the helper's own.
+const QUIZ_SESSION: &str = "s1-quiz";
+
+/// The answer of `request` for the quiz's session, sent with the command line's client.
+fn quiz_call(place: &Place, request: Request) -> Value {
+    let call = Call::new(Some(Id::new(QUIZ_SESSION).unwrap()), request);
+    match client::call(&place.socket(), &call).unwrap().answer {
+        Answer::Done(result) => result,
+        Answer::Failed(failure) => panic!("failed: {failure:?}"),
+    }
+}
+
+/// The values of the quiz's board `quiz` now.
+fn quiz_state(place: &Place) -> Value {
+    quiz_call(
+        place,
+        Request::StateGet {
+            board: Id::new("quiz").unwrap(),
+            names: Vec::new(),
+        },
+    )["state"]
+        .clone()
+}
+
+/// The stand-in's steps `input` on the quiz's board, and its values after them.
+fn quiz_press(place: &Place, input: Value) -> Value {
+    quiz_call(
+        place,
+        Request::StandIn {
+            board: Id::new("quiz").unwrap(),
+            input: serde_json::from_value(input).unwrap(),
+            size: None,
+        },
+    )["state"]
+        .clone()
+}
+
+/// The quiz's values once `holds` holds of them, waited for at most 10 seconds, with when they were read.
+fn quiz_until(place: &Place, what: &str, holds: impl Fn(&Value) -> bool) -> (Value, Instant) {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = quiz_state(place);
+        if holds(&state) {
+            return (state, Instant::now());
+        }
+        assert!(Instant::now() < until, "{what}: {state}");
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Whether the value `name` of `state` is the number `number`.
+fn is(state: &Value, name: &str, number: u32) -> bool {
+    state[name].as_f64() == Some(f64::from(number))
+}
+
+/// The quiz's board `quiz` as `board get` answers it.
+fn quiz_board(place: &Place) -> Value {
+    result(&place.run(&["board", "get", "quiz", "--session", QUIZ_SESSION])).clone()
+}
+
+/// The right answer of the question the quiz's board shows, from 1, and a wrong one: the answer whose live `mark`
+/// frames it once the screen is answered, whatever was picked, as the right one is framed.
+fn quiz_answers(board: &Value) -> (usize, usize) {
+    let marks: Vec<(usize, bool)> = board["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| {
+            let answer = item["id"].as_str()?.strip_prefix('a')?.parse().ok()?;
+            Some((answer, item["live"]["mark"].get("eq").is_some()))
+        })
+        .collect();
+    let right = marks.iter().find(|(_, right)| *right).unwrap().0;
+    let wrong = marks.iter().find(|(_, right)| !*right).unwrap().0;
+    (right, wrong)
+}
+
+/// The kind of the question the quiz's board shows, by its items: `name` with a box, `key` with the key's chords,
+/// `find` with neither.
+fn quiz_kind(board: &Value) -> &'static str {
+    let ids: Vec<&str> = board["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    if ids.contains(&"box") {
+        "name"
+    } else if ids.contains(&"chords") {
+        "key"
+    } else {
+        "find"
+    }
+}
+
+/// `canvas guitar quiz` with the words `line`, for the agent session `s1`, as a child process, as an agent runs it in
+/// the background: the process, and its lines as they come.
+fn quiz_child(
+    place: &Place,
+    line: &[&str],
+) -> (std::process::Child, mpsc::Receiver<(String, Instant)>) {
+    let mut words = vec!["guitar", "quiz"];
+    words.extend(line);
+    words.extend(["--session", "s1"]);
+    let mut child = canvas_child(place, &words).spawn().unwrap();
+    let lines = answer_lines(child.stdout.take().unwrap());
+    (child, lines)
+}
+
+/// The quiz's next line, waited for at most 15 seconds.
+fn quiz_line(lines: &mpsc::Receiver<(String, Instant)>, what: &str) -> Value {
+    quiz_line_at(lines, what).0
+}
+
+/// The quiz's next line, waited for at most 15 seconds, with when it came.
+fn quiz_line_at(lines: &mpsc::Receiver<(String, Instant)>, what: &str) -> (Value, Instant) {
+    let (line, at) = lines
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap_or_else(|_| panic!("no line of the quiz: {what}"));
+    (serde_json::from_str(&line).unwrap(), at)
+}
+
+/// Waits until 0.6 seconds after `line`, when the line of a round's end came: its screen holds for 0.5 seconds from
+/// when it was shown, just before the line, and Again or Done pressed sooner is passed over.
+fn quiz_held(line: Instant) {
+    let until = line + Duration::from_millis(600);
+    let now = Instant::now();
+    if until > now {
+        thread::sleep(until - now);
+    }
+}
+
+/// The exit code of the quiz `child`, which ends within 15 seconds.
+fn quiz_exit(child: &mut std::process::Child) -> i32 {
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code().unwrap();
+        }
+        if Instant::now() >= until {
+            // INTENTIONAL: best effort; the panic says what went wrong.
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the quiz did not end");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The watches open of the quiz's session, as `status` says, once the canvas has dropped those whose reader has gone:
+/// waited for at most 5 seconds to come to `watches`.
+fn quiz_watches(place: &Place, watches: u64) -> u64 {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = result(&place.run(&["status"])).clone();
+        let open = status["listening"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|each| each["session"] == QUIZ_SESSION)
+            .map_or(0, |each| each["watches"].as_u64().unwrap());
+        if open == watches || Instant::now() >= until {
+            return open;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn quiz_a_helper_marks_answers_moves_on_by_itself_or_waits_for_next_passes_over_doubles_and_ends_at_done()
+ {
+    let started = Instant::now();
+    let place = Place::new("quiz");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let (mut quiz, lines) = quiz_child(
+        &place,
+        &[
+            "quiz",
+            "C",
+            "G",
+            "--ask",
+            "name",
+            "--questions",
+            "3",
+            "--seed",
+            "5",
+        ],
+    );
+
+    let first = quiz_line(&lines, "the first line");
+    assert_eq!(first["ok"], true, "{first}");
+    let said = &first["result"];
+    assert_eq!(
+        (
+            &said["board"],
+            &said["session"],
+            &said["revision"],
+            &said["seed"],
+            &said["questions"]
+        ),
+        (
+            &json!("quiz"),
+            &json!(QUIZ_SESSION),
+            &json!(1),
+            &json!(5),
+            &json!(3)
+        ),
+        "{first}"
+    );
+    assert_eq!(said["ask"], json!(["name"]));
+    assert_eq!(said["chords"], json!(["C", "G"]));
+    assert_eq!(said["idle_minutes"], 30);
+    assert_eq!(pid(said), quiz.id());
+    assert_eq!(quiz_watches(&place, 1), 1, "the helper's watch");
+
+    // A second quiz in the same session is refused while the first runs, and changes nothing.
+    let second = place.run(&["guitar", "quiz", "other", "--session", "s1"]);
+    assert_eq!(code(&second), Code::BadArguments);
+    let Answer::Failed(refused) = second.answer() else {
+        unreachable!()
+    };
+    assert!(
+        refused
+            .message
+            .contains("a quiz runs in session `s1-quiz` already"),
+        "{}",
+        refused.message
+    );
+    assert!(refused.hint.contains("Done"), "{}", refused.hint);
+    assert_eq!(
+        code(&place.run(&["board", "get", "other", "--session", QUIZ_SESSION])),
+        Code::NoSuchBoard
+    );
+
+    // 1. Right, by key, and a second key in the same breath, which is passed over: the next question comes by
+    // itself after 0.8 seconds.
+    assert!(is(&quiz_state(&place), "q", 1));
+    let (right, wrong) = quiz_answers(&quiz_board(&place));
+    quiz_press(
+        &place,
+        json!([{"key": format!("Num{right}")}, {"key": format!("Num{wrong}")}]),
+    );
+    let pressed = Instant::now();
+    let (marked, _) = quiz_until(&place, "the first answer marked", |state| {
+        is(state, "answered", 1)
+    });
+    assert!(
+        is(&marked, "chose", right as u32) && is(&marked, "score", 1),
+        "{marked}"
+    );
+    let (moved, at) = quiz_until(&place, "the second question", |state| is(state, "q", 2));
+    let waited = at - pressed;
+    assert!(
+        waited >= Duration::from_millis(600) && waited < Duration::from_secs(3),
+        "{waited:?}"
+    );
+    assert!(
+        is(&moved, "answered", 1) && is(&moved, "chose", right as u32),
+        "the second press answered nothing: {moved}"
+    );
+    assert_eq!(quiz_board(&place)["revision"], 2, "one patch a question");
+
+    // 2. Wrong, by a click: it waits for Next, past the pause, and Enter goes on.
+    let (right, wrong) = quiz_answers(&quiz_board(&place));
+    quiz_press(&place, json!([{"click": format!("a{wrong}")}]));
+    let (marked, _) = quiz_until(&place, "the second answer marked", |state| {
+        is(state, "answered", 2)
+    });
+    assert!(
+        is(&marked, "chose", wrong as u32) && is(&marked, "score", 1),
+        "{marked}"
+    );
+    thread::sleep(Duration::from_millis(1200));
+    let waits = quiz_state(&place);
+    assert!(is(&waits, "q", 2), "a wrong answer waits for Next: {waits}");
+    assert!(right != wrong);
+    quiz_press(&place, json!([{"key": "Enter"}]));
+    quiz_until(&place, "the third question", |state| is(state, "q", 3));
+
+    // 3. Right, by a double click: the round ends by itself, and its line comes.
+    let (right, _) = quiz_answers(&quiz_board(&place));
+    quiz_press(
+        &place,
+        json!([{"click": format!("a{right}")}, {"click": format!("a{right}")}]),
+    );
+    let (line, line_at) = quiz_line_at(&lines, "the round's line");
+    // A Space at once, as a second key for the last answer would be, is passed over: the round's end holds.
+    quiz_press(&place, json!([{"key": "Space"}]));
+    assert!(is(&quiz_state(&place), "q", 4), "the round's end");
+    assert_eq!(
+        (&line["round"], &line["right"], &line["of"]),
+        (&json!(1), &json!(2), &json!(3)),
+        "{line}"
+    );
+    assert_eq!(line["missed"].as_object().unwrap().len(), 1, "{line}");
+    assert!(line["seconds"].as_f64().unwrap() > 1.5, "{line}");
+    assert!(
+        line["reaction_ms"]["median"].as_f64().unwrap()
+            <= line["reaction_ms"]["max"].as_f64().unwrap(),
+        "{line}"
+    );
+    let ids: Vec<Value> = quiz_board(&place)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].clone())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            json!("head"),
+            json!("summary"),
+            json!("again"),
+            json!("done")
+        ]
+    );
+
+    // Again by Space, once the round's end has held: round 2 from a score of 0; then the quiet Done ends the quiz
+    // with its summary.
+    quiz_held(line_at);
+    let held = quiz_state(&place);
+    assert!(is(&held, "q", 4), "the score stays: {held}");
+    quiz_press(&place, json!([{"key": "Space"}]));
+    let (again, _) = quiz_until(&place, "round 2", |state| is(state, "q", 5));
+    assert!(is(&again, "score", 0), "{again}");
+    quiz_press(&place, json!([{"click": "quit", "link": "done"}]));
+    let last = quiz_line(&lines, "the last line");
+    assert_eq!(quiz_exit(&mut quiz), 0);
+    assert_eq!(
+        last,
+        json!({"ok": true, "result": {"ended": "done", "rounds": [line], "right": 2, "of": 3,
+            "missed": line["missed"]}})
+    );
+    // The board keeps the totals, says that the quiz has ended, and has no control and no key left that answers.
+    let board = quiz_board(&place);
+    let ids: Vec<&Value> = board["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| &item["id"])
+        .collect();
+    assert_eq!(ids, [&json!("head"), &json!("summary")]);
+    assert!(
+        board.get("keys").is_none() && board.get("state").is_none(),
+        "{board}"
+    );
+    assert_eq!(
+        quiz_watches(&place, 0),
+        0,
+        "the helper has gone, and its watch with it"
+    );
+    eprintln!(
+        "quiz: a round of three, Again and Done in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+#[test]
+fn quiz_a_helper_ends_removed_with_its_board_and_with_a_failure_when_its_canvas_ends() {
+    let started = Instant::now();
+    let place = Place::new("quiz-end");
+    place.watch(pid(result(&place.run(&["start"]))));
+
+    // The agent removes the board: the helper finds it at its next call and ends with its summary, exit code 0.
+    let (mut quiz, lines) = quiz_child(&place, &["quiz", "C", "G", "--ask", "name"]);
+    assert_eq!(quiz_line(&lines, "the first line")["ok"], true);
+    let (right, _) = quiz_answers(&quiz_board(&place));
+    quiz_press(&place, json!([{"key": format!("Num{right}")}]));
+    assert!(
+        place
+            .run(&["board", "remove", "quiz", "--session", QUIZ_SESSION])
+            .is_ok()
+    );
+    let last = quiz_line(&lines, "the last line");
+    assert_eq!(quiz_exit(&mut quiz), 0);
+    assert_eq!(last["ok"], true, "{last}");
+    assert_eq!(last["result"]["ended"], "removed", "{last}");
+    assert_eq!(last["result"]["rounds"], json!([]), "{last}");
+    assert_eq!(
+        quiz_watches(&place, 0),
+        0,
+        "the helper has gone, and its watch with it"
+    );
+
+    // The canvas ends: the helper ends with that failure as its last line, and exit code 1.
+    let (mut quiz, lines) = quiz_child(&place, &["quiz", "C", "G"]);
+    assert_eq!(quiz_line(&lines, "the first line")["ok"], true);
+    assert!(place.run(&["stop"]).is_ok());
+    let last = quiz_line(&lines, "the last line");
+    assert_eq!(quiz_exit(&mut quiz), 1);
+    assert_eq!(last["ok"], false, "{last}");
+    assert_eq!(last["error"]["code"], "not_running", "{last}");
+    eprintln!(
+        "quiz: removed, and a canvas that ends, in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+}
+
+#[test]
+fn quiz_a_helper_finds_its_board_removed_by_its_check_while_a_wrong_answer_waits_and_ends_within_12_seconds()
+ {
+    let started = Instant::now();
+    let place = Place::new("quiz-check");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let (mut quiz, lines) = quiz_child(&place, &["quiz", "C", "G", "--ask", "name"]);
+    assert_eq!(quiz_line(&lines, "the first line")["ok"], true);
+
+    // A wrong answer waits for Next, and the helper makes no call of its own while it waits: only its check, every
+    // 10 seconds while it hears nothing, finds the board gone.
+    let (_, wrong) = quiz_answers(&quiz_board(&place));
+    quiz_press(&place, json!([{"key": format!("Num{wrong}")}]));
+    quiz_until(&place, "the wrong answer marked", |state| {
+        is(state, "answered", 1)
+    });
+    let removed = Instant::now();
+    assert!(
+        place
+            .run(&["board", "remove", "quiz", "--session", QUIZ_SESSION])
+            .is_ok()
+    );
+    let (last, at) = quiz_line_at(&lines, "the last line");
+    let found = at - removed;
+    assert_eq!(quiz_exit(&mut quiz), 0);
+    assert!(found < Duration::from_secs(12), "found after {found:?}");
+    assert_eq!(last["ok"], true, "{last}");
+    let summary = &last["result"];
+    assert_eq!(
+        (
+            &summary["ended"],
+            &summary["rounds"],
+            &summary["right"],
+            &summary["of"]
+        ),
+        (&json!("removed"), &json!([]), &json!(0), &json!(1)),
+        "{last}"
+    );
+    assert_eq!(summary["missed"].as_object().unwrap().len(), 1, "{last}");
+    assert_eq!(
+        quiz_watches(&place, 0),
+        0,
+        "the helper has gone, and its watch with it"
+    );
+    eprintln!(
+        "quiz: the board removed while a wrong answer waits, found after {:.1} s; the test took {:.1} s",
+        found.as_secs_f64(),
+        started.elapsed().as_secs_f64()
+    );
+}
+
+#[test]
+fn lag_from_a_stand_in_answer_to_the_quiz_helpers_mark_is_held_under_50_ms_at_the_median_of_20() {
+    let started = Instant::now();
+    let place = Place::new("lag-quiz");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let (mut quiz, lines) = quiz_child(
+        &place,
+        &[
+            "quiz",
+            "C",
+            "G",
+            "Am",
+            "Em",
+            "--questions",
+            "2",
+            "--seed",
+            "3",
+        ],
+    );
+    assert_eq!(quiz_line(&lines, "the first line")["ok"], true);
+
+    // Rounds of two questions, each answered wrong and moved on from at once, with no pause: each round's line gives
+    // the median and the most of its two reactions, from the press's event to the canvas's answer to the call that
+    // marked it, and so both, the other twice the median less the most. Two a round halve the waits for the round's
+    // end to hold before Again.
+    let rounds = LAG_RUNS / 2;
+    let mut figures = Vec::new();
+    for round in 1..=rounds {
+        let first = u32::try_from(round * 3 - 2).unwrap();
+        for screen in [first, first + 1] {
+            quiz_until(&place, "the round's question", |state| {
+                is(state, "q", screen)
+            });
+            let (_, wrong) = quiz_answers(&quiz_board(&place));
+            quiz_press(
+                &place,
+                json!([{"key": format!("Num{wrong}")}, {"key": "Enter"}]),
+            );
+        }
+        let (line, line_at) = quiz_line_at(&lines, "a round's line");
+        assert_eq!(
+            (&line["round"], &line["right"], &line["of"]),
+            (&json!(round), &json!(0), &json!(2)),
+            "{line}"
+        );
+        let median = line["reaction_ms"]["median"].as_f64().unwrap();
+        let most = line["reaction_ms"]["max"].as_f64().unwrap();
+        assert!(median <= most, "{line}");
+        for reaction in [most, (2.0 * median - most).max(0.0)] {
+            figures.push(Duration::from_secs_f64(reaction / 1000.0));
+        }
+        quiz_held(line_at);
+        quiz_press(&place, json!([{"key": "Enter"}]));
+    }
+    let next = u32::try_from(rounds * 3 + 1).unwrap();
+    quiz_until(&place, "the round after", |state| is(state, "q", next));
+    quiz_press(&place, json!([{"click": "quit", "link": "done"}]));
+    let last = quiz_line(&lines, "the last line");
+    assert_eq!(quiz_exit(&mut quiz), 0);
+    assert_eq!(figures.len(), LAG_RUNS);
+    assert_eq!(last["result"]["rounds"].as_array().unwrap().len(), rounds);
+    assert_eq!(
+        (&last["result"]["right"], &last["result"]["of"]),
+        (&json!(0), &json!(20))
+    );
+    eprintln!(
+        "quiz: 10 rounds of two questions in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    hold_lag(
+        "lag_from_a_stand_in_answer_to_the_quiz_helpers_mark",
+        "from a stand-in answer to the quiz helper's mark",
+        &figures,
+        PRESS_TO_LINE_BOUND,
+    );
+}
+
+/// The bytes of the files under `dir`, and how many there are.
+fn bytes_under(dir: &Path) -> (u64, usize) {
+    let mut total = (0, 0);
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            let (bytes, files) = bytes_under(&entry.path());
+            total = (total.0 + bytes, total.1 + files);
+        } else if kind.is_file() {
+            total = (total.0 + entry.metadata().unwrap().len(), total.1 + 1);
+        }
+    }
+    total
+}
+
+#[test]
+fn quiz_pictures_of_each_kind_of_question_before_and_after_an_answer_and_of_a_rounds_end_and_a_round_of_tens_cost()
+ {
+    let started = Instant::now();
+    let place = Place::rendering("quiz-shots");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let store_before = bytes_under(&place.store());
+    let (mut quiz, lines) = quiz_child(
+        &place,
+        &[
+            "quiz", "C", "G", "D", "Am", "Em", "--key", "D", "--seed", "1",
+        ],
+    );
+    assert_eq!(
+        quiz_line(&lines, "the first line")["result"]["ask"],
+        json!(["name", "find", "key"])
+    );
+    let export = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from);
+    let shoot = |name: &str| {
+        let path = place.dir.join(format!("{name}.png"));
+        let shot = place.run(&[
+            "snapshot",
+            "quiz",
+            "--out",
+            path.to_str().unwrap(),
+            "--session",
+            QUIZ_SESSION,
+        ]);
+        assert!(shot.is_ok(), "{name}: {:?}", shot.answer());
+        let picture = image::open(&path).unwrap().to_rgb8();
+        if let Some(dir) = &export {
+            fs::create_dir_all(dir).unwrap();
+            picture.save(dir.join(format!("{name}.png"))).unwrap();
+        }
+        picture
+    };
+
+    // A round of ten: the first question of each kind drawn before its answer and after a wrong one, the others
+    // answered at once; each moved on from with Enter.
+    let mut shot = Vec::new();
+    for question in 1..=10 {
+        quiz_until(&place, "the next question", |state| {
+            is(state, "q", question)
+        });
+        let board = quiz_board(&place);
+        let kind = quiz_kind(&board);
+        let (_, wrong) = quiz_answers(&board);
+        if shot.contains(&kind) {
+            quiz_press(
+                &place,
+                json!([{"key": format!("Num{wrong}")}, {"key": "Enter"}]),
+            );
+            continue;
+        }
+        shot.push(kind);
+        let before = shoot(&format!("quiz-{kind}"));
+        quiz_press(&place, json!([{"key": format!("Num{wrong}")}]));
+        quiz_until(&place, "the answer marked", |state| {
+            is(state, "answered", question)
+        });
+        let after = shoot(&format!("quiz-{kind}-answered"));
+        assert_ne!(before, after, "{kind}: the marks show");
+        quiz_press(&place, json!([{"key": "Enter"}]));
+    }
+    let (line, line_at) = quiz_line_at(&lines, "the round's line");
+    assert_eq!(
+        (&line["of"], &line["right"]),
+        (&json!(10), &json!(0)),
+        "{line}"
+    );
+    let round_end = shoot("quiz-round-end");
+    let board = quiz_board(&place);
+    let store_after = bytes_under(&place.store());
+    let revisions = bytes_under(
+        &place
+            .dir
+            .join("data")
+            .join("symbios-canvas")
+            .join("boards")
+            .join(QUIZ_SESSION),
+    );
+    eprintln!(
+        "quiz: a round of ten took {} revisions; the store grew by {} bytes in {} files, to {} bytes; the board's \
+         directory holds {} bytes in {} files",
+        board["revision"],
+        store_after.0 - store_before.0,
+        store_after.1 - store_before.1,
+        store_after.0,
+        revisions.0,
+        revisions.1
+    );
+    assert_eq!(
+        board["revision"], 11,
+        "the apply, nine patches of a question, and the round's end"
+    );
+    shot.sort_unstable();
+    assert_eq!(shot, ["find", "key", "name"], "each kind came in the round");
+
+    quiz_held(line_at);
+    quiz_press(&place, json!([{"click": "done"}]));
+    assert_eq!(
+        quiz_line(&lines, "the last line")["result"]["ended"],
+        "done"
+    );
+    assert_eq!(quiz_exit(&mut quiz), 0);
+    let ended = shoot("quiz-ended");
+    assert_ne!(ended, round_end);
+    eprintln!("quiz: pictures in {:.1} s", started.elapsed().as_secs_f64());
+}

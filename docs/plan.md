@@ -92,7 +92,7 @@ places:
 | Place | Reacts | What belongs there |
 | --- | --- | --- |
 | The canvas | within a frame: a clock's cue runs at most 15.5 ms after its beat while the window is shown at 60 Hz, and at most 41.5 ms while it is minimized (ten minutes at 90 beats a minute, #49) | movement, sound on the beat, a control's own change, pages, everything else a board's document describes |
-| A helper: a process on the CLI's side that holds a connection | within milliseconds: a press reaches a watcher's stdout in about 1.4 ms, and an apply from the command line is drawn about 40 to 50 ms after it starts (medians of 20 runs on a debug build, idle and beside a build, #47) | logic a board cannot hold: checking an answer, choosing the next question, following a file |
+| A helper: a process on the CLI's side that holds a connection | within milliseconds: a press reaches a watcher's stdout in about 1.4 ms, and an apply from the command line is drawn about 40 to 50 ms after it starts (medians of 20 runs on a debug build, idle and beside a build, #47); the chord quiz's helper has its mark for an answer in the canvas 3 to 5 ms after the press (medians of 20 on a debug build, with the desktop in use, #54) | logic a board cannot hold: checking an answer, choosing the next question, following a file |
 | An agent's turn | within seconds | judgment: what to show next, an answer in words |
 
 **Each reaction goes in the fastest place that can hold it.** An agent's turn takes seconds whatever the canvas

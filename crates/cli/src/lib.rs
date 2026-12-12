@@ -3,9 +3,9 @@
 //!
 //! Every command prints ONE JSON object on stdout, an [`Output`]; anything meant for a person goes to stderr. The
 //! exit code is 0 when the command worked and 1 when it did not. [`run`] runs one command line in the surroundings
-//! an [`Env`] gives: the binary hands it its process's, a test its own. The one command that prints more, `watch`,
-//! prints one JSON object a line as each comes, and its last line is its [`Output`]; [`run_to`] hands those lines to
-//! a writer of the caller's.
+//! an [`Env`] gives: the binary hands it its process's, a test its own. The two commands that print more, `watch` and
+//! the helper `guitar quiz`, print one JSON object a line as each comes, and the last line is the [`Output`];
+//! [`run_to`] hands those lines to a writer of the caller's.
 //!
 //! - [`client`] sends one call to the running canvas and reads its answer, or follows a watch.
 //! - [`launch`] starts, stops and restarts the canvas.

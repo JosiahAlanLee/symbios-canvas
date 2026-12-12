@@ -119,7 +119,23 @@ pub fn watch(
     call: &Call,
     each: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> Result<Reply, Failure> {
+    watch_held(socket, call, &mut |_| {}, each)
+}
+
+/// Follows a watch as [`watch`] does, and first hands `hold` a second handle on its connection, once the call is sent:
+/// a helper that ends shuts it down with that handle, which ends the watch at once, as the canvas reads the connection
+/// closed, and wakes the thread that reads it (the helpers' `kit::helper` does so). A connection that gives no second
+/// handle hands `hold` none, and the watch goes on.
+pub fn watch_held(
+    socket: &Path,
+    call: &Call,
+    hold: &mut dyn FnMut(UnixStream),
+    each: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> Result<Reply, Failure> {
     let (stream, cut) = send(socket, call, call.request.answer_within() + MARGIN)?;
+    if let Ok(held) = stream.try_clone() {
+        hold(held);
+    }
     let mut reader = BufReader::new(&stream);
     let answer = read_reply_from(&mut reader)
         .map_err(|failure| cut.map_or(failure, |error| connection_failed(&error)))?;

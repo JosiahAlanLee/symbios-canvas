@@ -13,6 +13,9 @@
 //!
 //! A kit command's module holds the whole of it: what it takes, what `canvas help` says it does, with an example,
 //! and what it writes.
+//!
+//! One kit command does more than write: `canvas guitar quiz` is a helper, which keeps running after its board is
+//! applied and answers the person's presses on it itself ([`helper`], [`guitar::quiz`]).
 
 pub mod ask;
 pub mod chart;
@@ -21,6 +24,7 @@ pub mod code;
 pub mod colour;
 pub mod diff;
 pub mod guitar;
+pub mod helper;
 pub mod show;
 pub mod slides;
 pub mod source;

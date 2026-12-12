@@ -103,6 +103,7 @@ enum Runs {
     Note(OnNote),
     Say,
     Kinds,
+    Quiz,
 }
 
 /// What a note command does with the notes of one of the session's boards.
@@ -161,7 +162,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 39] = [
+static COMMANDS: [Command; 40] = [
     Command {
         takes: Takes {
             name: "help",
@@ -300,6 +301,12 @@ static COMMANDS: [Command; 39] = [
         does: guitar::PROGRESSION_DOES,
         example: guitar::PROGRESSION_EXAMPLE,
         runs: Runs::Kit(Kit::GuitarProgression),
+    },
+    Command {
+        takes: guitar::QUIZ_TAKES,
+        does: guitar::QUIZ_DOES,
+        example: guitar::QUIZ_EXAMPLE,
+        runs: Runs::Quiz,
     },
     Command {
         takes: Takes {
@@ -805,8 +812,8 @@ pub fn run_os(args: impl IntoIterator<Item = OsString>, env: &Env) -> Output {
 }
 
 /// Runs one command line as the system gives it, without the program's name. Every word a command takes is text,
-/// so a word that is not UTF-8 is refused. A command that prints more than one line, `watch`, writes each but its
-/// last to `out` as it comes, flushed, and answers its last.
+/// so a word that is not UTF-8 is refused. A command that prints more than one line, `watch` or `guitar quiz`, writes
+/// each but its last to `out` as it comes, flushed, and answers its last.
 pub fn run_os_to(
     args: impl IntoIterator<Item = OsString>,
     env: &Env,
@@ -837,8 +844,8 @@ pub fn run(args: &[String], env: &Env) -> Output {
 }
 
 /// Runs one command line, given without the program's name: what it prints last, one JSON object, which the exit code
-/// follows. A command that prints more than one line, `watch`, writes each but its last to `out` as it comes, flushed;
-/// every other command writes nothing there.
+/// follows. A command that prints more than one line, `watch` or `guitar quiz`, writes each but its last to `out` as
+/// it comes, flushed; every other command writes nothing there.
 pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
     if matches!(
         args.first().map(String::as_str),
@@ -882,6 +889,7 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
         Runs::Watch => watch(&command.takes, &words, env, out),
         Runs::Note(on) => note(on, &command.takes, &words, env).into(),
         Runs::Say => say(&command.takes, &words, env),
+        Runs::Quiz => guitar::quiz::run(&words, env, out),
         Runs::Kinds => {
             let described = match socket_path(|name| env.var(name)) {
                 Ok(socket) => known::describe(&socket),
@@ -1055,9 +1063,9 @@ fn apply(takes: &Takes, words: &Words, env: &Env) -> Result<(Reply, Option<Look>
 /// What a `board_apply` asks of the canvas beside its document: the board's tab brought to the front, and every value
 /// of the board's state started again.
 #[derive(Debug, Clone, Copy, Default)]
-struct Asks {
-    show: bool,
-    reset_state: bool,
+pub(crate) struct Asks {
+    pub(crate) show: bool,
+    pub(crate) reset_state: bool,
 }
 
 /// The picture `--snapshot` asks for, of the board a command changed, once it is changed: drawn by the canvas on
@@ -1362,7 +1370,7 @@ fn apply_session(board: &Id, words: &Words, env: &Env) -> Result<Id, Failure> {
 /// answer as it came. A refusal on the way, such as a store that is full, is the answer, and the board is left as it
 /// was. A board that uses the full view, which a canvas that lacks it would refuse, sends nothing to one
 /// ([`known::older_before`]).
-fn apply_read(
+pub(crate) fn apply_read(
     socket: &Path,
     session: Id,
     board: Id,
@@ -2568,7 +2576,7 @@ fn typed(named: Vec<(Id, String)>, declared: &State) -> Result<State, Failure> {
 
 /// The agent session a board command acts for: `--session`, or else a `CANVAS_SESSION` that is set, or none,
 /// which the canvas refuses for a request that needs one.
-fn session(words: &Words, env: &Env) -> Result<Option<Id>, Failure> {
+pub(crate) fn session(words: &Words, env: &Env) -> Result<Option<Id>, Failure> {
     let named = match words.value(SESSION) {
         Some(name) => Some(name.to_owned()),
         None => env
@@ -2667,6 +2675,7 @@ mod tests {
                     "guitar scale",
                     "guitar circle",
                     "guitar progression",
+                    "guitar quiz",
                     "board new",
                     "board apply",
                     "board patch",
@@ -4850,7 +4859,8 @@ mod tests {
     }
 
     #[test]
-    fn help_guitar_names_its_three_boards_with_what_each_takes_and_guitar_alone_names_them_too() {
+    fn help_guitar_names_its_boards_and_its_quiz_with_what_each_takes_and_guitar_alone_names_them_too()
+     {
         let Answer::Done(help) = help(&["guitar"]) else {
             panic!("no help for `guitar`");
         };
@@ -4869,7 +4879,8 @@ mod tests {
                 "guitar chord",
                 "guitar scale",
                 "guitar circle",
-                "guitar progression"
+                "guitar progression",
+                "guitar quiz"
             ]
         );
         for takes in [
@@ -4877,6 +4888,7 @@ mod tests {
             "canvas guitar scale <board> <root> [<scale>...] [--frets <last>] [--degrees] [--left-handed]",
             "canvas guitar circle <board> [<key>...]",
             "canvas guitar progression <board> (<bars> | --file <path>) [--key <key>] [--tempo <bpm>]",
+            "canvas guitar quiz <board> [<chord>...] [--ask name|find|key]... [--key <key>]... [--questions <n>]",
         ] {
             assert!(text.contains(takes), "{takes}: {text}");
         }
@@ -4884,7 +4896,7 @@ mod tests {
         assert!(
             failure(&alone)
                 .message
-                .contains("`guitar` needs one of: chord, scale, circle, progression"),
+                .contains("`guitar` needs one of: chord, scale, circle, progression, quiz"),
             "{}",
             failure(&alone).message
         );

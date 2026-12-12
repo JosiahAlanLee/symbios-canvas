@@ -1,7 +1,8 @@
 //! The guitar boards (docs/plan.md, use 1, "Practising guitar"): `canvas guitar chord`, a box for each chord with its
 //! fingering ([`chord`]); `canvas guitar scale`, a scale's notes on a fretboard ([`scale`]); `canvas guitar circle`,
 //! the circle of fifths with a key marked ([`circle`]); and `canvas guitar progression`, a board that plays a song's
-//! chords at a tempo the person sets ([`progression`], the song read by [`song`]).
+//! chords at a tempo the person sets ([`progression`], the song read by [`song`]); and `canvas guitar quiz`, a chord
+//! quiz that a helper runs, which answers the person's presses itself ([`quiz`]).
 //!
 //! Everything about music is here, on the command line's side, and the canvas only draws shapes: [`theory`] holds the
 //! notes and how they are spelled, chords, scales and keys; [`voicing`] where a chord's notes sit on the neck; and
@@ -13,6 +14,7 @@ pub mod chord;
 pub mod circle;
 pub mod picture;
 pub mod progression;
+pub mod quiz;
 pub mod scale;
 pub mod song;
 pub mod theory;
@@ -184,6 +186,64 @@ pub const PROGRESSION_DOES: &str = "write a board that plays a song's chords at 
 /// An example of `canvas guitar progression`, as a shell takes it.
 pub const PROGRESSION_EXAMPLE: &str = "canvas guitar progression blues \"I7 | IV7 | I7 | I7 | IV7 | IV7 | I7 | I7 | \
                                        V7 | IV7 | I7 | V7\" --key A --tempo 90 --show";
+
+/// What `canvas guitar quiz` takes.
+pub const QUIZ_TAKES: Takes = Takes {
+    name: "guitar quiz",
+    usage: "canvas guitar quiz <board> [<chord>...] [--ask name|find|key]... [--key <key>]... [--questions <n>] \
+            [--seed <n>] [--idle <minutes>] [--left-handed] [--session <session>]",
+    arguments: &["<board>", "[<chord>...]"],
+    values: &["ask", "key", "questions", "seed", "idle", SESSION],
+    flags: &["left-handed"],
+    repeats: &["ask", "key"],
+};
+
+/// What `canvas guitar quiz` does, as `canvas help` says it.
+pub const QUIZ_DOES: &str = "run a chord quiz on a board, and answer the person's presses itself, in milliseconds, \
+                             with no agent turn between questions: a helper, which keeps running until the quiz ends, \
+                             so run it in the background and read its lines as they come. It asks three kinds of \
+                             question, each --ask name, find or key once: name the box, a bare chord box with no name, \
+                             no notes and no tips that name a note, and buttons of chords' names to pick from; find \
+                             the box, a chord's name and bare boxes, numbered, each clicked to answer; and chords of a \
+                             key, such as \"In D major, which chord is IV?\", one of the key's seven triads by its \
+                             numeral as `guitar circle` numbers them, with buttons of chords' names. Without --ask it \
+                             asks name and find, key alone for --key without chords, and all three for both. The \
+                             chords are written as for `guitar chord`, without frets given, 2 to 24, all different by \
+                             their notes and their boxes, so that C# and Db, Csus2 and Gsus4, C and C/E, or Am7 and C6 \
+                             are refused together, C A G E D Am Em Dm when none are given; each --key is a key as \
+                             `guitar circle` reads one, such as D or \"F# minor\", 1 to 12, C G D A E F major when \
+                             none are given. The three other answers are the chords of the quiz most like the right \
+                             one, of its root or of its quality on a root nearby, or for a key chords of the right \
+                             one's quality, so that the numeral's case gives nothing away: the key's own of that \
+                             quality first, then that quality on the roots outside the key nearest the right one's, \
+                             all four different by their notes, in a random order. The keys 1 to 4 answer, as the \
+                             buttons and the boxes do. A right answer is marked and the next question comes after 0.8 \
+                             seconds, or at once with Space or Enter; a wrong one is marked with the right one and \
+                             waits for Next, Space or Enter. A round is --questions, 1 to 50, 10 when not given; at \
+                             its end the board shows the score, held for half a second so that a key pressed for the \
+                             last answer does not pass over it, and what was missed, with how often, Again, or Space \
+                             or Enter, for another round, in which what was missed comes three times as often until it \
+                             is answered right, and Done; a quiet Done under each question ends the quiz during a \
+                             round. The choices are random from --seed, a whole number, so that a quiz can be played \
+                             again, or from the clock. The board, titled \"Chord quiz\", is in a session of the \
+                             helper's own, the agent's session cut to 59 characters with -quiz after it, so that the \
+                             agent's own watcher never wakes for its presses and the board's subtitle says whether the \
+                             helper listens; one quiz runs in a session at a time, and a second is refused while the \
+                             first runs. Every line it prints is JSON: first {\"ok\": true, \"result\": ...} with the \
+                             board, the session, the revision, its pid, the seed, the questions, what it asks, the \
+                             chords, the keys and idle_minutes; then a line as each round ends, with round, right, of, \
+                             missed, seconds and reaction_ms, the median and the most from a press to the canvas's \
+                             answer to the call that marks it; and last {\"ok\": true, \"result\": ...} with ended, \
+                             rounds, right, of and missed. It ends at Done, and after --idle minutes without an \
+                             answer, 1 to 1,440, 30 when not given, each leaving the board with the totals and no \
+                             control that answers; and with `ended` \"removed\" when its board is removed, found \
+                             within 10 seconds, which is how an agent ends a quiz and still gets the summary: `canvas \
+                             board remove <board> --session <the session its first line names>`. A canvas that ends, \
+                             or a call refused, ends it with that failure as its last line and exit code 1; killing it \
+                             ends it with no summary. --left-handed mirrors the boxes";
+
+/// An example of `canvas guitar quiz`, as a shell takes it.
+pub const QUIZ_EXAMPLE: &str = "canvas guitar quiz chords C G D Em Am --questions 10";
 
 /// The board a guitar command applies: the one its words name first.
 pub fn board(words: &Words) -> Result<Id, Failure> {

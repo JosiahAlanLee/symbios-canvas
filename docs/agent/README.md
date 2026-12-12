@@ -10,9 +10,9 @@ prints what the running canvas has: its kinds of item, the requests it answers a
 **What works today (2026-12-12: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
 scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts and whether
 the person is there, and of M3 drawings, charts, slides and their full view, clocks, tracks, transitions, snapshots at a
-moment and the guitar boards):** `canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board new`,
-`apply`, `patch`, `list`, `get`, `remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG or
-JPEG image, a table (CSV or JSON), or a styled text or a code view (JSON), or a drawing (JSON), from a file or stdin,
+moment, the guitar boards and helpers):** `canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board
+new`, `apply`, `patch`, `list`, `get`, `remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG
+or JPEG image, a table (CSV or JSON), or a styled text or a code view (JSON), or a drawing (JSON), from a file or stdin,
 `item remove`, `canvas kinds`, which asks the running canvas what it has, `layout set`, which arranges a board's items
 in rows, columns, pages, scrolling regions and layers, `state get` and `state set`, `clock`, which plays, pauses and
 seeks a board's clocks, and `events` and `watch`, which tell you what the person did. `board apply` makes a whole board
@@ -40,8 +40,10 @@ columns as one. `canvas slides` makes a deck of a Markdown file, with pages that
 that fade in, and F5 shows a deck's page alone, filling the window. A board keeps time by itself: a clock with a tempo
 runs actions on its beats and moves properties along tracks, and `canvas snapshot --at` draws the board as it would
 stand at a moment. `canvas guitar` writes boards for practising guitar: chord boxes, a scale on a fretboard, the circle
-of fifths, and a song's chords that play at a tempo the person sets. `canvas` refuses the commands still to come as
-`unknown_command`. This page grows with every milestone and says what works.
+of fifths, and a song's chords that play at a tempo the person sets. `canvas guitar quiz` runs a chord quiz on a helper,
+a process of yours that answers a board's events in milliseconds, for logic a board cannot hold, so that no turn of
+yours comes between its questions. `canvas` refuses the commands still to come as `unknown_command`. This page grows
+with every milestone and says what works.
 
 | Topic | Read it before |
 | --- | --- |
@@ -449,6 +451,19 @@ theirs, so that `canvas snapshot blues --out bars.png --at 0 --at 16 --at 32` sh
 moving what the person sees. The same command again keeps the person's tempo, part and clock: `--tempo` gives a new
 board its tempo, and `state set` changes it on a board in use.
 
+`canvas guitar quiz chords G C D Em Am` puts a chord quiz in front of the person and answers it itself, with no turn of
+yours between the questions ([Helpers](#helpers)). Each question is a choice of four, by click or with the keys 1 to 4,
+of three kinds: the name of a bare box, without its name, notes or tips (`name`); the box of a chord named (`find`); and
+a chord of a key by its numeral, "In D major, which chord is IV?" (`key`), its four answers all of the quality the
+numeral shows, so that only the root tells them apart. It asks of the chords you give, 2 to 24, all different by their
+notes and their boxes, or C A G E D Am Em Dm when you give none, and of the keys `--key` gives, or C G D A E F major; a
+minor key's seven are the natural minor's, as `canvas guitar circle` numbers them: i Am, ii° Bdim, III C, iv Dm, v Em,
+VI F and VII G in A minor. `--ask` picks the kinds. A right answer is marked and the next question comes by itself after
+0.8 s, or at once with Space or Enter; a wrong one shows the right answer and waits for Next, Space or Enter. After a
+round, 10 questions or `--questions`, the board shows the score and what was missed, with Again, or Space or Enter,
+which asks the missed more often, and Done. Both count from half a second after the score shows, so that a second
+press meant for the last answer does not pass over it. A quiet Done under each question ends the quiz during a round.
+
 ## Slides
 
 `canvas slides talk --file talk.md --show` makes a deck of a Markdown file: a board whose pages turn by key and by
@@ -474,6 +489,75 @@ them larger. While it is fitted the zoom keys do nothing, and the person's own z
 the board's notes beside the page, in either view. `canvas status` names the board the full view shows in `window.full`.
 A board without a sized page shows whole, at the person's zoom. F5 and F6 are the canvas's own keys, so a board's `keys`
 cannot bind them.
+
+## Helpers
+
+A board does what its document describes in the frame the person acts, and your turn takes seconds. Logic between the
+two, such as checking an answer, choosing the next question or following a file, goes into a helper: a process of yours
+that holds a `canvas watch` and answers its board's events with `state set` and `board patch`, in milliseconds
+([../plan.md](../plan.md), "How fast each thing reacts").
+
+`canvas guitar quiz` is the kit's helper. Start it in the background, as you would a watcher: `canvas guitar quiz chords
+G C D Em Am &`. It writes its board, brings it to the front, prints its first line, which is the kit's answer, and keeps
+running. That line holds `session`, the session it works in, `pid`, its process, and `seed`, which asks the same
+questions again with `--seed`. As each round ends it prints a line with the score, what was missed and how fast it
+answered. Its last line, as it ends, holds the whole quiz: read it then, and talk the result over with the person. It
+ends when the person presses Done, after `--idle` minutes without an answer (30), or within 10 seconds of its board
+being removed, which is how you end it and still get its last line: `canvas board remove chords --session <its
+session>`. A canvas that ends ends it with that failure as its last line, and a process you end with a signal prints
+none.
+
+A helper works in a session of its own: the quiz in yours with `-quiz` after it. So your own watcher never wakes for its
+board, and the board's subtitle says whether the helper listens, not whether you do. When a helper has gone, the
+subtitle says "... is not listening, last looked ...", with how many of the person's sends wait, and what the person
+used keeps its ring: sent, never read. Read its board with its session: `canvas snapshot chords --session <its session>
+--out quiz.png`. A second quiz on the same session is refused while one runs.
+
+A helper of your own follows the same pattern. This one rolls two dice when the person presses Roll, which no board can
+do itself, as no expression draws a number at random:
+
+```python
+#!/usr/bin/env python3
+"""A helper: rolls two dice each time the person presses Roll on the board `dice`."""
+import json, os, random, signal, subprocess, sys
+
+env = dict(os.environ, CANVAS_SESSION=os.environ["CANVAS_SESSION"] + "-dice")  # a session of its own
+
+
+def canvas(*words, given=None):
+    """One `canvas` command in the helper's session, and its answer."""
+    done = subprocess.run(["canvas", *words], input=given, capture_output=True, text=True, env=env)
+    return json.loads(done.stdout)
+
+
+# From the session's newest event on, so that no older one is answered.
+mine = [s for s in canvas("status")["result"]["listening"] if s["session"] == env["CANVAS_SESSION"]]
+since = mine[0]["newest"] if mine else 0
+board = {
+    "title": "Dice",
+    "state": {"said": "Press Roll."},
+    "items": [
+        {"id": "roll", "content": {"kind": "button", "label": "Roll"}, "do": [{"send": "roll"}]},
+        {"id": "dice", "content": {"kind": "text", "text": "Press Roll."}, "live": {"text": {"value": "said"}}},
+    ],
+}
+canvas("board", "apply", "dice", "--stdin", "--show", given=json.dumps(board))
+watch = subprocess.Popen(["canvas", "watch", "--since", str(since)], stdout=subprocess.PIPE, text=True, env=env)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # ended, it ends its watch too: no event is read for nothing
+try:
+    for line in watch.stdout:  # the watch's answer first, then one event a line
+        event = json.loads(line)
+        if event.get("board") == "dice" and event.get("kind") == "send" and event["payload"]["what"] == "roll":
+            a, b = random.randint(1, 6), random.randint(1, 6)
+            canvas("state", "set", "dice", "--stdin", given=json.dumps({"said": f"{a} and {b}: {a + b}"}))
+finally:
+    watch.terminate()
+```
+
+It ends when the canvas ends, or when you end its process, and its watch with it, so that no press is read with nobody
+to answer it. Each answer of a script costs a command line's start; the quiz, a program that holds its watch and calls
+the canvas itself, has its mark for an answer in the canvas 3 to 5 ms after the press at the median (#54), where a press
+reaches a watcher's line in about 1.4 ms (#47).
 
 ## A canvas older than your command line
 
