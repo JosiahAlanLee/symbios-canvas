@@ -9,20 +9,20 @@ prints what the running canvas has: its kinds of item, the requests it answers a
 
 **What works today (2026-12-12: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
 scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts and whether
-the person is there, and of M3 drawings, clocks, tracks, transitions, snapshots at a moment and the guitar boards):**
-`canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board new`, `apply`, `patch`, `list`, `get`,
-`remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG or JPEG image, a table (CSV or JSON),
-or a styled text or a code view (JSON), or a drawing (JSON), from a file or stdin, `item remove`, `canvas kinds`, which
-asks the running canvas what it has, `layout set`, which arranges a board's items in rows, columns, pages, scrolling
-regions and layers, `state get` and `state set`, `clock`, which plays, pauses and seeks a board's clocks, and `events`
-and `watch`, which tell you what the person did. `board apply` makes a whole board from one document in one call, and
-`board patch` changes one by a list of small changes in one call; `canvas show notes.md plot.png` puts files on a board
-with no document to write. The canvas keeps its own copy of each content, so a board does not miss a source file you
-delete, and a file travels once: `board apply`, `board patch` and `show` send only the files the canvas lacks, and
-`content put` keeps one by itself, which `item put --hash` then names on any board. Every change is a revision on disk:
-boards survive a restart at their latest revision, and `board get <id> --revision N` reads an older one back. `canvas
-snapshot` draws a board, or one item of it, as the window shows it, to a PNG you can read, also while the window is
-minimized. A board holds named values, its state, which its document declares: `state get` reads them and `state set`
+the person is there, and of M3 drawings, charts, clocks, tracks, transitions, snapshots at a moment and the guitar
+boards):** `canvas help`, `start`, `status`, `stop`, `restart`, the board commands `board new`, `apply`, `patch`,
+`list`, `get`, `remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG or JPEG image, a table
+(CSV or JSON), or a styled text or a code view (JSON), or a drawing (JSON), from a file or stdin, `item remove`, `canvas
+kinds`, which asks the running canvas what it has, `layout set`, which arranges a board's items in rows, columns, pages,
+scrolling regions and layers, `state get` and `state set`, `clock`, which plays, pauses and seeks a board's clocks, and
+`events` and `watch`, which tell you what the person did. `board apply` makes a whole board from one document in one
+call, and `board patch` changes one by a list of small changes in one call; `canvas show notes.md plot.png` puts files
+on a board with no document to write. The canvas keeps its own copy of each content, so a board does not miss a source
+file you delete, and a file travels once: `board apply`, `board patch` and `show` send only the files the canvas lacks,
+and `content put` keeps one by itself, which `item put --hash` then names on any board. Every change is a revision on
+disk: boards survive a restart at their latest revision, and `board get <id> --revision N` reads an older one back.
+`canvas snapshot` draws a board, or one item of it, as the window shows it, to a PNG you can read, also while the window
+is minimized. A board holds named values, its state, which its document declares: `state get` reads them and `state set`
 sets them, and the person changes them with its controls, items they operate: a button, a toggle, a choice, a slider, a
 number and a text field. What the person does reaches you as events: `canvas events` reads them, and waits for the next
 with `--wait`, and `canvas watch` prints each as it happens. A board also acts by itself, with no agent attached: a
@@ -35,11 +35,11 @@ what changed between two files; a `styled` item shows words in colours, with lin
 a conversation on a board, where `canvas say` adds your lines and the person writes theirs, which reach you as events.
 The person sees which of their sends you have read, and whether you listen, and `canvas status` tells you what the
 window knows of whether the person is there. A `draw` item shows shapes you place in units of your own, and a click on
-one names it. A board keeps time by itself: a clock with a tempo runs actions on its beats and moves properties along
-tracks, and `canvas snapshot --at` draws the board as it would stand at a moment. `canvas guitar` writes boards for
-practising guitar: chord boxes, a scale on a fretboard, the circle of fifths, and a song's chords that play at a tempo
-the person sets. `canvas` refuses the commands still to come as `unknown_command`. This page grows with every milestone
-and says what works.
+one names it. `canvas chart` draws a line, bar or scatter chart of a table's columns as one. A board keeps time by
+itself: a clock with a tempo runs actions on its beats and moves properties along tracks, and `canvas snapshot --at`
+draws the board as it would stand at a moment. `canvas guitar` writes boards for practising guitar: chord boxes, a scale
+on a fretboard, the circle of fifths, and a song's chords that play at a tempo the person sets. `canvas` refuses the
+commands still to come as `unknown_command`. This page grows with every milestone and says what works.
 
 | Topic | Read it before |
 | --- | --- |
@@ -355,6 +355,17 @@ over a shape with a `tip`, its words show. A text takes its colour from `fill`, 
 in it: keep labels in a group of their own. A line or a polyline is never filled, so a group's `fill` leaves it in the
 theme's text colour unless it or its group gives a `stroke`. Colours are the span colours (see Code and diffs). The
 protocol page's "Drawings" has every field, the limits, and the chord box and a circle of fifths in full.
+
+`canvas chart builds --file times.csv --x build --y seconds --y-unit s --show` puts a chart of a table's columns on a
+board, the table as CSV with a header row or the JSON of its columns and rows, as a table item reads it: a line chart
+when x is numbers, bars when it is words, `--kind scatter` for dots. The kit works out the axes, ticks, grid and legend
+and draws them as a drawing's shapes. Each bar and dot has a tip with its values, and a line chart shows every series'
+value at the x under the pointer. A click sends `point`, with `point` and `shape`, and the answer's `chart` turns them
+into data: `plot` is the plot's `[left, top, width, height]` in the drawing's units, and `x` and `y` each give their
+range `[from, to]`, so that x is from + (px - left) / width * (to - from), and y the same from the bottom up; a shape's
+id names its row's index and its series, such as `p-3-0`. `canvas chart --write chart.json --file times.csv` writes the
+drawing to a file in place of a board, for a board of your own: `{"kind": "draw", "file": "chart.json"}` in a document,
+with the `do` its answer gives, `[{"send": "point"}]`, when clicks should reach you.
 
 ## Time: clocks, tracks and moments
 

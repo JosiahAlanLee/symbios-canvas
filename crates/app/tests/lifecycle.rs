@@ -5125,6 +5125,396 @@ fn guitar_boards_draw_the_root_orange_where_a_chord_a_scale_and_a_key_put_it_and
     );
 }
 
+/// The blue of the canvas's colour name `blue` on the dark theme, `[130, 180, 255]`: a chart's first series.
+fn series_blue(pixel: [u8; 3]) -> bool {
+    is_colour(pixel, [130, 180, 255])
+}
+
+/// The region of a board's picture `picture` where its one item, a drawing `width` pixels wide at 1 pixel a unit, is:
+/// under the line under the board's heading, which is the first row from the top with a run of one colour other than
+/// the ground's across most of the picture's width, and from where that line starts, `width` pixels across, to the
+/// picture's bottom: `[left, top, right, bottom]`, the right and the bottom past the last column and row it holds.
+fn under_heading(picture: &image::RgbImage, width: u32) -> [u32; 4] {
+    let (across, down) = picture.dimensions();
+    let ground = picture.get_pixel(0, 0).0;
+    for y in 0..down {
+        let (mut start, mut run, mut longest) = (0, 0, (0, 0));
+        for x in 0..across {
+            let pixel = picture.get_pixel(x, y).0;
+            if pixel != ground && x > 0 && pixel == picture.get_pixel(x - 1, y).0 {
+                run += 1;
+            } else {
+                (start, run) = (x, 1);
+            }
+            if pixel != ground && run > longest.1 {
+                longest = (start, run);
+            }
+        }
+        if longest.1 * 10 >= across * 8 {
+            return [longest.0, y + 1, (longest.0 + width).min(across), down];
+        }
+    }
+    panic!("no line under a heading in the picture");
+}
+
+/// The gray of a chart's axes in `region` of `picture` (`[left, top, right, bottom]`): how bright a pixel is when
+/// its channels are within 10 of each other, as their mean, and it stands out from the ground by at least 0.4 of the
+/// brightest such gray in the region, else 0. An axis's line, 1 point wide, is lit at about half of that on each of two
+/// rows when it lies between them, and the grid's, the axes' gray at 0.3, at less; words in the theme's colour are gray
+/// too, but none makes a long line. Relative, so that a renderer that shades them otherwise finds them as well.
+fn axis_gray(picture: &image::RgbImage, region: [u32; 4]) -> impl Fn([u8; 3]) -> f64 {
+    let ground = mean(picture.get_pixel(0, 0).0);
+    let neutral = |pixel: [u8; 3]| pixel.iter().max().unwrap() - pixel.iter().min().unwrap() <= 10;
+    let [left, top, right, bottom] = region;
+    let brightest = (top..bottom)
+        .flat_map(|y| (left..right).map(move |x| (x, y)))
+        .map(|(x, y)| picture.get_pixel(x, y).0)
+        .filter(|pixel| neutral(*pixel))
+        .map(|pixel| mean(pixel) - ground)
+        .fold(0.0, f64::max);
+    move |pixel| {
+        let lit = mean(pixel);
+        if neutral(pixel) && lit - ground >= 0.4 * brightest {
+            lit
+        } else {
+            0.0
+        }
+    }
+}
+
+/// The mean of `pixel`'s channels.
+fn mean(pixel: [u8; 3]) -> f64 {
+    pixel.iter().map(|channel| f64::from(*channel)).sum::<f64>() / 3.0
+}
+
+/// Where the line is whose `sums`, each row's or column's gray ([`axis_gray`]) together, are the greatest: the middle
+/// of the one or two rows or columns that draw it, in pixels from the picture's edge, weighed by their sums; and the
+/// brightest of them.
+fn line_at(sums: &[f64]) -> (f64, u32) {
+    let peak = (0..sums.len())
+        .max_by(|one, other| sums[*one].total_cmp(&sums[*other]))
+        .unwrap();
+    let near: Vec<usize> = (peak.saturating_sub(1)..=(peak + 1).min(sums.len() - 1))
+        .filter(|at| sums[*at] >= sums[peak] * 0.3)
+        .collect();
+    let weight: f64 = near.iter().map(|at| sums[*at]).sum();
+    let middle = near
+        .iter()
+        .map(|at| (*at as f64 + 0.5) * sums[*at])
+        .sum::<f64>()
+        / weight;
+    (middle, peak as u32)
+}
+
+/// Where a chart's axes are in `picture`, a board of one chart `width` units wide drawn at 1 pixel a unit, looked for
+/// only in the chart's region under the board's heading ([`under_heading`]): the x axis's row and the y axis's column,
+/// each the middle of its line, as `(x, y)` in pixels from the picture's edge; and how long each is, `(across, down)`:
+/// the x axis from the y axis to its last pixel of gray in the region, as the line's first dot may lie on it, and the
+/// y axis its longest run of gray.
+fn chart_axes(picture: &image::RgbImage, width: u32) -> ((f64, f64), (f64, f64)) {
+    let region = under_heading(picture, width);
+    let [left, top, right, bottom] = region;
+    let gray = axis_gray(picture, region);
+    let (mut rows, mut columns) = (vec![0.0; bottom as usize], vec![0.0; right as usize]);
+    for y in top..bottom {
+        for x in left..right {
+            let lit = gray(picture.get_pixel(x, y).0);
+            rows[y as usize] += lit;
+            columns[x as usize] += lit;
+        }
+    }
+    let ((row, peak_row), (column, peak_column)) = (line_at(&rows), line_at(&columns));
+    let end = (left..right)
+        .rev()
+        .find(|x| gray(picture.get_pixel(*x, peak_row).0) > 0.0)
+        .unwrap();
+    let down = (top..bottom)
+        .fold((0, 0), |(longest, run), y| {
+            let run = if gray(picture.get_pixel(peak_column, y).0) > 0.0 {
+                run + 1
+            } else {
+                0
+            };
+            (longest.max(run), run)
+        })
+        .0;
+    (
+        (column, row),
+        (f64::from(end + 1) - column, f64::from(down)),
+    )
+}
+
+/// The centre of the dot of `picture` that `holds` takes near `(x, y)`, in pixels from the picture's edge: across,
+/// the middle of the columns within 8 pixels of `x` whose run of it down through `y` ([`run_down`]) is at least 5
+/// pixels long, which a line of 2 points through the dot is not; down, the middle of the run in the column at that
+/// middle. `None` when there is no such column.
+fn dot_centre(
+    picture: &image::RgbImage,
+    x: f64,
+    y: f64,
+    holds: impl Fn([u8; 3]) -> bool + Copy,
+) -> Option<(f64, f64)> {
+    let middle = x.floor() as u32;
+    let tall: Vec<u32> = (middle - 8..=middle + 8)
+        .filter(|column| {
+            run_down(picture, f64::from(*column), y, 3, holds)
+                .is_some_and(|(first, last)| last + 1 - first >= 5)
+        })
+        .collect();
+    let across = (f64::from(*tall.first()?) + f64::from(*tall.last()?) + 1.0) / 2.0;
+    let (first, last) = run_down(picture, across, y, 3, holds)?;
+    Some((across, (f64::from(first) + f64::from(last) + 1.0) / 2.0))
+}
+
+/// The run of pixels of `picture` down the column `x` that `holds` takes and that holds the row nearest `y`, or the
+/// nearest such row within `reach`: its first and its last row.
+fn run_down(
+    picture: &image::RgbImage,
+    x: f64,
+    y: f64,
+    reach: u32,
+    holds: impl Fn([u8; 3]) -> bool,
+) -> Option<(u32, u32)> {
+    let column = x.floor() as u32;
+    let start = (y.floor() as u32).saturating_sub(reach)..=(y.floor() as u32 + reach);
+    let found = start
+        .filter(|row| holds(picture.get_pixel(column, *row).0))
+        .min_by_key(|row| row.abs_diff(y.floor() as u32))?;
+    let mut top = found;
+    while top > 0 && holds(picture.get_pixel(column, top - 1).0) {
+        top -= 1;
+    }
+    let mut bottom = found;
+    while bottom + 1 < picture.height() && holds(picture.get_pixel(column, bottom + 1).0) {
+        bottom += 1;
+    }
+    Some((top, bottom))
+}
+
+#[test]
+fn a_chart_of_the_days_test_counts_draws_its_line_and_its_bars_where_its_scale_puts_them_and_a_click_names_the_dot()
+ {
+    let place = Place::rendering("chart");
+    place.watch(pid(result(&place.run(&["start"]))));
+    // The gate's test counts of this repo's five commits of 2026-12-12: 890c0e8, b318b45, e1b2abf, b202f08, and the
+    // commit of #53 to come.
+    let counts = [702.0, 791.0, 818.0, 901.0, 958.0];
+    let commits = ["890c0e8", "b318b45", "e1b2abf", "b202f08", "#53"];
+    let mut csv = String::from("commit,tests\n");
+    for (commit, count) in commits.iter().zip(counts) {
+        csv.push_str(&format!("{commit},{count}\n"));
+    }
+    let table = place.dir.join("tests.csv");
+    fs::write(&table, &csv).unwrap();
+    let (line_png, bar_png) = (place.dir.join("line.png"), place.dir.join("bar.png"));
+
+    let line = place.run(&[
+        "chart",
+        "tests",
+        "--file",
+        table.to_str().unwrap(),
+        "--kind",
+        "line",
+        "--snapshot",
+        line_png.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    let bars = place.run(&[
+        "chart",
+        "bars",
+        "--file",
+        table.to_str().unwrap(),
+        "--snapshot",
+        bar_png.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    // And a scatter of two series, 60 points each, with its legend, from stdin.
+    let mut points = String::from("load,read,write\n");
+    for at in 0..60 {
+        let load = f64::from(at * 37 % 100) / 10.0;
+        points.push_str(&format!(
+            "{load},{:.2},{:.2}\n",
+            load * 1.5 + (f64::from(at) * 1.7).sin(),
+            12.0 - load
+        ));
+    }
+    let scatter_png = place.dir.join("scatter.png");
+    let scatter = place.run_with_input(
+        &[
+            "chart",
+            "load",
+            "--stdin",
+            "--kind",
+            "scatter",
+            "--y-label",
+            "time",
+            "--y-unit",
+            "ms",
+            "--snapshot",
+            scatter_png.to_str().unwrap(),
+            "--session",
+            "s1",
+        ],
+        points.as_bytes(),
+    );
+    let (line, bars, scatter) = (
+        result(&line).clone(),
+        result(&bars).clone(),
+        result(&scatter).clone(),
+    );
+    let [line_shot, bar_shot, scatter_shot] =
+        [&line_png, &bar_png, &scatter_png].map(|path| image::open(path).unwrap().to_rgb8());
+    // A person looks at them: `CANVAS_EXPORT=<dir>` keeps a copy of each there.
+    if let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from) {
+        fs::create_dir_all(&dir).unwrap();
+        line_shot.save(dir.join("chart-line-dark.png")).unwrap();
+        bar_shot.save(dir.join("chart-bar-dark.png")).unwrap();
+        scatter_shot
+            .save(dir.join("chart-scatter-dark.png"))
+            .unwrap();
+    }
+    for answer in [&line, &bars, &scatter] {
+        assert_eq!(answer["snapshot"]["ok"], true, "{answer}");
+    }
+    assert_eq!(scatter["chart"]["series"][1]["points"], 60);
+    // 60 blue dots and 60 orange ones, some overlapping, each about 38 square points: thousands of pixels of each.
+    let (blues, _) = centre_of(&scatter_shot, bluish);
+    let (oranges, _) = centre_of(&scatter_shot, orange);
+    assert!(
+        blues > 1000 && oranges > 1000,
+        "{blues} blue and {oranges} orange pixels"
+    );
+    let (line_chart, bar_chart) = (&line["chart"], &bars["chart"]);
+    assert_eq!(
+        (&line_chart["kind"], &bar_chart["kind"]),
+        (&json!("line"), &json!("bar"))
+    );
+    assert_eq!(line_chart["x"]["categories"], json!(commits));
+    assert_eq!(line_chart["y"]["range"], json!([700.0, 1000.0]));
+    assert_eq!(bar_chart["y"]["range"], json!([0.0, 1000.0]));
+    assert_eq!(line_chart["title"], "tests by commit");
+
+    // Each picture: its axes found in it, the drawing at 1 pixel a unit placed by them, and each value where the
+    // answer's scale puts it, from its `plot` and its ranges; 5 categories evenly spaced across the plot.
+    let where_ = |chart: &Value, picture: &image::RgbImage| {
+        let [_, _, width, height] = [0, 1, 2, 3].map(|at| chart["plot"][at].as_f64().unwrap());
+        let [from, to] = [0, 1].map(|at| chart["y"]["range"][at].as_f64().unwrap());
+        let ((axis_x, axis_y), (across, down)) = chart_axes(picture, 960);
+        assert!(
+            (across - width).abs() < 3.0 && (down - height).abs() < 3.0,
+            "the axes, {across} by {down} pixels, are the plot's {width} by {height} units"
+        );
+        move |row: usize, value: f64| {
+            let x = axis_x + (row as f64 + 0.5) * width / 5.0;
+            let y = axis_y - (value - from) / (to - from) * height;
+            (x, y)
+        }
+    };
+    let line_at_value = where_(line_chart, &line_shot);
+    let bar_at_value = where_(bar_chart, &bar_shot);
+
+    // The line: each of its five dots of the series' blue centred where the scale puts it, within two pixels each
+    // way; and no blue above the highest or below the lowest.
+    let mut offsets = Vec::new();
+    for (row, value) in counts.iter().enumerate() {
+        let (x, y) = line_at_value(row, *value);
+        let (across, down) = dot_centre(&line_shot, x, y, series_blue)
+            .unwrap_or_else(|| panic!("no dot at {x}, {y} for {value}"));
+        assert!(
+            (across - x).abs() <= 2.0 && (down - y).abs() <= 2.0,
+            "{value}: a dot at {across}, {down}, for {x}, {y}"
+        );
+        offsets.push(format!("{:+.2}, {:+.2}", across - x, down - y));
+    }
+    eprintln!("the line's dots, each from where the scale puts it, in pixels: {offsets:?}");
+    let [left, top, right, bottom] = bounds(&line_shot, series_blue);
+    let (low, high) = (line_at_value(0, counts[0]), line_at_value(4, counts[4]));
+    assert!(
+        (top - (high.1 - 3.5)).abs() <= 2.0 && (bottom + 1.0 - (low.1 + 3.5)).abs() <= 2.0,
+        "blue from {top} to {bottom} down, for dots of 3.5 round {} and {}",
+        high.1,
+        low.1
+    );
+    assert!(
+        (left - (low.0 - 3.5)).abs() <= 2.0 && (right + 1.0 - (high.0 + 3.5)).abs() <= 2.0,
+        "blue from {left} to {right} across, for dots round {} and {}",
+        low.0,
+        high.0
+    );
+
+    // The bars: each bar's top where its value puts it, within two pixels, the bar blue down to the x axis.
+    let axis_y = chart_axes(&bar_shot, 960).0.1;
+    for (row, value) in counts.iter().enumerate() {
+        let (x, y) = bar_at_value(row, *value);
+        let (first, last) = run_down(&bar_shot, x, y, 2, series_blue)
+            .unwrap_or_else(|| panic!("no bar at {x}, {y} for {value}"));
+        assert!(
+            (f64::from(first) - y).abs() <= 2.0,
+            "bar {row}: its top at {first}, for {y}"
+        );
+        assert!(
+            (f64::from(last) + 1.0 - axis_y).abs() <= 2.0,
+            "bar {row}: down to {last}, the axis at {axis_y}"
+        );
+    }
+
+    // A click on the line's third dot, where the scale puts 818, in the drawing's units: `at` is half a point
+    // inside the drawing's edges, (0.5 + at * 959) units across a drawing of 960 units at 960 points. And a click
+    // above it, at the plot's top, on its band.
+    let [left, top, width, height] =
+        [0, 1, 2, 3].map(|at| line_chart["plot"][at].as_f64().unwrap());
+    let dot = (
+        left + 2.5 * width / 5.0,
+        top + height - (818.0 - 700.0) / 300.0 * height,
+    );
+    let spot = |(x, y): (f64, f64)| json!([(x - 0.5) / 959.0, (y - 0.5) / 539.0]);
+    let clicked = stand_in(
+        &place,
+        "tests",
+        json!([
+            {"click": "chart", "at": spot(dot)},
+            {"click": "chart", "at": spot((dot.0, top + 4.0))}
+        ]),
+    );
+    assert_eq!(clicked, json!({}));
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+    let sent: Vec<(&Value, &Value, [f64; 2])> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "send")
+        .map(|event| {
+            let payload = &event["payload"];
+            let point = [0, 1].map(|at| payload["point"][at].as_f64().unwrap());
+            (&payload["what"], &payload["shape"], point)
+        })
+        .collect();
+    assert_eq!(sent.len(), 2, "{events}");
+    assert_eq!(
+        (sent[0].0, sent[0].1),
+        (&json!("point"), &json!("p-2-0")),
+        "{events}"
+    );
+    assert_eq!(sent[1].1, &json!("x-2"), "{events}");
+    // The point back to data by the answer's `plot`: x on the categories' range [-0.5, 4.5], y on [700, 1000].
+    let [px, py] = sent[0].2;
+    assert!(
+        (px - dot.0).abs() < 0.01 && (py - dot.1).abs() < 0.01,
+        "{:?} for {dot:?}",
+        sent[0].2
+    );
+    let x = -0.5 + (px - left) / width * 5.0;
+    let y = 700.0 + (top + height - py) / height * 300.0;
+    assert_eq!(line_chart["x"]["categories"][x.round() as usize], "e1b2abf");
+    assert!(
+        (x - 2.0).abs() < 0.001 && (y - 818.0).abs() < 0.05,
+        "{x} {y}"
+    );
+}
+
 /// The number of entries the feed `chat` of session `s1`'s board `talk` has, as `board get` answers it.
 fn entries(place: &Place) -> u64 {
     let got = place.run(&["board", "get", "talk", "--session", "s1"]);

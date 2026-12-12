@@ -18,7 +18,7 @@ use symbios_canvas_protocol::{
 use crate::Env;
 use crate::client::{self, Refusal, Reply};
 use crate::document::Document;
-use crate::kit::{Kit, Wait, Written, ask, chat, code, diff, guitar, show};
+use crate::kit::{Kit, Wait, Written, ask, chart, chat, code, diff, guitar, show};
 use crate::known::{self, Described};
 use crate::words::{Takes, Words, id, refused};
 use crate::{content, document, launch};
@@ -161,7 +161,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 37] = [
+static COMMANDS: [Command; 38] = [
     Command {
         takes: Takes {
             name: "help",
@@ -263,6 +263,12 @@ static COMMANDS: [Command; 37] = [
         does: chat::DOES,
         example: chat::EXAMPLE,
         runs: Runs::Kit(Kit::Chat),
+    },
+    Command {
+        takes: chart::TAKES,
+        does: chart::DOES,
+        example: chart::EXAMPLE,
+        runs: Runs::Kit(Kit::Chart),
     },
     Command {
         takes: guitar::CHORD_TAKES,
@@ -1096,9 +1102,16 @@ fn looked(made: Result<(Reply, Option<Look>), Failure>) -> Output {
 /// adds, `snapshot` for the picture `--snapshot` asks for ([`Look`]), and, for a kit command that waits ([`Wait`]),
 /// `answer`: the event it waited for, or `null` ([`waited`]), read once the board is applied, for the wait's seconds
 /// from the command's start. A failure while waiting fails the command, which says that the board is applied. Any other
-/// answer of the canvas's, and a result that is not an object, which no canvas gives, is the canvas's as it came.
+/// answer of the canvas's, and a result that is not an object, which no canvas gives, is the canvas's as it came. A
+/// kit command that writes a file in place of a board ([`Kit::write_file`]) writes it, and answers, without a session
+/// or a canvas.
 fn from_kit(kit: Kit, words: &Words, env: &Env) -> Result<Value, Refusal> {
     let started = Instant::now();
+    // A command that writes a file in place of a board, as `chart --write` does, needs no board, no session and no
+    // canvas.
+    if let Some(written) = kit.write_file(words, env) {
+        return Ok(written?);
+    }
     let board = kit.board(words)?;
     let session = apply_session(&board, words, env)?;
     let socket = socket_path(|name| env.var(name))?;
@@ -2604,6 +2617,7 @@ mod tests {
                     "code",
                     "diff",
                     "chat",
+                    "chart",
                     "guitar chord",
                     "guitar scale",
                     "guitar circle",
@@ -4544,6 +4558,77 @@ mod tests {
             &Answer::Done(
                 json!({"board": "diff", "revision": 1, "created": true, "changed": true, "diff": diff})
             )
+        );
+    }
+
+    #[test]
+    fn help_names_chart_and_chart_write_writes_its_drawing_without_a_canvas_or_a_session() {
+        let Answer::Done(help) = help(&["chart"]) else {
+            panic!("no help for `chart`");
+        };
+        assert_eq!(help["commands"].as_array().unwrap().len(), 1);
+        let text = help.to_string();
+        for says in [
+            "--kind line|bar|scatter",
+            "--write <path>",
+            "canvas chart builds --file times.csv",
+        ] {
+            assert!(text.contains(says), "{says}: {text}");
+        }
+
+        let dir = TestDir::new("chart-write-run");
+        let table = dir.join("t.csv");
+        fs::write(&table, "build,seconds\n0.26.1,48\n0.26.2,41\n").unwrap();
+        let out = dir.join("chart.json");
+        // No socket and no session: nothing is applied, so neither is needed.
+        let env = Env::new(
+            [("XDG_RUNTIME_DIR", dir.join("none").into_os_string())],
+            None,
+        );
+        let output = run(
+            &args(&[
+                "chart",
+                "--file",
+                table.to_str().unwrap(),
+                "--write",
+                out.to_str().unwrap(),
+            ]),
+            &env,
+        );
+
+        let Answer::Done(result) = output.answer() else {
+            panic!("{:?}", output.answer());
+        };
+        assert_eq!(result["file"], out.to_str().unwrap());
+        assert_eq!(result["chart"]["kind"], "bar");
+        assert_eq!(result["chart"]["do"], json!([{"send": "point"}]));
+        assert!(result["chart"].get("item").is_none() && result["chart"].get("sends").is_none());
+        assert!(symbios_canvas_protocol::read_draw(&fs::read(&out).unwrap()).is_ok());
+        // Without --write, a board is named; with it, none is.
+        for line in [
+            &["chart", "--file", table.to_str().unwrap()][..],
+            &[
+                "chart",
+                "plot",
+                "--file",
+                table.to_str().unwrap(),
+                "--write",
+                out.to_str().unwrap(),
+            ][..],
+        ] {
+            let refused = run(&args(line), &env);
+            let Answer::Failed(failure) = refused.answer() else {
+                panic!("{line:?}: {:?}", refused.answer());
+            };
+            assert_eq!(failure.code, Code::BadArguments, "{line:?}: {failure:?}");
+        }
+        let unwritten = run(
+            &args(&["chart", "plot", "--file", table.to_str().unwrap()]),
+            &env,
+        );
+        assert!(
+            !unwritten.is_ok(),
+            "without --write, the board needs a session"
         );
     }
 

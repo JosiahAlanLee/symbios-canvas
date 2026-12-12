@@ -15,6 +15,7 @@
 //! and what it writes.
 
 pub mod ask;
+pub mod chart;
 pub mod chat;
 pub mod code;
 pub mod colour;
@@ -42,6 +43,8 @@ pub enum Kit {
     Diff,
     /// `canvas chat`: a board of one feed the person writes in, a conversation with the agent ([`chat`]).
     Chat,
+    /// `canvas chart`: a table's columns as a line, bar or scatter chart ([`chart`]).
+    Chart,
     /// `canvas guitar chord`: a box for each chord, with its fingering ([`guitar::chord`]).
     GuitarChord,
     /// `canvas guitar scale`: a scale's notes on a fretboard ([`guitar::scale`]).
@@ -63,6 +66,7 @@ impl Kit {
             Self::Code => code::board(words),
             Self::Diff => diff::board(words),
             Self::Chat => chat::board(words),
+            Self::Chart => chart::board(words),
             Self::GuitarChord
             | Self::GuitarScale
             | Self::GuitarCircle
@@ -79,10 +83,21 @@ impl Kit {
             Self::Code => code::write(words, env),
             Self::Diff => diff::write(words, env),
             Self::Chat => chat::write(words),
+            Self::Chart => chart::write(words, env),
             Self::GuitarChord => guitar::chord::write(words),
             Self::GuitarScale => guitar::scale::write(words),
             Self::GuitarCircle => guitar::circle::write(words),
             Self::GuitarProgression => guitar::progression::write(words, env),
+        }
+    }
+
+    /// With the words of a kit command that writes a file in place of applying its board, as `canvas chart --write`
+    /// does, the file written from them and from what they name for it to read in `env`, and the answer, or why it
+    /// was not written; `None` for a command that applies its board, which needs no canvas for this.
+    pub fn write_file(self, words: &Words, env: &Env) -> Option<Result<Value, Failure>> {
+        match self {
+            Self::Chart => chart::write_file(words, env),
+            _ => None,
         }
     }
 }

@@ -265,6 +265,42 @@ pub fn load(
     content(kind, read(path, env)?, alt)
 }
 
+/// A table read from a file or stdin ([`load_table`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadTable {
+    /// Its columns' names.
+    pub columns: Vec<String>,
+    /// Its rows.
+    pub rows: Vec<Vec<Cell>>,
+    /// The line of the file each row starts on when it is CSV, counted from 1 as an editor counts them; `None` for the
+    /// JSON of a table, which has no lines of rows.
+    pub lines: Option<Vec<usize>>,
+}
+
+/// A table read from the file at `path` or from stdin as [`load`] reads one, with the line of the file each row
+/// starts on when it is CSV, so that a problem with a row can be said where the file has it.
+pub fn load_table(path: Option<&str>, env: &Env) -> Result<ReadTable, Failure> {
+    let bytes = read(path, env)?;
+    let lines = std::str::from_utf8(&bytes)
+        .ok()
+        .map(|text| text.strip_prefix('\u{feff}').unwrap_or(text))
+        .filter(|text| !text.trim_start().starts_with('{'))
+        .and_then(|text| records(text).ok())
+        .map(|records| records.iter().skip(1).map(|(line, _)| *line).collect());
+    match content("table", bytes, None)? {
+        Content::Table { columns, rows } => Ok(ReadTable {
+            columns,
+            rows,
+            lines,
+        }),
+        _ => Err(Failure::new(
+            Code::Internal,
+            "the table was read as another kind",
+            "this is a bug in the command line: report it with the command",
+        )),
+    }
+}
+
 /// An item's content of `kind` named by its hash, `hash`, as one the canvas's store holds, which the canvas checks as
 /// the kind. The kind, `alt` and the hash are checked here.
 pub fn named(kind: &str, hash: &str, alt: Option<&str>) -> Result<Content, Failure> {
@@ -421,6 +457,14 @@ fn table(text: &str) -> Result<Content, Failure> {
 /// field in double quotes may hold commas, line ends and doubled quotes. A line with nothing on it is no record, and
 /// a byte order mark at the start is passed over.
 fn csv(text: &str) -> Result<Vec<Vec<String>>, Failure> {
+    Ok(records(text)?
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect())
+}
+
+/// The records of CSV, as [`csv`] reads them, each with the line it starts on, counted from 1.
+fn records(text: &str) -> Result<Vec<(usize, Vec<String>)>, Failure> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut records = Vec::new();
     let mut record = Vec::new();
@@ -429,8 +473,13 @@ fn csv(text: &str) -> Result<Vec<Vec<String>>, Failure> {
     let mut begun = false;
     let mut quoted_from = None;
     let mut line = 1;
+    // The line the record began on.
+    let mut from = 1;
     let mut chars = text.chars().peekable();
     while let Some(char) = chars.next() {
+        if !begun {
+            from = line;
+        }
         if quoted_from.is_some() {
             match char {
                 '"' if chars.peek() == Some(&'"') => {
@@ -460,7 +509,7 @@ fn csv(text: &str) -> Result<Vec<Vec<String>>, Failure> {
             '\n' => {
                 if begun {
                     record.push(std::mem::take(&mut field));
-                    records.push(std::mem::take(&mut record));
+                    records.push((from, std::mem::take(&mut record)));
                 }
                 begun = false;
                 line += 1;
@@ -480,7 +529,7 @@ fn csv(text: &str) -> Result<Vec<Vec<String>>, Failure> {
     }
     if begun {
         record.push(field);
-        records.push(record);
+        records.push((from, record));
     }
     Ok(records)
 }
@@ -511,6 +560,13 @@ mod tests {
                 &["last", "x"]
             ])
         );
+        // Each record with the line it starts on: blank lines passed over, a quoted line end counted.
+        let lines: Vec<usize> = super::records("a,b\n1,2\n\n\"x\ny\",3\r\n,4\n5,6")
+            .unwrap()
+            .iter()
+            .map(|(line, _)| *line)
+            .collect();
+        assert_eq!(lines, [1, 2, 4, 6, 7]);
         let unended = csv("a,b\n\"open,1\n").unwrap_err();
         assert_eq!(unended.code, Code::BadContent);
         assert!(
