@@ -428,6 +428,26 @@ lights' shadows.
     with the canvas stopped. Collecting what no board uses stays with #33 (M7). Not chosen: keeping 2 GiB until #33,
     or bringing #33's collecting forward.
 
+## The joint test of M5 (2026-12-13)
+
+The owner tested all of M5 together at the window, in 35 steps, and every step passed; M5 was committed as cffc449
+the same day. Answered in the chat at the test:
+
+1. **A model that fails to load says why inside its view** (#61), the owner's own finding at the test. The view
+   names, in the canvas's words, which of the model's files failed, such as one of its images, a PNG, that does not
+   decode, in a line or two on its patch; the canvas's log has the whole error.
+2. **A note whose node has left the scene says so** in the notes panel (#61). As recommended.
+3. **An item's notes badge sits beside what the item draws** (#61): by the box a mark frames, not by the item's whole
+   place, beside that box's top right and clear of the frame, where the place leaves the room; over that corner
+   otherwise, and on an item drawn within its clip edges, which would cut it away beside the box. As recommended.
+4. **Claude's choices while building M5 stand as built.** They were made on the recommended answers without
+   waiting, as the owner asked. Among them: points are picked from a copy of each mesh, not by Bevy's picking
+   backend, so that the window, a snapshot and the stand-in pick alike (#23); a send names a point `at` and the beat
+   a cue sent at `beat` (#23); `canvas compare` is a kit command over clip edges, a general block, not a `compare`
+   kind (#24); a `layers` node wider than its room is narrowed to it, and a drawing's text may give its own
+   background patch (#24); a node's `do` and `drag` need an `id`, and an animation's time is the clock's beats taken
+   as seconds (#56); a sound's file is read on a thread of its own as it first plays (#60).
+
 ## Open decisions (the owner's)
 
 None open (2026-12-13).
