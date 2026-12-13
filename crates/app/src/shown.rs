@@ -63,7 +63,7 @@ use bevy::prelude::Resource;
 use bevy_egui::egui;
 use symbios_canvas_protocol::track::{Ease, Transition};
 use symbios_canvas_protocol::{
-    Cell, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable, read_code, read_draw,
+    CameraAt, Cell, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable, read_code, read_draw,
     read_styled,
 };
 
@@ -76,6 +76,7 @@ use crate::markdown::{self, Block};
 use crate::notes::{Note, Spot};
 use crate::store::Store;
 use crate::styled::{self, ShownCode, ShownStyled};
+use crate::views::{self, Showing, ViewKey};
 
 /// The longest side of an image as the window keeps it ready, in pixels: one scaled down to it still fills a large
 /// board, and the store keeps the file whole.
@@ -238,8 +239,9 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The hash and the kind of a content to make ready; none for a control, a feed and a sound, which show none: a
-    /// sound's file is read as it plays ([`crate::sound`]).
+    /// The hash and the kind of a content to make ready; none for a control, a feed, a sound and a scene, which show
+    /// none: a sound's file is read as it plays ([`crate::sound`]), and a scene's models are loaded for its stage
+    /// ([`crate::views`]).
     fn of(content: &HeldContent) -> Option<(&str, Self)> {
         Some(match content {
             HeldContent::Text { hash, .. } => (hash, Self::Text),
@@ -249,7 +251,10 @@ impl Kind {
             HeldContent::Styled { hash, .. } => (hash, Self::Styled),
             HeldContent::Code { hash, .. } => (hash, Self::Code),
             HeldContent::Draw { hash, .. } => (hash, Self::Draw),
-            HeldContent::Control(_) | HeldContent::Feed { .. } | HeldContent::Sound { .. } => {
+            HeldContent::Control(_)
+            | HeldContent::Feed { .. }
+            | HeldContent::Sound { .. }
+            | HeldContent::Scene { .. } => {
                 return None;
             }
         })
@@ -268,6 +273,9 @@ type Key = (String, Kind, Option<Arc<Motion>>);
 pub struct Loader {
     asks: mpsc::Sender<Key>,
     ready: Mutex<mpsc::Receiver<(Key, Result<Ready, String>)>>,
+    /// The link of the context that draws with it to the stages of its scenes ([`crate::views`]); none for a context
+    /// that draws a plain panel in a scene's place, as the stand-in's and every one of a canvas without a renderer do.
+    views: Option<views::Link>,
 }
 
 impl Loader {
@@ -304,7 +312,21 @@ impl Loader {
         Ok(Self {
             asks,
             ready: Mutex::new(ready),
+            views: None,
         })
+    }
+
+    /// The loaders, whose context draws each scene from its stage, through `link` ([`crate::views`]).
+    pub fn with_views(self, link: views::Link) -> Self {
+        Self {
+            views: Some(link),
+            ..self
+        }
+    }
+
+    /// The link of its context to the stages of its scenes, if it has one.
+    pub fn views(&self) -> Option<&views::Link> {
+        self.views.as_ref()
     }
 
     /// Asks for a content, a drawing made ready for `motion`.
@@ -430,9 +452,23 @@ pub struct Shown {
     /// it ([`Controls::salt`]), and its id: one for each item drawn, however often its text changes.
     live: HashMap<(egui::Id, Id), LiveDocument>,
     frame: u64,
+    /// The session and the board whose items the pass draws, which name their scenes' stages
+    /// ([`Shown::on_board`]).
+    board: Option<(Id, Id)>,
 }
 
 impl Shown {
+    /// Notes that the items drawn next are those of `board` of `session`, which name the stages of its scenes.
+    pub fn on_board(&mut self, session: &Id, board: &Id) {
+        if self
+            .board
+            .as_ref()
+            .is_none_or(|(on_session, on_board)| on_session != session || on_board != board)
+        {
+            self.board = Some((session.clone(), board.clone()));
+        }
+    }
+
     /// Takes in what the loaders have made ready since the last frame: an image becomes a texture of `ctx`.
     pub fn take_ready(&mut self, loader: &Loader, ctx: &egui::Context) {
         let ready: Vec<_> = loader
@@ -1256,6 +1292,22 @@ impl Shown {
                     ready,
                 }));
             }
+            HeldContent::Scene { size, .. } => {
+                let size = scene_size(*size, ui.available_width());
+                let (place, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                // In sight as an image is: at least a point of its place shows.
+                let seen = place.intersect(ui.clip_rect());
+                if ui.is_visible() && seen.width() >= 1.0 && seen.height() >= 1.0 {
+                    let hand = controls.scene(ui, item, place);
+                    self.draw_scene(ui, item, (place, hand.camera), loader);
+                    if hand.focused {
+                        // The view has the keyboard, reached with Tab: a ring shows it, as a widget's focus does.
+                        let stroke = ui.visuals().selection.stroke;
+                        ui.painter()
+                            .rect_stroke(place, 0.0, stroke, egui::StrokeKind::Inside);
+                    }
+                }
+            }
             HeldContent::Control(control) => controls.draw(ui, item, control),
             // A sound shows its button, its label and its length (canvas #30).
             HeldContent::Sound { label, secs, .. } => {
@@ -1281,6 +1333,62 @@ impl Shown {
             );
         }
         (image, over, title_line)
+    }
+
+    /// Draws the scene `item` at `place`, seen through its camera's numbers `camera` as the pass has them: its stage's
+    /// picture, the last one while its stage loads new models, "loading" until its stage has one, or why it cannot be
+    /// shown. A context without stages, as a canvas without a renderer has, draws a plain panel that names its nodes
+    /// and models.
+    fn draw_scene(
+        &self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        (place, camera): (egui::Rect, CameraAt),
+        loader: &Loader,
+    ) {
+        let HeldContent::Scene { nodes, models, .. } = &item.content else {
+            return;
+        };
+        let (Some(link), Some((session, board))) = (loader.views(), &self.board) else {
+            plain_scene(
+                ui,
+                place,
+                symbios_canvas_protocol::scene::count_nodes(nodes),
+                models.len(),
+            );
+            return;
+        };
+        let visuals = ui.visuals();
+        let [red, green, blue, _] = visuals.faint_bg_color.to_opaque().to_array();
+        let key = ViewKey {
+            session: session.clone(),
+            board: board.clone(),
+            item: item.id.clone(),
+        };
+        let pixels = views::pixels_of(place.size(), ui.ctx().pixels_per_point());
+        match views::want(
+            link,
+            key,
+            (&item.content, camera),
+            pixels,
+            [red, green, blue],
+            visuals.dark_mode,
+        ) {
+            Showing::Ready(texture) | Showing::Kept(texture) => {
+                let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                ui.painter()
+                    .image(texture, place, whole, egui::Color32::WHITE);
+            }
+            Showing::Loading => draw_image(ui, &Entry::Loading, place),
+            Showing::Failed(why) => draw_image(
+                ui,
+                &Entry::Failed {
+                    why,
+                    at: Instant::now(),
+                },
+                place,
+            ),
+        }
     }
 
     /// Draws what the live `text` or `markdown` of `item` gives in place of its content, as the content would be
@@ -1610,6 +1718,36 @@ pub(crate) fn drawing_size(view: [f64; 4], drawn: Option<[f64; 2]>, room: f32) -
     let [width, height] = draw::drawn_size(view, drawn);
     let size = egui::vec2(width as f32, height as f32);
     size * (room.max(0.0) / size.x.max(f32::MIN_POSITIVE)).min(1.0)
+}
+
+/// The size, in points, that a scene given the size `size` or none takes on a board `room` points wide: its size, or
+/// [`SCENE_SIZE`](symbios_canvas_protocol::scene::SCENE_SIZE), at most [`DISPLAY_SIDE`] a side, narrowed to the board,
+/// keeping its shape, never scaled up past it.
+pub(crate) fn scene_size(size: Option<[f64; 2]>, room: f32) -> egui::Vec2 {
+    let [width, height] = size.unwrap_or(symbios_canvas_protocol::scene::SCENE_SIZE);
+    let size = egui::vec2(width as f32, height as f32).max(egui::Vec2::splat(f32::MIN_POSITIVE));
+    let size = size * (DISPLAY_SIDE as f32 / size.max_elem()).min(1.0);
+    size * (room.max(0.0) / size.x).min(1.0)
+}
+
+/// A scene drawn where nothing renders it: a plain panel that says what it holds.
+fn plain_scene(ui: &egui::Ui, place: egui::Rect, nodes: usize, models: usize) {
+    let plural = |count: usize, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    ui.painter()
+        .rect_filled(place, 0.0, ui.visuals().faint_bg_color);
+    ui.painter().with_clip_rect(place).text(
+        place.center(),
+        egui::Align2::CENTER_CENTER,
+        format!(
+            "3D view, {}, {}",
+            plural(nodes, "node", "nodes"),
+            plural(models, "model", "models")
+        ),
+        egui::TextStyle::Small.resolve(ui.style()),
+        ui.visuals().weak_text_color(),
+    );
 }
 
 /// How far a marked item's frame stands off what the item drew, in points: to its sides, into the gaps beside it, and
@@ -2653,6 +2791,172 @@ mod tests {
         assert!(
             (note.x - (first_cell + gap)).abs() < 1.0,
             "the note's cell starts where its share puts it: {note:?}"
+        );
+    }
+
+    #[test]
+    fn a_scene_where_no_stage_renders_is_a_plain_panel_and_where_one_does_it_is_asked_of_the_stage()
+    {
+        let dir = TestDir::new("shown-scene");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let hash = symbios_canvas_protocol::ContentHash::of(b"model").to_string();
+        let node: symbios_canvas_protocol::SceneNode =
+            serde_json::from_value(serde_json::json!({"model": hash})).unwrap();
+        let facts = symbios_canvas_protocol::ModelFacts {
+            format: symbios_canvas_protocol::ModelFormat::Glb,
+            size: 1,
+            scene: 0,
+            triangles: 12,
+            entities: 2,
+            images: 0,
+            pixels: 0,
+            decoded: 0,
+            animations: 0,
+            suns: 0,
+            point_lights: 0,
+            spot_lights: 0,
+            bounds: [[-0.5; 3], [0.5; 3]],
+        };
+        let items = [HeldItem {
+            links: Default::default(),
+            mark: false,
+            marks: Vec::new(),
+            actions: Vec::new(),
+            live: Default::default(),
+            id: Id::new("view").unwrap(),
+            title: None,
+            caption: None,
+            content: HeldContent::Scene {
+                // A model, and a group that holds it again: three nodes, one model.
+                nodes: vec![
+                    node.clone(),
+                    symbios_canvas_protocol::SceneNode::new(
+                        symbios_canvas_protocol::NodeGeometry::Group(vec![node]),
+                    ),
+                ],
+                camera: None,
+                orbit: None,
+                size: Some([320.0, 200.0]),
+                background: None,
+                ground: None,
+                ambient: None,
+                tonemapping: None,
+                models: [(hash, facts)].into(),
+                bounds: Some([[-0.5; 3], [0.5; 3]]),
+            },
+        }];
+        let (wake, _wakes) = mpsc::channel();
+        let texts = |shown: &mut Shown, loader: &Loader| -> Vec<String> {
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                shown.draw(
+                    ui,
+                    &items,
+                    None,
+                    loader,
+                    &mut Controls::still(&State::new()),
+                )
+            });
+            // No renderer takes the frame's textures; egui wants that said.
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let plain = "3D view, 3 nodes, 1 model".to_owned();
+        // A loader without stages, as a canvas without a renderer and the stand-in have.
+        let loader = Loader::start(store.clone(), Waker::Headless(wake.clone())).unwrap();
+        assert!(texts(&mut Shown::default(), &loader).contains(&plain));
+        // With stages, a scene drawn off any board has no stage to ask, and is a plain panel too.
+        let link = crate::views::Link::default();
+        let staged = Loader::start(store, Waker::Headless(wake))
+            .unwrap()
+            .with_views(link.clone());
+        assert!(texts(&mut Shown::default(), &staged).contains(&plain));
+        // On a board, it asks the stage for its scene, and says "loading" until the stage has a picture.
+        let mut shown = Shown::default();
+        shown.on_board(&Id::new("s1").unwrap(), &Id::new("plan").unwrap());
+        let drawn = texts(&mut shown, &staged);
+        assert!(!drawn.contains(&plain), "{drawn:?}");
+        assert!(
+            !crate::views::all_ready(&link),
+            "the scene was asked of its stage"
+        );
+    }
+
+    #[test]
+    fn only_the_scenes_in_sight_are_asked_of_their_stages() {
+        let dir = TestDir::new("shown-scene-sight");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let node: symbios_canvas_protocol::SceneNode =
+            serde_json::from_value(serde_json::json!({"box": [1, 1, 1]})).unwrap();
+        let items: Vec<HeldItem> = (0..8)
+            .map(|number| HeldItem {
+                links: Default::default(),
+                mark: false,
+                marks: Vec::new(),
+                actions: Vec::new(),
+                live: Default::default(),
+                id: Id::new(format!("view-{number}")).unwrap(),
+                title: None,
+                caption: None,
+                content: HeldContent::Scene {
+                    nodes: vec![node.clone()],
+                    camera: None,
+                    orbit: None,
+                    size: Some([400.0, 300.0]),
+                    background: None,
+                    ground: None,
+                    ambient: None,
+                    tonemapping: None,
+                    models: Default::default(),
+                    bounds: Some([[-0.5; 3], [0.5; 3]]),
+                },
+            })
+            .collect();
+        let (wake, _wakes) = mpsc::channel();
+        let link = crate::views::Link::default();
+        let loader = Loader::start(store, Waker::Headless(wake))
+            .unwrap()
+            .with_views(link.clone());
+        let mut shown = Shown::default();
+        shown.on_board(&Id::new("s1").unwrap(), &Id::new("plan").unwrap());
+        let ctx = egui::Context::default();
+        let screen = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+
+        // No renderer takes the frames' textures; egui wants that said.
+        ctx.run_ui(screen, |ui| {
+            shown.draw(
+                ui,
+                &items,
+                None,
+                &loader,
+                &mut Controls::still(&State::new()),
+            )
+        })
+        .textures_delta
+        .clear();
+
+        let asked = crate::views::wanted_items(&link);
+        assert!(!asked.is_empty() && asked.len() < 4, "{asked:?}");
+        assert_eq!(
+            asked,
+            items[..asked.len()]
+                .iter()
+                .map(|item| item.id.clone())
+                .collect::<Vec<_>>(),
+            "the first ones, at the top: a scene below the window is not asked of its stage"
         );
     }
 

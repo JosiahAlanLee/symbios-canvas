@@ -41,6 +41,7 @@ mod store;
 mod styled;
 mod tabs;
 mod ui;
+mod views;
 mod window_state;
 
 use std::ffi::OsString;
@@ -48,6 +49,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bevy::app::{PluginsState, TaskPoolPlugin, TerminalCtrlCHandlerPlugin};
+use bevy::asset::{AssetMetaCheck, AssetPlugin};
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
@@ -108,9 +110,9 @@ fn main() -> AppExit {
             Ok(waker) => waker,
             Err(message) => return refuse(&message),
         },
-        Mode::Headless => without_window(&mut app, false),
+        Mode::Headless => without_window(&mut app, false, &store),
         Mode::Rendering => match snapshot::WindowlessSize::of_env(env) {
-            Ok(size) => without_window(app.insert_resource(size), true),
+            Ok(size) => without_window(app.insert_resource(size), true, &store),
             Err(message) => return refuse(&message),
         },
     };
@@ -246,14 +248,20 @@ fn with_window(
         .as_deref()
         .and_then(window_state::load)
         .unwrap_or(Geometry::DEFAULT);
+    // The canvas's store serves the models of its scenes, read before the asset plugin starts (canvas #22).
+    views::register_source(app, store);
     app.insert_resource(WinitSettings {
         focused_mode: quiet(),
         unfocused_mode: quiet(),
     })
-    .add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(geometry.window()),
-        ..default()
-    }))
+    .add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: Some(geometry.window()),
+                ..default()
+            })
+            .set(assets()),
+    )
     .add_plugins(EguiPlugin::default())
     .insert_resource(Remembered { path, geometry })
     .insert_resource(Frames {
@@ -269,14 +277,20 @@ fn with_window(
             .before(EguiInputSet::FocusContext),
     )
     .add_systems(EguiPrimaryContextPass, ui::draw)
-    .add_plugins((window_state::plugin, snapshot::plugin, presence::plugin))
+    .add_plugins((
+        window_state::plugin,
+        snapshot::plugin,
+        presence::plugin,
+        views::plugin,
+    ))
     .add_systems(Update, say_focus)
     .add_systems(Last, draw_while_clocks_run)
     // After Bevy's exit systems, which end the app in `Last` when its window closes, so that the last frame is
     // counted and said.
     .add_systems(Last, (count_frames, say_frames).chain().after(ExitSystems));
     let waker = control::Waker::window(app);
-    app.insert_resource(shown::Loader::start(store.clone(), waker.clone())?)
+    let link = app.world_mut().resource_mut::<views::Views>().link(true);
+    app.insert_resource(shown::Loader::start(store.clone(), waker.clone())?.with_views(link))
         .init_resource::<shown::Shown>();
     Ok(waker)
 }
@@ -285,7 +299,7 @@ fn with_window(
 /// wakes it ([`run_headless`]). One that `renders` has the window's renderer and egui too, without winit, which only a
 /// window needs: it draws nothing of its own, and takes snapshots as the canvas with a window takes them
 /// ([`snapshot`]), each in its own egui context.
-fn without_window(app: &mut App, renders: bool) -> control::Waker {
+fn without_window(app: &mut App, renders: bool, store: &Store) -> control::Waker {
     let (wake, wakes) = mpsc::channel();
     let ctrl_c = wake.clone();
     TerminalCtrlCHandlerPlugin::register_exit_handler(move || {
@@ -293,8 +307,10 @@ fn without_window(app: &mut App, renders: bool) -> control::Waker {
         let _ = ctrl_c.send(());
     });
     if renders {
+        views::register_source(app, store);
         app.add_plugins(
             DefaultPlugins
+                .set(assets())
                 .set(WindowPlugin {
                     primary_window: None,
                     // With no window, the default would end the app at its first frame.
@@ -317,7 +333,13 @@ fn without_window(app: &mut App, renders: bool) -> control::Waker {
             auto_create_primary_context: false,
             ..default()
         })
-        .add_plugins(snapshot::plugin);
+        .add_plugins((snapshot::plugin, views::plugin))
+        // Its frames counted and said as the window's are, so that a test can see it rest (canvas #22).
+        .insert_resource(Frames {
+            drawn: 0,
+            since: Instant::now(),
+        })
+        .add_systems(Last, (count_frames, say_frames).chain().after(ExitSystems));
     } else {
         app.add_plugins((
             TaskPoolPlugin::default(),
@@ -362,15 +384,27 @@ fn quiet() -> UpdateMode {
     UpdateMode::reactive_low_power(Duration::MAX)
 }
 
-/// How the window's loop waits between frames while a clock of the board in front runs, or while none does: then it
-/// draws every frame, in Bevy's continuous mode, so that the clock moves on screen; otherwise it is [`quiet`] again.
-/// A clock that runs on a board behind draws nothing: its cues wake the canvas as they come
-/// ([`clocks::wake_for_cues`]).
-fn update_mode(front_clock_runs: bool) -> UpdateMode {
+/// How the window's loop waits between frames while a clock of the board in front runs: then it draws every frame,
+/// in Bevy's continuous mode, so that the clock moves on screen. While none does but its 3D views are busy, a model
+/// loading or a pipeline compiling, it draws a frame every [`views::BUSY_FRAME`], as neither wakes it by itself
+/// (canvas #22). Otherwise it is [`quiet`] again. A clock that runs on a board behind draws nothing: its cues wake
+/// the canvas as they come ([`clocks::wake_for_cues`]).
+fn update_mode(front_clock_runs: bool, views_busy: bool) -> UpdateMode {
     if front_clock_runs {
         UpdateMode::Continuous
+    } else if views_busy {
+        UpdateMode::reactive_low_power(views::BUSY_FRAME)
     } else {
         quiet()
+    }
+}
+
+/// What Bevy's asset plugin reads: no meta file beside an asset, as the store holds none, and each model is loaded
+/// with settings of the canvas's own ([`views`]).
+fn assets() -> AssetPlugin {
+    AssetPlugin {
+        meta_check: AssetMetaCheck::Never,
+        ..default()
     }
 }
 
@@ -379,17 +413,20 @@ fn update_mode(front_clock_runs: bool) -> UpdateMode {
 fn draw_while_clocks_run(
     boards: Res<Boards>,
     tabs: Res<Tabs>,
+    views: Res<views::Views>,
     mut settings: ResMut<WinitSettings>,
 ) {
     let runs = tabs
         .front_tab()
         .is_some_and(|tab| boards.runs_a_clock(&tab.session, &tab.board));
-    let mode = update_mode(runs);
+    let mode = update_mode(runs, views.busy());
     if settings.focused_mode != mode || settings.unfocused_mode != mode {
         debug!(
             "the window {}",
             if runs {
                 "draws every frame while a clock of the board in front runs"
+            } else if views.busy() {
+                "draws a frame every 16 ms while its 3D views are busy"
             } else {
                 "waits quietly again"
             }
@@ -469,8 +506,39 @@ mod tests {
 
     #[test]
     fn the_window_draws_every_frame_only_while_a_clock_of_the_board_in_front_runs() {
-        assert_eq!(update_mode(true), UpdateMode::Continuous);
-        assert_eq!(update_mode(false), quiet());
-        assert_ne!(update_mode(false), UpdateMode::Continuous);
+        assert_eq!(update_mode(true, false), UpdateMode::Continuous);
+        assert_eq!(update_mode(true, true), UpdateMode::Continuous);
+        assert_eq!(update_mode(false, false), quiet());
+        assert_ne!(update_mode(false, false), UpdateMode::Continuous);
+    }
+
+    #[test]
+    fn the_window_draws_a_frame_every_16_ms_while_its_views_are_busy_and_no_clock_runs() {
+        assert_eq!(
+            update_mode(false, true),
+            UpdateMode::reactive_low_power(Duration::from_millis(16))
+        );
+        // The window's settings follow the views as each frame ends.
+        for (busy, mode) in [
+            (
+                true,
+                UpdateMode::reactive_low_power(Duration::from_millis(16)),
+            ),
+            (false, quiet()),
+        ] {
+            let mut world = World::new();
+            world.insert_resource(Boards::default());
+            world.insert_resource(Tabs::default());
+            world.insert_resource(views::Views::busy_as(busy));
+            world.insert_resource(WinitSettings::game());
+            bevy::ecs::system::RunSystemOnce::run_system_once(&mut world, draw_while_clocks_run)
+                .unwrap();
+            let settings = world.resource::<WinitSettings>();
+            assert_eq!(
+                (settings.focused_mode, settings.unfocused_mode),
+                (mode, mode),
+                "busy {busy}"
+            );
+        }
     }
 }

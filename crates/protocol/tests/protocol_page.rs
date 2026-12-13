@@ -18,6 +18,15 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use symbios_canvas_protocol::clock::{MAX_BEATS, MAX_TEMPO, MIN_TEMPO};
 use symbios_canvas_protocol::draw::{GEOMETRIES, MAX_GROUP_DEPTH, SHAPE_FIELDS, TEXT_SIZE};
+use symbios_canvas_protocol::scene::{
+    GROUND_REACH, LAMP_RANGE, MAX_BOARD_DECODED, MAX_BOARD_PIXELS, MAX_BOARD_SCENES,
+    MAX_BOARD_SHADOWED_LAMPS, MAX_BOARD_TRIANGLES, MAX_MODEL_ACCESSORS, MAX_MODEL_CHANNELS,
+    MAX_MODEL_DECODED, MAX_MODEL_ENTITIES, MAX_MODEL_LIST, MAX_MODEL_MATERIALS, MAX_MODEL_MESHES,
+    MAX_MODEL_MORPH, MAX_MODEL_PRIMITIVES, MAX_MODEL_SCENES, MAX_MODEL_TRIANGLES,
+    MAX_MORPH_TARGETS, MAX_MORPH_VERTICES, MAX_SCENE_LAMPS, MAX_SCENE_MODELS, MAX_SCENE_NODES,
+    MAX_SCENE_SCALE, MAX_SCENE_SHADOWED_LAMPS, MAX_SCENE_SUNS, MAX_SCENE_TRIANGLES,
+    MIN_SCENE_SCALE, NODE_FIELDS, NODE_GEOMETRIES, SPOT_ANGLE, SUN_ELEVATION, SUN_YAW,
+};
 use symbios_canvas_protocol::sound::{MAX_TONE_HZ, MAX_TONE_SECS, MIN_TONE_HZ, MIN_TONE_SECS};
 use symbios_canvas_protocol::span::{
     ColorName, MAX_LINE_NUMBER, MAX_SPAN_SIZE, MIN_SPAN_SIZE, Span,
@@ -732,6 +741,59 @@ fn the_page_says_what_a_drawing_takes_as_the_crate_reads_it() {
 }
 
 #[test]
+fn the_page_says_what_a_scenes_nodes_take_as_the_crate_reads_them() {
+    let section = PAGE
+        .split_once("### 3D views")
+        .and_then(|(_, after)| after.split_once("\n## "))
+        .expect("the page has a section on 3D views")
+        .0
+        .replace('\n', " ");
+    for field in NODE_FIELDS {
+        assert!(
+            section.contains(&format!("`{field}`")),
+            "the page does not name a node's `{field}`"
+        );
+    }
+    for geometry in NODE_GEOMETRIES {
+        assert!(
+            section.contains(&format!("- `{geometry}`:")),
+            "the page does not say what a `{geometry}` takes"
+        );
+    }
+    assert_eq!(GROUND_REACH, 4.0, "the page says four times");
+    for said in [
+        format!("Groups go at most {MAX_GROUP_DEPTH} deep"),
+        format!("in metres, {LAMP_RANGE} when not given"),
+        format!("above 0 to 90, {SPOT_ANGLE} when not given"),
+        format!("from yaw {SUN_YAW} and {SUN_ELEVATION} degrees up"),
+        "four times their radius".to_owned(),
+        format!(
+            "at most {MAX_SCENE_SUNS} suns and {MAX_SCENE_LAMPS} point and spot lights, and a board at most \
+             {MAX_BOARD_SCENES} scenes"
+        ),
+        "such as `items[1].content.nodes[3].range`".to_owned(),
+        "`tonemapping` true".to_owned(),
+        r#"`true` loads them casting no shadows, and `{"shadows": true}` casting shadows"#
+            .to_owned(),
+        "and so does a model node whose lights load and whose model holds one".to_owned(),
+        format!(
+            "channels and samplers are at most {} each, all its animations together",
+            thousands(MAX_MODEL_CHANNELS)
+        ),
+        format!(
+            "at most {MAX_MORPH_TARGETS} morph targets, each with positions, of at most {} vertices",
+            thousands(MAX_MORPH_VERTICES)
+        ),
+        format!(
+            "take at most {} MiB, 48 bytes a vertex a target",
+            MAX_MODEL_MORPH / (1024 * 1024)
+        ),
+    ] {
+        assert!(section.contains(&said), "the page does not say {said:?}");
+    }
+}
+
+#[test]
 fn the_limits_on_the_page_are_the_crates() {
     let mib = |bytes: usize| format!("{} MiB", bytes / (1024 * 1024));
     let expected = [
@@ -750,6 +812,72 @@ fn the_limits_on_the_page_are_the_crates() {
             ),
         ),
         ("A drawing's groups", format!("{MAX_GROUP_DEPTH} deep")),
+        ("A scene's nodes", thousands(MAX_SCENE_NODES)),
+        ("A scene's groups", format!("{MAX_GROUP_DEPTH} deep")),
+        ("A scene's distinct models", thousands(MAX_SCENE_MODELS)),
+        (
+            "A scene's lights",
+            format!("{MAX_SCENE_SUNS} suns, and {MAX_SCENE_LAMPS} point and spot lights"),
+        ),
+        ("A board's scenes", thousands(MAX_BOARD_SCENES)),
+        ("A model's triangles", thousands(MAX_MODEL_TRIANGLES)),
+        ("A model's lists", {
+            // One number for the nodes, the meshes and the primitives, as the page gives them.
+            const {
+                assert!(
+                    MAX_MODEL_ENTITIES == MAX_MODEL_MESHES
+                        && MAX_MODEL_MESHES == MAX_MODEL_PRIMITIVES
+                );
+            }
+            format!(
+                "{MAX_MODEL_SCENES}; {} each; {}; {} each; {}; {} each",
+                thousands(MAX_MODEL_MESHES),
+                thousands(MAX_MODEL_MATERIALS),
+                thousands(MAX_MODEL_ACCESSORS),
+                thousands(MAX_MODEL_LIST),
+                thousands(MAX_MODEL_CHANNELS)
+            )
+        }),
+        (
+            "A model's nodes",
+            format!("{} entities", thousands(MAX_MODEL_ENTITIES)),
+        ),
+        ("A scene's node's scale", {
+            assert_eq!((MIN_SCENE_SCALE, MAX_SCENE_SCALE), (1e-6, 1e6));
+            "0.000001 to 1,000,000 in magnitude, a negative one too".to_owned()
+        }),
+        (
+            "A scene's triangles drawn",
+            format!(
+                "{} a scene, and {} a board",
+                thousands(MAX_SCENE_TRIANGLES),
+                thousands(MAX_BOARD_TRIANGLES)
+            ),
+        ),
+        (
+            "A scene's point and spot lights that cast shadows",
+            format!("{MAX_SCENE_SHADOWED_LAMPS} a scene, and {MAX_BOARD_SHADOWED_LAMPS} a board"),
+        ),
+        (
+            "A model's accessors",
+            format!("{} MiB", MAX_MODEL_DECODED / (1024 * 1024)),
+        ),
+        (
+            "A model's morph targets",
+            format!(
+                "{MAX_MORPH_TARGETS} a primitive, {} vertices, and {} MiB",
+                thousands(MAX_MORPH_VERTICES),
+                MAX_MODEL_MORPH / (1024 * 1024)
+            ),
+        ),
+        (
+            "A board's models",
+            format!(
+                "{} MiB, and {} pixels",
+                MAX_BOARD_DECODED / (1024 * 1024),
+                thousands(MAX_BOARD_PIXELS)
+            ),
+        ),
         (
             "An image",
             format!(

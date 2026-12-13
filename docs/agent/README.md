@@ -94,6 +94,21 @@ with every milestone and says what works.
    `files` give each item's id, the file's name without its extension, and its kind, for a patch after.
    `canvas help show` lists every extension and how an id is made.
 
+   A 3D model, a GLB or a glTF, shows the same way: `canvas show chair.glb` puts it alone in a `scene` item, a 3D
+   view whose camera frames it. In a document, a scene's node names a model by
+   its `file`, which the command line checks and sends first, as it does an image's:
+   `{"kind": "scene", "nodes": [{"file": "chair.glb"}, {"file": "table.glb", "move": [1.5, 0, 0]}]}`. `canvas content
+   put --kind model --file chair.glb` keeps one and answers its hash, for a node's `model`. A `.gltf` whose buffers
+   and images are files beside it, as Blender's glTF Separate export writes them, works the same way: the command line
+   reads each file from the `.gltf`'s folder or a subfolder and sends it too. It never fetches a URL, and refuses a
+   path that is absolute or climbs out with `..`, and a link that leads out of the folder; copy such a file into the
+   model's folder, or pack the model into one GLB. One limit of image files: the canvas loads one file once, with the
+   colour space and sampler of the texture that asked first, so two textures that use the same image file in other
+   ways, such as one as colour and one as a normal map, or with other wrapping, both draw it the first one's way, even
+   in two models, as the store keeps equal bytes once. Give each use a file of its own, or pack the model into one
+   GLB, whose images load for each texture. A model that requires an extension the canvas does not read (Draco,
+   meshopt, KTX2, WebP) or holds an image other than a PNG or a JPEG is refused before it is sent, with what to do.
+
    For captions, a layout or more, write the whole board as one document, and apply it:
    `canvas board apply plan --file plan.json`. The document is `{"title": ..., "items": [...], "layout": ...}`; each
    item is `{"id": ..., "title": ..., "caption": ..., "content": ...}`, and a content names a file in place of its
@@ -374,6 +389,47 @@ range `[from, to]`, so that x is from + (px - left) / width * (to - from), and y
 id names its row's index and its series, such as `p-3-0`. `canvas chart --write chart.json --file times.csv` writes the
 drawing to a file in place of a board, for a board of your own: `{"kind": "draw", "file": "chart.json"}` in a document,
 with the `do` its answer gives, `[{"send": "point"}]`, when clicks should reach you.
+
+## 3D views
+
+A `scene` item is a 3D view the person turns with the mouse: one model, or a scene you compose of models, solids and
+lights. `canvas show chair.glb` puts a model alone in one, its camera framing it. To compose one, place its nodes in
+metres, y up: each node is one `model` (in a document `file`, which the command line keeps first and names by its
+hash), a `box`, `sphere`, `cylinder`, `cone` or `plane`, a `light` (`sun`, `point` or `spot`), or a `group` of nodes,
+and takes `id`, `move`, `turn` and `scale`. Put it with `canvas item put <board> <item> --kind scene --file
+stand.json`, the file holding `{"nodes": [...], ...}`, or carry it in a document as `{"kind": "scene", ...}`:
+
+```json
+{"kind": "scene", "size": [480, 320], "nodes": [
+  {"id": "chair", "file": "chair.glb"},
+  {"id": "plinth", "box": [1.2, 0.1, 1.2], "move": [0, -0.05, 0], "color": "gray", "roughness": 0.8},
+  {"id": "lamp", "light": "spot", "move": [2, 3, 2], "aim": [0, 0.5, 0], "shadows": true}
+], "camera": {"yaw": "yaw", "pitch": "pitch"}}
+```
+
+A scene with no light of its own is lit by a neutral sun, which casts shadows, over a quiet ground that receives them;
+any light node takes the sun's place, and `"ambient": 0` and `"ground": false` take the rest away. A model's own lights,
+a lamp in a room or a car's headlights, load when its node says `"lights": true`, or `"lights": {"shadows": true}` to
+cast shadows; a model that holds lights then takes the sun's place too, and its lights count with the scene's own. A
+solid takes `color`, `roughness`, `metallic` and `unlit`. Colours are drawn as natural light draws them, a few steps off
+what you give; for a diagram whose colours must be exact, give `"tonemapping": false`, best with `unlit` solids.
+
+The camera's `yaw`, `pitch`, `distance` and `target` are each a number, where it starts, or the name of a number in the
+board's state, which the camera then follows both ways, as a slider follows its `value`. The person orbits with a drag,
+pans with a right or Shift drag and zooms with Ctrl and the wheel, or a pinch; the plain wheel scrolls the board until
+they press on the view. Once Tab reaches it, the arrows, Shift and the arrows, `+` and `-` do the same, and Home, or a
+double-click, brings the camera back. Name values when you want to know where the person looked: `canvas state get
+plan` reads them, and `canvas state set plan yaw=90` turns the view; a camera of plain numbers is the window's own and
+never read back. Two views that name the same values turn together, such as a before and an after side by side.
+`canvas snapshot plan --state yaw=180 --out back.png` draws the board from behind and moves no view of the person's,
+and `"orbit": false` keeps the person's hand off the camera. Declare the values in the board's state first: a name it
+lacks is refused, and so is a change that would take away a name a scene follows.
+
+A model is a GLB, or a glTF whose buffers and images are inside it or in files beside it, in its folder or a
+subfolder, which the command line sends with it. It is checked as it is put, and one too large, or holding what the
+canvas does not read, is refused with what to do. The protocol page's "3D views" has every field, the
+limits (at most 1,000 nodes, 10 suns and 64 point and spot lights a scene, 16 scenes a board, and more), and two whole
+requests.
 
 ## Time: clocks, tracks and moments
 

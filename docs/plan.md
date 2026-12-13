@@ -228,7 +228,8 @@ not the protocol; a kit command would write it from the chord names):
 
 - 2D with egui (bevy_egui, as Overlands uses it): text and Markdown, images, tables, controls, drawings.
 - 3D views are Bevy cameras rendering into textures shown in their panels, each view with its own render layer and
-  an orbit camera. A view holds a scene of nodes: models from the store, simple solids, lights.
+  an orbit camera. A view holds a scene of nodes: models from the store, simple solids, lights. A view renders
+  only while something in it moves, and a model is checked as it is put against caps on what it costs (#22).
 - `snapshot` renders off screen at a size the agent gives, when asked and at no other time
   (`src/agent/daemon/look.rs`), so it works while the window is covered or minimized. It can render a board as it
   would stand at a clock position and a state, without moving the board the person sees.
@@ -380,9 +381,50 @@ Asked for #30 in chat, each with a recommendation; the owner chose the one recom
    audio plugin, which opens the device when the app starts and keeps a stream of silence open for the whole run: the
    canvas opens the device when a sound first plays and closes it after a quiet minute.
 
+## Owner decisions (2026-12-13)
+
+Asked for #22 (3D views) in chat, each with a recommendation; the owner answered the same day, and checked the built
+views at the window. Answers 1, 4, 8 and 10 are not the ones recommended, nor is the follow-up on a model's own
+lights' shadows.
+
+1. **Model files: also a glTF with files beside it.** A GLB, a glTF that holds everything, or a glTF that names
+   `.bin`, `.png` and `.jpg` files beside it, which the kit puts in the store, each named by its hash. The kit follows
+   paths inside the glTF's own folder and its subfolders only, refuses `..` and absolute paths with a hint, and never
+   fetches a URL. Recommended was a packed file only.
+2. **Lights and ground: a neutral start.** A soft sun, ambient light and a quiet ground, which the agent turns off
+   or replaces. The sun shines from yaw -30 and 50 degrees up, chosen at the window, so that a view nobody turned
+   shows its shadows beside the model.
+3. **The person's camera: named state values.** The camera's fields may name state values: the person's orbit
+   writes them, the agent reads and sets them, with no event, and two views that name the same values turn together.
+4. **Build cost: all the 3D features with #22.** Picking and animation are turned on now, and the loader's new
+   allocations are checked when a model is put. Recommended was each issue turning on the features it uses (#23
+   picking, #56 animation).
+5. **The kind's name: `scene`.**
+6. **The plain mouse wheel over a view** scrolls the board until the person presses on the view, then zooms the
+   view until the pointer leaves it; Ctrl+wheel and a pinch always zoom.
+7. **A camera given as plain numbers:** the person's turn of it is the window's own, gone at a restart and never
+   read back; an agent that wants it back names state values.
+8. **Models over 16 MiB: content put in parts** (#60). One file of up to 256 MiB, sent in parts of 16 MiB, for
+   every kind of content, each kind keeping its own checks; a model's JSON (a `.gltf`, or a GLB's JSON chunk) stays
+   at most 16 MiB, as JSON costs many times its size in memory while it is read. #22's models over 16 MiB wait on
+   it. Recommended was keeping the cap for #22. Asked later the same day for #60, both answered as recommended:
+   pictures, sounds, models and the files beside a glTF pass 16 MiB, while texts, tables, styled texts, code views
+   and drawings keep it; and a model's memory caps rise with the file size, to 1 GiB a model and 2 GiB a board.
+9. **Shadows: the neutral sun casts them** and the ground receives them; `shadows: false` turns them off per light.
+10. **A model's own lights: an opt-in field.** A model node's `lights` loads the lights its file holds, which cast
+    shadows when the field says so, counted against the caps of 4 shadowed lamps a scene and 8 a board; a model's
+    cameras never load. Recommended was neither loading in #22, and then lights without shadows.
+11. **Tonemapping: a choice per scene**, tonemapped by default; a flat look, without tonemapping or dithering, keeps
+    the colours given exact.
+12. **The caps on what models and lights cost, as built.** A node's scale, its own times its groups', from 0.000001
+    to 1,000,000 on each axis; a scene draws at most 10,000,000 triangles and has at most 4 point or spot lights that
+    cast shadows; a board, all its scenes together, at most 20,000,000 triangles, 8 shadowed lamps, 512 MiB of model
+    data and 100,000,000 image pixels; a model file at most 16 scenes, 10,000 nodes, meshes and primitives each,
+    1,000 materials, 65,536 accessors and buffer views, and 1,024 of each other list.
+
 ## Open decisions (the owner's)
 
-None open (2026-12-12).
+None open (2026-12-13).
 
 ## Not planned, noted
 

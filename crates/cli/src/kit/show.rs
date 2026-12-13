@@ -1,5 +1,5 @@
 //! `canvas show`: files on a board in one short command, one item each, of the kind the file's name says, or its
-//! first bytes when the name says none.
+//! first bytes when the name says none; a model, alone in a scene that frames it.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -27,9 +27,13 @@ pub const TAKES: Takes = Takes {
 pub const DOES: &str = "put files on a board in one short command, one item each, in their order, of the kind the \
                         file's extension says, whatever its case: .md and .markdown Markdown; .png, .jpg and .jpeg \
                         an image, and .gif, .webp, .bmp, .tif, .tiff and .svg too, which the canvas refuses with \
-                        what to do, as it shows PNG and JPEG alone; .csv a table. A file of any other name, or of \
+                        what to do, as it shows PNG and JPEG alone; .csv a table; .glb and .gltf a 3D model, a GLB \
+                        or a glTF whose buffers and images are inside it as `data:` URIs or files beside it in its \
+                        folder or a subfolder, which are sent too, alone in a scene, a 3D view whose camera frames \
+                        it, which the person turns. A file of any other name, or of \
                         none (a name that starts with . and has no other . has no extension), is an image when it \
-                        starts as a PNG or a JPEG does, and text when not. An item's id is its file's name without \
+                        starts as a PNG or a JPEG does, a model when it starts as a GLB does, and text when not. An \
+                        item's id is its file's name without \
                         the extension, each run of characters other than ASCII letters, digits and _ made one -, \
                         from its first letter or digit and without a - at its end (`file` when no letter or digit \
                         is left), cut to 64 characters; an id an earlier file took gets -2, -3 and so on, cut \
@@ -63,13 +67,19 @@ pub fn write(words: &Words) -> Result<Written, Failure> {
     let (mut items, mut files) = (Vec::new(), Vec::new());
     for file in words.arguments_from(0) {
         let path = Path::new(file);
-        let kind = kind_of(path).name();
+        let kind = kind_of(path);
         let item = item_id(path, &mut taken)?;
         // The name the person knows the file by: the path's last part, or the whole word when it has none.
         let name = path
             .file_name()
             .map_or_else(|| file.clone(), |name| name.to_string_lossy().into_owned());
-        items.push(json!({"id": item, "title": name, "content": {"kind": kind, "file": file}}));
+        // A model is shown by a scene of one node, whose camera frames what it shows.
+        let content = match kind {
+            Kind::Scene => json!({"kind": "scene", "nodes": [{"file": file}]}),
+            _ => json!({"kind": kind.name(), "file": file}),
+        };
+        let kind = kind.name();
+        items.push(json!({"id": item, "title": name, "content": content}));
         files.push(json!({"file": file, "item": item, "kind": kind}));
     }
     let mut document = Map::new();
@@ -88,9 +98,9 @@ pub fn write(words: &Words) -> Result<Written, Failure> {
 
 /// The kind the file at `path` is shown as: by its name's extension, whatever its case, `.md` and `.markdown`
 /// Markdown, `.png`, `.jpg` and `.jpeg` an image, and so `.gif`, `.webp`, `.bmp`, `.tif`, `.tiff` and `.svg`, which the
-/// canvas refuses with what to do, as it shows PNG and JPEG alone, and `.csv` a table; for any other name by its
-/// first bytes, an image when they are a PNG's or a JPEG's, and text when they are not or cannot be read, which
-/// reading the document then says.
+/// canvas refuses with what to do, as it shows PNG and JPEG alone, `.csv` a table, and `.glb` and `.gltf` a scene that
+/// shows the model; for any other name by its first bytes, an image when they are a PNG's or a JPEG's, a scene when
+/// they are a GLB's, and text when they are not or cannot be read, which reading the document then says.
 pub fn kind_of(path: &Path) -> Kind {
     let extension = path
         .extension()
@@ -101,22 +111,32 @@ pub fn kind_of(path: &Path) -> Kind {
             Kind::Image
         }
         Some("csv") => Kind::Table,
-        _ if starts_as_an_image(path) => Kind::Image,
-        _ => Kind::Text,
+        Some("glb" | "gltf") => Kind::Scene,
+        _ => match head(path) {
+            Some(head) if ImageFormat::sniff(&head).is_some() => Kind::Image,
+            Some(head) if head.starts_with(GLB_MAGIC) => Kind::Scene,
+            _ => Kind::Text,
+        },
     }
 }
 
-/// Whether the file at `path` starts as an image the canvas shows does, a PNG or a JPEG ([`ImageFormat::sniff`]). Only
-/// a file on disk is opened to tell: a pipe would give its first bytes to the telling and none to the reading, and
-/// one no process writes to would keep the command waiting.
-fn starts_as_an_image(path: &Path) -> bool {
+/// The first four bytes of a GLB.
+const GLB_MAGIC: &[u8] = b"glTF";
+
+/// The first bytes of the file at `path`, as many as tell an image the canvas shows, a PNG or a JPEG
+/// ([`ImageFormat::sniff`]), or a GLB; none when it is not a file on disk or cannot be read. Only a file on disk is
+/// opened to tell: a pipe would give its first bytes to the telling and none to the reading, and one no process
+/// writes to would keep the command waiting.
+fn head(path: &Path) -> Option<Vec<u8>> {
     if !std::fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
-        return false;
+        return None;
     }
-    // A PNG's signature, the longer of the two, is 8 bytes.
+    // A PNG's signature, the longest of the three, is 8 bytes.
     let mut head = Vec::with_capacity(8);
-    let read = File::open(path).and_then(|file| file.take(8).read_to_end(&mut head));
-    read.is_ok() && ImageFormat::sniff(&head).is_some()
+    File::open(path)
+        .and_then(|file| file.take(8).read_to_end(&mut head))
+        .ok()?;
+    Some(head)
 }
 
 /// The id of the item for the file at `path`, given that `taken` holds the ids of the files before it, to which it
@@ -197,6 +217,24 @@ mod tests {
     }
 
     #[test]
+    fn a_model_is_shown_alone_in_a_scene_of_one_node_that_names_its_file() {
+        let written = write(&words(&["models/Chair 2.glb", "notes.md"])).unwrap();
+
+        assert_eq!(
+            written.document,
+            json!({"items": [
+                {"id": "Chair-2", "title": "Chair 2.glb", "content": {"kind": "scene",
+                    "nodes": [{"file": "models/Chair 2.glb"}]}},
+                {"id": "notes", "title": "notes.md", "content": {"kind": "markdown", "file": "notes.md"}}
+            ]})
+        );
+        assert_eq!(
+            written.adds["files"][0],
+            json!({"file": "models/Chair 2.glb", "item": "Chair-2", "kind": "scene"})
+        );
+    }
+
+    #[test]
     fn the_board_and_its_title_are_the_ones_the_words_name_and_a_path_is_kept_as_it_is_given() {
         let line = words(&[
             "../results/Times.CSV",
@@ -245,6 +283,11 @@ mod tests {
             (file("diagram.SVG", b"<svg/>"), Kind::Image),
             (file("photo.webp", b"RIFF"), Kind::Image),
             (file("f.Csv", b"a,b\n1,2\n"), Kind::Table),
+            // A model, by its name, or as its first bytes start a GLB; what it holds is checked as a model then.
+            (file("chair.GLB", b"not a model"), Kind::Scene),
+            (file("chair.gltf", b"{\"asset\": {}}"), Kind::Scene),
+            (file("chair", b"glTF\x02\0\0\0the rest"), Kind::Scene),
+            (file("l", b"glT"), Kind::Text),
             (file("g.txt", png), Kind::Image),
             (file("h", jpeg), Kind::Image),
             (file("i", b"plain words"), Kind::Text),

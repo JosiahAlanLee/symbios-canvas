@@ -618,10 +618,12 @@ pub fn shown(value: &StateValue) -> String {
     }
 }
 
-/// The value of its board's state a control shows and changes: its name, and the type the control needs it to be.
+/// The value of its board's state a control shows and changes: its name, and the type the control needs it to be. A
+/// scene's camera follows values of the state as a control does, a number for each field that names one
+/// ([`SceneCamera::shows`](crate::SceneCamera::shows)), and is checked alike, its kind `scene`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shows<'a> {
-    /// The control's kind, for what a failure says.
+    /// The control's kind, or `scene` for a scene's camera, for what a failure says.
     pub kind: &'static str,
     /// The name of the value, which the board's state must declare.
     pub name: &'a Id,
@@ -635,13 +637,12 @@ impl Shows<'_> {
     /// declare it when that is `None`, can have this control: [`Code::NoSuchState`] for a value it does not declare,
     /// and [`Code::BadDocument`] for one of another type than the control shows.
     pub fn check(&self, declared: Option<StateType>) -> Result<(), Failure> {
-        let Self { kind, name, needs } = *self;
+        let Self { name, needs, .. } = *self;
+        let what = self.what();
         match declared {
             None => Err(Failure::new(
                 Code::NoSuchState,
-                format!(
-                    "the {kind} control shows `{name}`, which the board's state does not declare"
-                ),
+                format!("{what} `{name}`, which the board's state does not declare"),
                 format!(
                     "declare `{name}` in the board's `state` with a starting value, {}, or show a value it declares",
                     needs.a_value()
@@ -650,7 +651,7 @@ impl Shows<'_> {
             Some(declared) if declared != needs => Err(Failure::new(
                 Code::BadDocument,
                 format!(
-                    "the {kind} control shows `{name}`, which is {}, and {}",
+                    "{what} `{name}`, which is {}, and {}",
                     declared.a_value(),
                     self.shows_what()
                 ),
@@ -663,9 +664,20 @@ impl Shows<'_> {
         }
     }
 
+    /// What shows the value, as a failure says it: `the slider control shows`, or `the scene's camera follows`.
+    pub fn what(&self) -> String {
+        if self.kind == "scene" {
+            "the scene's camera follows".to_owned()
+        } else {
+            format!("the {} control shows", self.kind)
+        }
+    }
+
     /// What a control of its kind shows, as a failure says it.
     pub fn shows_what(&self) -> String {
-        if self.kind == "choice" {
+        if self.kind == "scene" {
+            format!("a scene's camera follows {}", self.needs.a_value())
+        } else if self.kind == "choice" {
             format!(
                 "this choice shows {}, as its options are",
                 self.needs.a_value()
@@ -677,34 +689,47 @@ impl Shows<'_> {
 }
 
 /// The problems of a document's controls with its state: each control's `value` must name a value the document's
-/// `state` declares, of the type the control shows ([`Shows::check`]). `items` are the document's items that have no
-/// problem of their own, each with its place among the document's items; `declared` gives the type of a name's
-/// starting value, `None` for a name the state does not declare, and `Some(None)` for one it declares with a starting
-/// value that does not read, which is a problem of its own already. Each problem is at `items[<index>].content.value`,
-/// with the item's id. The canvas and the command line check a document with it after its other problems, so that both
-/// tell the same problems in the same order.
+/// `state` declares, of the type the control shows ([`Shows::check`]), and so must each field of a scene's camera that
+/// names one, a number. `items` are the document's items that have no problem of their own, each with its place among
+/// the document's items; `declared` gives the type of a name's starting value, `None` for a name the state does not
+/// declare, and `Some(None)` for one it declares with a starting value that does not read, which is a problem of its
+/// own already. Each problem is at `items[<index>].content.value`, or at the camera's field, such as
+/// `items[2].content.camera.yaw`, with the item's id. The canvas and the command line check a document with it after
+/// its other problems, so that both tell the same problems in the same order.
 pub fn control_problems<'a>(
     items: impl IntoIterator<Item = (usize, &'a Item)>,
     declared: impl Fn(&Id) -> Option<Option<StateType>>,
 ) -> Vec<Problem> {
     items
         .into_iter()
-        .filter_map(|(index, item)| {
-            let crate::Content::Control(control) = &item.content else {
-                return None;
+        .flat_map(|(index, item)| {
+            let shown: Vec<(String, Shows<'_>)> = match &item.content {
+                crate::Content::Control(control) => control
+                    .shows()
+                    .map(|shows| ("content.value".to_owned(), shows))
+                    .into_iter()
+                    .collect(),
+                crate::Content::Scene(scene) => scene
+                    .camera
+                    .as_ref()
+                    .map(crate::SceneCamera::shows)
+                    .unwrap_or_default(),
+                _ => Vec::new(),
             };
-            let shows = control.shows()?;
-            let declared = match declared(shows.name) {
-                None => None,
-                Some(None) => return None,
-                Some(Some(declared)) => Some(declared),
-            };
-            let failure = shows.check(declared).err()?;
-            Some(Problem::new(
-                format!("items[{index}].content.value"),
-                Some(&item.id),
-                failure,
-            ))
+            let declared = &declared;
+            shown.into_iter().filter_map(move |(place, shows)| {
+                let declared = match declared(shows.name) {
+                    None => None,
+                    Some(None) => return None,
+                    Some(Some(declared)) => Some(declared),
+                };
+                let failure = shows.check(declared).err()?;
+                Some(Problem::new(
+                    format!("items[{index}].{place}"),
+                    Some(&item.id),
+                    failure,
+                ))
+            })
         })
         .collect()
 }
@@ -1025,6 +1050,60 @@ mod tests {
             problems[2].message.contains("does not declare"),
             "{}",
             problems[2].message
+        );
+    }
+
+    #[test]
+    fn a_scenes_camera_names_numbers_its_state_declares_each_told_at_its_field() {
+        let scene = |camera: serde_json::Value| -> Item {
+            serde_json::from_value(json!({
+                "id": "view",
+                "content": {"kind": "scene", "nodes": [{"box": [1, 1, 1]}], "camera": camera}
+            }))
+            .unwrap()
+        };
+        let items = [
+            scene(
+                json!({"yaw": "yaw", "pitch": 10, "distance": "far", "target": [0, "high", "mood"]}),
+            ),
+            scene(json!({"yaw": "yaw", "pitch": "pitch"})),
+        ];
+        let state = State::from([
+            (id("yaw"), StateValue::Number(30.0)),
+            (id("pitch"), StateValue::Number(20.0)),
+            (id("high"), StateValue::Number(0.5)),
+            (id("mood"), StateValue::Text("calm".into())),
+        ]);
+        let declared = |name: &Id| state.get(name).map(|value| Some(value.type_of()));
+
+        let problems = control_problems(items.iter().enumerate(), declared);
+
+        let told: Vec<(&str, Code)> = problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("items[0].content.camera.distance", Code::NoSuchState),
+                ("items[0].content.camera.target[2]", Code::BadDocument),
+            ]
+        );
+        assert_eq!(
+            problems[0].message,
+            "the scene's camera follows `far`, which the board's state does not declare"
+        );
+        assert!(
+            problems[1]
+                .message
+                .ends_with("which is text, and a scene's camera follows a number"),
+            "{}",
+            problems[1].message
+        );
+        assert!(
+            problems
+                .iter()
+                .all(|problem| problem.item == Some(id("view")))
         );
     }
 

@@ -61,6 +61,9 @@
 //! - A drawing is a 2D scene of shapes in its own units, in a view box the canvas scales ([`draw`]): lines, polylines,
 //!   polygons, rectangles, circles, arcs, curves and text, in groups that move, turn and scale, each [`Shape`] with
 //!   an optional id, which a click on it names in the `send` events the item's `do` records.
+//! - A scene is a 3D view (canvas #22, [`scene`]): models the store holds, GLBs or glTFs named by their hashes and
+//!   read as they are put ([`read_model`]), a glTF's files in the store too, named by their store names
+//!   ([`ModelFile`]), placed in metres and seen through an orbit camera.
 //! - A board holds notes beside it, never in a revision: remarks fixed to the board, to one of its items or to a pixel
 //!   of an image item, each a [`Note`], by the person in the canvas's window or by the session's agent, which
 //!   writes one with `note_add` and reads them all with `note_list` ([`NoteList`]). A note of the person's reaches the
@@ -112,6 +115,7 @@ mod patch;
 mod place;
 mod reply;
 mod request;
+pub mod scene;
 pub mod sound;
 pub mod span;
 mod stand_in;
@@ -151,6 +155,12 @@ pub use reply::{
     StateRead, StateWritten, Status, Watching, WindowStatus,
 };
 pub use request::{Call, Request, Size, read_call};
+pub use scene::{
+    CameraAt, CameraField, CameraValue, Ground, GroundDisc, LightKind, ModelFacts, ModelFile,
+    ModelFiles, ModelFormat, ModelLights, ModelLightsWith, NodeGeometry, Scene, SceneCamera,
+    SceneNode, board_costs_past, board_decoded_failure, board_scenes_failure, board_scenes_problem,
+    no_files, read_model,
+};
 pub use sound::{
     ChimeKind, Sound, SoundFacts, SoundFormat, SoundSource, SoundTransport, Tone, ToneShape,
     read_sound, sound_use_problems,

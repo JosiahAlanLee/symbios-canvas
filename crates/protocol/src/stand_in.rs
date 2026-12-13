@@ -19,9 +19,11 @@ use crate::Id;
 /// {"click": "tempo", "at": [0.25, 0.5]}
 /// {"click": "intro", "link": "open"}
 /// {"drag": "bars", "from": [0.5, 0.5], "to": [0.9, 0.5]}
+/// {"drag": "view", "from": [0.5, 0.5], "to": [0.6, 0.5], "shift": true}
 /// {"type": "a note"}
 /// {"key": "Enter", "ctrl": true}
 /// {"scroll": "feed", "by": [0, 400]}
+/// {"scroll": "view", "by": [0, 200], "ctrl": true}
 /// {"note": "Less shine here.", "on": "photo", "at": [0.25, 0.5]}
 /// {"rate": "helpful"}
 /// {"chat": "chat", "text": "Yes, go ahead."}
@@ -46,7 +48,8 @@ pub enum Step {
         /// The link's name, one of the item's `links` that a span names.
         link: Id,
     },
-    /// A press at a spot of the item's control, a move to another with the button held, and a release there.
+    /// A press at a spot of the item's control, a move to another with the button held, and a release there. On a
+    /// scene (canvas #22) it turns the camera as the person's drag does: it orbits, or with `shift` it pans.
     Drag {
         /// The item.
         item: Id,
@@ -54,6 +57,8 @@ pub enum Step {
         from: [f64; 2],
         /// Where the release is.
         to: [f64; 2],
+        /// Whether Shift is held, which pans a scene's camera rather than orbiting it. Since 0.1.0.
+        shift: bool,
     },
     /// Text typed into what has the keyboard focus, as a field has it after a click into it.
     Type {
@@ -70,14 +75,19 @@ pub enum Step {
         shift: bool,
     },
     /// The mouse wheel turned with the pointer over the item, at the centre of the part of it in sight, which moves
-    /// the scrolling region under the pointer by `by` points, as far as it goes.
+    /// the scrolling region under the pointer by `by` points, as far as it goes. Over a scene (canvas #22) it zooms the
+    /// camera instead once a step pressed on the scene, until the pointer leaves it, as the person's wheel does; with
+    /// `ctrl` it always zooms a scene, and scrolls nothing.
     Scroll {
         /// The item, of any kind.
         item: Id,
         /// How far the region's content moves, `[dx, dy]` in points: a positive `dy` brings what is further down into
         /// sight. Every scrolling region scrolls up and down only, so `dx` moves nothing yet: it is kept for regions
-        /// that scroll sideways. Each at most [`Step::MOST_SCROLL`] either way.
+        /// that scroll sideways. Each at most [`Step::MOST_SCROLL`] either way. A positive `dy`, the wheel turned
+        /// toward the person, takes a scene's camera farther away.
         by: [f64; 2],
+        /// Whether Ctrl is held, which zooms a scene under the pointer. Since 0.1.0.
+        ctrl: bool,
     },
     /// A note written as the person writes one in the window's panel of notes, by the stand-in: on the board, on the
     /// item `on`, or at the pixel of the image `on` that the spot `at` falls on, once its picture is there; on the
@@ -245,9 +255,9 @@ impl TryFrom<StepWire> for Step {
         };
         let besides: &[&str] = match *name {
             "click" => &["at", "link"],
-            "drag" => &["from", "to"],
+            "drag" => &["from", "to", "shift"],
             "key" => &["ctrl", "shift"],
-            "scroll" => &["by"],
+            "scroll" => &["by", "ctrl"],
             "note" => &["on", "at"],
             "chat" => &["text"],
             _ => &[],
@@ -301,6 +311,7 @@ impl TryFrom<StepWire> for Step {
             return Ok(Self::Scroll {
                 item,
                 by: scrolled(wire.by.ok_or("a `scroll` step needs `by`")?)?,
+                ctrl: wire.ctrl,
             });
         }
         if let Some(text) = wire.note {
@@ -346,6 +357,7 @@ impl TryFrom<StepWire> for Step {
                     "the control",
                     wire.to.ok_or("a `drag` step needs `to`")?,
                 )?,
+                shift: wire.shift,
             },
             (_, _, Some(text), _) => Self::Type { text },
             (_, _, _, Some(key)) => Self::Key {
@@ -395,10 +407,16 @@ impl From<Step> for StepWire {
                 wire.click = Some(item);
                 wire.link = Some(link);
             }
-            Step::Drag { item, from, to } => {
+            Step::Drag {
+                item,
+                from,
+                to,
+                shift,
+            } => {
                 wire.drag = Some(item);
                 wire.from = Some(from);
                 wire.to = Some(to);
+                wire.shift = shift;
             }
             Step::Type { text } => wire.typed = Some(text),
             Step::Key { key, ctrl, shift } => {
@@ -406,9 +424,10 @@ impl From<Step> for StepWire {
                 wire.ctrl = ctrl;
                 wire.shift = shift;
             }
-            Step::Scroll { item, by } => {
+            Step::Scroll { item, by, ctrl } => {
                 wire.scroll = Some(item);
                 wire.by = Some(by);
+                wire.ctrl = ctrl;
             }
             Step::Note { text, on, at } => {
                 wire.note = Some(text);
@@ -467,8 +486,18 @@ mod tests {
                     item: id("bars"),
                     from: [0.5, 0.5],
                     to: [1.0, 0.0],
+                    shift: false,
                 },
                 json!({"drag": "bars", "from": [0.5, 0.5], "to": [1.0, 0.0]}),
+            ),
+            (
+                Step::Drag {
+                    item: id("view"),
+                    from: [0.5, 0.5],
+                    to: [0.6, 0.5],
+                    shift: true,
+                },
+                json!({"drag": "view", "from": [0.5, 0.5], "to": [0.6, 0.5], "shift": true}),
             ),
             (
                 Step::Type {
@@ -488,13 +517,23 @@ mod tests {
                 Step::Scroll {
                     item: id("feed"),
                     by: [0.0, 400.0],
+                    ctrl: false,
                 },
                 json!({"scroll": "feed", "by": [0.0, 400.0]}),
             ),
             (
                 Step::Scroll {
+                    item: id("view"),
+                    by: [0.0, 200.0],
+                    ctrl: true,
+                },
+                json!({"scroll": "view", "by": [0.0, 200.0], "ctrl": true}),
+            ),
+            (
+                Step::Scroll {
                     item: id("wide"),
                     by: [-Step::MOST_SCROLL, 0.5],
+                    ctrl: false,
                 },
                 json!({"scroll": "wide", "by": [-Step::MOST_SCROLL, 0.5]}),
             ),
@@ -588,6 +627,14 @@ mod tests {
             (
                 json!({"type": "x", "shift": true}),
                 "a `type` step has no `shift`",
+            ),
+            (
+                json!({"drag": "a", "from": [0, 0], "to": [1, 1], "ctrl": true}),
+                "a `drag` step has no `ctrl`",
+            ),
+            (
+                json!({"scroll": "a", "by": [0, 1], "shift": true}),
+                "a `scroll` step has no `shift`",
             ),
             (json!({"drag": "a", "from": [0, 0]}), "needs `to`"),
             (json!({"click": "a", "at": [0.5, 1.5]}), "each from 0 to 1"),

@@ -496,7 +496,9 @@ static COMMANDS: [Command; 41] = [
         does: "put an item on one of the session's boards, its content read from a file or stdin, or named with \
                --hash as a content the canvas's store holds, which `canvas content put` keeps; a put on an item the \
                board has replaces it in its place. A sound's WAV or OGG file is kept in the store first, and the \
-               item names it by its hash. `canvas kinds` lists the kinds",
+               item names it by its hash. A scene is read from its JSON, each node's `file`, a GLB or a glTF, \
+               kept in the store first with the files beside a glTF that it names, and named by its hash, as `board \
+               apply` does. `canvas kinds` lists the kinds",
         example: "canvas item put plan intro --kind markdown --file intro.md --title \"Where we are\"",
         runs: Runs::Item(OnItem::Put),
     },
@@ -613,7 +615,12 @@ static COMMANDS: [Command; 41] = [
         does: "keep a content in the canvas's store, read from a file or stdin and checked as its kind, as `item \
                put` reads it, and print its hash and size; `item put --hash` then names it on any board without \
                sending it again. A content the store holds already is not written again. The store is the \
-               canvas's, so it names no session",
+               canvas's, so it names no session. --kind model keeps a scene's model, a GLB or a glTF, checked as \
+               the canvas checks one before it is sent, and a scene's node names it by the hash: {\"model\": \
+               \"<hash>\"}. A glTF's buffers and images are inside it as `data:` URIs, or files beside it in its \
+               folder or a subfolder, which are kept first, each by its hash, and named in the glTF by their store \
+               names, `<hash>.bin`, `<hash>.png` or `<hash>.jpg`, in place of their paths; a URL, an absolute path \
+               or a `..` is refused, as the command line follows paths in the glTF's folder alone",
         example: "canvas content put --kind image --file figure.png",
         runs: Runs::Content(OnContent::Put),
     },
@@ -1549,6 +1556,49 @@ fn item(on: OnItem, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Fa
                     }
                     content::stored_sound(hash)
                 }
+                // A scene's models go to the canvas's store first, those it lacks, each named by its hash in its node
+                // (canvas #22): the scene is held as it is put.
+                Source::File(_) | Source::Stdin if kind == "scene" => {
+                    if alt.is_some() {
+                        return Err(refused(
+                            takes,
+                            "`--alt` is for an image, and this item is a scene".to_owned(),
+                        ));
+                    }
+                    let path = match from {
+                        Source::File(path) => Some(path),
+                        _ => None,
+                    };
+                    let (content, files) = content::load_scene(path, env)?;
+                    // Each model, and the files beside a glTF that it names, each content once.
+                    let mut named = std::collections::HashSet::new();
+                    let mut puts: Vec<document::Named> = Vec::new();
+                    for file in files {
+                        let beside = file
+                            .beside
+                            .into_iter()
+                            .map(|beside| (beside.hash, content::BESIDE, beside.path));
+                        let model = (file.hash, content::MODEL, file.path);
+                        for (hash, kind, path) in std::iter::once(model).chain(beside) {
+                            if named.insert(hash.clone()) {
+                                puts.push(document::Named {
+                                    hash,
+                                    kind: kind.to_owned(),
+                                    path,
+                                    at: file.at.clone(),
+                                    item: item.clone(),
+                                    held: None,
+                                });
+                            }
+                        }
+                    }
+                    let files = puts;
+                    let socket = socket_path(|name| env.var(name))?;
+                    if let Some(refusal) = put_lacking(&socket, &files, env, first_problem)? {
+                        return Ok(refusal);
+                    }
+                    content
+                }
                 Source::File(path) => content::load(kind, Some(path), alt, env)?,
                 Source::Stdin => content::load(kind, None, alt, env)?,
                 Source::Hash(hash) => content::named(kind, hash, alt)?,
@@ -1573,6 +1623,19 @@ fn item(on: OnItem, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Fa
     let session = session(words, env)?;
     let socket = socket_path(|name| env.var(name))?;
     ask(&socket, &Call::new(session, request))
+}
+
+/// The failure of the first of `problems`, of which there is at least one, as a command that reads no document says
+/// it: a model file of a scene `item put` reads that changed before it was sent.
+fn first_problem(problems: Vec<Problem>) -> Failure {
+    match problems.into_iter().next() {
+        Some(problem) => Failure::new(problem.code, problem.message, problem.hint),
+        None => Failure::new(
+            Code::Internal,
+            "a put was refused with no problem",
+            "this is a bug in the command line: report it with the command",
+        ),
+    }
 }
 
 /// Where a command reads a content from: `--file`, `--stdin`, or, for a command that takes it, `--hash`, which names
@@ -1625,7 +1688,8 @@ fn source<'a>(takes: &Takes, words: &'a Words) -> Result<Source<'a>, Failure> {
 }
 
 /// A content command, for the canvas's store, which is no session's: `content put` keeps a content read and checked
-/// as its kind, as `item put` reads it, and `content has` asks which hashes the store lacks.
+/// as its kind, as `item put` reads it, a glTF's files beside it first, those the store lacks (canvas #22), and
+/// `content has` asks which hashes the store lacks.
 fn in_store(on: OnContent, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
     let request = match on {
         OnContent::Put => {
@@ -1633,13 +1697,37 @@ fn in_store(on: OnContent, takes: &Takes, words: &Words, env: &Env) -> Result<Re
                 refused(
                     takes,
                     format!(
-                        "`content put` needs --kind, one of {}: the content is checked as its kind, and kept as an \
-                         item of the kind keeps it",
-                        Content::KINDS.join(", ")
+                        "`content put` needs --kind, one of {}, or `{}` for a scene's model: the content is checked \
+                         as its kind, and kept as an item of the kind keeps it",
+                        Content::KINDS.join(", "),
+                        content::MODEL
                     ),
                 )
             })?;
             let bytes = match source(takes, words)? {
+                Source::File(path) if kind == content::MODEL => {
+                    let model = content::load_model(Some(path), env)?;
+                    // The files beside a glTF go first: no item names them, so a problem with one is said of the
+                    // model's file.
+                    let item = Id::new(content::MODEL)?;
+                    let files: Vec<document::Named> = model
+                        .beside
+                        .into_iter()
+                        .map(|beside| document::Named {
+                            hash: beside.hash,
+                            kind: content::BESIDE.to_owned(),
+                            path: beside.path,
+                            at: path.to_owned(),
+                            item: item.clone(),
+                            held: None,
+                        })
+                        .collect();
+                    let socket = socket_path(|name| env.var(name))?;
+                    if let Some(refusal) = put_lacking(&socket, &files, env, first_problem)? {
+                        return Ok(refusal);
+                    }
+                    model.bytes
+                }
                 Source::File(path) => content::load_stored(kind, Some(path), None, env)?,
                 Source::Stdin => content::load_stored(kind, None, None, env)?,
                 Source::Hash(_) => {
@@ -3775,13 +3863,20 @@ mod tests {
             if symbios_canvas_protocol::Control::KINDS.contains(&info.kind.as_str())
                 || info.kind == "feed"
             {
-                // Only a document or a patch puts a control or a feed: no file holds one, and `canvas item put`
-                // puts none.
+                // Only a document or a patch puts a control or a feed: no file holds one, and `canvas item put` puts
+                // none.
                 assert!(
                     from.contains("canvas board apply") && !from.contains("--hash"),
                     "{kind}"
                 );
                 assert_eq!(kind.get("options"), None, "{kind}");
+            } else if info.kind == "scene" {
+                // A scene is read from its JSON, and held as it is put: no hash names one.
+                assert!(
+                    from.contains("as a file or stdin") && !from.contains("--hash"),
+                    "{kind}"
+                );
+                assert_eq!(kind["options"], json!(["--title", "--caption"]));
             } else {
                 assert!(from.contains("--hash"), "{kind}");
                 assert_eq!(kind["options"][0], "--title");
@@ -3823,7 +3918,7 @@ mod tests {
             .map(|kind| kind["kind"].as_str().unwrap())
             .collect();
         let mut lesser_kinds = vec![
-            "text", "markdown", "image", "styled", "code", "draw", "sound", "feed",
+            "text", "markdown", "image", "styled", "code", "draw", "sound", "scene", "feed",
         ];
         lesser_kinds.extend(symbios_canvas_protocol::Control::KINDS);
         assert_eq!(names, lesser_kinds);
@@ -7677,5 +7772,278 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    /// The commands of `calls`, in their order.
+    fn commands_of(calls: &[Value]) -> Vec<&str> {
+        calls
+            .iter()
+            .map(|call| call["request"]["command"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn content_put_of_a_model_sends_the_files_bytes_once_they_read_as_the_canvas_reads_a_model() {
+        let dir = TestDir::new("content-put-model");
+        let socket = dir.join("c.sock");
+        let model = dir.join("triangle.glb");
+        let bytes = content::tests::triangle_glb(&[]);
+        fs::write(&model, &bytes).unwrap();
+        let draco = dir.join("draco.glb");
+        fs::write(
+            &draco,
+            content::tests::triangle_glb(&["KHR_draco_mesh_compression"]),
+        )
+        .unwrap();
+        let hash = ContentHash::of(&bytes).to_string();
+        let kept = json!({"ok": true, "result": {"hash": hash, "size": bytes.len()}}).to_string();
+        let canvas = stand_in(&socket, &kept);
+        let env = Env::new([("CANVAS_SOCKET", socket.clone().into_os_string())], None);
+
+        let output = run(
+            &args(&[
+                "content",
+                "put",
+                "--kind",
+                "model",
+                "--file",
+                model.to_str().unwrap(),
+            ]),
+            &env,
+        );
+        let sent: Value = serde_json::from_str(&canvas.join().unwrap()).unwrap();
+        assert_eq!(sent["request"]["command"], "content_put");
+        let sent: Vec<u8> = serde_json::from_value::<Bytes>(sent["request"]["bytes"].clone())
+            .unwrap()
+            .0;
+        assert_eq!(sent, bytes);
+        assert_eq!(output.line().unwrap(), kept);
+
+        // A model the canvas would refuse is refused before any call: no canvas listens now.
+        let refused = run(
+            &args(&[
+                "content",
+                "put",
+                "--kind",
+                "model",
+                "--file",
+                draco.to_str().unwrap(),
+            ]),
+            &env,
+        );
+        let draco = failure(&refused);
+        assert_eq!(draco.code, Code::BadContent);
+        assert!(
+            draco
+                .message
+                .contains("`KHR_draco_mesh_compression`, Draco mesh compression"),
+            "{draco:?}"
+        );
+        // A scene is held as it is put: the store keeps none.
+        let scene = run(
+            &args(&[
+                "content",
+                "put",
+                "--kind",
+                "scene",
+                "--file",
+                model.to_str().unwrap(),
+            ]),
+            &env,
+        );
+        assert_eq!(failure(&scene).code, Code::BadArguments);
+        let unknown = run(
+            &args(&["content", "put", "--file", model.to_str().unwrap()]),
+            &env,
+        );
+        assert!(
+            failure(&unknown)
+                .message
+                .contains("or `model` for a scene's model")
+        );
+    }
+
+    #[test]
+    fn item_put_of_a_scene_keeps_the_models_its_nodes_name_by_file_first_and_names_each_by_its_hash()
+     {
+        let dir = TestDir::new("item-put-scene");
+        let socket = dir.join("c.sock");
+        let model = dir.join("triangle.glb");
+        let bytes = content::tests::triangle_glb(&[]);
+        fs::write(&model, &bytes).unwrap();
+        let hash = ContentHash::of(&bytes).to_string();
+        let scene = dir.join("scene.json");
+        fs::write(
+            &scene,
+            json!({"nodes": [{"file": model.to_str().unwrap(), "turn": 30}], "size": [320, 200]})
+                .to_string(),
+        )
+        .unwrap();
+        let lacking = hash.clone();
+        let canvas = canvas_by_command(&socket, 3, move |call| {
+            let result = match call["request"]["command"].as_str().unwrap() {
+                "content_has" => json!({"lacking": [lacking]}),
+                "content_put" => json!({"hash": lacking, "size": 136}),
+                "item_put" => {
+                    json!({"board": "plan", "item": "view", "revision": 2, "replaced": false})
+                }
+                other => panic!("the command line sent `{other}`"),
+            };
+            json!({"ok": true, "result": result}).to_string()
+        });
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.clone().into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+
+        let output = run(
+            &args(&[
+                "item",
+                "put",
+                "plan",
+                "view",
+                "--kind",
+                "scene",
+                "--file",
+                scene.to_str().unwrap(),
+                "--title",
+                "The model",
+            ]),
+            &env,
+        );
+
+        assert!(output.is_ok(), "{:?}", output.answer());
+        let calls = canvas.join().unwrap();
+        assert_eq!(
+            commands_of(&calls),
+            ["content_has", "content_put", "item_put"]
+        );
+        assert_eq!(calls[0]["request"]["hashes"], json!([hash]));
+        assert_eq!(
+            calls[2]["request"]["item"],
+            json!({"id": "view", "title": "The model", "content": {"kind": "scene",
+                "nodes": [{"model": hash, "turn": 30.0}], "size": [320.0, 200.0]}})
+        );
+        // A scene by hash, or one with words for an image, is refused before any call.
+        let env = Env::new([("CANVAS_SOCKET", dir.join("none.sock"))], None);
+        for line in [
+            &[
+                "item", "put", "plan", "view", "--kind", "scene", "--hash", &hash,
+            ][..],
+            &[
+                "item",
+                "put",
+                "plan",
+                "view",
+                "--kind",
+                "scene",
+                "--file",
+                scene.to_str().unwrap(),
+                "--alt",
+                "a",
+            ],
+        ] {
+            assert_eq!(
+                failure(&run(&args(line), &env)).code,
+                Code::BadArguments,
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_documents_scene_and_canvas_show_of_a_model_send_the_model_once_and_name_it_by_its_hash() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = TestDir::new("show-model");
+        let socket = dir.join("c.sock");
+        let model = dir.join("chair.glb");
+        let bytes = content::tests::triangle_glb(&[]);
+        fs::write(&model, &bytes).unwrap();
+        let hash = ContentHash::of(&bytes).to_string();
+        let path = model.to_str().unwrap().to_owned();
+        let document = dir.join("room.json");
+        fs::write(
+            &document,
+            json!({"items": [{"id": "room", "content": {"kind": "scene",
+                "nodes": [{"id": "a", "file": path}, {"id": "b", "file": path, "move": [2, 0, 0]}]}}]})
+            .to_string(),
+        )
+        .unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let lacking = hash.clone();
+        let canvas = canvas_by_command(&socket, 5, move |call| {
+            let result = match call["request"]["command"].as_str().unwrap() {
+                "content_has" if asked.fetch_add(1, Ordering::SeqCst) == 0 => {
+                    json!({"lacking": [lacking]})
+                }
+                "content_has" => json!({"lacking": []}),
+                "content_put" => json!({"hash": lacking, "size": 136}),
+                "board_apply" => {
+                    json!({"board": "b", "revision": 1, "created": true, "changed": true})
+                }
+                other => panic!("the command line sent `{other}`"),
+            };
+            json!({"ok": true, "result": result}).to_string()
+        });
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.clone().into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+
+        let applied = run(
+            &args(&[
+                "board",
+                "apply",
+                "room",
+                "--file",
+                document.to_str().unwrap(),
+            ]),
+            &env,
+        );
+        let shown = run(&args(&["show", &path]), &env);
+
+        assert!(applied.is_ok(), "{:?}", applied.answer());
+        let calls = canvas.join().unwrap();
+        assert_eq!(
+            commands_of(&calls),
+            [
+                "content_has",
+                "content_put",
+                "board_apply",
+                "content_has",
+                "board_apply"
+            ],
+            "the model travels once"
+        );
+        assert_eq!(
+            calls[0]["request"]["hashes"],
+            json!([hash]),
+            "asked for once"
+        );
+        assert_eq!(
+            calls[2]["request"]["items"][0]["content"],
+            json!({"kind": "scene", "nodes": [{"id": "a", "model": hash}, {"id": "b", "model": hash,
+                "move": [2.0, 0.0, 0.0]}]})
+        );
+        // `canvas show` shows the model alone, in a scene that frames it.
+        assert_eq!(
+            calls[4]["request"]["items"],
+            json!([{"id": "chair", "title": "chair.glb", "content": {"kind": "scene", "nodes": [{"model": hash}]}}])
+        );
+        let Answer::Done(result) = shown.answer() else {
+            panic!("not shown: {shown:?}");
+        };
+        assert_eq!(
+            result["files"],
+            json!([{"file": path, "item": "chair", "kind": "scene"}])
+        );
     }
 }

@@ -49,6 +49,7 @@ use symbios_canvas_protocol::clock::{
 };
 use symbios_canvas_protocol::control::Shows;
 use symbios_canvas_protocol::expression::{Holder, PastCap, live_failure, past_board_cap};
+use symbios_canvas_protocol::scene::MAX_BOARD_SCENES;
 use symbios_canvas_protocol::sound::{
     SoundTransport, actions_sounds, item_sound_failure, item_sounds, layout_sounds,
     layout_sounds_without, no_such_sound,
@@ -59,8 +60,9 @@ use symbios_canvas_protocol::{
     BoardRemoved, BoardSummary, By, Change, ClockRead, Code, Failure, HeldContent, HeldItem, Id,
     ItemRemoved, ItemSet, ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_CLOCKS, MAX_KEYS,
     MAX_NOTES, MAX_STATE_NAMES, MAX_WHENS, Node, NoteList, NoteRemoved, Problem, Span, State,
-    StateRead, StateType, StateValue, StateWritten, Track, Transition, When, check_label,
-    check_marks_kind, check_note, check_say, check_state_change, check_state_len, past_board_marks,
+    StateRead, StateType, StateValue, StateWritten, Track, Transition, When, board_costs_past,
+    board_scenes_failure, check_label, check_marks_kind, check_note, check_say, check_state_change,
+    check_state_len, past_board_marks,
 };
 
 use crate::clocks::{Due, LOOK_AHEAD, Run, cues_play_sound, plays_sound};
@@ -2126,10 +2128,21 @@ impl<'b> Draft<'b> {
         self.items.len() + self.stand_ins.len()
     }
 
+    /// How many scenes the draft has, those it stands in for counted.
+    fn scenes(&self) -> usize {
+        self.items
+            .iter()
+            .map(|held| held.content.kind())
+            .chain(self.stand_ins.iter().map(|(_, kind)| *kind))
+            .filter(|kind| *kind == "scene")
+            .count()
+    }
+
     /// Puts an item in place of the item of its id, which keeps its place, or at the end; a board that holds
-    /// [`MAX_BOARD_ITEMS`] takes no new item, and an item of another kind takes the place of a sound item only once
-    /// nothing of the board names the sound ([`Draft::names_sound`]), [`Code::BadDocument`] otherwise. Answers whether
-    /// it replaced one.
+    /// [`MAX_BOARD_ITEMS`] takes no new item, one that holds [`MAX_BOARD_SCENES`] scenes no new scene, and no scene
+    /// that takes what its scenes cost together past their caps ([`board_costs_past`]), [`Code::TooLarge`], and an
+    /// item of another kind takes the place of a sound item only once nothing of the board names the sound
+    /// ([`Draft::names_sound`]), [`Code::BadDocument`] otherwise. Answers whether it replaced one.
     fn put(&mut self, item: HeldItem) -> Result<bool, Failure> {
         if !matches!(item.content, HeldContent::Sound { .. })
             && self.kind_of(&item.id) == Some("sound")
@@ -2150,6 +2163,28 @@ impl<'b> Draft<'b> {
                     item.content.kind()
                 ),
             ));
+        }
+        if matches!(item.content, HeldContent::Scene { .. })
+            && self.kind_of(&item.id) != Some("scene")
+            && self.scenes() >= MAX_BOARD_SCENES
+        {
+            return Err(board_scenes_failure());
+        }
+        if matches!(item.content, HeldContent::Scene { .. }) {
+            let scenes = self
+                .items
+                .iter()
+                .filter(|held| held.id != item.id)
+                .chain(std::iter::once(&item))
+                .filter_map(|held| match &held.content {
+                    HeldContent::Scene { nodes, models, .. } => {
+                        Some(((), nodes.as_slice(), models))
+                    }
+                    _ => None,
+                });
+            if let Some(((), failure)) = board_costs_past(scenes) {
+                return Err(failure);
+            }
         }
         self.stand_ins.retain(|(stand_in, _)| *stand_in != item.id);
         if let Some(held) = self.items.iter_mut().find(|held| held.id == item.id) {
@@ -2198,6 +2233,11 @@ impl<'b> Draft<'b> {
             shows
                 .check(declared(shows.name))
                 .map_err(|failure| ("content.value".to_owned(), failure))?;
+        }
+        for (place, shows) in scene_shows(&item.content) {
+            shows
+                .check(declared(shows.name))
+                .map_err(|failure| (place, failure))?;
         }
         check_uses("do", &item.actions, declared).map_err(|failure| ("do".to_owned(), failure))?;
         for (name, actions) in &item.links.0 {
@@ -2620,20 +2660,23 @@ impl<'b> Draft<'b> {
             }
         }
         for held in &self.items {
-            let HeldContent::Control(control) = &held.content else {
-                continue;
+            let shown = match &held.content {
+                HeldContent::Control(control) => control.shows().into_iter().collect(),
+                content => scene_shows(content)
+                    .into_iter()
+                    .map(|(_, shows)| shows)
+                    .collect::<Vec<_>>(),
             };
-            let Some(shows) = control.shows() else {
-                continue;
-            };
-            match names.get(shows.name) {
-                Some(None) if self.state.contains_key(shows.name) => {
-                    return Err(shown_by(&held.id, shows, None));
+            for shows in shown {
+                match names.get(shows.name) {
+                    Some(None) if self.state.contains_key(shows.name) => {
+                        return Err(shown_by(&held.id, shows, None));
+                    }
+                    Some(Some(start)) if start.type_of() != shows.needs => {
+                        return Err(shown_by(&held.id, shows, Some(start.type_of())));
+                    }
+                    _ => {}
                 }
-                Some(Some(start)) if start.type_of() != shows.needs => {
-                    return Err(shown_by(&held.id, shows, Some(start.type_of())));
-                }
-                _ => {}
             }
         }
         let added = names
@@ -2953,28 +2996,48 @@ fn named_by(what: &str, used: &Use<'_>, given: Option<StateType>) -> Failure {
     Failure::new(Code::BadDocument, message, hint)
 }
 
+/// The values of the board's state the camera of `content` names, when it is a scene, each with the place of the field
+/// that names it in its item, such as `content.camera.yaw` (canvas #22).
+fn scene_shows(content: &HeldContent) -> Vec<(String, Shows<'_>)> {
+    match content {
+        HeldContent::Scene {
+            camera: Some(camera),
+            ..
+        } => camera.shows(),
+        _ => Vec::new(),
+    }
+}
+
 /// The failure for a `state` change that declares a name no more, when `given` is `None`, or gives it a starting value
-/// of the type `given`, while the control `item` shows it as `shows` says.
+/// of the type `given`, while the control `item` shows it as `shows` says, or the camera of the scene `item` follows
+/// it.
 fn shown_by(item: &Id, shows: Shows<'_>, given: Option<StateType>) -> Failure {
     let Shows { kind, name, needs } = shows;
+    let (what, verb, noun) = if kind == "scene" {
+        (
+            format!("the camera of the scene `{item}`"),
+            "follows",
+            "scene",
+        )
+    } else {
+        (format!("the {kind} control `{item}`"), "shows", "control")
+    };
     let (message, hint) = match given {
         None => (
+            format!("the change declares `{name}` no more, and {what} {verb} it"),
             format!(
-                "the change declares `{name}` no more, and the {kind} control `{item}` shows it"
-            ),
-            format!(
-                "remove the control `{item}`, or put it on another value, before this change; or keep `{name}` \
+                "remove the {noun} `{item}`, or put it on another value, before this change; or keep `{name}` \
                  declared"
             ),
         ),
         Some(given) => (
             format!(
-                "the change makes `{name}` {}, and the {kind} control `{item}` shows {}",
+                "the change makes `{name}` {}, and {what} {verb} {}",
                 given.a_value(),
                 needs.a_value()
             ),
             format!(
-                "give `{name}` a starting value of the control's type, or remove the control `{item}`, or put it on \
+                "give `{name}` a starting value of the {noun}'s type, or remove the {noun} `{item}`, or put it on \
                  another value, before this change"
             ),
         ),
@@ -3443,6 +3506,251 @@ mod tests {
         assert_eq!(
             boards.find(&id("s1"), &id("plan")).unwrap().items.len(),
             MAX_BOARD_ITEMS
+        );
+    }
+
+    /// A scene item `item` of one box, held as the canvas holds it.
+    fn held_scene(item: &str) -> HeldItem {
+        HeldItem {
+            content: HeldContent::Scene {
+                nodes: vec![symbios_canvas_protocol::SceneNode::new(
+                    symbios_canvas_protocol::NodeGeometry::Box([1.0; 3]),
+                )],
+                camera: None,
+                orbit: None,
+                size: None,
+                background: None,
+                ground: None,
+                ambient: None,
+                tonemapping: None,
+                models: Default::default(),
+                bounds: Some([[-0.5; 3], [0.5; 3]]),
+            },
+            ..held(item, "a")
+        }
+    }
+
+    #[test]
+    fn a_board_of_sixteen_scenes_takes_no_new_scene_by_a_put_or_a_patch_but_they_can_still_be_replaced()
+     {
+        let mut boards = Boards::default();
+        boards.make(&id("s1"), &id("plan"), "The plan").unwrap();
+        boards
+            .put_item(&id("s1"), &id("plan"), held("words", "a"))
+            .unwrap();
+        for number in 0..MAX_BOARD_SCENES {
+            boards
+                .put_item(&id("s1"), &id("plan"), held_scene(&format!("v{number}")))
+                .unwrap();
+        }
+        let refused = boards
+            .put_item(&id("s1"), &id("plan"), held_scene("one-more"))
+            .unwrap_err();
+        assert_eq!(refused, board_scenes_failure());
+        assert_eq!(refused.code, Code::TooLarge);
+        // A text in place of a scene is refused too, and a scene in place of a scene is not.
+        assert_eq!(
+            boards
+                .put_item(&id("s1"), &id("plan"), held_scene("words"))
+                .unwrap_err(),
+            board_scenes_failure()
+        );
+        assert!(
+            boards
+                .put_item(&id("s1"), &id("plan"), held_scene("v0"))
+                .unwrap()
+                .replaced
+        );
+        // A patch that takes a scene away first has room for one more, and one that brings two has not.
+        let scene_put = |item: &str| {
+            Change::Put(Item {
+                content: serde_json::from_value(
+                    serde_json::json!({"kind": "scene", "nodes": [{"box": [1, 1, 1]}]}),
+                )
+                .unwrap(),
+                ..match put(item) {
+                    Change::Put(item) => item,
+                    _ => unreachable!("a put"),
+                }
+            })
+        };
+        let changes = [
+            Change::Remove(id("v1")),
+            scene_put("new-a"),
+            scene_put("new-b"),
+        ];
+        let kept = vec![
+            Ok(None),
+            Ok(Some(held_scene("new-a"))),
+            Ok(Some(held_scene("new-b"))),
+        ];
+        let failure = boards
+            .patch(&id("s1"), &id("plan"), &changes, kept)
+            .unwrap_err();
+        let problems = failure.problems;
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].at, "changes[2]");
+        assert_eq!(problems[0].code, Code::TooLarge);
+        let changes = [Change::Remove(id("v1")), scene_put("new-a")];
+        let kept = vec![Ok(None), Ok(Some(held_scene("new-a")))];
+        boards
+            .patch(&id("s1"), &id("plan"), &changes, kept)
+            .unwrap();
+    }
+
+    /// A scene item `item` of `nodes`, as JSON, held as the canvas holds it with the facts of its models.
+    fn held_scene_of(
+        item: &str,
+        nodes: serde_json::Value,
+        models: BTreeMap<String, symbios_canvas_protocol::ModelFacts>,
+    ) -> HeldItem {
+        let HeldItem { content, .. } = held_scene(item);
+        let HeldContent::Scene {
+            camera,
+            orbit,
+            size,
+            background,
+            ground,
+            ambient,
+            tonemapping,
+            bounds,
+            ..
+        } = content
+        else {
+            unreachable!("a scene")
+        };
+        HeldItem {
+            content: HeldContent::Scene {
+                nodes: serde_json::from_value(nodes).unwrap(),
+                camera,
+                orbit,
+                size,
+                background,
+                ground,
+                ambient,
+                tonemapping,
+                models,
+                bounds,
+            },
+            ..held(item, "a")
+        }
+    }
+
+    #[test]
+    fn a_boards_scenes_together_take_no_scene_past_their_shadowed_lamps_or_triangles_by_a_put_or_a_patch()
+     {
+        let mut boards = Boards::default();
+        boards.make(&id("s1"), &id("plan"), "The plan").unwrap();
+        let lamps = |item: &str, count: usize| {
+            held_scene_of(
+                item,
+                serde_json::json!(vec![
+                    serde_json::json!({"light": "spot", "shadows": true});
+                    count
+                ]),
+                BTreeMap::new(),
+            )
+        };
+        for item in ["a", "b"] {
+            boards
+                .put_item(&id("s1"), &id("plan"), lamps(item, 4))
+                .unwrap();
+        }
+        let refused = boards
+            .put_item(&id("s1"), &id("plan"), lamps("c", 1))
+            .unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (
+                Code::TooLarge,
+                "the board's scenes hold 9 point and spot lights that cast shadows, their models' among them, \
+                 and a board's hold at most 8"
+            )
+        );
+        // A scene in place of one of them counts in its place.
+        assert!(
+            boards
+                .put_item(&id("s1"), &id("plan"), lamps("b", 4))
+                .unwrap()
+                .replaced
+        );
+        // A patch that takes one away first has room for a lamp more, and one that brings it beside them has not.
+        let scene_put = |item: &str| {
+            match put(item) {
+            Change::Put(put) => Change::Put(Item {
+                content: serde_json::from_value(
+                    serde_json::json!({"kind": "scene", "nodes": [{"light": "spot", "shadows": true}]}),
+                )
+                .unwrap(),
+                ..put
+            }),
+            _ => unreachable!("a put"),
+        }
+        };
+        let failure = boards
+            .patch(
+                &id("s1"),
+                &id("plan"),
+                &[scene_put("c")],
+                vec![Ok(Some(lamps("c", 1)))],
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure
+                .problems
+                .iter()
+                .map(|problem| (problem.at.as_str(), problem.code))
+                .collect::<Vec<_>>(),
+            [("changes[0]", Code::TooLarge)]
+        );
+        boards
+            .patch(
+                &id("s1"),
+                &id("plan"),
+                &[Change::Remove(id("a")), scene_put("c")],
+                vec![Ok(None), Ok(Some(lamps("c", 1)))],
+            )
+            .unwrap();
+        // Triangles drawn: two scenes of ten million each are the most, and a third's are past them.
+        let hash = symbios_canvas_protocol::ContentHash::of(b"model").to_string();
+        let facts = symbios_canvas_protocol::ModelFacts {
+            format: symbios_canvas_protocol::ModelFormat::Glb,
+            size: 1,
+            scene: 0,
+            triangles: 2_000_000,
+            entities: 2,
+            images: 0,
+            pixels: 0,
+            decoded: 1,
+            animations: 0,
+            suns: 0,
+            point_lights: 0,
+            spot_lights: 0,
+            bounds: [[-0.5; 3], [0.5; 3]],
+        };
+        let models = BTreeMap::from([(hash.clone(), facts)]);
+        let drawn = |item: &str, count: usize| {
+            held_scene_of(
+                item,
+                serde_json::json!(vec![serde_json::json!({"model": hash}); count]),
+                models.clone(),
+            )
+        };
+        let mut boards = Boards::default();
+        boards.make(&id("s1"), &id("plan"), "The plan").unwrap();
+        for item in ["a", "b"] {
+            boards
+                .put_item(&id("s1"), &id("plan"), drawn(item, 5))
+                .unwrap();
+        }
+        let refused = boards
+            .put_item(&id("s1"), &id("plan"), drawn("c", 1))
+            .unwrap_err();
+        assert!(
+            refused
+                .message
+                .starts_with("the board's scenes draw 22000000 triangles"),
+            "{refused:?}"
         );
     }
 
@@ -5351,6 +5659,112 @@ mod tests {
         );
         assert_eq!((picked.revision, picked.replaced), (2, false));
         assert_eq!(boards.find(&s1, &song).unwrap().items.len(), 1);
+    }
+
+    /// A scene item `item` of one box whose camera is `camera`, held as the canvas holds it.
+    fn scene_on(item: &str, camera: serde_json::Value) -> HeldItem {
+        let HeldContent::Scene {
+            nodes,
+            bounds,
+            models,
+            ..
+        } = held_scene(item).content
+        else {
+            panic!("a scene");
+        };
+        HeldItem {
+            content: HeldContent::Scene {
+                nodes,
+                camera: Some(Box::new(serde_json::from_value(camera).unwrap())),
+                orbit: None,
+                size: None,
+                background: None,
+                ground: None,
+                ambient: None,
+                tonemapping: None,
+                models,
+                bounds,
+            },
+            ..held(item, "a")
+        }
+    }
+
+    #[test]
+    fn a_scenes_camera_names_numbers_its_state_declares_and_no_change_takes_one_away_while_it_does()
+    {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        boards
+            .apply(
+                &s1,
+                &song,
+                stated(
+                    "Song",
+                    state_of([("yaw", number(30.0)), ("mood", text("calm"))]),
+                ),
+                false,
+            )
+            .unwrap();
+
+        let undeclared = boards
+            .put_item(&s1, &song, scene_on("view", json!({"pitch": "tilt"})))
+            .unwrap_err();
+        let retyped = boards
+            .put_item(
+                &s1,
+                &song,
+                scene_on("view", json!({"target": [0, "mood", 0]})),
+            )
+            .unwrap_err();
+        let put = boards
+            .put_item(
+                &s1,
+                &song,
+                scene_on("view", json!({"yaw": "yaw", "pitch": 10})),
+            )
+            .unwrap();
+        let taken_away = boards
+            .patch(
+                &s1,
+                &song,
+                &[Change::State(BTreeMap::from([(id("yaw"), None)]))],
+                vec![Ok(None)],
+            )
+            .unwrap_err();
+        let retyped_name = boards
+            .patch(
+                &s1,
+                &song,
+                &[Change::State(BTreeMap::from([(
+                    id("yaw"),
+                    Some(text("left")),
+                )]))],
+                vec![Ok(None)],
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            places(&undeclared),
+            [("item.content.camera.pitch", Code::NoSuchState)]
+        );
+        assert_eq!(
+            undeclared.problems[0].message,
+            "the scene's camera follows `tilt`, which the board's state does not declare"
+        );
+        assert_eq!(
+            places(&retyped),
+            [("item.content.camera.target[1]", Code::BadDocument)]
+        );
+        assert_eq!((put.revision, put.replaced), (2, false));
+        assert_eq!(places(&taken_away), [("changes[0]", Code::BadDocument)]);
+        assert_eq!(
+            taken_away.problems[0].message,
+            "the change declares `yaw` no more, and the camera of the scene `view` follows it"
+        );
+        assert_eq!(
+            retyped_name.problems[0].message,
+            "the change makes `yaw` text, and the camera of the scene `view` follows a number"
+        );
     }
 
     #[test]

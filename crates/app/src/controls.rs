@@ -47,6 +47,12 @@
 //! ([`Controls::with_transitions`]), on the window's page only: a snapshot and the stand-in draw a transition as it
 //! ends ([`crate::shown`]).
 //!
+//! So are the board's 3D views (canvas #22), each the camera of a scene as the pass has it ([`Controls::scene`]): a
+//! field that names a value of the board's state reads it and the person's orbit, pan and zoom set it, as a slider's
+//! move does, while a field given as a number, or left out, is turned in the window alone, kept in the egui context
+//! while the camera stays as it was put. The plain wheel zooms a view only from a press on it until the pointer leaves
+//! it, and scrolls the board before; Ctrl and the wheel, and a pinch, always zoom it ([`Hand`]).
+//!
 //! And how the board stands with the agent of its session (canvas #46), on the window's page and the stand-in's, not
 //! on a snapshot's: the mark of each item whose latest send waits or was just read, and whether each of the person's
 //! entries and notes was read ([`Controls::with_heard`]).
@@ -61,11 +67,12 @@ use symbios_canvas_protocol::clock::ClockNow;
 use symbios_canvas_protocol::control::{
     Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, TransportControl, shown,
 };
+use symbios_canvas_protocol::scene::{self, CAMERA_FIELDS, Pose};
 use symbios_canvas_protocol::sound::SoundTransport;
 use symbios_canvas_protocol::track::{KeyValue, Sample, Track, Transition};
 use symbios_canvas_protocol::{
-    Action, Control, Expression, HeldContent, HeldItem, Id, Keys, Live, MAX_LABEL_BYTES, Node,
-    Point, State, StateValue,
+    Action, CameraAt, CameraField, CameraValue, Control, Expression, HeldContent, HeldItem, Id,
+    Keys, Live, MAX_LABEL_BYTES, Node, Point, SceneCamera, State, StateValue,
 };
 
 use crate::actions::{Run, Trigger};
@@ -90,6 +97,9 @@ const MOST_DECIMALS: usize = 15;
 pub struct Controls<'v> {
     /// The board's values as the pass began.
     values: &'v State,
+    /// The starting values the board's state declares, which a 3D view's camera goes back to; none on a page drawn
+    /// without them.
+    starts: Option<&'v State>,
     /// Whether what the controls change counts: on the window's page and the stand-in's, not on a snapshot's.
     live: bool,
     /// What sets the board's widgets apart from those of other boards in the same egui context, so that a field's
@@ -134,6 +144,8 @@ pub struct Controls<'v> {
     /// Where each image was drawn in the pass, its picture's own place with its size in pixels, by its item's id, and
     /// whether its picture was there.
     images: HashMap<Id, (Place, bool)>,
+    /// Where each 3D view was drawn in the pass, its own place within its item's, by its item's id.
+    views: HashMap<Id, Place>,
     /// The board's session, which a feed's field names; none on a page drawn without feeds.
     session: Option<&'v Id>,
     /// The board's feeds, by their items' ids; none on a page drawn without them.
@@ -307,6 +319,9 @@ pub struct Drawn {
     /// Where each image was drawn, its picture's own place with its size in pixels ([`Place::pixels`]), by its item's
     /// id, and whether its picture was there, for the stand-in's note at a spot of it.
     pub images: HashMap<Id, (Place, bool)>,
+    /// Where each 3D view was drawn, its own place within its item's, by its item's id: where the stand-in's `scroll`
+    /// turns the wheel over it (canvas #22).
+    pub views: HashMap<Id, Place>,
     /// The lines sent in the fields of feeds, in order, each with its feed's id: the person's in the window, or the
     /// stand-in's ([`Controls::say`]).
     pub said: Vec<(Id, String)>,
@@ -327,6 +342,7 @@ impl<'v> Controls<'v> {
     pub fn live(values: &'v State, salt: egui::Id) -> Self {
         Self {
             values,
+            starts: None,
             live: true,
             salt,
             changed: State::new(),
@@ -346,6 +362,7 @@ impl<'v> Controls<'v> {
             picking: false,
             picked: None,
             images: HashMap::new(),
+            views: HashMap::new(),
             session: None,
             feeds: None,
             said: Vec::new(),
@@ -365,6 +382,15 @@ impl<'v> Controls<'v> {
         Self {
             live: false,
             ..Self::live(values, egui::Id::new("still"))
+        }
+    }
+
+    /// The controls, which bring a 3D view's camera that names values of the board's state back to `starts`, the
+    /// starting values the board's state declares ([`Controls::scene`]).
+    pub fn with_starts(self, starts: &'v State) -> Self {
+        Self {
+            starts: Some(starts),
+            ..self
         }
     }
 
@@ -631,6 +657,7 @@ impl<'v> Controls<'v> {
             no_value: self.no_value,
             picked: self.picked,
             images: self.images,
+            views: self.views,
             said: self.said,
             moved: self.moved,
             allow: self.allow,
@@ -951,6 +978,110 @@ impl<'v> Controls<'v> {
         if reached {
             self.pointed.insert(item.id.clone());
         }
+    }
+
+    /// The scene `item`, drawn at `place`: its camera's numbers as the pass has them, and the person's hand on it
+    /// (canvas #22). Each field that names a value of the board's state reads it, as a slider reads its `value`; a
+    /// field given as a number, or left out to frame the scene, is where the camera starts, turned by the person's
+    /// hand in the window alone ([`Own`]). On a page whose controls are live, and unless the scene's `orbit` is
+    /// false, the view takes the person's hand ([`turn`]), and is noted where it was drawn, as a control is,
+    /// so that the stand-in's `drag` and `scroll` reach it.
+    pub fn scene(&mut self, ui: &mut egui::Ui, item: &HeldItem, place: egui::Rect) -> Hand {
+        let HeldContent::Scene {
+            camera,
+            bounds,
+            orbit,
+            ..
+        } = &item.content
+        else {
+            return Hand::default();
+        };
+        let given = camera.as_deref().cloned().unwrap_or_default();
+        let id = self.salt.with(("scene", item.id.as_str()));
+        let own_id = id.with("own");
+        // The window's own turn of the camera, kept while the camera stays as it was put: a snapshot's page has none.
+        let own = if self.live {
+            ui.data(|data| data.get_temp::<Own>(own_id))
+                .filter(|own| own.given == given)
+                .map_or_else(CameraAt::default, |own| own.at)
+        } else {
+            CameraAt::default()
+        };
+        let at = self.camera_at(&given, &own);
+        self.views
+            .insert(item.id.clone(), Place::of(place, ui.clip_rect()));
+        if !self.live || *orbit == Some(false) {
+            return Hand {
+                camera: at,
+                focused: false,
+            };
+        }
+        let response = ui
+            .interact(place, id, egui::Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::Grab);
+        self.places
+            .insert(item.id.clone(), Place::of(place, ui.clip_rect()));
+        if reaches(&response) {
+            self.pointed.insert(item.id.clone());
+        }
+        let aspect = f64::from(place.width()) / f64::from(place.height().max(1.0));
+        let pose = scene::pose(&at, *bounds, aspect);
+        let Some(turn) = turn(ui, &response, pose, f64::from(place.height())) else {
+            return Hand {
+                camera: at,
+                focused: response.has_focus(),
+            };
+        };
+        let mut own = own;
+        match turn {
+            Turn::Moved(moved, fields) => {
+                for &field in fields {
+                    let Some(number) = moved.get(field) else {
+                        continue;
+                    };
+                    match given.value(field).and_then(CameraValue::name) {
+                        Some(name) => self.set(name, StateValue::Number(number)),
+                        None => own.set(field, Some(number)),
+                    }
+                }
+            }
+            Turn::Home => {
+                // Back where it starts: each named value to its starting value, a person's change like any other.
+                for (_, name) in given.follows() {
+                    if let Some(start) = self.starts.and_then(|starts| starts.get(name)) {
+                        self.set(name, start.clone());
+                    }
+                }
+                own = CameraAt::default();
+            }
+        }
+        ui.data_mut(|data| {
+            data.insert_temp(
+                own_id,
+                Own {
+                    given: given.clone(),
+                    at: own,
+                },
+            );
+        });
+        Hand {
+            camera: self.camera_at(&given, &own),
+            focused: response.has_focus(),
+        }
+    }
+
+    /// The numbers of the camera `given`, its names read with the values as the pass has them, and each field it does
+    /// not name as `own` turned it, where it did.
+    fn camera_at(&self, given: &SceneCamera, own: &CameraAt) -> CameraAt {
+        let mut at = given.at(|name| self.number_of(name));
+        for field in CAMERA_FIELDS {
+            if given.value(field).and_then(CameraValue::name).is_none()
+                && let Some(number) = own.get(field)
+            {
+                at.set(field, Some(number));
+            }
+        }
+        at
     }
 
     /// Whether `item`, an item that is no control, takes a click on this page ([`Controls::clickable`]): on a page
@@ -1629,11 +1760,175 @@ pub fn pixel_at(place: egui::Rect, size: [u32; 2], at: egui::Pos2) -> Option<[u3
     ])
 }
 
-/// Whether a press at the pointer, as it is in this pass, would reach the widget that answered `response`: egui hovers
-/// only the widget on top that a press there would reach, so one under another widget drawn over it is not hovered
-/// ([`egui::Response::hovered`]). egui's `contains_pointer` would not do: it holds for every widget under the pointer
-/// in the same layer, the one drawn over the other among them. A disabled widget, which no press reaches and egui
-/// never hovers, counts as reached when the pointer is over it, and nothing of another layer covers it.
+/// How many degrees a drag across a 3D view's whole height turns its camera, about y or up and down; across its width,
+/// as many for each height's worth.
+const ORBIT_DEGREES: f64 = 180.0;
+
+/// How many points of the wheel bring a 3D view's camera e times nearer its target, as egui's Ctrl and wheel zoom.
+const ZOOM_POINTS: f64 = 200.0;
+
+/// How many degrees a press of an arrow key turns a 3D view's camera.
+const KEY_DEGREES: f64 = 10.0;
+
+/// How far a press of Shift and an arrow key pans a 3D view's camera, in shares of the view's height.
+const KEY_PAN: f64 = 0.1;
+
+/// How many times nearer a press of + brings a 3D view's camera, and - takes it farther.
+const KEY_ZOOM: f64 = 1.25;
+
+/// What the person's hand gave a 3D view in a pass ([`Controls::scene`]): its camera's numbers, and whether the view
+/// has the keyboard, which the page shows with a ring.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Hand {
+    /// The camera's numbers as the pass leaves them.
+    pub camera: CameraAt,
+    /// Whether the view has the keyboard, reached with Tab.
+    pub focused: bool,
+}
+
+/// The window's own turn of a 3D view's camera, of the fields the camera gives as numbers or leaves out: kept in the
+/// egui context while the camera stays as it was put, `given`, never on disk and never read back.
+#[derive(Debug, Clone, PartialEq)]
+struct Own {
+    given: SceneCamera,
+    at: CameraAt,
+}
+
+/// What the person's hand did to a 3D view's camera in a pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Turn {
+    /// Moved it to the pose, which changed the fields listed.
+    Moved(CameraAt, &'static [CameraField]),
+    /// Brought it back to where it starts: a double-click, or Home.
+    Home,
+}
+
+/// The fields an orbit changes.
+const ORBITED: [CameraField; 2] = [CameraField::Yaw, CameraField::Pitch];
+
+/// The fields a pan changes.
+const PANNED: [CameraField; 3] = [
+    CameraField::Target(0),
+    CameraField::Target(1),
+    CameraField::Target(2),
+];
+
+/// The field a zoom changes.
+const ZOOMED: [CameraField; 1] = [CameraField::Distance];
+
+/// What the person's hand does in the pass to a 3D view, which answered `response`, its camera at `pose`, the view
+/// `height` points high; none when it does nothing. A primary drag orbits it, the scene following the hand; a
+/// secondary drag, or a primary one with Shift, pans it, what is under the pointer staying under it; Ctrl and the
+/// wheel, or a pinch, zoom it, and the plain wheel once the person pressed on the view, until the pointer leaves it,
+/// the wheel taken from the board's scrolling then. With the keyboard, reached with Tab, the arrows turn it as a drag
+/// that way does, Shift and the arrows pan it, + and - zoom it; and Home, or a double-click, brings it back.
+fn turn(ui: &egui::Ui, response: &egui::Response, pose: Pose, height: f64) -> Option<Turn> {
+    let degrees = ORBIT_DEGREES / height.max(1.0);
+    let metres = pose.metres_per_point(height);
+    let orbit = |pose: Pose, [dx, dy]: [f64; 2]| pose.orbited(-dx * degrees, dy * degrees);
+    let pan = |pose: Pose, [dx, dy]: [f64; 2]| pose.panned(-dx * metres, dy * metres);
+    let moved = |pose: Pose, fields| Some(Turn::Moved(camera_of(pose), fields));
+    // First, as a press that goes on into a drag counts too.
+    let wheel = remember_wheel(ui, response);
+    if response.double_clicked() {
+        return Some(Turn::Home);
+    }
+    let shift = ui.input(|input| input.modifiers.shift);
+    if response.dragged() {
+        let delta = response.drag_delta();
+        let delta = [f64::from(delta.x), f64::from(delta.y)];
+        if delta != [0.0, 0.0] {
+            if response.dragged_by(egui::PointerButton::Secondary)
+                || (shift && response.dragged_by(egui::PointerButton::Primary))
+            {
+                return moved(pan(pose, delta), &PANNED);
+            }
+            if response.dragged_by(egui::PointerButton::Primary) {
+                return moved(orbit(pose, delta), &ORBITED);
+            }
+        }
+    }
+    if response.contains_pointer() {
+        let zoom = f64::from(ui.input(|input| input.zoom_delta()));
+        if zoom != 1.0 {
+            return moved(pose.zoomed(zoom), &ZOOMED);
+        }
+        if wheel {
+            // Shift turns the wheel sideways, which zooms as well.
+            let scrolled =
+                ui.input(|input| input.smooth_scroll_delta.x + input.smooth_scroll_delta.y);
+            if scrolled != 0.0 {
+                // The wheel is the view's now: the board does not scroll with it.
+                ui.ctx()
+                    .input_mut(|input| input.smooth_scroll_delta = egui::Vec2::ZERO);
+                return moved(
+                    pose.zoomed((f64::from(scrolled) / ZOOM_POINTS).exp()),
+                    &ZOOMED,
+                );
+            }
+        }
+    }
+    if !response.has_focus() {
+        return None;
+    }
+    ui.memory_mut(|memory| {
+        memory.set_focus_lock_filter(
+            response.id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..Default::default()
+            },
+        );
+    });
+    let presses = |key| ui.input(|input| input.num_presses(key)) as f64;
+    if presses(egui::Key::Home) > 0.0 {
+        return Some(Turn::Home);
+    }
+    let right = presses(egui::Key::ArrowRight) - presses(egui::Key::ArrowLeft);
+    let down = presses(egui::Key::ArrowDown) - presses(egui::Key::ArrowUp);
+    if right != 0.0 || down != 0.0 {
+        return if shift {
+            let step = KEY_PAN * height;
+            moved(pan(pose, [right * step, down * step]), &PANNED)
+        } else {
+            let step = KEY_DEGREES / degrees;
+            moved(orbit(pose, [right * step, down * step]), &ORBITED)
+        };
+    }
+    let nearer = presses(egui::Key::Plus) + presses(egui::Key::Equals) - presses(egui::Key::Minus);
+    if nearer != 0.0 {
+        return moved(pose.zoomed(KEY_ZOOM.powf(nearer)), &ZOOMED);
+    }
+    None
+}
+
+/// Whether the plain wheel zooms the 3D view that answered `response` in this pass: from a press on it until the
+/// pointer leaves it, kept in the egui context from pass to pass.
+fn remember_wheel(ui: &egui::Ui, response: &egui::Response) -> bool {
+    let kept = response.id.with("wheel");
+    let mut zooms = ui.data(|data| data.get_temp::<bool>(kept)).unwrap_or(false);
+    if response.is_pointer_button_down_on() {
+        zooms = true;
+    }
+    if !response.contains_pointer() {
+        zooms = false;
+    }
+    ui.data_mut(|data| data.insert_temp(kept, zooms));
+    zooms
+}
+
+/// A pose's numbers, every field given.
+fn camera_of(pose: Pose) -> CameraAt {
+    CameraAt {
+        yaw: Some(pose.yaw),
+        pitch: Some(pose.pitch),
+        distance: Some(pose.distance),
+        target: pose.target.map(Some),
+        fov: Some(pose.fov),
+    }
+}
+
 /// A sound's length as its item shows it, `m:ss.s`: `0:00.5`, `1:15.3`.
 pub fn length(secs: f64) -> String {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1641,6 +1936,11 @@ pub fn length(secs: f64) -> String {
     format!("{}:{:02}.{}", tenths / 600, tenths % 600 / 10, tenths % 10)
 }
 
+/// Whether a press at the pointer, as it is in this pass, would reach the widget that answered `response`: egui hovers
+/// only the widget on top that a press there would reach, so one under another widget drawn over it is not hovered
+/// ([`egui::Response::hovered`]). egui's `contains_pointer` would not do: it holds for every widget under the pointer
+/// in the same layer, the one drawn over the other among them. A disabled widget, which no press reaches and egui
+/// never hovers, counts as reached when the pointer is over it, and nothing of another layer covers it.
 fn reaches(response: &egui::Response) -> bool {
     if response.enabled() {
         response.hovered()
@@ -2015,5 +2315,367 @@ mod tests {
         let bare = Controls::still(&values).with_clocks(standing(0.0));
         assert_eq!(bare.page_number(&node, &Id::new("p").unwrap()), Some(2.0));
         assert_eq!(bare.title_of(&item), Some("Own".into()));
+    }
+
+    /// A scene item `item` of one box of a metre, whose camera is `camera`, its `orbit` as `orbit` says.
+    fn view(item: &str, camera: serde_json::Value, orbit: Option<bool>) -> HeldItem {
+        let mut content = serde_json::json!({
+            "kind": "scene", "nodes": [{"box": [1, 1, 1]}], "camera": camera,
+            "models": {}, "bounds": [[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]]
+        });
+        if let Some(orbit) = orbit {
+            content["orbit"] = serde_json::json!(orbit);
+        }
+        serde_json::from_value(serde_json::json!({"id": item, "content": content})).unwrap()
+    }
+
+    /// 3D views side by side, each 320 by 200 points, atop a page that scrolls, drawn pass after pass in an egui
+    /// context of their own as the window draws a board: the values take what each pass changed.
+    struct Bench {
+        ctx: egui::Context,
+        time: f64,
+        items: Vec<HeldItem>,
+        values: State,
+        starts: State,
+        /// Where each view was drawn in the last pass.
+        rects: Vec<egui::Rect>,
+        /// How far the page was scrolled in the last pass.
+        scrolled: f32,
+    }
+
+    impl Bench {
+        fn new(items: Vec<HeldItem>, state: serde_json::Value) -> Self {
+            let starts: State = serde_json::from_value(state).unwrap();
+            let mut bench = Self {
+                ctx: egui::Context::default(),
+                time: 0.0,
+                items,
+                values: starts.clone(),
+                starts,
+                rects: Vec::new(),
+                scrolled: 0.0,
+            };
+            bench.pass(Vec::new());
+            bench.pass(Vec::new());
+            bench
+        }
+
+        /// One pass with `events`: what each view's hand gave in it.
+        fn pass(&mut self, events: Vec<egui::Event>) -> Vec<Hand> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..egui::RawInput::default()
+            };
+            self.time += 1.0 / 60.0;
+            let (values, starts, items) = (&self.values, &self.starts, &self.items);
+            let (mut hands, mut rects, mut scrolled, mut changed) =
+                (Vec::new(), Vec::new(), 0.0, State::new());
+            self.ctx
+                .run_ui(input, |ui| {
+                    let mut controls =
+                        Controls::live(values, egui::Id::new("bench")).with_starts(starts);
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        scrolled = egui::ScrollArea::vertical()
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for item in items {
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(320.0, 200.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        hands.push(controls.scene(ui, item, rect));
+                                        rects.push(rect);
+                                    }
+                                });
+                                ui.add_space(2000.0);
+                            })
+                            .state
+                            .offset
+                            .y;
+                    });
+                    changed = controls.finish().changed;
+                })
+                .drop_without_applying_deltas();
+            self.values.extend(changed);
+            self.rects = rects;
+            self.scrolled = scrolled;
+            hands
+        }
+
+        fn centre(&self, view: usize) -> egui::Pos2 {
+            self.rects[view].center()
+        }
+
+        /// A press of `button` at `at`, a move by `by` in two passes, and a release there: the hands of the passes.
+        fn drag(
+            &mut self,
+            at: egui::Pos2,
+            by: egui::Vec2,
+            button: egui::PointerButton,
+        ) -> Vec<Vec<Hand>> {
+            let pointer = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut passes = vec![
+                self.pass(vec![egui::Event::PointerMoved(at)]),
+                self.pass(vec![pointer(at, true)]),
+            ];
+            for step in [0.5, 1.0] {
+                passes.push(self.pass(vec![egui::Event::PointerMoved(at + by * step)]));
+            }
+            passes.push(self.pass(vec![pointer(at + by, false)]));
+            passes
+        }
+
+        /// The wheel turned by `dy` points at the pointer, with `modifiers` held, as a touchpad turns it.
+        fn wheel(&mut self, dy: f32, modifiers: egui::Modifiers) -> Vec<Hand> {
+            let wheel = |delta, phase| egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                phase,
+                modifiers,
+            };
+            let hands = self.pass(vec![
+                egui::Event::ModifiersChanged(modifiers),
+                wheel(egui::Vec2::ZERO, egui::TouchPhase::Start),
+                wheel(egui::vec2(0.0, dy), egui::TouchPhase::Move),
+            ]);
+            self.pass(vec![
+                wheel(egui::Vec2::ZERO, egui::TouchPhase::End),
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ]);
+            hands
+        }
+
+        /// A key pressed and let go with `modifiers` held: the hands of the pass that pressed it.
+        fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) -> Vec<Hand> {
+            let event = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            let hands = self.pass(vec![egui::Event::ModifiersChanged(modifiers), event(true)]);
+            self.pass(vec![
+                event(false),
+                egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+            ]);
+            hands
+        }
+
+        fn number(&self, name: &str) -> f64 {
+            match self.values.get(&Id::new(name).unwrap()) {
+                Some(StateValue::Number(number)) => *number,
+                other => panic!("`{name}` is {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_follows_the_values_its_camera_names_both_ways_and_two_views_naming_them_turn_together()
+     {
+        let mut bench = Bench::new(
+            vec![
+                view(
+                    "a",
+                    serde_json::json!({"yaw": "yaw", "pitch": "pitch", "distance": "far"}),
+                    None,
+                ),
+                view(
+                    "b",
+                    serde_json::json!({"yaw": "yaw", "pitch": "pitch"}),
+                    None,
+                ),
+            ],
+            serde_json::json!({"yaw": 170, "pitch": 20, "far": 4}),
+        );
+        let hands = bench.pass(Vec::new());
+        assert_eq!(
+            (
+                hands[0].camera.yaw,
+                hands[0].camera.pitch,
+                hands[0].camera.distance
+            ),
+            (Some(170.0), Some(20.0), Some(4.0))
+        );
+        assert_eq!(hands[1].camera.distance, None, "b frames its distance");
+
+        // A drag to the left turns the scene with the hand: the yaw grows past 180 and is written wrapped.
+        let passes = bench.drag(
+            bench.centre(0),
+            egui::vec2(-40.0, 0.0),
+            egui::PointerButton::Primary,
+        );
+        let yaw = bench.number("yaw");
+        assert!((-180.0..-150.0).contains(&yaw), "{yaw}");
+        assert_eq!(bench.number("pitch"), 20.0, "a level drag keeps the pitch");
+        assert_eq!(bench.number("far"), 4.0);
+        // In each pass, the view drawn after the one turned shows the values as it left them.
+        for hands in &passes {
+            assert_eq!(hands[0].camera.yaw, hands[1].camera.yaw);
+        }
+        // A drag down raises the camera, held at 89 degrees.
+        bench.drag(
+            bench.centre(1),
+            egui::vec2(0.0, 150.0),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(bench.number("pitch"), scene::MAX_PITCH);
+        // A pan moves the target of each view's own, and no value: neither names its target.
+        let panned = bench.drag(
+            bench.centre(0),
+            egui::vec2(30.0, 0.0),
+            egui::PointerButton::Secondary,
+        );
+        let target = panned.last().unwrap()[0].camera.target;
+        assert!(
+            target.iter().all(Option::is_some) && target != [Some(0.0); 3],
+            "{target:?}"
+        );
+        assert_eq!(bench.number("pitch"), scene::MAX_PITCH);
+
+        // A double-click brings the values back to their starting values, as the person's change.
+        let at = bench.centre(0);
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                bench.pass(vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+        assert_eq!(
+            (
+                bench.number("yaw"),
+                bench.number("pitch"),
+                bench.number("far")
+            ),
+            (170.0, 20.0, 4.0)
+        );
+        assert_eq!(
+            bench.pass(Vec::new())[0].camera.target,
+            [None; 3],
+            "its own pan goes too"
+        );
+
+        // With the keyboard, reached with Tab: the arrows turn it as a drag that way, + zooms, Home goes back.
+        bench.key(egui::Key::Tab, egui::Modifiers::NONE);
+        assert!(
+            bench.pass(Vec::new())[0].focused,
+            "Tab reaches the first view"
+        );
+        bench.key(egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert!(
+            (bench.number("yaw") - 160.0).abs() < 1e-9,
+            "{}",
+            bench.number("yaw")
+        );
+        bench.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+        assert!((bench.number("pitch") - 30.0).abs() < 1e-9);
+        bench.key(egui::Key::Plus, egui::Modifiers::NONE);
+        assert!((bench.number("far") - 3.2).abs() < 1e-9);
+        let panned = bench.key(egui::Key::ArrowLeft, egui::Modifiers::SHIFT);
+        assert!(
+            (bench.number("yaw") - 160.0).abs() < 1e-9,
+            "Shift and an arrow pan"
+        );
+        assert_ne!(panned[0].camera.target, [None; 3]);
+        bench.key(egui::Key::Home, egui::Modifiers::NONE);
+        assert_eq!(
+            (
+                bench.number("yaw"),
+                bench.number("pitch"),
+                bench.number("far")
+            ),
+            (170.0, 20.0, 4.0)
+        );
+    }
+
+    #[test]
+    fn a_camera_of_numbers_is_turned_in_the_window_alone_and_the_plain_wheel_zooms_only_after_a_press()
+     {
+        let numbers = serde_json::json!({"yaw": 0, "pitch": 0, "distance": 5});
+        let mut bench = Bench::new(
+            vec![
+                view("own", numbers.clone(), None),
+                view("off", serde_json::json!({"yaw": "yaw"}), Some(false)),
+            ],
+            serde_json::json!({"yaw": 0}),
+        );
+        let distance = |hands: &[Hand]| hands[0].camera.distance.unwrap();
+
+        // The plain wheel over a view not pressed on scrolls the page, and leaves the view as it is.
+        bench.pass(vec![egui::Event::PointerMoved(bench.centre(0))]);
+        let hands = bench.wheel(-30.0, egui::Modifiers::NONE);
+        assert_eq!(bench.scrolled, 30.0, "the page scrolled");
+        assert_eq!(distance(&hands), 5.0);
+        // Ctrl and the wheel always zoom, and scroll nothing.
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        };
+        let hands = bench.wheel(-30.0, ctrl);
+        assert!(distance(&hands) > 5.0, "{}", distance(&hands));
+        assert_eq!(bench.scrolled, 30.0);
+        // Once pressed on, the plain wheel zooms it, and the page stays.
+        let at = bench.centre(0);
+        for pressed in [true, false] {
+            bench.pass(vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let before = distance(&bench.pass(Vec::new()));
+        let hands = bench.wheel(40.0, egui::Modifiers::NONE);
+        assert!(distance(&hands) < before, "{} {before}", distance(&hands));
+        assert_eq!(bench.scrolled, 30.0, "the wheel was the view's");
+        // Until the pointer leaves it: back over it, the wheel scrolls the page again.
+        bench.pass(vec![egui::Event::PointerMoved(egui::pos2(790.0, 390.0))]);
+        bench.pass(vec![egui::Event::PointerMoved(bench.centre(0))]);
+        let kept = distance(&bench.wheel(-20.0, egui::Modifiers::NONE));
+        assert_eq!(bench.scrolled, 50.0);
+
+        // A drag turns the window's own camera, and no value: the item stays as it is.
+        bench.drag(
+            bench.centre(0),
+            egui::vec2(-50.0, 0.0),
+            egui::PointerButton::Primary,
+        );
+        let hands = bench.pass(Vec::new());
+        assert!(hands[0].camera.yaw.unwrap() > 0.0, "{:?}", hands[0].camera);
+        assert_eq!(hands[0].camera.distance, Some(kept));
+        assert_eq!(bench.number("yaw"), 0.0);
+        // A view whose `orbit` is false takes nothing: its value stays.
+        bench.drag(
+            bench.centre(1),
+            egui::vec2(-50.0, 0.0),
+            egui::PointerButton::Primary,
+        );
+        assert_eq!(bench.number("yaw"), 0.0);
+        // The camera put anew starts where it says, the window's turn of the old one gone.
+        bench.items[0] = view(
+            "own",
+            serde_json::json!({"yaw": 0, "pitch": 0, "distance": 6}),
+            None,
+        );
+        let hands = bench.pass(Vec::new());
+        assert_eq!(
+            (hands[0].camera.yaw, hands[0].camera.distance),
+            (Some(0.0), Some(6.0))
+        );
     }
 }

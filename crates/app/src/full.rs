@@ -278,6 +278,7 @@ pub fn page(
     controls: &mut Controls<'_>,
 ) {
     let widget_has_keyboard = ui.ctx().memory(|memory| memory.focused()).is_some();
+    shown.on_board(page.session, page.board);
     let whole = ui.max_rect();
     ui.painter()
         .rect_filled(whole, 0.0, letterbox(ui.visuals()));

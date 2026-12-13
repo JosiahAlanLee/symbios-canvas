@@ -5,11 +5,12 @@
 //!
 //! A document is the JSON of a `board_apply` request without its command and board: `title`, `items`, `layout` and
 //! `state`, each of which may be left out. An item is as `item_put` carries it, and its content may give `file`, a
-//! path, in place of the kind's own field. The command line reads every item on its own, so that a problem in one
-//! leaves the rest to be checked, and checks the document as the canvas does, with the canvas's own checks
-//! ([`document_problems`], [`state_problems`]), so that it answers with every problem the document shows, each with its
-//! place, before anything goes out. What only the canvas can check, an image's pixels and a content named by its hash,
-//! the canvas checks, and answers so as well.
+//! path, in place of the kind's own field, and a scene's node `file` in place of its `model`, a GLB or a glTF, with the
+//! files beside a glTF that it names, which are kept first too (canvas #22). The command line reads every item on its
+//! own, so that a problem in one leaves the rest to be checked, and checks the document as the canvas does, with the
+//! canvas's own checks ([`document_problems`], [`state_problems`]), so that it answers with every problem the document
+//! shows, each with its place, before anything goes out. What only the canvas can check, an image's pixels and a
+//! content named by its hash, the canvas checks, and answers so as well.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -22,10 +23,10 @@ use symbios_canvas_protocol::{
     Action, Change, Clocks, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind,
     Links, Live, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Mark, Node,
     Problem, SharedCells, Sound, SoundSource, State, StateType, StateValue, When, action_problems,
-    board_expression_problem, board_marks_problem, check_label, check_layouts_len,
-    check_span_links, check_state_change, clock_problems, clock_use_problems, content_cap_failure,
-    control_problems, document_problems, doing_problems, live_problems, page_problems,
-    sound_use_problems, state_problems, track_problems,
+    board_expression_problem, board_marks_problem, board_scenes_problem, check_label,
+    check_layouts_len, check_span_links, check_state_change, clock_problems, clock_use_problems,
+    content_cap_failure, control_problems, document_problems, doing_problems, live_problems,
+    page_problems, sound_use_problems, state_problems, track_problems,
 };
 
 use crate::Env;
@@ -64,9 +65,10 @@ pub struct Document {
 pub struct Named {
     /// The hash of the content as the store keeps it, which the item names.
     pub hash: ContentHash,
-    /// The kind the file is read as.
+    /// The kind the file is read as, or [`content::BESIDE`] for a file beside a glTF, read as its own bytes.
     pub kind: String,
-    /// The path, as the document gives it; empty for a content the command holds.
+    /// The path, as the document gives it, or a glTF's folder joined with the path it gives for a file beside it;
+    /// empty for a content the command holds.
     pub path: String,
     /// Where the document first names it, for a problem with it later.
     pub at: String,
@@ -85,7 +87,12 @@ impl Named {
         if let Some(held) = &self.held {
             return Ok(held.clone());
         }
-        let read = content::load_stored(&self.kind, Some(&self.path), None, env);
+        // A file beside a glTF is its own bytes, which the model's check read as they are (canvas #22).
+        let read = if self.kind == content::BESIDE {
+            content::read(Some(&self.path), env)
+        } else {
+            content::load_stored(&self.kind, Some(&self.path), None, env)
+        };
         let problem = |failure: Failure| Problem::new(&self.at, Some(&self.item), failure);
         let given_once = || {
             std::fs::metadata(&self.path)
@@ -401,21 +408,21 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
         |(_, glance)| glanced_id(glance.as_ref()),
         layout.as_ref(),
         |index, (raw, glance)| {
-            let ItemRead { item, file } = match item(raw.get(), glance.as_ref(), env) {
+            let ItemRead { item, files: read } = match item(raw.get(), glance.as_ref(), env) {
                 Ok(read) => read,
                 Err(failure) => return Some(failure),
             };
-            if let Some((hash, kind, path)) = file
-                && named.insert(hash.clone())
-            {
-                files.push(Named {
-                    hash,
-                    kind,
-                    path,
-                    at: format!("items[{index}]"),
-                    item: item.id.clone(),
-                    held: None,
-                });
+            for (hash, kind, path) in read {
+                if named.insert(hash.clone()) {
+                    files.push(Named {
+                        hash,
+                        kind,
+                        path,
+                        at: format!("items[{index}]"),
+                        item: item.id.clone(),
+                        held: None,
+                    });
+                }
             }
             items.push(item);
             read_at.push(index);
@@ -582,8 +589,11 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
         },
         layout.as_ref(),
     ));
-    // The board's marks together, then its expressions together, last, as the canvas checks them, whatever the
-    // state declares.
+    // The board's scenes together, its marks together, then its expressions together, last, as the canvas checks
+    // them, whatever the state declares.
+    problems.extend(board_scenes_problem(read_at.iter().zip(&items).map(
+        |(index, item)| (*index, &item.id, matches!(item.content, Content::Scene(_))),
+    )));
     problems.extend(board_marks_problem(
         read_at
             .iter()
@@ -1010,18 +1020,20 @@ pub fn read_patch(path: Option<&str>, env: &Env) -> Result<Patch, Failure> {
     for (index, raw) in written.iter().enumerate() {
         let at = format!("changes[{index}]");
         match change(raw.get(), env, &mut layouts) {
-            Ok((change, file)) => {
-                if let (Change::Put(item), Some((hash, kind, path))) = (&change, file)
-                    && named.insert(hash.clone())
-                {
-                    files.push(Named {
-                        hash,
-                        kind,
-                        path,
-                        at,
-                        item: item.id.clone(),
-                        held: None,
-                    });
+            Ok((change, read)) => {
+                if let Change::Put(item) = &change {
+                    for (hash, kind, path) in read {
+                        if named.insert(hash.clone()) {
+                            files.push(Named {
+                                hash,
+                                kind,
+                                path,
+                                at: at.clone(),
+                                item: item.id.clone(),
+                                held: None,
+                            });
+                        }
+                    }
                 }
                 changes.push(change);
             }
@@ -1035,8 +1047,8 @@ pub fn read_patch(path: Option<&str>, env: &Env) -> Result<Patch, Failure> {
     Ok(Patch { changes, files })
 }
 
-/// A change read and checked, and for a put whose content names a file, that file, as [`ItemRead`] gives it.
-type ChangeRead = (Change, Option<(ContentHash, String, String)>);
+/// A change read and checked, and for a put whose content names files, those files, as [`ItemRead`] gives them.
+type ChangeRead = (Change, Vec<(ContentHash, String, String)>);
 
 /// One change, read from its text and checked as far as that can be told without the board; or its problem, with
 /// the item it is about where that reads. `layouts` counts the bytes of the patch's layouts read so far, as they
@@ -1093,13 +1105,13 @@ fn change(text: &str, env: &Env, layouts: &mut usize) -> Result<ChangeRead, (Opt
     match *key {
         Key::Put(raw) => {
             let glance: Option<Glance> = serde_json::from_str(raw.get()).ok();
-            let ItemRead { item, file } = item(raw.get(), glance.as_ref(), env)
+            let ItemRead { item, files } = item(raw.get(), glance.as_ref(), env)
                 .map_err(|failure| (glanced_id(glance.as_ref()), failure))?;
-            Ok((Change::Put(item), file))
+            Ok((Change::Put(item), files))
         }
         Key::Remove(raw) => {
             let id = serde_json::from_str(raw.get()).map_err(|error| (None, unread(&error)))?;
-            Ok((Change::Remove(id), None))
+            Ok((Change::Remove(id), Vec::new()))
         }
         Key::Set(raw) => {
             let set: ItemSet = serde_json::from_str(raw.get()).map_err(|error| {
@@ -1109,7 +1121,7 @@ fn change(text: &str, env: &Env, layouts: &mut usize) -> Result<ChangeRead, (Opt
                 (item, unread(&error))
             })?;
             match set.check() {
-                Ok(()) => Ok((Change::Set(set), None)),
+                Ok(()) => Ok((Change::Set(set), Vec::new())),
                 Err(failure) => Err((Some(set.item), failure)),
             }
         }
@@ -1121,13 +1133,13 @@ fn change(text: &str, env: &Env, layouts: &mut usize) -> Result<ChangeRead, (Opt
             if let Some(layout) = &layout {
                 layout.check().map_err(|failure| (None, failure))?;
             }
-            Ok((Change::Layout(layout), None))
+            Ok((Change::Layout(layout), Vec::new()))
         }
         Key::Title(raw) => {
             let title: String =
                 serde_json::from_str(raw.get()).map_err(|error| (None, unread(&error)))?;
             check_label("title", &title).map_err(|failure| (None, failure))?;
-            Ok((Change::Title(title), None))
+            Ok((Change::Title(title), Vec::new()))
         }
         // Read as the canvas reads it, which refuses a name given twice.
         Key::State => {
@@ -1136,7 +1148,7 @@ fn change(text: &str, env: &Env, layouts: &mut usize) -> Result<ChangeRead, (Opt
             if let Change::State(names) = &change {
                 check_state_change(names).map_err(|failure| (None, failure))?;
             }
-            Ok((change, None))
+            Ok((change, Vec::new()))
         }
     }
 }
@@ -1167,11 +1179,11 @@ impl Key<'_> {
     }
 }
 
-/// One item as it reads: the item, and when its content names a file, that file.
+/// One item as it reads: the item, and the files its content names: its own, or a scene's models.
 struct ItemRead {
     item: Item,
-    /// The hash of the content read from the file, the kind it was read as, and the path.
-    file: Option<(ContentHash, String, String)>,
+    /// Each file's content's hash, the kind it was read as, and its path.
+    files: Vec<(ContentHash, String, String)>,
 }
 
 /// The id a glance at an item found, where it reads as one.
@@ -1184,7 +1196,7 @@ fn glanced_id(glance: Option<&Glance>) -> Option<Id> {
 /// One item, read from its text, at which `glance` was had, and checked as the canvas checks it, but for what only
 /// the canvas can check: an image's pixels, and a content named by its hash. As `item_put` carries it, or, when its
 /// content names a file, with that file read as its kind and named by its content's hash, which comes with the
-/// kind and the path.
+/// kind and the path; a scene's nodes may each name a model's file in place of its hash ([`content::scene_files`]).
 fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Failure> {
     let unread = |error: &serde_json::Error| {
         content_cap_failure(error).unwrap_or_else(|| {
@@ -1199,14 +1211,51 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         .and_then(|glance| glance.content.as_ref())
         .and_then(|content| content.file.as_ref());
     let Some(file) = file else {
-        let item: Item = serde_json::from_str(text).map_err(|error| unread(&error))?;
+        let is_scene = glance
+            .and_then(|glance| glance.content.as_ref())
+            .and_then(|content| content.kind.as_ref())
+            .is_some_and(|kind| kind == "scene");
+        let (item, files): (Item, _) = if is_scene {
+            // A scene's words and nodes checked first, as the canvas checks them, with a stand-in for each node's
+            // model file; then each distinct file read once, and named by its hash in its node (canvas #22).
+            let mut written: serde_json::Value =
+                serde_json::from_str(text).map_err(|error| unread(&error))?;
+            let mut stood_in = written.clone();
+            if let Some(content) = stood_in.get_mut("content") {
+                content::stand_in_files(content)?;
+            }
+            let item: Item = serde_json::from_value(stood_in).map_err(|error| unread(&error))?;
+            item.check_labels()?;
+            item.content.check()?;
+            let files = match written.get_mut("content") {
+                Some(content) => content::scene_files(content, env)?,
+                None => Vec::new(),
+            };
+            let item = serde_json::from_value(written).map_err(|error| unread(&error))?;
+            let files = files
+                .into_iter()
+                .flat_map(|file| {
+                    let beside = file
+                        .beside
+                        .into_iter()
+                        .map(|beside| (beside.hash, content::BESIDE.to_owned(), beside.path));
+                    std::iter::once((file.hash, content::MODEL.to_owned(), file.path)).chain(beside)
+                })
+                .collect();
+            (item, files)
+        } else {
+            (
+                serde_json::from_str(text).map_err(|error| unread(&error))?,
+                Vec::new(),
+            )
+        };
         item.check_labels()?;
         item.content.check()?;
         item.check_do()?;
         item.check_links()?;
         item.check_live()?;
         item.check_marks()?;
-        return Ok(ItemRead { item, file: None });
+        return Ok(ItemRead { item, files });
     };
     if !file.is_string() {
         return Err(Failure::new(
@@ -1327,7 +1376,7 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
     item.check_marks()?;
     Ok(ItemRead {
         item,
-        file: Some((hash, kind, file)),
+        files: vec![(hash, kind, file)],
     })
 }
 
@@ -2539,6 +2588,78 @@ mod tests {
             "the board's images hold 1001 marks together, past the 1000 a board's images hold, and this item, with \
              1, takes them past it"
         );
+    }
+
+    #[test]
+    fn a_documents_scenes_keep_to_a_boards_cap_told_at_the_scene_that_passes_it() {
+        // As the canvas's `keep_document` has them: 16 scenes and a text read; a 17th scene is too many, told at its
+        // own place and not at the text between.
+        let scene = |id: &str| {
+            serde_json::json!({
+                "id": id, "content": {"kind": "scene", "nodes": [{"box": [1, 1, 1]}]}
+            })
+        };
+        let mut items: Vec<serde_json::Value> =
+            (0..16).map(|number| scene(&format!("s{number}"))).collect();
+        items.push(serde_json::json!({"id": "note", "content": {"kind": "text", "text": "n"}}));
+        let full = serde_json::json!({"items": items});
+        let read = read_text(&full.to_string(), &env()).unwrap();
+        assert_eq!(read.items.len(), 17, "at the cap");
+
+        items.push(scene("more"));
+        let past = serde_json::json!({"items": items});
+        let failure = read_text(&past.to_string(), &env()).unwrap_err();
+        assert_eq!(
+            places(&failure),
+            [("items[17]", Some("more"), Code::TooLarge)]
+        );
+        assert_eq!(
+            failure.problems[0].message,
+            symbios_canvas_protocol::board_scenes_failure().message
+        );
+    }
+
+    #[test]
+    fn a_documents_scene_is_refused_for_its_words_and_its_nodes_before_a_model_file_is_read() {
+        // A missing model file and a fault the canvas finds first, the title's or the scene's: the canvas's fault
+        // (`keep_reading` checks the words, then the scene, before it reads a model), not the file's.
+        let gone = "/nowhere/at/all/gone.glb";
+        let long = "t".repeat(symbios_canvas_protocol::MAX_LABEL_BYTES + 1);
+        for (item, code, says) in [
+            (
+                serde_json::json!({"id": "s", "title": long,
+                                   "content": {"kind": "scene", "nodes": [{"file": gone}]}}),
+                Code::TooLarge,
+                "the title holds 4097 bytes",
+            ),
+            (
+                serde_json::json!({"id": "s", "content": {"kind": "scene",
+                                   "nodes": [{"file": gone}, {"box": [1, 1, 1], "move": [0, 2e6, 0]}]}}),
+                Code::BadContent,
+                "`content.nodes[1].move` holds 2000000",
+            ),
+            (
+                serde_json::json!({"id": "s", "content": {"kind": "scene",
+                                   "nodes": vec![serde_json::json!({"file": gone}); 1001]}}),
+                Code::TooLarge,
+                "the scene holds 1001 nodes",
+            ),
+        ] {
+            let document = serde_json::json!({"items": [item]});
+            let failure = read_text(&document.to_string(), &env()).unwrap_err();
+            assert_eq!(places(&failure), [("items[0]", Some("s"), code)], "{says}");
+            assert!(
+                failure.problems[0].message.contains(says),
+                "{says}: {:?}",
+                failure.problems[0]
+            );
+        }
+        // With no other fault, the file is told.
+        let document = serde_json::json!({"items": [
+            {"id": "s", "content": {"kind": "scene", "nodes": [{"file": gone}]}}
+        ]});
+        let failure = read_text(&document.to_string(), &env()).unwrap_err();
+        assert_eq!(places(&failure), [("items[0]", Some("s"), Code::Io)]);
     }
 
     #[test]

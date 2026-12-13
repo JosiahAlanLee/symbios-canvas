@@ -52,6 +52,33 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "bevy_shader",
     "bevy_color",
     "bevy_mesh",
+    # 3D views (canvas #22): a scene's models, a GLB or a glTF with its buffers and images inside it or in files
+    # beside it, rendered off screen into the image its panel shows, lit by the scene's lights, their textures PNG
+    # or JPEG. glTF spawns its scenes through
+    # `WorldAssetRoot` of bevy_world_serialization, which `bevy_gltf` turns on itself: `bevy_scene`, Bevy's BSN, is
+    # not needed. `tonemapping_luts` brings the table of the default tonemapping, TonyMcMapface, with `ktx2` and `zstd`.
+    "bevy_pbr",
+    "bevy_light",
+    "bevy_gltf",
+    "png",
+    "jpeg",
+    "tonemapping_luts",
+    # A glTF scene is spawned by copying its entities' components through reflection, which panics on a type not
+    # registered: every reflected type registers itself with this, as Bevy's defaults have it.
+    "reflect_auto_register",
+    # Picking (canvas #23) and animation (canvas #56), turned on with the views by the owner's decision of 2026-12-13
+    # (#22, answer 4), so that those issues add code and no build cost. No code uses them yet. `DefaultPlugins` then
+    # adds `DefaultPickingPlugins` and `AnimationPlugin`. Picking's window backend is on by its default settings
+    # (bevy_picking 0.20.1, `PickingSettings::is_window_picking_enabled`): the pointer over the window hits the
+    # `Window` entity, and `Pointer` events fire on it as it moves and presses, which nothing observes, so nothing
+    # changes for the person. No backend hits a mesh, as `MeshPickingPlugin` is not added: #23 adds one that hits a
+    # view's models through its stage's camera, and the observers that make a press on a view a point on a model.
+    # The glTF loader loads each model's animations and the path of names to each node, which
+    # the check of a model counts before the loader sees it (crates/protocol, `read_model`). Morph targets load
+    # without these, as `bevy_pbr` and `bevy_gltf` turn `bevy_mesh`'s `morph` on themselves.
+    "mesh_picking",
+    "gltf_animation",
+    "morph_animation",
 ] }
 # No default features: its `bevy_ui` default would pull Bevy UI in, as symbios-overlands found (#1576 there).
 bevy_egui = { version = "0.43.1", default-features = false, features = ["default_fonts", "render"] }

@@ -12,6 +12,7 @@ use crate::control::{
     write_some_number,
 };
 use crate::draw::{self, Drawing, Shape, capped_shapes};
+use crate::scene::{Ground, ModelFacts, Scene, SceneCamera, SceneNode};
 use crate::sound::{Sound, SoundFormat, SoundSource, Tone};
 use crate::span::{
     self, CodeLine, CodeMark, CodeView, Span, StoredStyled, WireLines, capped_marks, capped_spans,
@@ -504,6 +505,10 @@ pub enum Content {
     /// A sound (canvas #30): a WAV or an OGG Vorbis the store holds, named by its hash, or a tone the canvas makes,
     /// with a button that plays it ([`Sound`]). Its file is never carried in the item: `content_put` keeps it first.
     Sound(Sound),
+    /// A 3D view (canvas #22): models the store holds, named by their hashes, placed and seen through a camera
+    /// ([`Scene`]). Held as it is put: its models are read from the store when it is. Boxed, as it is the largest
+    /// content.
+    Scene(Box<Scene>),
     /// A content the canvas's store holds already, named by its hash in place of the kind's own field, so that it
     /// travels once: `content_put` keeps one and answers its hash. Its bytes are what [`Content::stored`] gives for the
     /// kind: a text's UTF-8, an image's file, a table as the JSON object of its columns and rows, a styled text, a code
@@ -563,6 +568,16 @@ impl Serialize for Content {
                 flat.looped = sound.looped.then_some(true);
                 flat.volume = sound.volume;
             }
+            Self::Scene(scene) => {
+                flat.nodes = Some(&scene.nodes);
+                flat.camera = scene.camera.as_ref();
+                flat.size = scene.size.as_ref();
+                flat.background = scene.background.as_deref();
+                flat.ground = scene.ground.as_ref();
+                flat.ambient = scene.ambient;
+                flat.tonemapping = scene.tonemapping;
+                flat.orbit = scene.orbit;
+            }
             Self::Stored { hash, alt, .. } => {
                 flat.hash = Some(hash);
                 flat.alt = alt.as_deref();
@@ -621,6 +636,23 @@ struct ContentOut<'a> {
         serialize_with = "write_some_number"
     )]
     volume: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nodes: Option<&'a [SceneNode]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    camera: Option<&'a SceneCamera>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ground: Option<&'a Ground>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "write_some_number"
+    )]
+    ambient: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tonemapping: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    orbit: Option<bool>,
 }
 
 /// The kinds an item can be, as `kind` names them.
@@ -643,6 +675,8 @@ pub enum Kind {
     Draw,
     /// A sound (canvas #30).
     Sound,
+    /// A 3D view (canvas #22).
+    Scene,
     /// A feed: a conversation's entries.
     Feed,
     /// A button, a control.
@@ -663,7 +697,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind, in the order of [`Content::KINDS`].
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Text,
         Self::Markdown,
         Self::Image,
@@ -672,6 +706,7 @@ impl Kind {
         Self::Code,
         Self::Draw,
         Self::Sound,
+        Self::Scene,
         Self::Feed,
         Self::Button,
         Self::Toggle,
@@ -693,6 +728,7 @@ impl Kind {
             Self::Code => "code",
             Self::Draw => "draw",
             Self::Sound => "sound",
+            Self::Scene => "scene",
             Self::Feed => "feed",
             Self::Button => "button",
             Self::Toggle => "toggle",
@@ -719,7 +755,7 @@ impl Kind {
 impl Content {
     /// Every kind's name, as `kind` carries it: the seven kinds of content, the sound, the feed, then the controls
     /// ([`Control::KINDS`]).
-    pub const KINDS: [&'static str; 16] = [
+    pub const KINDS: [&'static str; 17] = [
         "text",
         "markdown",
         "image",
@@ -728,6 +764,7 @@ impl Content {
         "code",
         "draw",
         "sound",
+        "scene",
         "feed",
         "button",
         "toggle",
@@ -749,6 +786,7 @@ impl Content {
             Self::Code(_) => "code",
             Self::Draw(_) => "draw",
             Self::Sound(_) => "sound",
+            Self::Scene(_) => "scene",
             Self::Stored { kind, .. } => kind.name(),
             Self::Feed(_) => "feed",
             Self::Control(control) => control.kind(),
@@ -766,6 +804,7 @@ impl Content {
             Self::Stored { .. } | Self::Feed(_) => Ok(()),
             Self::Control(control) => control.check(),
             Self::Sound(sound) => sound.check(),
+            Self::Scene(scene) => scene.check(),
             _ => self.stored().map(drop),
         }
     }
@@ -838,6 +877,14 @@ impl Content {
                     Code::Internal,
                     "a sound is held as it is put, its file named by its hash, and has no content of its own for \
                      the store",
+                    "this is a bug: report it with the call",
+                ));
+            }
+            Self::Scene(_) => {
+                return Err(Failure::new(
+                    Code::Internal,
+                    "a scene is held as it is put, its models named by their hashes, and has no content of its own \
+                     for the store",
                     "this is a bug: report it with the call",
                 ));
             }
@@ -1102,6 +1149,20 @@ struct ContentWire {
     looped: Option<bool>,
     #[serde(default)]
     volume: Option<f64>,
+    #[serde(default)]
+    nodes: Option<Vec<SceneNode>>,
+    #[serde(default)]
+    camera: Option<SceneCamera>,
+    #[serde(default)]
+    background: Option<String>,
+    #[serde(default)]
+    ground: Option<Ground>,
+    #[serde(default)]
+    ambient: Option<f64>,
+    #[serde(default)]
+    tonemapping: Option<bool>,
+    #[serde(default)]
+    orbit: Option<bool>,
 }
 
 impl TryFrom<ContentWire> for Content {
@@ -1139,6 +1200,13 @@ impl TryFrom<ContentWire> for Content {
             ("tone", wire.tone.is_some()),
             ("loop", wire.looped.is_some()),
             ("volume", wire.volume.is_some()),
+            ("nodes", wire.nodes.is_some()),
+            ("camera", wire.camera.is_some()),
+            ("background", wire.background.is_some()),
+            ("ground", wire.ground.is_some()),
+            ("ambient", wire.ambient.is_some()),
+            ("tonemapping", wire.tonemapping.is_some()),
+            ("orbit", wire.orbit.is_some()),
         ];
         // The kind's own fields, those that carry its content first, in the order `describe` lists them. A control
         // carries no content: its fields are all its own.
@@ -1163,6 +1231,19 @@ impl TryFrom<ContentWire> for Content {
             Kind::Feed => (&[], &["chat"]),
             Kind::Transport => (&[], &["label", "clock", "range"]),
             Kind::Sound => (&[], &["tone", "hash", "label", "loop", "volume"]),
+            Kind::Scene => (
+                &[],
+                &[
+                    "nodes",
+                    "camera",
+                    "size",
+                    "background",
+                    "ground",
+                    "ambient",
+                    "tonemapping",
+                    "orbit",
+                ],
+            ),
         };
         if let Some((field, _)) = present
             .iter()
@@ -1180,6 +1261,23 @@ impl TryFrom<ContentWire> for Content {
             return Ok(Self::Feed(Feed {
                 chat: wire.chat.unwrap_or(false),
             }));
+        }
+        if wire.kind == Kind::Scene {
+            return Ok(Self::Scene(Box::new(Scene {
+                nodes: wire.nodes.ok_or_else(|| {
+                    format!(
+                        "a {name} item needs `nodes`, such as [{{\"box\": [1, 1, 1]}}] or [{{\"model\": \"<hash>\"}}], \
+                         the hash of a GLB the canvas's store holds"
+                    )
+                })?,
+                camera: wire.camera,
+                size: wire.size,
+                background: wire.background,
+                ground: wire.ground,
+                ambient: wire.ambient,
+                tonemapping: wire.tonemapping,
+                orbit: wire.orbit,
+            })));
         }
         if wire.kind == Kind::Sound {
             let source = match (wire.hash, wire.tone) {
@@ -1277,6 +1375,7 @@ impl TryFrom<ContentWire> for Content {
             // Read above, as a feed, a sound or a control.
             Kind::Feed
             | Kind::Sound
+            | Kind::Scene
             | Kind::Button
             | Kind::Toggle
             | Kind::Choice
@@ -1364,6 +1463,7 @@ fn control(wire: ContentWire) -> Result<Control, String> {
         | Kind::Code
         | Kind::Draw
         | Kind::Sound
+        | Kind::Scene
         | Kind::Feed => {
             return Err(format!("a {name} item is no control"));
         }
@@ -1719,6 +1819,39 @@ pub enum HeldContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         volume: Option<f64>,
     },
+    /// A 3D view (canvas #22), held as it was put, with the facts of each model it shows, read from the store when it
+    /// was put, and the bounds of what its nodes show together.
+    Scene {
+        /// Its nodes, as they were put.
+        nodes: Vec<SceneNode>,
+        /// Its camera, as it was put; boxed, as it is the largest part of an item's content.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        camera: Option<Box<SceneCamera>>,
+        /// Its size, as it was put.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<[f64; 2]>,
+        /// Its background, as it was put.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background: Option<String>,
+        /// Its ground, as it was put; boxed, as an item held is kept small.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ground: Option<Box<Ground>>,
+        /// Its ambient light, as it was put.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ambient: Option<f64>,
+        /// Its tonemapping, as it was put.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tonemapping: Option<bool>,
+        /// Whether the person turns its camera, as it was put.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orbit: Option<bool>,
+        /// The facts of each model its nodes show, by its hash ([`ModelFacts`]).
+        models: std::collections::BTreeMap<String, ModelFacts>,
+        /// What its nodes show together, its models and its solids ([`Scene::bounds`]); none for a scene of lights
+        /// alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bounds: Option<crate::scene::Bounds>,
+    },
     /// A feed, held as it was put, with how many entries it has now, which only an answer gives.
     Feed {
         /// Whether the person writes into it, as it was put ([`Feed::chat`]).
@@ -1747,6 +1880,7 @@ impl HeldContent {
             Self::Code { .. } => "code",
             Self::Draw { .. } => "draw",
             Self::Sound { .. } => "sound",
+            Self::Scene { .. } => "scene",
             Self::Feed { .. } => "feed",
             Self::Control(control) => control.kind(),
         }
@@ -2376,6 +2510,12 @@ mod tests {
                 looped: false,
                 volume: None,
             }),
+            Content::Scene(
+                serde_json::from_value(
+                    json!({"nodes": [{"model": ContentHash::of(b"model").as_str()}]}),
+                )
+                .unwrap(),
+            ),
             Content::Feed(Feed { chat: true }),
         ]
         .into_iter()

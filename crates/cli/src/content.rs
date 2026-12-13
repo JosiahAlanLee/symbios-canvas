@@ -3,15 +3,21 @@
 //! description with how the command line reads each kind; and what `canvas layout set` sends: a board's layout, read
 //! the same way.
 
+use std::collections::HashMap;
+use std::fmt;
 use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
-use serde_json::{Value, json};
+use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::{Deserialize, Serialize as _};
+use serde_json::value::RawValue;
+use serde_json::{Map, Value, json};
+use symbios_canvas_protocol::draw::MAX_GROUP_DEPTH;
 use symbios_canvas_protocol::{
-    Bytes, Cell, Code, Content, ContentHash, Control, Failure, Kind, MAX_CONTENT_BYTES,
-    MAX_SMALL_LINE_BYTES, Node, Sound, SoundSource, StoredTable, describe, read_code, read_draw,
-    read_sound, read_styled,
+    Bytes, Cell, Code, Content, ContentHash, Control, Failure, ImageFormat, Kind,
+    MAX_CONTENT_BYTES, MAX_SMALL_LINE_BYTES, ModelFile, Node, Scene, Sound, SoundSource,
+    StoredTable, describe, no_files, read_code, read_draw, read_model, read_sound, read_styled,
 };
 
 use crate::Env;
@@ -19,9 +25,10 @@ use crate::known::{self, Described};
 
 /// What `canvas item put` reads each kind from, and the options it takes for it besides `--title` and `--caption`, in
 /// the order of [`Content::KINDS`], but the controls and the feed, which no file holds ([`CONTROL_FROM`],
-/// [`FEED_FROM`]). `canvas content put` reads a kind from the same, and `--hash` names one the canvas's store holds in
-/// place of any ([`NAMED`]). The rest of what `canvas kinds` says comes from the protocol crate.
-const KINDS: [(&str, &str, &[&str]); 8] = [
+/// [`FEED_FROM`]). `canvas content put` reads a kind from the same, but a scene, which the store keeps none of, and
+/// `--hash` names one the canvas's store holds in place of any kind that has the field ([`NAMED`]). The rest of what
+/// `canvas kinds` says comes from the protocol crate.
+const KINDS: [(&str, &str, &[&str]); 9] = [
     ("text", "a UTF-8 text file, or stdin", &[]),
     ("markdown", "a UTF-8 Markdown file, or stdin", &[]),
     ("image", "a PNG or JPEG file, or stdin", &["--alt"]),
@@ -54,7 +61,16 @@ const KINDS: [(&str, &str, &[&str]); 8] = [
          item's content, in a document or a patch",
         &[],
     ),
+    ("scene", SCENE_FROM, &[]),
 ];
+
+/// The word `canvas content put --kind` takes for a model of a scene, a GLB or a glTF, which is no item's kind: a
+/// scene's node shows it.
+pub const MODEL: &str = "model";
+
+/// What the command line reads a file beside a glTF as, for its put: its own bytes, which the model's check read
+/// ([`load_model`]). No word `canvas content put --kind` takes: such a file is put with its model.
+pub const BESIDE: &str = "a model's file";
 
 /// What `canvas kinds` gives as the `from` of a control, which has no `options`: no file holds one, and only a
 /// document or a patch puts one.
@@ -66,6 +82,17 @@ const CONTROL_FROM: &str = "its fields, in an item's content, in a document (`ca
 const FEED_FROM: &str = "its fields, in an item's content, in a document (`canvas board apply`) or a patch's `put` \
                          (`canvas board patch`), or `canvas chat`, which writes a board of one feed: a feed holds no \
                          content, so no file holds one, and `canvas item put` puts none";
+
+/// What `canvas item put` reads a scene from (canvas #22): its fields as JSON, each node's model a file the command
+/// line keeps in the store first, or its hash. A scene is held as it is put, so the store keeps none to name.
+const SCENE_FROM: &str = "the JSON object {\"nodes\": [...], \"camera\": ..., \"size\": ..., \"background\": ...}, of \
+                          which only `nodes` is needed, as a file or stdin, each node's model given as `file`, the \
+                          path of a GLB or a glTF, which the command line checks as the canvas checks a model and \
+                          keeps in the canvas's store first, with the files beside a glTF in its folder that it \
+                          names, or as `model`, the hash `canvas content put \
+                          --kind model` answered; the same in an item's content in a document or a patch. A scene \
+                          is held as it is put, so the store keeps none to name by its hash; `canvas show chair.glb` \
+                          shows a model alone";
 
 /// What `canvas kinds` adds to the `from` of each kind that has the field `hash`: the content can be one the store
 /// holds.
@@ -277,14 +304,26 @@ pub fn load(
 
 /// The bytes of the content of `kind`, read from the file at `path` or from stdin, as the canvas's store keeps them,
 /// checked as the canvas will check them first, so that a content it would refuse is not sent: for a sound (canvas
-/// #30), the file's own bytes, whose header is read as the canvas reads it ([`read_sound`]); for any other kind, its
-/// content's bytes as the store keeps them ([`Content::stored`]).
+/// #30), the file's own bytes, whose header is read as the canvas reads it ([`read_sound`]); for a scene's model,
+/// [`MODEL`] (canvas #22), its bytes as [`load_model`] reads them, a glTF's with the store names of the files beside
+/// it, which this does not put; for any other kind, its content's bytes as the store keeps them
+/// ([`Content::stored`]).
 pub fn load_stored(
     kind: &str,
     path: Option<&str>,
     alt: Option<&str>,
     env: &Env,
 ) -> Result<Vec<u8>, Failure> {
+    if kind == MODEL {
+        if alt.is_some() {
+            return Err(Failure::new(
+                Code::BadArguments,
+                "`--alt` is for an image, and this content is a model",
+                "leave --alt out",
+            ));
+        }
+        return Ok(load_model(path, env)?.bytes);
+    }
     if kind == "sound" {
         check_kind(kind, alt)?;
         let bytes = read(path, env)?;
@@ -292,6 +331,350 @@ pub fn load_stored(
         return Ok(bytes);
     }
     Ok(load(kind, path, alt, env)?.stored()?.into_owned())
+}
+
+/// A model read for its put ([`load_model`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelRead {
+    /// Its bytes as the store keeps them: a GLB's or a self-contained glTF's own, or a glTF's JSON with the store name
+    /// of each file beside it in place of the file's URI.
+    pub bytes: Vec<u8>,
+    /// The files beside a glTF that it names, each once, in the order the model first names them: the store must hold
+    /// them before a scene shows the model.
+    pub beside: Vec<Beside>,
+}
+
+/// A file beside a glTF, which the glTF names by a path in its folder: put as plain content, its bytes its own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Beside {
+    /// The hash of its bytes, by which the rewritten glTF names it.
+    pub hash: ContentHash,
+    /// Its path: the glTF's folder joined with the path the glTF gives.
+    pub path: String,
+}
+
+/// The model file at `path`, or stdin, read and checked as the canvas reads a model ([`read_model`]), for its put. A
+/// GLB, and a glTF whose buffers and images are inside it or in `data:` URIs, are their own bytes. A glTF that names
+/// files beside it (owner, canvas #22): each `uri` of its `buffers` and `images` that is not `data:` is
+/// percent-decoded, as glTF's URIs are encoded, and refused when it is a URL or has a scheme, starts with `/`, holds a
+/// `..` segment or a backslash, or is empty, as the command line follows paths inside the glTF's folder and its
+/// subfolders alone, and refused too when a link, the file's or a folder's on its path, leads its real path out of
+/// the folder's real path, as a model folder from elsewhere may hold one; then the file is read from that folder, up
+/// to the content cap, and named by its store name, `<hash>.bin` for a buffer and `<hash>.png` or `<hash>.jpg` for an
+/// image by its first bytes ([`ModelFile`]), in place of the URI. A file named twice is read once. The model's check
+/// then reads the files again, one at a time, each as its hash says. A glTF from stdin has no folder, and one that
+/// names files beside it is refused.
+pub fn load_model(path: Option<&str>, env: &Env) -> Result<ModelRead, Failure> {
+    let bytes = read(path, env)?;
+    // A GLB, or JSON that does not read as a glTF's lists, is checked as it is: the check says what is wrong with it.
+    let named = (!bytes.starts_with(b"glTF"))
+        .then(|| serde_json::from_slice::<UriLists>(&bytes).ok())
+        .flatten()
+        .filter(UriLists::names_files);
+    let Some(named) = named else {
+        read_model(&bytes, &mut no_files)?;
+        return Ok(ModelRead {
+            bytes,
+            beside: Vec::new(),
+        });
+    };
+    let Some(path) = path else {
+        return Err(Failure::new(
+            Code::BadContent,
+            "the glTF from stdin names files beside it, which the command line finds only in the folder of a .gltf it \
+             reads from a file",
+            format!("give the .gltf's path, or {PACK_HINT}"),
+        ));
+    };
+    let folder = Path::new(path).parent().unwrap_or(Path::new(""));
+    // The folder's real path, its links followed, under which every file the glTF names must really be.
+    let real_folder = std::fs::canonicalize(if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    })
+    .map_err(|error| {
+        Failure::new(
+            Code::Io,
+            format!("the folder of {path} could not be read: {error}"),
+            "put the model's files beside it, at the paths it names, or pack it into one GLB",
+        )
+    })?;
+    let out_of_folder = |place: &str, uri: &str, why: &str| {
+        Failure::new(
+            Code::BadContent,
+            format!("the model's `{place}` names `{uri}`, {why}"),
+            format!(
+                "copy the file beside the model, into its folder or a subfolder, or {PACK_HINT}"
+            ),
+        )
+    };
+    let mut read_once: HashMap<String, (ContentHash, Option<ImageFormat>)> = HashMap::new();
+    let mut beside = Vec::new();
+    let mut names = |list: &[UriOf],
+                     what: &str,
+                     image: bool|
+     -> Result<Vec<Option<String>>, Failure> {
+        let mut names = Vec::with_capacity(list.len());
+        for (index, item) in list.iter().enumerate() {
+            let place = format!("{what}[{index}]");
+            let Some(uri) = item.uri.as_deref().filter(|uri| !uri.starts_with("data:")) else {
+                names.push(None);
+                continue;
+            };
+            let relative = relative_path(uri).map_err(|why| out_of_folder(&place, uri, why))?;
+            let joined = folder.join(&relative);
+            // A link, the file's or a folder's on its path, may lead out of the folder that the path stays in: the
+            // file's real path must be under the folder's. One that cannot be resolved, a file that is not there, is
+            // told as it is read.
+            if let Ok(real) = std::fs::canonicalize(&joined)
+                && !real.starts_with(&real_folder)
+            {
+                return Err(out_of_folder(
+                    &place,
+                    uri,
+                    &format!(
+                        "a path that leads out of the model's folder through a link, to {}, and the command line \
+                         reads a model's files from its folder and its subfolders alone",
+                        real.display()
+                    ),
+                ));
+            }
+            let file = joined.to_string_lossy().into_owned();
+            let (hash, format) = match read_once.get(&file) {
+                Some(known) => known.clone(),
+                None => {
+                    let bytes = read_beside(&file, &place)?;
+                    let known = (ContentHash::of(&bytes), ImageFormat::sniff(&bytes));
+                    beside.push(Beside {
+                        hash: known.0.clone(),
+                        path: file.clone(),
+                    });
+                    read_once.insert(file.clone(), known.clone());
+                    known
+                }
+            };
+            let used = if image {
+                let Some(format) = format else {
+                    return Err(Failure::new(
+                        Code::BadContent,
+                        format!(
+                            "the model's `{place}` names `{uri}`, which is neither a PNG nor a JPEG, and the canvas \
+                             shows a model's images in PNG or JPEG"
+                        ),
+                        "export the model with its images as PNG or JPEG, such as with Blender's glTF Separate \
+                         (.gltf + .bin + textures) export, its Images set to Automatic or JPEG",
+                    ));
+                };
+                ModelFile::Image(format)
+            } else {
+                ModelFile::Buffer
+            };
+            names.push(Some(used.name(&hash)));
+        }
+        Ok(names)
+    };
+    let buffers = names(&named.buffers, "buffers", false)?;
+    let images = names(&named.images, "images", true)?;
+    // A file named by more than one path, or as a buffer and an image, is one content, put once.
+    let mut kept = std::collections::HashSet::new();
+    beside.retain(|file| kept.insert(file.hash.clone()));
+    let bytes = with_names(&bytes, &buffers, &images)?;
+    let paths: HashMap<ContentHash, String> = beside
+        .iter()
+        .map(|file| (file.hash.clone(), file.path.clone()))
+        .collect();
+    read_model(&bytes, &mut |hash: &ContentHash| {
+        let Some(path) = paths.get(hash) else {
+            return Ok(None);
+        };
+        let bytes = read_beside(path, "")?;
+        if ContentHash::of(&bytes) != *hash {
+            return Err(Failure::new(
+                Code::Io,
+                format!("{path} changed while the command read it"),
+                "put the model again once its files are written",
+            ));
+        }
+        Ok(Some(bytes))
+    })?;
+    Ok(ModelRead { bytes, beside })
+}
+
+/// How a model that names files the command line does not follow is packed into one file.
+const PACK_HINT: &str = "pack it into one GLB: Blender's glTF Binary (.glb) export, or `gltf-transform copy model.gltf \
+                         model.glb`";
+
+/// The bytes of the file beside a glTF at `path`, which the model's `place` names (none when it is read again for the
+/// check), as a content: a file on disk, as a pipe could keep the command waiting, of at most [`MAX_CONTENT_BYTES`].
+fn read_beside(path: &str, place: &str) -> Result<Vec<u8>, Failure> {
+    let named = if place.is_empty() {
+        String::new()
+    } else {
+        format!("the model's `{place}` names {path}, and ")
+    };
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(Failure::new(
+                Code::Io,
+                format!("{named}{path} is not a file on disk"),
+                "name the model's files by their paths in its folder",
+            ));
+        }
+        Err(error) => {
+            return Err(Failure::new(
+                Code::Io,
+                format!("{named}{path} could not be read: {error}"),
+                "put the model's files beside it, at the paths it names, or pack it into one GLB",
+            ));
+        }
+    }
+    read(Some(path), &Env::default())
+}
+
+/// The path a `uri` of a glTF that is not `data:` gives, percent-decoded, relative to the glTF's folder; or why the
+/// command line does not follow it: a scheme, such as a URL's, a path that starts with `/`, a `..` segment or a
+/// backslash, which could leave the folder, an empty one, or one whose `%` escapes do not decode to UTF-8.
+fn relative_path(uri: &str) -> Result<String, &'static str> {
+    let scheme = uri.split_once(':').is_some_and(|(before, _)| {
+        before.starts_with(|first: char| first.is_ascii_alphabetic())
+            && before
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    });
+    if scheme {
+        return Err("a URL, and the command line never fetches one");
+    }
+    let mut bytes = Vec::with_capacity(uri.len());
+    let mut rest = uri.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        if byte == b'%' {
+            let digit = |at: usize| {
+                after
+                    .get(at)
+                    .and_then(|digit| char::from(*digit).to_digit(16))
+            };
+            let (Some(high), Some(low)) = (digit(0), digit(1)) else {
+                return Err("whose `%` is not followed by two hexadecimal digits");
+            };
+            // Two hexadecimal digits make a byte.
+            bytes.push(u8::try_from(high * 16 + low).unwrap_or(0));
+            rest = &after[2..];
+        } else {
+            bytes.push(byte);
+            rest = after;
+        }
+    }
+    let path = String::from_utf8(bytes).map_err(|_| "whose `%` escapes do not decode to UTF-8")?;
+    if path.is_empty() {
+        Err("an empty path")
+    } else if path.starts_with('/') {
+        Err(
+            "an absolute path, and the command line reads a model's files from its folder and its subfolders alone",
+        )
+    } else if path.contains('\\') {
+        Err("a path with a backslash, and a glTF's paths are separated by `/`")
+    } else if path.split('/').any(|segment| segment == "..") {
+        Err(
+            "a path that leaves the model's folder by `..`, and the command line reads a model's files from its \
+             folder and its subfolders alone",
+        )
+    } else {
+        Ok(path)
+    }
+}
+
+/// The `uri` of each of a glTF's buffers and images, as [`load_model`] reads them before it reads the glTF whole.
+#[derive(Deserialize)]
+struct UriLists {
+    #[serde(default)]
+    buffers: Vec<UriOf>,
+    #[serde(default)]
+    images: Vec<UriOf>,
+}
+
+/// A buffer's or an image's `uri`.
+#[derive(Deserialize)]
+struct UriOf {
+    uri: Option<String>,
+}
+
+impl UriLists {
+    /// Whether a buffer or an image names a file, by a `uri` that is not `data:`.
+    fn names_files(&self) -> bool {
+        self.buffers.iter().chain(&self.images).any(|item| {
+            item.uri
+                .as_deref()
+                .is_some_and(|uri| !uri.starts_with("data:"))
+        })
+    }
+}
+
+/// The members of a JSON object, each as its text, in their order.
+struct Members<'a>(Vec<(String, &'a RawValue)>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Members<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MembersVisitor<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> Visitor<'de> for MembersVisitor<'a> {
+            type Value = Members<'a>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Members<'a>, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry::<String, &'de RawValue>()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(MembersVisitor(std::marker::PhantomData))
+    }
+}
+
+/// The glTF `json` with the `uri` of its buffers and images each the name `buffers` and `images` give at its index, a
+/// store name, where they give one; its other members as their text, in their order.
+fn with_names(
+    json: &[u8],
+    buffers: &[Option<String>],
+    images: &[Option<String>],
+) -> Result<Vec<u8>, Failure> {
+    let unread = |error: serde_json::Error| {
+        Failure::new(
+            Code::BadContent,
+            format!("the glTF does not read as JSON: {error}"),
+            "export the model again",
+        )
+    };
+    let Members(members) = serde_json::from_slice(json).map_err(unread)?;
+    let mut out = b"{".to_vec();
+    for (index, (key, raw)) in members.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        key.serialize(&mut serde_json::Serializer::new(&mut out))
+            .map_err(unread)?;
+        out.push(b':');
+        let names = match key.as_str() {
+            "buffers" => buffers,
+            "images" => images,
+            _ => {
+                out.extend_from_slice(raw.get().as_bytes());
+                continue;
+            }
+        };
+        let mut list: Vec<Map<String, Value>> = serde_json::from_str(raw.get()).map_err(unread)?;
+        for (item, name) in list.iter_mut().zip(names) {
+            if let Some(name) = name {
+                item.insert("uri".to_owned(), json!(name));
+            }
+        }
+        serde_json::to_writer(&mut out, &list).map_err(unread)?;
+    }
+    out.push(b'}');
+    Ok(out)
 }
 
 /// A sound item's content that plays the file the canvas's store holds as `hash`, with none of a sound's own fields:
@@ -378,6 +761,25 @@ fn check_kind(kind: &str, alt: Option<&str>) -> Result<(), Failure> {
              (`canvas board patch`); `canvas chat` writes a board of one",
         ));
     }
+    if kind == "scene" {
+        return Err(Failure::new(
+            Code::BadArguments,
+            "a scene is held as it is put, its models named by their hashes, so the store keeps none, and no hash \
+             or file names one in its place",
+            "put a scene from its JSON with `canvas item put <board> <item> --kind scene --file scene.json`, or give \
+             its fields in an item's content in a document or a patch; each node's `file` names a GLB, which the \
+             command line keeps first, and `canvas content put --kind model --file chair.glb` keeps one and \
+             answers its hash",
+        ));
+    }
+    if kind == MODEL {
+        return Err(Failure::new(
+            Code::BadArguments,
+            "a model is no item's kind: a scene's node shows it",
+            "show a model alone with `canvas show chair.glb`, or name it in a scene's node, by its `file` or by the \
+             hash `canvas content put --kind model --file chair.glb` answers",
+        ));
+    }
     if Control::KINDS.contains(&kind) {
         return Err(Failure::new(
             Code::BadArguments,
@@ -405,6 +807,151 @@ fn check_kind(kind: &str, alt: Option<&str>) -> Result<(), Failure> {
     }
     Ok(())
 }
+
+/// A model file a scene's node names, read and checked as the canvas checks a model, by its hash.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeFile {
+    /// The hash of the file's bytes, which the node names as its `model`.
+    pub hash: ContentHash,
+    /// The path, as the node gives it.
+    pub path: String,
+    /// The node's `file`, in the content: `content.nodes[2].file`.
+    pub at: String,
+    /// The files beside a glTF that it names, which the store must hold too ([`load_model`]).
+    pub beside: Vec<Beside>,
+}
+
+/// Each model file the nodes of the scene `content`, its JSON, name in place of a `model`, its groups' nodes among
+/// them, read and checked as the canvas checks a model ([`read_model`]), and named by its hash in its node's `model`,
+/// in the order of the nodes, a group's before what it holds, each with the files beside it that a glTF names
+/// ([`load_model`]); a node that gives both, or a `file` that is no string, is refused, and so is a file that does not
+/// read or is not a model the canvas shows, at its node. Each distinct path is read once, however many nodes name it.
+/// What else the scene holds is read with it after, and checked before it, with [`stand_in_files`]. A relative path
+/// starts in the directory the command runs in.
+pub fn scene_files(content: &mut Value, env: &Env) -> Result<Vec<NodeFile>, Failure> {
+    let mut files = Vec::new();
+    let mut read: HashMap<String, (ContentHash, Vec<Beside>)> = HashMap::new();
+    let mut model = |path: &str, at: &str| -> Result<(ContentHash, Vec<Beside>), Failure> {
+        if let Some(known) = read.get(path) {
+            return Ok(known.clone());
+        }
+        let model = load_model(Some(path), env).map_err(|failure| Failure {
+            message: format!("`{at}`, {path}: {}", failure.message),
+            ..failure
+        })?;
+        let known = (ContentHash::of(&model.bytes), model.beside);
+        read.insert(path.to_owned(), known.clone());
+        Ok(known)
+    };
+    if let Some(nodes) = content.get_mut("nodes").and_then(Value::as_array_mut) {
+        node_files(nodes, "content.nodes", 0, &mut model, &mut files)?;
+    }
+    Ok(files)
+}
+
+/// Names each model file the nodes of the scene `content`, its JSON, name in place of a `model` by a stand-in hash,
+/// that of its path, reading no file, so that the scene can be checked as the canvas checks it before any file is
+/// read: a scene of 800,000 nodes that name one file is refused for its nodes, not read 800,000 times. A node that
+/// gives both, or a `file` that is no string, is refused, as [`scene_files`] refuses it.
+pub fn stand_in_files(content: &mut Value) -> Result<(), Failure> {
+    let mut stand_in = |path: &str, _: &str| -> Result<(ContentHash, Vec<Beside>), Failure> {
+        Ok((ContentHash::of(path.as_bytes()), Vec::new()))
+    };
+    if let Some(nodes) = content.get_mut("nodes").and_then(Value::as_array_mut) {
+        node_files(nodes, "content.nodes", 0, &mut stand_in, &mut Vec::new())?;
+    }
+    Ok(())
+}
+
+/// The model files of `nodes`, at `place`, inside `depth` groups, into `files`, as [`scene_files`] reads them, `model`
+/// naming the file at a path, given with the place of its node's `file`, by a hash, with the files beside it. Groups
+/// deeper than a scene's nodes go are left for the scene's own check to refuse.
+fn node_files(
+    nodes: &mut [Value],
+    place: &str,
+    depth: usize,
+    model: &mut impl FnMut(&str, &str) -> Result<(ContentHash, Vec<Beside>), Failure>,
+    files: &mut Vec<NodeFile>,
+) -> Result<(), Failure> {
+    for (index, node) in nodes.iter_mut().enumerate() {
+        let Some(node) = node.as_object_mut() else {
+            continue;
+        };
+        let here = format!("{place}[{index}]");
+        if let Some(file) = node.remove("file") {
+            let at = format!("{here}.file");
+            let Value::String(path) = file else {
+                return Err(Failure::new(
+                    Code::BadDocument,
+                    format!("`{at}` is a path, as a string, not {file}"),
+                    "give the path of a GLB or a glTF",
+                ));
+            };
+            if node.contains_key("model") {
+                return Err(Failure::new(
+                    Code::BadDocument,
+                    format!("`{here}` gives both `file` and `model`, and a node shows one model"),
+                    "give `file`, the path of a GLB or a glTF, which the command line keeps in the canvas's store \
+                     first, or `model`, the hash of one the store keeps",
+                ));
+            }
+            let (hash, beside) = model(&path, &at)?;
+            node.insert("model".to_owned(), json!(hash.as_str()));
+            files.push(NodeFile {
+                hash,
+                path,
+                at,
+                beside,
+            });
+        }
+        if depth < MAX_GROUP_DEPTH
+            && let Some(held) = node.get_mut("group").and_then(Value::as_array_mut)
+        {
+            node_files(held, &format!("{here}.group"), depth + 1, model, files)?;
+        }
+    }
+    Ok(())
+}
+
+/// A scene's content read from the file at `path` or from stdin: the JSON object of its fields, checked as the canvas
+/// checks a scene but for its models, which the canvas reads from its store, before any model file is read
+/// ([`stand_in_files`]), and then its nodes' model files read and named by their hashes ([`scene_files`]); with the
+/// model files, which the store must hold before the scene is put.
+pub fn load_scene(path: Option<&str>, env: &Env) -> Result<(Content, Vec<NodeFile>), Failure> {
+    let bytes = read(path, env)?;
+    let mut fields: Value = serde_json::from_slice(without_bom(&bytes))
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| {
+            Failure::new(
+                Code::BadContent,
+                "the scene is not the JSON object of its fields",
+                SCENE_HINT,
+            )
+        })?;
+    let scene = |fields: Value| -> Result<Content, Failure> {
+        let scene: Scene = serde_json::from_value(fields).map_err(|error| {
+            Failure::new(
+                Code::BadContent,
+                format!("the scene does not read: {error}"),
+                SCENE_HINT,
+            )
+        })?;
+        let content = Content::Scene(Box::new(scene));
+        content.check()?;
+        Ok(content)
+    };
+    let mut stood_in = fields.clone();
+    stand_in_files(&mut stood_in)?;
+    scene(stood_in)?;
+    let files = scene_files(&mut fields, env)?;
+    Ok((scene(fields)?, files))
+}
+
+/// What a scene's JSON that does not read is told to do.
+const SCENE_HINT: &str = "write it as {\"nodes\": [{\"file\": \"chair.glb\", \"move\": [0, 0, 0]}], \"camera\": \
+                          {\"yaw\": 30, \"pitch\": 20}}, of which only `nodes` is needed; `canvas kinds` lists a \
+                          scene's fields";
 
 /// The content of `kind` made from `bytes`, and checked as the canvas will check it.
 fn content(kind: &str, bytes: Vec<u8>, alt: Option<&str>) -> Result<Content, Failure> {
@@ -588,8 +1135,48 @@ fn records(text: &str) -> Result<Vec<(usize, Vec<String>)>, Failure> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::client::tests::TestDir;
+
+    /// A GLB of one triangle, made here so that no binary file is kept with the tests, requiring the extensions
+    /// `required`.
+    pub(crate) fn triangle_glb(required: &[&str]) -> Vec<u8> {
+        let mut bin = Vec::new();
+        for at in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&at.to_le_bytes());
+        }
+        let mut json = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                           "min": [0, 0, 0], "max": [1, 1, 0]}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36}],
+            "buffers": [{"byteLength": 36}]
+        });
+        if !required.is_empty() {
+            json["extensionsUsed"] = json!(required);
+            json["extensionsRequired"] = json!(required);
+        }
+        let mut text = json.to_string().into_bytes();
+        while !text.len().is_multiple_of(4) {
+            text.push(b' ');
+        }
+        let length = u32::try_from(12 + 8 + text.len() + 8 + bin.len()).unwrap();
+        let mut file = b"glTF".to_vec();
+        file.extend_from_slice(&2_u32.to_le_bytes());
+        file.extend_from_slice(&length.to_le_bytes());
+        file.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+        file.extend_from_slice(b"JSON");
+        file.extend_from_slice(&text);
+        file.extend_from_slice(&u32::try_from(bin.len()).unwrap().to_le_bytes());
+        file.extend_from_slice(b"BIN\0");
+        file.extend_from_slice(&bin);
+        file
+    }
 
     fn records(expected: &[&[&str]]) -> Vec<Vec<String>> {
         expected
@@ -831,7 +1418,7 @@ mod tests {
         assert_eq!(missing.code, Code::Io);
     }
 
-    /// Whether no file holds a `kind`: a control's, or a feed's, which only a document or a patch puts.
+    /// Whether no file holds a `kind`: a control's or a feed's, which only a document or a patch puts.
     fn in_no_file(kind: &str) -> bool {
         Control::KINDS.contains(&kind) || kind == "feed"
     }
@@ -848,7 +1435,7 @@ mod tests {
 
         assert_eq!(names, Content::KINDS);
         // The command line reads every kind the protocol has from a file but the controls and the feed, and no
-        // other.
+        // other: a scene from its JSON, which names its models' files.
         let own: Vec<&str> = KINDS.iter().map(|(kind, ..)| *kind).collect();
         let files: Vec<&str> = Content::KINDS
             .into_iter()
@@ -860,13 +1447,17 @@ mod tests {
             assert!(kind["from"].is_string(), "{kind}");
             assert_eq!(kind["options"].is_array(), !in_none, "{kind}");
         }
-        let feed = &listed["kinds"][8];
+        let feed = &listed["kinds"][9];
         assert_eq!(feed["kind"], "feed");
         assert_eq!(feed["from"], FEED_FROM);
         assert_eq!(
             listed["kinds"][2]["options"],
             json!(["--title", "--caption", "--alt"])
         );
+        let scene = &listed["kinds"][8];
+        assert_eq!(scene["kind"], "scene");
+        assert_eq!(scene["from"], SCENE_FROM, "no --hash names a scene");
+        assert_eq!(scene["options"], json!(["--title", "--caption"]));
     }
 
     #[test]
@@ -890,10 +1481,13 @@ mod tests {
         assert_eq!(old.len(), Content::KINDS.len());
         assert!(old.iter().all(|from| !from.contains("--hash")), "{old:?}");
         assert!(
-            own.iter()
-                .all(|from| from.ends_with(NAMED) || from == CONTROL_FROM || from == FEED_FROM),
+            own.iter().all(|from| from.ends_with(NAMED)
+                || from == CONTROL_FROM
+                || from == FEED_FROM
+                || from == SCENE_FROM),
             "{own:?}"
         );
+        assert_eq!(own.iter().filter(|from| *from == SCENE_FROM).count(), 1);
         assert_eq!(own.iter().filter(|from| *from == CONTROL_FROM).count(), 7);
     }
 
@@ -911,6 +1505,507 @@ mod tests {
                 failure.hint
             );
         }
+    }
+
+    #[test]
+    fn a_scene_is_read_from_its_json_and_no_hash_or_store_holds_one_and_a_model_is_no_items_kind() {
+        let env = Env::default();
+        // A scene's content is its fields: no file names one in its place, no hash, and the store keeps none.
+        let from_file = load("scene", Some("/nowhere/at/all"), None, &env).unwrap_err();
+        let by_hash = named("scene", "4a7d1ed414474e40c3b2a19f0e5d6c7b", None).unwrap_err();
+        let kept = load_stored("scene", Some("/nowhere/at/all"), None, &env).unwrap_err();
+        for failure in [from_file, by_hash, kept] {
+            assert_eq!(failure.code, Code::BadArguments);
+            assert!(failure.message.contains("scene"), "{}", failure.message);
+            assert!(
+                failure.hint.contains("--kind scene --file scene.json")
+                    && failure.hint.contains("canvas content put --kind model"),
+                "{}",
+                failure.hint
+            );
+            assert!(!failure.hint.contains("content_put"), "{}", failure.hint);
+        }
+        let model = load("model", Some("/nowhere/at/all"), None, &env).unwrap_err();
+        assert_eq!(model.code, Code::BadArguments);
+        assert!(
+            model.hint.contains("canvas show chair.glb"),
+            "{}",
+            model.hint
+        );
+    }
+
+    #[test]
+    fn a_model_is_kept_as_its_files_bytes_once_the_canvass_check_of_a_model_passes() {
+        let dir = TestDir::new("content-model");
+        let good = dir.join("triangle.glb");
+        let draco = dir.join("draco.glb");
+        std::fs::write(&good, triangle_glb(&[])).unwrap();
+        std::fs::write(&draco, triangle_glb(&["KHR_draco_mesh_compression"])).unwrap();
+        let env = Env::default();
+
+        assert_eq!(
+            load_stored(MODEL, good.to_str(), None, &env).unwrap(),
+            triangle_glb(&[])
+        );
+        let from_stdin = Env::default().with_input(triangle_glb(&["KHR_materials_unlit"]));
+        assert!(load_stored(MODEL, None, None, &from_stdin).is_ok());
+        let refused = load_stored(MODEL, draco.to_str(), None, &env).unwrap_err();
+        assert_eq!(
+            refused,
+            read_model(
+                &triangle_glb(&["KHR_draco_mesh_compression"]),
+                &mut no_files
+            )
+            .unwrap_err()
+        );
+        assert!(refused.message.contains("Draco"), "{refused:?}");
+        let not_one = Env::default().with_input(&b"# notes"[..]);
+        assert_eq!(
+            load_stored(MODEL, None, None, &not_one).unwrap_err().code,
+            Code::BadContent
+        );
+        assert_eq!(
+            load_stored(MODEL, good.to_str(), Some("words"), &env)
+                .unwrap_err()
+                .code,
+            Code::BadArguments
+        );
+    }
+
+    #[test]
+    fn a_scenes_nodes_name_their_models_by_file_which_are_read_and_named_by_their_hashes() {
+        let dir = TestDir::new("content-scene");
+        let triangle = dir.join("triangle.glb");
+        std::fs::write(&triangle, triangle_glb(&[])).unwrap();
+        let webp = dir.join("webp.glb");
+        std::fs::write(&webp, triangle_glb(&["EXT_texture_webp"])).unwrap();
+        let hash = ContentHash::of(&triangle_glb(&[]));
+        let other = ContentHash::of(b"another model");
+        let path = triangle.to_str().unwrap();
+        let scene = dir.join("scene.json");
+        std::fs::write(
+            &scene,
+            json!({"nodes": [{"file": path, "move": [1, 0, 0]}, {"model": other.as_str()},
+                             {"group": [{"box": [1, 1, 1]}, {"file": path}], "move": [0, 1, 0]}],
+                   "camera": {"yaw": 10}})
+            .to_string(),
+        )
+        .unwrap();
+        let env = Env::default();
+
+        let (content, files) = load_scene(scene.to_str(), &env).unwrap();
+        let carried: Content = serde_json::from_value(json!({"kind": "scene",
+            "nodes": [{"model": hash.as_str(), "move": [1, 0, 0]}, {"model": other.as_str()},
+                      {"group": [{"box": [1, 1, 1]}, {"model": hash.as_str()}], "move": [0, 1, 0]}],
+            "camera": {"yaw": 10}}))
+        .unwrap();
+        assert_eq!(content, carried);
+        let at: Vec<&str> = files.iter().map(|file| file.at.as_str()).collect();
+        assert_eq!(
+            at,
+            ["content.nodes[0].file", "content.nodes[2].group[1].file"]
+        );
+        assert!(
+            files
+                .iter()
+                .all(|file| file.hash == hash && file.path == path)
+        );
+
+        // Each fault at its node: both keys, a path that is no string, a file that is no model the canvas shows, and
+        // one that is not there; and a scene that does not keep its rules or does not read.
+        for (nodes, code, says) in [
+            (
+                json!([{"file": path, "model": other.as_str()}]),
+                Code::BadDocument,
+                "`content.nodes[0]` gives both `file` and `model`".to_owned(),
+            ),
+            (
+                json!([{"model": other.as_str()}, {"file": 7}]),
+                Code::BadDocument,
+                "`content.nodes[1].file` is a path, as a string, not 7".to_owned(),
+            ),
+            (
+                json!([{"group": [{"group": [{"file": path, "model": other.as_str()}]}]}]),
+                Code::BadDocument,
+                "`content.nodes[0].group[0].group[0]` gives both `file` and `model`".to_owned(),
+            ),
+            (
+                json!([{"file": webp.to_str().unwrap()}]),
+                Code::BadContent,
+                format!(
+                    "`content.nodes[0].file`, {}: the model requires `EXT_texture_webp`",
+                    webp.display()
+                ),
+            ),
+            (
+                json!([{"file": dir.join("gone.glb").to_str().unwrap()}]),
+                Code::Io,
+                "`content.nodes[0].file`".to_owned(),
+            ),
+            (
+                json!([{"model": other.as_str(), "move": [0, 2e6, 0]}]),
+                Code::BadContent,
+                "`content.nodes[0].move` holds 2000000".to_owned(),
+            ),
+            (
+                json!([{"file": path, "colour": "red"}]),
+                Code::BadContent,
+                "the scene does not read: unknown field `colour`".to_owned(),
+            ),
+        ] {
+            std::fs::write(&scene, json!({"nodes": nodes}).to_string()).unwrap();
+            let failure = load_scene(scene.to_str(), &env).unwrap_err();
+            assert_eq!(failure.code, code, "{says}: {failure:?}");
+            assert!(failure.message.starts_with(&says), "{says}: {failure:?}");
+        }
+        // The scene is checked before any file is read: 1,001 nodes that name a missing file are too many nodes, and
+        // a fault of a node after one is that node's. Each distinct path is read once, for every node that names it.
+        let gone = dir.join("gone.glb");
+        let gone = gone.to_str().unwrap();
+        for (nodes, code, says) in [
+            (
+                json!(vec![json!({"file": gone}); 1001]),
+                Code::TooLarge,
+                "the scene holds 1001 nodes",
+            ),
+            (
+                json!([{"file": gone}, {"box": [1, 1, 1], "range": 2}]),
+                Code::BadContent,
+                "`content.nodes[1].range` is given",
+            ),
+        ] {
+            std::fs::write(&scene, json!({"nodes": nodes}).to_string()).unwrap();
+            let failure = load_scene(scene.to_str(), &env).unwrap_err();
+            assert_eq!(failure.code, code, "{says}: {failure:?}");
+            assert!(failure.message.starts_with(says), "{says}: {failure:?}");
+        }
+        std::fs::write(
+            &scene,
+            json!({"nodes": vec![json!({"file": path}); 1000]}).to_string(),
+        )
+        .unwrap();
+        let (_, files) = load_scene(scene.to_str(), &env).unwrap();
+        assert_eq!(files.len(), 1000);
+        assert!(files.iter().all(|file| file.hash == hash));
+        let unread = load_scene(None, &Env::default().with_input(&b"[1, 2]"[..])).unwrap_err();
+        assert!(
+            unread
+                .message
+                .starts_with("the scene is not the JSON object of its fields")
+        );
+    }
+
+    /// The triangle of [`triangle_glb`] as a glTF, its buffer named by `buffer`, with `images`, each named by its
+    /// `uri`, and a texture of the first.
+    fn triangle_gltf(buffer: &str, images: &[&str]) -> Value {
+        let mut json = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                           "min": [0, 0, 0], "max": [1, 1, 0]}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36}],
+            "buffers": [{"byteLength": 36, "uri": buffer}]
+        });
+        if !images.is_empty() {
+            json["images"] = images.iter().map(|uri| json!({"uri": uri})).collect();
+            json["textures"] = json!([{"source": 0}]);
+        }
+        json
+    }
+
+    /// The triangle's buffer: three corners, each three floats.
+    fn triangle_bin() -> Vec<u8> {
+        [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+            .iter()
+            .flat_map(|at| at.to_le_bytes())
+            .collect()
+    }
+
+    /// The start of a PNG of `width` by `height` pixels: its signature and its header, as much as the canvas reads of a
+    /// model's image as it is put.
+    fn png_head(width: u32, height: u32) -> Vec<u8> {
+        let mut file = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        file.extend_from_slice(&width.to_be_bytes());
+        file.extend_from_slice(&height.to_be_bytes());
+        file.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        file
+    }
+
+    #[test]
+    fn a_gltf_with_its_files_beside_it_names_each_by_its_store_name_and_puts_each_once() {
+        let dir = TestDir::new("content-beside");
+        std::fs::create_dir_all(dir.join("textures")).unwrap();
+        let (bin, png) = (triangle_bin(), png_head(4, 2));
+        std::fs::write(dir.join("tri.bin"), &bin).unwrap();
+        std::fs::write(dir.join("textures").join("wood grain.png"), &png).unwrap();
+        // The image named twice, once percent-encoded and once by another path to the same file: read once a path,
+        // and put once.
+        let written = triangle_gltf(
+            "tri.bin",
+            &["textures/wood%20grain.png", "./textures/wood grain.png"],
+        );
+        let gltf = dir.join("tri.gltf");
+        // Its members in an order of their own, `extras` first.
+        let text = format!(
+            "{{\"extras\": {{\"by\": \"hand\"}}, {}",
+            &written.to_string()[1..]
+        );
+        std::fs::write(&gltf, &text).unwrap();
+        let env = Env::default();
+
+        let model = load_model(gltf.to_str(), &env).unwrap();
+        let (bin_hash, png_hash) = (ContentHash::of(&bin), ContentHash::of(&png));
+        let named: Value = serde_json::from_slice(&model.bytes).unwrap();
+        let mut expected = written.clone();
+        expected["extras"] = json!({"by": "hand"});
+        expected["buffers"][0]["uri"] = json!(format!("{bin_hash}.bin"));
+        expected["images"][0]["uri"] = json!(format!("{png_hash}.png"));
+        expected["images"][1]["uri"] = json!(format!("{png_hash}.png"));
+        assert_eq!(named, expected);
+        // Its members stay in their order, each as its text but the lists of buffers and images.
+        let rewritten = String::from_utf8(model.bytes.clone()).unwrap();
+        assert!(
+            rewritten.starts_with("{\"extras\":{\"by\": \"hand\"},\"accessors\":"),
+            "{rewritten}"
+        );
+        assert_eq!(
+            model.beside,
+            [
+                Beside {
+                    hash: bin_hash.clone(),
+                    path: dir.join("tri.bin").to_str().unwrap().to_owned(),
+                },
+                Beside {
+                    hash: png_hash.clone(),
+                    path: dir
+                        .join("textures/wood grain.png")
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                },
+            ]
+        );
+        // As the canvas reads it from its store, which holds the files.
+        let facts = read_model(&model.bytes, &mut |hash: &ContentHash| {
+            Ok([&bin, &png]
+                .into_iter()
+                .find(|bytes| ContentHash::of(bytes) == *hash)
+                .cloned())
+        })
+        .unwrap();
+        assert_eq!((facts.images, facts.pixels), (2, 2 * 8));
+        assert_eq!(
+            load_stored(MODEL, gltf.to_str(), None, &env).unwrap(),
+            model.bytes
+        );
+        // A scene's node names it by its file, with the files beside it.
+        let scene = dir.join("scene.json");
+        std::fs::write(
+            &scene,
+            json!({"nodes": [{"file": gltf.to_str().unwrap()}]}).to_string(),
+        )
+        .unwrap();
+        let (_, files) = load_scene(scene.to_str(), &env).unwrap();
+        assert_eq!(files[0].hash, ContentHash::of(&model.bytes));
+        assert_eq!(files[0].beside, model.beside);
+        // A glTF whose buffer is a `data:` URI is its own bytes, and names no file.
+        let inline = triangle_gltf(
+            "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA",
+            &[],
+        );
+        std::fs::write(&gltf, inline.to_string()).unwrap();
+        let model = load_model(gltf.to_str(), &env).unwrap();
+        assert_eq!(model.bytes, inline.to_string().into_bytes());
+        assert!(model.beside.is_empty());
+    }
+
+    #[test]
+    fn a_file_beside_a_gltf_out_of_its_folder_or_named_by_a_url_or_no_png_or_jpeg_is_refused_with_how_to_put_it()
+     {
+        let dir = TestDir::new("content-beside-refused");
+        std::fs::create_dir_all(dir.join("model").join("sub")).unwrap();
+        let bin = triangle_bin();
+        for name in ["tri.bin", "model/tri.bin", "model/sub/tri.bin"] {
+            std::fs::write(dir.join(name), &bin).unwrap();
+        }
+        let gltf = dir.join("model").join("tri.gltf");
+        let env = Env::default();
+        let refused = |json: &Value| {
+            std::fs::write(&gltf, json.to_string()).unwrap();
+            load_model(gltf.to_str(), &env).unwrap_err()
+        };
+        for (uri, why) in [
+            (
+                "../tri.bin",
+                "a path that leaves the model's folder by `..`",
+            ),
+            (
+                "sub/../../tri.bin",
+                "a path that leaves the model's folder by `..`",
+            ),
+            (
+                "%2E%2E/tri.bin",
+                "a path that leaves the model's folder by `..`",
+            ),
+            (
+                dir.join("tri.bin").to_str().unwrap(),
+                "an absolute path, and the command line reads a model's files from its folder",
+            ),
+            ("%2Ftmp%2Ftri.bin", "an absolute path"),
+            (
+                "https://example.com/tri.bin",
+                "a URL, and the command line never fetches one",
+            ),
+            ("file:tri.bin", "a URL"),
+            ("C:/model/tri.bin", "a URL"),
+            ("sub\\tri.bin", "a path with a backslash"),
+            ("sub%5Ctri.bin", "a path with a backslash"),
+            ("", "an empty path"),
+            (
+                "tri%2.bin",
+                "whose `%` is not followed by two hexadecimal digits",
+            ),
+            ("tri%ff.bin", "whose `%` escapes do not decode to UTF-8"),
+        ] {
+            let failure = refused(&triangle_gltf(uri, &[]));
+            assert_eq!(failure.code, Code::BadContent, "{uri}: {failure:?}");
+            assert!(
+                failure
+                    .message
+                    .starts_with(&format!("the model's `buffers[0]` names `{uri}`, {why}")),
+                "{uri}: {failure:?}"
+            );
+            assert!(
+                failure.hint.starts_with("copy the file beside the model")
+                    && failure.hint.contains("gltf-transform copy"),
+                "{uri}: {failure:?}"
+            );
+        }
+        // Inside its folder and its subfolders, it reads.
+        for uri in [
+            "tri.bin",
+            "./tri.bin",
+            "sub/tri.bin",
+            "sub/./tri.bin",
+            "sub%2Ftri.bin",
+        ] {
+            assert!(
+                load_model(
+                    {
+                        std::fs::write(&gltf, triangle_gltf(uri, &[]).to_string()).unwrap();
+                        gltf.to_str()
+                    },
+                    &env
+                )
+                .is_ok(),
+                "{uri}"
+            );
+        }
+        // A file that is not there, or is no file, is told at its place; an image that is no PNG or JPEG is refused
+        // before its name is written.
+        let gone = refused(&triangle_gltf("gone.bin", &[]));
+        assert_eq!(gone.code, Code::Io, "{gone:?}");
+        assert!(
+            gone.message.starts_with("the model's `buffers[0]` names "),
+            "{gone:?}"
+        );
+        let folder = refused(&triangle_gltf("sub", &[]));
+        assert!(
+            folder.message.ends_with("is not a file on disk"),
+            "{folder:?}"
+        );
+        std::fs::write(dir.join("model").join("wood.webp"), b"RIFF\0\0\0\0WEBPVP8 ").unwrap();
+        let webp = refused(&triangle_gltf("tri.bin", &["wood.webp"]));
+        assert_eq!(
+            (webp.code, webp.message.as_str()),
+            (
+                Code::BadContent,
+                "the model's `images[0]` names `wood.webp`, which is neither a PNG nor a JPEG, and the canvas shows \
+                 a model's images in PNG or JPEG"
+            )
+        );
+        // A file shorter than its buffer says is the model's check's to refuse, as the canvas would.
+        std::fs::write(dir.join("model").join("short.bin"), &bin[..20]).unwrap();
+        let short = refused(&triangle_gltf("short.bin", &[]));
+        assert!(
+            short
+                .message
+                .ends_with("says 36 bytes, and its file holds 20"),
+            "{short:?}"
+        );
+        // A glTF from stdin has no folder to find its files in.
+        let piped =
+            Env::default().with_input(triangle_gltf("tri.bin", &[]).to_string().into_bytes());
+        let failure = load_model(None, &piped).unwrap_err();
+        assert_eq!(failure.code, Code::BadContent);
+        assert!(
+            failure
+                .message
+                .starts_with("the glTF from stdin names files beside it"),
+            "{failure:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_beside_a_gltf_that_leads_out_of_its_folder_is_refused_and_one_that_stays_inside_reads()
+     {
+        use std::os::unix::fs::symlink;
+        let dir = TestDir::new("content-beside-links");
+        std::fs::create_dir_all(dir.join("model").join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let bin = triangle_bin();
+        for name in ["elsewhere/tri.bin", "model/sub/tri.bin"] {
+            std::fs::write(dir.join(name), &bin).unwrap();
+        }
+        // A link to a file out of the folder, a link to a folder out of it, and links that stay inside it.
+        let model = dir.join("model");
+        symlink(dir.join("elsewhere").join("tri.bin"), model.join("out.bin")).unwrap();
+        symlink(dir.join("elsewhere"), model.join("outside")).unwrap();
+        symlink(model.join("sub").join("tri.bin"), model.join("in.bin")).unwrap();
+        symlink("sub", model.join("inside")).unwrap();
+        let gltf = model.join("tri.gltf");
+        let env = Env::default();
+        let load = |uri: &str| {
+            std::fs::write(&gltf, triangle_gltf(uri, &[]).to_string()).unwrap();
+            load_model(gltf.to_str(), &env)
+        };
+        let real = std::fs::canonicalize(dir.join("elsewhere").join("tri.bin")).unwrap();
+        for uri in ["out.bin", "outside/tri.bin"] {
+            let failure = load(uri).unwrap_err();
+            assert_eq!(failure.code, Code::BadContent, "{uri}: {failure:?}");
+            assert_eq!(
+                failure.message,
+                format!(
+                    "the model's `buffers[0]` names `{uri}`, a path that leads out of the model's folder through a \
+                     link, to {}, and the command line reads a model's files from its folder and its subfolders alone",
+                    real.display()
+                ),
+                "{uri}"
+            );
+            assert!(
+                failure.hint.starts_with("copy the file beside the model")
+                    && failure.hint.contains("gltf-transform copy"),
+                "{uri}: {failure:?}"
+            );
+        }
+        for uri in ["in.bin", "inside/tri.bin"] {
+            let read = load(uri).unwrap();
+            assert_eq!(read.beside[0].hash, ContentHash::of(&bin), "{uri}");
+        }
+        // The glTF itself reached through a link to its folder: the folder's real path is the one its files are under.
+        symlink(&model, dir.join("linked")).unwrap();
+        let through = dir.join("linked").join("tri.gltf");
+        std::fs::write(&gltf, triangle_gltf("inside/tri.bin", &[]).to_string()).unwrap();
+        assert!(load_model(through.to_str(), &env).is_ok());
+        std::fs::write(&gltf, triangle_gltf("outside/tri.bin", &[]).to_string()).unwrap();
+        assert_eq!(
+            load_model(through.to_str(), &env).unwrap_err().code,
+            Code::BadContent
+        );
     }
 
     #[test]

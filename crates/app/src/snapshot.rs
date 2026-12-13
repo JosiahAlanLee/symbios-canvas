@@ -743,7 +743,11 @@ fn start(world: &mut World, asked: Asked) -> Option<Taking> {
         world.resource::<Store>().clone(),
         world.resource::<Waker>().clone(),
     ) {
-        Ok(loader) => loader,
+        // Its scenes on stages of their own, built as the window's are, and gone with the picture's loader.
+        Ok(loader) => match world.get_resource_mut::<crate::views::Views>() {
+            Some(mut views) => loader.with_views(views.link(false)),
+            None => loader,
+        },
         Err(message) => {
             refuse(asked.reply, Failure::new(Code::Internal, message, BUG));
             return None;
@@ -895,6 +899,7 @@ fn draw(
         // band too: a feed so fits its picture, and a frame of a strip draws it as a picture of its size does.
         Shows::Item(item) => {
             let room = ui.available_height();
+            taking.shown.on_board(&page.session, &page.board);
             taking.shown.draw_alone(
                 ui,
                 item,
@@ -909,7 +914,9 @@ fn draw(
             );
         }
     });
-    let ready = !taking.shown.waiting();
+    // Its scenes' stages too, rendered since their models came (canvas #22).
+    let ready =
+        !taking.shown.waiting() && taking.loader.views().is_none_or(crate::views::all_ready);
     if let Stage::Drawing { settled } = &mut taking.stage {
         *settled = if ready { *settled + 1 } else { 0 };
     }

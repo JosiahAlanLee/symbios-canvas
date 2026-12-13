@@ -631,7 +631,8 @@ pub fn step_fields() -> Vec<FieldInfo> {
             false,
             format!(
                 "a press at `from` on the item's control, a move to `to` with the button held, and a release there; \
-                 {one}"
+                 on a scene, which takes no `click` yet, it orbits the camera as the person's drag does, or pans it \
+                 with `shift`, and a camera field that names a value of the state sets it; {one}"
             ),
         ),
         field(
@@ -660,12 +661,17 @@ pub fn step_fields() -> Vec<FieldInfo> {
                 "a key pressed and let go, named as egui names it, such as `Enter`, `Tab` or `ArrowLeft`; {one}"
             ),
         ),
-        field("ctrl", "boolean", false, "with `key`: whether Ctrl is held"),
+        field(
+            "ctrl",
+            "boolean",
+            false,
+            "with `key` or `scroll`: whether Ctrl is held, with which the wheel always zooms a scene",
+        ),
         field(
             "shift",
             "boolean",
             false,
-            "with `key`: whether Shift is held",
+            "with `key` or `drag`: whether Shift is held, with which a drag pans a scene's camera",
         ),
         field(
             "scroll",
@@ -674,7 +680,8 @@ pub fn step_fields() -> Vec<FieldInfo> {
             format!(
                 "the mouse wheel turned with the pointer over the item, any item the board draws, at the centre of \
                  the part of it in sight, which moves the scrolling region under the pointer by `by`, as far as it \
-                 goes; {one}"
+                 goes; over a scene it zooms the camera instead, a positive dy farther away, with `ctrl`, or once \
+                 a step pressed on the scene, until the pointer leaves it, as the person's wheel does; {one}"
             ),
         ),
         field(
@@ -2186,6 +2193,212 @@ pub fn kinds() -> Vec<KindInfo> {
             ],
         ),
         kind(
+            "scene",
+            "a 3D view: nodes placed in metres, y up, models the canvas's store holds and solids, lit by the scene's \
+             lights, or by the neutral sun when it has none, and an ambient light, over a quiet ground that receives \
+             shadows, seen through an orbit camera and drawn in a panel of the scene's size, at most 2,048 points a \
+             side and narrowed to the board, keeping its shape. It says \"loading\" until its models are ready; a \
+             canvas without a renderer draws a plain panel that names its nodes and models. Held as it is put: its \
+             models are read from the store when it is, and `board_get` gives each model's facts and the bounds of \
+             what the scene shows, its models and solids",
+            vec![
+                field(
+                    "nodes",
+                    "scene_node[]",
+                    true,
+                    format!(
+                        "the scene's nodes, 1 to {}, its groups and what they hold counted, each exactly one of: \
+                         `model`, the hash of a GLB, or of a glTF whose buffers and images are inside it as `data:` \
+                         URIs or are files the store holds, named in its `uri`s by their store names, `<hash>.bin` \
+                         for a buffer and `<hash>.png` or `<hash>.jpg` for an image, that the canvas's store holds, \
+                         with `lights`, true to load the model's own `KHR_lights_punctual` lights casting no \
+                         shadows, or {{\"shadows\": true}} casting shadows, none when left out or false, its cameras \
+                         never; \
+                         a solid, centred on its origin, `box` [w, h, d], \
+                         `sphere` r, `cylinder` [r, h], `cone` [r, h], its tip up, or `plane` [w, d], facing up, \
+                         with `color`, a light grey when left out, `roughness`, 0 to 1, 0.5 when left out, \
+                         `metallic`, 0 to 1, and `unlit`, true to draw its colour as it is; a `light`, `sun`, \
+                         `point` or `spot`, with `color`, its name's light shade whatever the theme, `strength`, a \
+                         factor of the neutral light of its kind, 1 when left out, `range` in metres for a point or a \
+                         spot light, {} when left out, `angle` for a spot light, degrees from its axis to its cone's \
+                         edge, above 0 to 90, {} when left out, `aim`, the point a sun or a spot light shines at, in \
+                         place of its `turn`, and `shadows`, true for a sun and false for the others when left out; \
+                         or a `group` of nodes, at most {} deep. Every node takes, each optional, `id`, unique in the \
+                         item, groups included, of an item's id's form; `move`, [x, y, z]; `turn`, degrees, a number \
+                         about y, or [x, y, z] applied about the parent's x, then y, then z; and `scale`, a number or \
+                         [sx, sy, sz]. A sun without `aim` shines from where the neutral sun does, a spot light \
+                         straight down, each turned by its `turn`. A node with no geometry key, two, or a field no \
+                         node takes does not read; a field its geometry does not take is `bad_content` at its place",
+                        thousands(crate::scene::MAX_SCENE_NODES as u64),
+                        crate::scene::LAMP_RANGE,
+                        crate::scene::SPOT_ANGLE,
+                        crate::draw::MAX_GROUP_DEPTH,
+                    ),
+                ),
+                field(
+                    "camera",
+                    "object",
+                    false,
+                    format!(
+                        "the camera, which orbits its target, each field optional: `yaw`, degrees about y, 0 looking \
+                         from +z toward -z, growing toward +x; `pitch`, degrees above the horizontal, -{max} to \
+                         {max}; `distance` from the target, above 0; `target`, [x, y, z]; and `fov`, the vertical \
+                         field of view in degrees, {} to {}. What it leaves out frames the scene's bounds, its models \
+                         and solids, no light and no ground: the target at their centre, the distance at which the \
+                         sphere round them fills the view, yaw {}, pitch {} and fov {}. Each of `yaw`, `pitch`, \
+                         `distance` and each element of `target` is a number, where the camera starts, or the name of \
+                         a number the board's state declares, which the camera follows both ways, as a slider follows \
+                         its `value`: the view shows the camera the values say, and the person's orbit (a drag), pan \
+                         (a right or Shift drag) and zoom (Ctrl and the wheel, a pinch, or the wheel once the person \
+                         pressed on the view, until the pointer leaves it), or the keys once Tab reaches the view \
+                         (arrows orbit, Shift and arrows pan, + and - zoom, Home goes back), set them as the person's \
+                         change, with no event: the yaw wrapped to -180 to 180, the pitch held within its range, the \
+                         distance above 0. A named pitch or distance out of its range is drawn held within it. Two \
+                         views that name the same values turn together. The person's turn of a camera given as \
+                         numbers is the window's own, kept while the camera stays as it was put, never read back. A \
+                         double-click, or Home, brings the camera back to where it starts, a named value to its \
+                         starting value. A name the state does not declare is `no_such_state` at its place, such as \
+                         `items[2].content.camera.yaw`, and one of another type than a number `bad_document`",
+                        crate::scene::FOV_RANGE[0],
+                        crate::scene::FOV_RANGE[1],
+                        crate::scene::SCENE_YAW,
+                        crate::scene::SCENE_PITCH,
+                        crate::scene::SCENE_FOV,
+                        max = crate::scene::MAX_PITCH,
+                    ),
+                ),
+                field(
+                    "size",
+                    "number[]",
+                    false,
+                    "the size it is drawn at, [w, h] in points, held to 2,048 points on its longer side and narrowed \
+                     to the board's width, both keeping its shape; [640, 400] when left out",
+                ),
+                field(
+                    "background",
+                    "string",
+                    false,
+                    format!("the colour behind the scene, {colors}; the theme's faint background when left out"),
+                ),
+                field(
+                    "ground",
+                    "object",
+                    false,
+                    format!(
+                        "the ground, a disc that receives shadows and casts none: false for none, or each field \
+                         optional, `color`, {colors}, a quiet grey when left out, `y`, the height it lies at, the \
+                         lowest of the scene's bounds when left out, and `radius`, above 0, round the centre of the \
+                         bounds, {} times their radius when left out; the neutral ground when left out",
+                        crate::scene::GROUND_REACH
+                    ),
+                ),
+                field(
+                    "ambient",
+                    "number",
+                    false,
+                    "the ambient light, a factor of the neutral one, at least 0: 0 for none; 1 when left out",
+                ),
+                field(
+                    "tonemapping",
+                    "boolean",
+                    false,
+                    format!(
+                        "whether the colours are tonemapped, as natural light is drawn, which keeps bright light \
+                         from clipping and draws a colour a few steps off what it gives; false draws each colour \
+                         exactly as given, for diagrams, best with `unlit` solids or soft light. A scene with no \
+                         light node is lit by the neutral sun, from yaw {} and {} degrees up, casting shadows; any \
+                         light node takes its place, and so does a model node whose lights load and whose model \
+                         holds one. True when left out",
+                        crate::scene::SUN_YAW,
+                        crate::scene::SUN_ELEVATION
+                    ),
+                ),
+                field(
+                    "orbit",
+                    "boolean",
+                    false,
+                    "whether the person turns the camera, by hand or by keys: false keeps the person's hand off it, \
+                     and the view takes no input; true when left out",
+                ),
+            ],
+            vec![
+                format!(
+                    "at most {} nodes, groups and what they hold counted, {} distinct models, {} suns, and {} point \
+                     and spot lights together, of which {} cast shadows, the lights of its models whose lights load \
+                     among them, each model's for each node that shows it",
+                    thousands(crate::scene::MAX_SCENE_NODES as u64),
+                    crate::scene::MAX_SCENE_MODELS,
+                    crate::scene::MAX_SCENE_SUNS,
+                    crate::scene::MAX_SCENE_LAMPS,
+                    crate::scene::MAX_SCENE_SHADOWED_LAMPS
+                ),
+                format!(
+                    "at most {} scenes a board: past them, the scene that passes them is refused",
+                    crate::scene::MAX_BOARD_SCENES
+                ),
+                format!(
+                    "a board's scenes together at most {} MiB of their models' accessors as the canvas reads them and \
+                     {} pixels of their images, each distinct model once, {} triangles drawn, and {} point and spot \
+                     lights that cast shadows: past them, the scene that passes them is refused",
+                    crate::scene::MAX_BOARD_DECODED / (1024 * 1024),
+                    thousands(crate::scene::MAX_BOARD_PIXELS),
+                    thousands(crate::scene::MAX_BOARD_TRIANGLES),
+                    crate::scene::MAX_BOARD_SHADOWED_LAMPS
+                ),
+                format!(
+                    "a model at most {content} in the store; at most {} triangles in its meshes and in the scene it \
+                     shows, {} elements an accessor, {} MiB as the canvas reads it, its accessors, its files, its \
+                     morph targets, its animations' keyframes and its nodes' paths of names together, and {} \
+                     entities, a node, a mesh's primitive or a light each, all its scenes together; its nodes \
+                     trees, each the child of at most one node, nested at most {} deep, and its numbers at most {} \
+                     in magnitude",
+                    thousands(crate::scene::MAX_MODEL_TRIANGLES),
+                    thousands(crate::scene::MAX_ACCESSOR_COUNT),
+                    crate::scene::MAX_MODEL_DECODED / (1024 * 1024),
+                    thousands(crate::scene::MAX_MODEL_ENTITIES),
+                    crate::scene::MAX_MODEL_DEPTH,
+                    thousands(crate::scene::MAX_MODEL_NUMBER),
+                ),
+                format!(
+                    "a model's images PNG or JPEG, at most {} pixels a side and {} together, and as many again for \
+                     each further texture that shows one; no extension required but {}",
+                    thousands(MAX_IMAGE_SIDE),
+                    thousands(MAX_IMAGE_PIXELS),
+                    crate::scene::MODEL_EXTENSIONS.join(", ")
+                ),
+                format!(
+                    "a model's lists at most {} scenes, {} nodes, {} meshes and {} primitives in them together, {} \
+                     materials, {} accessors and as many buffer views, {} of each other list, and {} animation \
+                     channels and as many samplers, all its animations together",
+                    crate::scene::MAX_MODEL_SCENES,
+                    thousands(crate::scene::MAX_MODEL_ENTITIES),
+                    thousands(crate::scene::MAX_MODEL_MESHES),
+                    thousands(crate::scene::MAX_MODEL_PRIMITIVES),
+                    thousands(crate::scene::MAX_MODEL_MATERIALS),
+                    thousands(crate::scene::MAX_MODEL_ACCESSORS),
+                    thousands(crate::scene::MAX_MODEL_LIST),
+                    thousands(crate::scene::MAX_MODEL_CHANNELS)
+                ),
+                format!(
+                    "a model's morph targets at most {} a primitive, each with positions, of at most {} vertices, \
+                     and {} MiB together, 48 bytes a vertex a target; its lights and its animations as glTF gives \
+                     them, each animation's channel naming a sampler, a node and a property of the model",
+                    crate::scene::MAX_MORPH_TARGETS,
+                    thousands(crate::scene::MAX_MORPH_VERTICES),
+                    crate::scene::MAX_MODEL_MORPH / (1024 * 1024)
+                ),
+                format!(
+                    "at most {} entities that its nodes' models spawn together, and {} triangles they draw, each \
+                     model's for each node that shows it",
+                    thousands(crate::scene::MAX_SCENE_ENTITIES),
+                    thousands(crate::scene::MAX_SCENE_TRIANGLES)
+                ),
+                "its numbers finite and at most 1,000,000 in magnitude, and each node's scale, its own times its \
+                 groups', 0.000001 to 1,000,000 in magnitude along each axis"
+                    .to_owned(),
+            ],
+        ),
+        kind(
             "feed",
             "a conversation: the feed's entries, oldest first, each the words of a line as a styled text's spans \
              are drawn, under a quieter line that says who wrote it, \"You\", the stand-in or the agent with its \
@@ -2250,6 +2463,22 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("shape_points", count(MAX_SHAPE_POINTS)),
         ("draw_points", count(MAX_DRAW_POINTS)),
         ("group_depth", count(MAX_GROUP_DEPTH)),
+        ("scene_nodes", count(crate::scene::MAX_SCENE_NODES)),
+        ("scene_models", count(crate::scene::MAX_SCENE_MODELS)),
+        ("scene_suns", count(crate::scene::MAX_SCENE_SUNS)),
+        ("scene_lamps", count(crate::scene::MAX_SCENE_LAMPS)),
+        (
+            "scene_shadowed_lamps",
+            count(crate::scene::MAX_SCENE_SHADOWED_LAMPS),
+        ),
+        ("scene_triangles", crate::scene::MAX_SCENE_TRIANGLES),
+        ("board_scenes", count(crate::scene::MAX_BOARD_SCENES)),
+        (
+            "board_shadowed_lamps",
+            count(crate::scene::MAX_BOARD_SHADOWED_LAMPS),
+        ),
+        ("board_triangles", crate::scene::MAX_BOARD_TRIANGLES),
+        ("model_triangles", crate::scene::MAX_MODEL_TRIANGLES),
         ("label_bytes", count(MAX_LABEL_BYTES)),
         ("marks", count(MAX_MARKS)),
         ("board_marks", count(MAX_BOARD_MARKS)),
@@ -2473,6 +2702,19 @@ mod tests {
                 "shapes": [{"id": "dot", "circle": [50, 30, 8], "fill": "red"}, {"text": "C", "at": [50, 52]}]
             }),
             "feed" => json!({"kind": "feed", "chat": true}),
+            "scene" => json!({
+                "kind": "scene",
+                "nodes": [{"id": "chair", "model": HASH, "move": [0, 0, 0], "turn": 30, "scale": 2},
+                          {"group": [{"box": [1.2, 0.1, 1.2], "color": "gray", "roughness": 0.8},
+                                     {"light": "spot", "move": [2, 3, 2], "aim": [0, 0.5, 0], "strength": 2}]}],
+                "camera": {"yaw": 30, "pitch": 20, "distance": 4, "target": [0, 0.5, 0], "fov": 45},
+                "size": [640, 400],
+                "background": "#1e1e1e",
+                "ground": {"color": "#303030", "y": 0, "radius": 10},
+                "ambient": 0.5,
+                "tonemapping": false,
+                "orbit": false
+            }),
             "sound" => json!({
                 "kind": "sound",
                 "tone": {"shape": "sine", "hz": 440, "secs": 0.5},
@@ -2517,7 +2759,7 @@ mod tests {
                 .as_array()
                 .is_some_and(|rows| rows.iter().all(Value::is_array)),
             "action[]" | "when[]" | "mark[]" | "span[]" | "shape[]" | "cue[]" | "track[]"
-            | "transition[]" => value
+            | "scene_node[]" | "transition[]" => value
                 .as_array()
                 .is_some_and(|list| list.iter().all(Value::is_object)),
             "line[]" => value.as_array().is_some_and(|lines| {
@@ -2700,7 +2942,11 @@ mod tests {
                 .partition(|field| field.name == "hash");
             check_fields::<Content>(&what, &every_field(&info.kind), &["kind"], &own);
             // A control holds no content, and so has no `hash`, and neither has a feed.
-            if crate::Control::KINDS.contains(&info.kind.as_str()) || info.kind == "feed" {
+            // Nor a scene, which names its models by their hashes, node by node.
+            if crate::Control::KINDS.contains(&info.kind.as_str())
+                || info.kind == "feed"
+                || info.kind == "scene"
+            {
                 assert!(hash.is_empty(), "{what}");
                 assert!(
                     serde_json::from_value::<Content>(by_hash(&info.kind)).is_err(),
@@ -3278,7 +3524,15 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 65);
+        assert_eq!(described.limits.len(), 75);
+        assert_eq!(described.limits["scene_nodes"], 1_000);
+        assert_eq!(described.limits["scene_shadowed_lamps"], 4);
+        assert_eq!(described.limits["board_shadowed_lamps"], 8);
+        assert_eq!(described.limits["scene_triangles"], 10_000_000);
+        assert_eq!(described.limits["board_triangles"], 20_000_000);
+        assert_eq!(described.limits["scene_suns"], 10);
+        assert_eq!(described.limits["scene_lamps"], 64);
+        assert_eq!(described.limits["board_scenes"], 16);
         assert_eq!(described.limits["sounds"], 32);
         assert_eq!(described.limits["sound_secs"], 86_400);
         assert_eq!(described.limits["snapshot_moments"], 16);
@@ -3604,8 +3858,8 @@ mod tests {
         assert_eq!(described.limits["board_expression_nodes"], 4_096);
         assert_eq!(described.operators, operators);
         let written = serde_json::to_value(&described).unwrap();
-        assert_eq!(written["kinds"][9]["kind"], "button");
-        assert_eq!(written["kinds"][9]["live"][1]["name"], "enabled");
+        assert_eq!(written["kinds"][10]["kind"], "button");
+        assert_eq!(written["kinds"][10]["live"][1]["name"], "enabled");
         let older: KindInfo = serde_json::from_value(json!({"kind": "text"})).unwrap();
         assert!(
             older.live.is_empty(),

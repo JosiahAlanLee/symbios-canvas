@@ -2583,6 +2583,1648 @@ fn snapshots_of_a_canvas_that_renders_without_a_window_show_its_board_pixel_for_
     assert!(drifted.is_empty(), "{}", drifted.join("\n"));
 }
 
+/// A GLB of a cube a metre a side round the origin, made here, so that no binary file is kept with the tests: 24
+/// corners, four a face, each with its face's normal, 12 triangles, and the one material `material`, a glTF material
+/// object; with `used`, the extensions it uses, as `extensionsUsed`.
+fn cube_glb(material: &Value, used: &[&str]) -> Vec<u8> {
+    cube_glb_of(material, used, None)
+}
+
+/// A cube's GLB as [`cube_glb`] makes it, and when `texture` gives an image's bytes and its media type, its corners
+/// with texture coordinates, each face the whole image, and the image in its buffer as `images[0]`, which `textures[0]`
+/// shows.
+fn cube_glb_of(material: &Value, used: &[&str], texture: Option<(&[u8], &str)>) -> Vec<u8> {
+    let (json, bin) = cube_parts(
+        material,
+        used,
+        texture.map(|(bytes, media)| Texture::Held(bytes, media)),
+    );
+    glb_of(&json, bin)
+}
+
+/// Where a cube's texture is ([`cube_parts`]).
+enum Texture<'a> {
+    /// In its buffer: the image's bytes and its media type.
+    Held(&'a [u8], &'a str),
+    /// In a file beside the model, by the `uri` given.
+    Named(&'a str),
+}
+
+/// A cube's JSON and its buffer, as [`cube_glb_of`] packs them, its texture where `texture` says.
+fn cube_parts(material: &Value, used: &[&str], texture: Option<Texture<'_>>) -> (Value, Vec<u8>) {
+    // Each face's normal and two axes along it, the second turning from the first toward the normal's side.
+    let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+        ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]),
+        ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+        ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+        ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    let (mut positions, mut normals, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+    let mut coordinates = Vec::new();
+    for (face, (normal, u, v)) in faces.iter().enumerate() {
+        for (du, dv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            for axis in 0..3 {
+                let at: f32 = 0.5 * (normal[axis] + du * u[axis] + dv * v[axis]);
+                positions.extend_from_slice(&at.to_le_bytes());
+                normals.extend_from_slice(&normal[axis].to_le_bytes());
+            }
+            for along in [du, dv] {
+                let at: f32 = (along + 1.0) / 2.0;
+                coordinates.extend_from_slice(&at.to_le_bytes());
+            }
+        }
+        let first = u16::try_from(face * 4).unwrap();
+        for corner in [0, 1, 2, 0, 2, 3] {
+            indices.extend_from_slice(&(first + corner).to_le_bytes());
+        }
+    }
+    let mut bin = [positions.as_slice(), &normals, &indices].concat();
+    let mut json = json!({
+        "asset": {"version": "2.0"},
+        "extensionsUsed": used,
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1}, "indices": 2, "material": 0}]}],
+        "materials": [material],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 24, "type": "VEC3",
+             "min": [-0.5, -0.5, -0.5], "max": [0.5, 0.5, 0.5]},
+            {"bufferView": 1, "componentType": 5126, "count": 24, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5123, "count": 36, "type": "SCALAR"}
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 288, "target": 34962},
+            {"buffer": 0, "byteOffset": 288, "byteLength": 288, "target": 34962},
+            {"buffer": 0, "byteOffset": 576, "byteLength": 72, "target": 34963}
+        ],
+        "buffers": [{"byteLength": bin.len()}]
+    });
+    if let Some(texture) = texture {
+        let mut view = |bytes: &[u8], json: &mut Value| {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            json["bufferViews"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len()}));
+            bin.extend_from_slice(bytes);
+        };
+        view(&coordinates, &mut json);
+        let images = match texture {
+            Texture::Held(image, media) => {
+                view(image, &mut json);
+                json!([{"bufferView": 4, "mimeType": media}])
+            }
+            Texture::Named(uri) => json!([{"uri": uri}]),
+        };
+        json["images"] = images;
+        json["accessors"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"bufferView": 3, "componentType": 5126, "count": 24, "type": "VEC2"}));
+        json["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"] = json!(3);
+        json["textures"] = json!([{"source": 0}]);
+        json["buffers"][0]["byteLength"] = json!(bin.len());
+    }
+    (json, bin)
+}
+
+/// The GLB of a glTF's `json` and its buffer `bin`, each chunk padded to four bytes.
+fn glb_of(json: &Value, mut bin: Vec<u8>) -> Vec<u8> {
+    let mut text = json.to_string().into_bytes();
+    while !text.len().is_multiple_of(4) {
+        text.push(b' ');
+    }
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let length = u32::try_from(12 + 8 + text.len() + 8 + bin.len()).unwrap();
+    let mut file = b"glTF".to_vec();
+    file.extend_from_slice(&2_u32.to_le_bytes());
+    file.extend_from_slice(&length.to_le_bytes());
+    file.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+    file.extend_from_slice(b"JSON");
+    file.extend_from_slice(&text);
+    file.extend_from_slice(&u32::try_from(bin.len()).unwrap().to_le_bytes());
+    file.extend_from_slice(b"BIN\0");
+    file.extend_from_slice(&bin);
+    file
+}
+
+/// Keeps `bytes` in the canvas's store, as `canvas content put` does, and gives back their hash.
+fn put_content(place: &Place, bytes: Vec<u8>) -> String {
+    let call = Call::new(
+        Some(Id::new("s1").unwrap()),
+        Request::ContentPut {
+            bytes: symbios_canvas_protocol::Bytes(bytes),
+        },
+    );
+    match client::call(&place.socket(), &call).unwrap().answer {
+        Answer::Done(result) => result["hash"].as_str().unwrap().to_owned(),
+        Answer::Failed(failure) => panic!("failed: {failure:?}"),
+    }
+}
+
+/// The box of the pixels of `picture` within [`STEPS`] of `colour`, `[x, y, w, h]`.
+fn box_of(picture: &image::RgbImage, colour: [u8; 3]) -> Option<[u32; 4]> {
+    let mut found: Option<[u32; 4]> = None;
+    for (x, y, pixel) in picture.enumerate_pixels() {
+        if near(pixel.0, colour) {
+            let [left, top, right, bottom] = found.unwrap_or([x, y, x, y]);
+            found = Some([left.min(x), top.min(y), right.max(x), bottom.max(y)]);
+        }
+    }
+    found.map(|[left, top, right, bottom]| [left, top, right - left + 1, bottom - top + 1])
+}
+
+/// Whether `pixel` is `colour`, every channel within [`STEPS`].
+fn near(pixel: [u8; 3], colour: [u8; 3]) -> bool {
+    pixel
+        .iter()
+        .zip(colour)
+        .all(|(got, want)| got.abs_diff(want) <= STEPS)
+}
+
+/// What an unlit #808080 reads back as through the default tonemapping of a scene's camera, TonyMcMapface: #7b7b7b.
+const TONY_MID_GREY: [u8; 3] = [123, 123, 123];
+
+/// The background of the scenes of the test below: no colour egui's dark theme draws.
+const SCENE_GROUND: [u8; 3] = [0x20, 0x30, 0x40];
+
+#[test]
+fn a_scene_renders_its_models_into_its_panel_and_its_snapshot_alone_matches_its_place_on_the_board()
+{
+    let place = Place::rendering("scene");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let lit = put_content(
+        &place,
+        cube_glb(
+            &json!({"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.3, 0.1, 1.0], "metallicFactor": 0.0,
+                    "roughnessFactor": 0.6}}),
+            &[],
+        ),
+    );
+    // #808080 in sRGB, linear as glTF gives a colour.
+    let grey = ((128.0_f64 / 255.0 + 0.055) / 1.055).powf(2.4);
+    let flat = put_content(
+        &place,
+        cube_glb(
+            &json!({"pbrMetallicRoughness": {"baseColorFactor": [grey, grey, grey, 1.0]},
+                    "extensions": {"KHR_materials_unlit": {}}}),
+            &["KHR_materials_unlit"],
+        ),
+    );
+    let background = format!(
+        "#{:02x}{:02x}{:02x}",
+        SCENE_GROUND[0], SCENE_GROUND[1], SCENE_GROUND[2]
+    );
+    let document = json!({
+        "title": "Scenes",
+        "items": [
+            {"id": "intro", "content": {"kind": "markdown", "markdown": "# Two cubes\n\nOne lit, one unlit."}},
+            // No ground, which would hide the background that finds the panels.
+            {"id": "lit", "content": {"kind": "scene", "size": [320, 200], "background": background,
+                "ground": false, "nodes": [{"model": lit, "turn": 20}]}},
+            {"id": "flat", "content": {"kind": "scene", "size": [160, 100], "background": background,
+                "ground": false, "nodes": [{"model": flat}],
+                "camera": {"yaw": 0, "pitch": 0, "distance": 3, "target": [0, 0, 0]}}},
+            {"id": "note", "content": {"kind": "text", "text": "A note under the scenes."}}
+        ]
+    });
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    fs::write(file("scenes.json"), document.to_string()).unwrap();
+    // The first picture with a scene compiles the pipelines of 3D on this GPU: how long it takes is said.
+    let asked = Instant::now();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "scenes",
+        "--file",
+        &path("scenes.json"),
+        "--snapshot",
+        &path("board.png"),
+        "--session",
+        "s1",
+    ]);
+    let made = result(&applied);
+    assert_eq!(made["snapshot"]["ok"], true, "{made}");
+    eprintln!(
+        "the first picture with a scene took {} ms from the apply",
+        asked.elapsed().as_millis()
+    );
+    let board = picture(&file("board.png"), 1280, 800);
+    // The scene is held with its model's facts and the bounds of what it shows.
+    let got = result(&place.run(&["board", "get", "scenes", "--session", "s1"])).clone();
+    let held = got["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "lit")
+        .unwrap()["content"]
+        .clone();
+    assert_eq!(held["models"][&lit]["triangles"], 12, "{held}");
+    assert_eq!(held["models"][&lit]["format"], "glb", "{held}");
+
+    // The item alone at its size, found in the board's picture where its panel is, every pixel within two steps.
+    let asked = Instant::now();
+    let alone = place.run(&[
+        "snapshot",
+        "scenes",
+        "--item",
+        "lit",
+        "--out",
+        &path("lit.png"),
+        "--size",
+        "400x260",
+        "--session",
+        "s1",
+    ]);
+    assert!(alone.is_ok(), "{:?}", alone.answer());
+    eprintln!(
+        "a picture of the scene alone took {} ms",
+        asked.elapsed().as_millis()
+    );
+    let alone = picture(&file("lit.png"), 400, 260);
+    let [x, y, width, height] = box_of(&alone, SCENE_GROUND).expect("the scene's background shows");
+    assert_eq!((width, height), (320, 200), "the panel at {x}, {y}");
+    let panel = image::imageops::crop_imm(&alone, x, y, width, height).to_image();
+    let found = find(&board, &panel);
+    assert_eq!(
+        found.len(),
+        1,
+        "the panel alone in the board's picture at {found:?}"
+    );
+    eprintln!(
+        "the scene alone matches its place on the board at ({}, {}), at most {} steps off",
+        found[0].0, found[0].1, found[0].2
+    );
+    // The lit cube shows: a good share of the panel is not its background.
+    let drawn = panel
+        .pixels()
+        .filter(|pixel| !near(pixel.0, SCENE_GROUND))
+        .count();
+    assert!(
+        drawn > 4_000 && drawn < 40_000,
+        "{drawn} of the panel's 64,000 pixels are the cube's"
+    );
+
+    // An unlit #808080 reads back as the default tonemapping, TonyMcMapface, gives it, #7b7b7b, through the scene's
+    // image in sRGB and egui. The path itself keeps the colour: with no tonemapping the same cube reads back #808080
+    // (measured 2026-12-13, canvas #22). A path that lost its sRGB would be dozens of steps off either way.
+    let flat_alone = place.run(&[
+        "snapshot",
+        "scenes",
+        "--item",
+        "flat",
+        "--out",
+        &path("flat.png"),
+        "--size",
+        "200x140",
+        "--session",
+        "s1",
+    ]);
+    assert!(flat_alone.is_ok(), "{:?}", flat_alone.answer());
+    let flat_alone = picture(&file("flat.png"), 200, 140);
+    let [x, y, width, height] =
+        box_of(&flat_alone, SCENE_GROUND).expect("the scene's background shows");
+    assert_eq!((width, height), (160, 100), "the panel at {x}, {y}");
+    let centre = flat_alone.get_pixel(x + width / 2, y + height / 2).0;
+    eprintln!("an unlit #808080 reads back as {centre:?}");
+    for dy in 0..9 {
+        for dx in 0..9 {
+            let pixel = flat_alone
+                .get_pixel(x + width / 2 - 4 + dx, y + height / 2 - 4 + dy)
+                .0;
+            assert!(
+                near(pixel, TONY_MID_GREY),
+                "{pixel:?} at the centre of the unlit cube"
+            );
+        }
+    }
+}
+
+/// The picture of the scene `item` of board `board` alone, in a snapshot 40 pixels wider and higher than its panel of
+/// `width` by `height`, and the place of the panel in it, `[x, y, w, h]`, found by its background, [`SCENE_GROUND`].
+fn scene_alone(
+    place: &Place,
+    board: &str,
+    item: &str,
+    width: u32,
+    height: u32,
+) -> (image::RgbImage, [u32; 4]) {
+    let path = place.dir.join(format!("{item}.png"));
+    let size = format!("{}x{}", width + 40, height + 40);
+    let alone = place.run(&[
+        "snapshot",
+        board,
+        "--item",
+        item,
+        "--out",
+        path.to_str().unwrap(),
+        "--size",
+        &size,
+        "--session",
+        "s1",
+    ]);
+    assert!(alone.is_ok(), "{item}: {:?}", alone.answer());
+    let shot = picture(&path, width + 40, height + 40);
+    let found = box_of(&shot, SCENE_GROUND)
+        .unwrap_or_else(|| panic!("{item}: the scene's background shows"));
+    assert_eq!(
+        (found[2], found[3]),
+        (width, height),
+        "{item}: the panel at {found:?}"
+    );
+    (shot, found)
+}
+
+/// The mean of the channels of the 5 by 5 pixels of `picture` round `(x, y)`.
+fn mean_round(picture: &image::RgbImage, x: u32, y: u32) -> f64 {
+    let mut sum = 0.0;
+    for dy in 0..5 {
+        for dx in 0..5 {
+            let pixel = picture.get_pixel(x + dx - 2, y + dy - 2).0;
+            sum += pixel.iter().map(|channel| f64::from(*channel)).sum::<f64>();
+        }
+    }
+    sum / 75.0
+}
+
+/// The centre of the pixels of `picture` within [`STEPS`] of `colour`, and their box's width.
+fn centre_of_colour(picture: &image::RgbImage, colour: [u8; 3]) -> Option<(u32, u32, u32)> {
+    box_of(picture, colour).map(|[x, y, width, height]| (x + width / 2, y + height / 2, width))
+}
+
+/// The 3D goldens, held on this machine only, as every golden is: a model lit by the neutral sun on the ground it
+/// shades, seen from where the shadows show, and two views that follow the same values, turned by a moment's.
+#[test]
+fn snapshots_of_3d_views_a_lit_model_on_its_ground_and_two_linked_views_hold_their_goldens() {
+    let place = Place::rendering("scene-goldens");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let surface = |[red, green, blue]: [f64; 3]| {
+        let factor = [red, green, blue, 1.0];
+        json!({"pbrMetallicRoughness": {"baseColorFactor": factor, "metallicFactor": 0.0}})
+    };
+    let orange = put_content(&place, cube_glb(&surface([0.8, 0.3, 0.1]), &[]));
+    let blue = put_content(&place, cube_glb(&surface([0.2, 0.4, 0.8]), &[]));
+    let linked = json!({"yaw": "yaw", "pitch": "pitch", "distance": "distance"});
+    // The lit view keeps the camera that frames it, at yaw 30, 60 degrees from the neutral sun's -30: the shadows fall
+    // beside what casts them. The linked views start from yaw 150, opposite the sun: the shadows fall toward the camera.
+    let document = json!({
+        "title": "3D goldens",
+        "state": {"yaw": 150, "pitch": 25, "distance": 4},
+        "items": [
+            {"id": "lit", "content": {"kind": "scene", "size": [320, 240],
+                "nodes": [{"model": orange}, {"box": [0.5, 0.5, 0.5], "move": [1, -0.25, 0.6]}]}},
+            {"id": "before", "content": {"kind": "scene", "size": [240, 180], "camera": linked,
+                "nodes": [{"model": orange}]}},
+            {"id": "after", "content": {"kind": "scene", "size": [240, 180], "camera": linked,
+                "nodes": [{"model": blue}]}}
+        ],
+        "layout": {"column": [{"item": "lit"}, {"row": [{"item": "before"}, {"item": "after"}]}]}
+    });
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    fs::write(file("goldens.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "goldens",
+        "--file",
+        &path("goldens.json"),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1);
+    let lit = place.run(&[
+        "snapshot",
+        "goldens",
+        "--item",
+        "lit",
+        "--out",
+        &path("lit.png"),
+        "--size",
+        "320x240",
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&lit)["width"], 320);
+    let lit = picture(&file("lit.png"), 320, 240);
+    // The two views at a moment of their own, turned to yaw 120, which the board's state does not keep.
+    let pair = place.run(&[
+        "snapshot",
+        "goldens",
+        "--out",
+        &path("pair.png"),
+        "--size",
+        "640x480",
+        "--state",
+        "yaw=120",
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&pair)["width"], 640);
+    let pair = picture(&file("pair.png"), 640, 480);
+    // With no golden, as on CI, each picture still has to show its scenes: many colours, not a blank panel.
+    for (name, shot) in [("lit", &lit), ("pair", &pair)] {
+        let colours: std::collections::HashSet<[u8; 3]> =
+            shot.pixels().map(|pixel| pixel.0).collect();
+        assert!(
+            colours.len() > 100,
+            "{name} shows {} colours",
+            colours.len()
+        );
+    }
+    // Every golden is checked before any drift fails the test, so that each one's numbers are said.
+    let drifted: Vec<String> = [("scene-lit-320x240", &lit), ("scene-pair-640x480", &pair)]
+        .into_iter()
+        .filter_map(|(name, picture)| against_golden(name, picture))
+        .collect();
+    assert!(drifted.is_empty(), "{}", drifted.join("\n"));
+}
+
+#[test]
+fn a_scenes_solids_lights_ground_and_groups_draw_as_it_says_and_its_lights_reach_no_other_scene() {
+    let place = Place::rendering("scene-lit");
+    place.watch(pid(result(&place.run(&["start"]))));
+    // #808080 in sRGB, linear as glTF gives a colour.
+    let grey = ((128.0_f64 / 255.0 + 0.055) / 1.055).powf(2.4);
+    let flat = put_content(
+        &place,
+        cube_glb(
+            &json!({"pbrMetallicRoughness": {"baseColorFactor": [grey, grey, grey, 1.0]},
+                    "extensions": {"KHR_materials_unlit": {}}}),
+            &["KHR_materials_unlit"],
+        ),
+    );
+    let background = format!(
+        "#{:02x}{:02x}{:02x}",
+        SCENE_GROUND[0], SCENE_GROUND[1], SCENE_GROUND[2]
+    );
+    let front = json!({"yaw": 0, "pitch": 0, "distance": 4, "target": [0, 0, 0]});
+    // From above, a box 1.5 m over the ground: the neutral sun, from yaw -30 and 50 degrees up, throws its shadow to
+    // +x and -z, up and right in the picture, about 1.1 m from the box's foot, some 33 pixels up and 19 right.
+    let above = json!({"yaw": 0, "pitch": 89, "distance": 8, "target": [0, 0, 0]});
+    let raised = json!([{"box": [1, 1, 1], "move": [0, 1.5, 0]}]);
+    let scene = |size: [u32; 2], fields: Value| {
+        let mut content = json!({"kind": "scene", "size": size, "background": background});
+        for (key, value) in fields.as_object().unwrap() {
+            content[key] = value.clone();
+        }
+        content
+    };
+    let document = json!({
+        "title": "Lit scenes",
+        "items": [
+            {"id": "dark", "content": scene([200, 150], json!({"ground": false, "ambient": 0, "camera": front,
+                "background": "#402030", "nodes": [{"sphere": 1}, {"light": "point", "strength": 0}]}))},
+            {"id": "exact", "content": scene([160, 100], json!({"tonemapping": false, "ground": false,
+                "camera": {"yaw": 0, "pitch": 0, "distance": 3, "target": [0, 0, 0]},
+                "nodes": [{"box": [1, 1, 1], "color": "#808080", "unlit": true}]}))},
+            {"id": "ball", "content": scene([200, 150], json!({"ground": false,
+                "camera": {"yaw": -30, "pitch": 0, "distance": 4, "target": [0, 0, 0]}, "nodes": [{"sphere": 1}]}))},
+            {"id": "lamp", "content": scene([200, 150], json!({"ground": false, "ambient": 0, "camera": front,
+                "nodes": [{"sphere": 1}, {"light": "point", "move": [0, -3, 0]}]}))},
+            {"id": "shade", "content": scene([240, 200], json!({"ground": {"y": 0}, "camera": above,
+                "nodes": raised}))},
+            {"id": "bare", "content": scene([240, 200], json!({"ground": false, "camera": above, "nodes": raised}))},
+            {"id": "group", "content": scene([240, 150], json!({"ground": false, "tonemapping": false,
+                "camera": {"yaw": 0, "pitch": 0, "distance": 6, "target": [0, 0, 0]},
+                "nodes": [
+                    {"box": [1, 1, 1], "move": [-1.2, 0, 0], "color": "#3050c0", "unlit": true},
+                    {"group": [{"box": [1, 1, 1], "color": "#c03030", "unlit": true}], "move": [1.2, 0, 0],
+                        "scale": 0.5},
+                    {"group": [{"group": [{"model": flat, "scale": 0.4}]}], "move": [0, 1.2, 0]}
+                ]}))}
+        ]
+    });
+    let file = place.dir.join("lit.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "lit",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+
+    // With no tonemapping, an unlit #808080 reads back #808080, within a step.
+    let (exact, [x, y, width, height]) = scene_alone(&place, "lit", "exact", 160, 100);
+    for dy in 0..9 {
+        for dx in 0..9 {
+            let pixel = exact
+                .get_pixel(x + width / 2 - 4 + dx, y + height / 2 - 4 + dy)
+                .0;
+            assert!(
+                pixel.iter().all(|channel| channel.abs_diff(128) <= 1),
+                "{pixel:?} at the centre of the unlit box drawn without tonemapping"
+            );
+        }
+    }
+
+    // The neutral sun, from 50 degrees up, lights a sphere's upper half: seen from the sun's yaw, its top is brighter
+    // than its foot.
+    let (ball, [x, y, width, height]) = scene_alone(&place, "lit", "ball", 200, 150);
+    let (centre, middle) = (x + width / 2, y + height / 2);
+    let (top, foot) = (
+        mean_round(&ball, centre, middle - 20),
+        mean_round(&ball, centre, middle + 20),
+    );
+    assert!(
+        top > foot + 30.0,
+        "the sphere's top {top:.0}, its foot {foot:.0}"
+    );
+
+    // A point light under a sphere, and no sun: its foot is lit, and its top, which the neutral sun would light, is
+    // dark, as the scene has no ambient light.
+    let (lamp, [x, y, width, height]) = scene_alone(&place, "lit", "lamp", 200, 150);
+    let (centre, middle) = (x + width / 2, y + height / 2);
+    let (top, foot) = (
+        mean_round(&lamp, centre, middle - 25),
+        mean_round(&lamp, centre, middle + 35),
+    );
+    assert!(
+        foot > 40.0 && top <= 3.0,
+        "the sphere's top {top:.0}, its foot {foot:.0}"
+    );
+
+    // The same sphere with a light of no strength, first on the board, is dark from top to foot in the board's
+    // picture, where every scene's stage lights at once: neither the lamp of the scene above, which stands at the same
+    // place in its own stage, nor the neutral sun of the others reaches it. Bevy's GPU clustering of point lights
+    // would let the lamp light its foot (canvas #22).
+    let board = place.dir.join("board.png");
+    let shot = place.run(&[
+        "snapshot",
+        "lit",
+        "--out",
+        board.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(shot.is_ok(), "{:?}", shot.answer());
+    let dark = picture(&board, 1280, 800);
+    let [x, y, width, height] =
+        box_of(&dark, [0x40, 0x20, 0x30]).expect("the dark scene's background shows");
+    assert_eq!(
+        (width, height),
+        (200, 150),
+        "the dark scene's panel at {x}, {y}"
+    );
+    let (centre, middle) = (x + width / 2, y + height / 2);
+    for dy in 0..81 {
+        let pixel = dark.get_pixel(centre, middle - 40 + dy).0;
+        assert!(
+            near(pixel, [0, 0, 0]),
+            "{pixel:?} at {} pixels from the dark sphere's centre",
+            i64::from(dy) - 40
+        );
+    }
+
+    // The ground lies under the raised box, and its shadow falls on it, toward +x and -z; with `ground: false` the
+    // background shows where the ground was.
+    let (shade, [x, y, width, height]) = scene_alone(&place, "lit", "shade", 240, 200);
+    let (centre, middle) = (x + width / 2, y + height / 2);
+    let shadow = mean_round(&shade, centre + 19, middle - 33);
+    let lit = mean_round(&shade, centre - 19, middle + 33);
+    let lit_pixel = shade.get_pixel(centre - 19, middle + 33).0;
+    assert!(
+        !near(lit_pixel, SCENE_GROUND),
+        "the ground shows: {lit_pixel:?}"
+    );
+    assert!(
+        shadow + 40.0 < lit,
+        "the box's shadow {shadow:.0}, the lit ground {lit:.0}"
+    );
+    let (bare, [x, y, width, height]) = scene_alone(&place, "lit", "bare", 240, 200);
+    let (centre, middle) = (x + width / 2, y + height / 2);
+    for (dx, dy) in [(-19, 33), (19, -33), (-80, 60)] {
+        let pixel = bare
+            .get_pixel(
+                centre.wrapping_add_signed(dx),
+                middle.wrapping_add_signed(dy),
+            )
+            .0;
+        assert!(
+            near(pixel, SCENE_GROUND),
+            "{pixel:?} where the ground was, at {dx}, {dy}"
+        );
+    }
+
+    // A group's move and scale place what it holds: the red box, in a group 1.2 m right at half its size, shows right
+    // and half as wide as the blue one 1.2 m left; the model, two groups deep in one 1.2 m up, shows above.
+    let (group, [x, y, width, height]) = scene_alone(&place, "lit", "group", 240, 150);
+    let (centre, middle) = (x + width / 2, y + height / 2);
+    let (blue_x, blue_y, blue_width) =
+        centre_of_colour(&group, [0x30, 0x50, 0xc0]).expect("the blue box shows");
+    let (red_x, red_y, red_width) =
+        centre_of_colour(&group, [0xc0, 0x30, 0x30]).expect("the red box shows");
+    let (_, model_y, _) = centre_of_colour(&group, [128, 128, 128]).expect("the model shows");
+    assert!(
+        blue_x + 20 < centre
+            && red_x > centre + 20
+            && blue_y.abs_diff(middle) <= 2
+            && red_y.abs_diff(middle) <= 2,
+        "the blue box at {blue_x}, {blue_y}, the red at {red_x}, {red_y}, the panel's centre {centre}, {middle}"
+    );
+    assert!(
+        (f64::from(red_width) * 2.0 - f64::from(blue_width)).abs() <= 4.0,
+        "the red box {red_width} pixels wide, the blue {blue_width}"
+    );
+    assert!(
+        model_y + 20 < middle,
+        "the model at y {model_y}, the panel's middle {middle}"
+    );
+}
+
+#[test]
+fn a_models_own_point_light_lights_its_scene_when_its_node_loads_it_and_no_other_scene() {
+    let place = Place::rendering("scene-model-lights");
+    place.watch(pid(result(&place.run(&["start"]))));
+    // A light grey cube, and before its +z face a red point light of the model's own, 1.5 m from it: a quarter of the
+    // neutral lamp, which lights a surface 2 m away as the neutral sun does, so that the tonemapping keeps it red.
+    let (mut json, bin) = cube_parts(
+        &json!({"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.8, 0.8, 1.0], "metallicFactor": 0.0}}),
+        &["KHR_lights_punctual"],
+        None,
+    );
+    json["nodes"].as_array_mut().unwrap().push(
+        json!({"translation": [0, 0, 2], "extensions": {"KHR_lights_punctual": {"light": 0}}}),
+    );
+    json["scenes"] = json!([{"nodes": [0, 1]}]);
+    json["extensions"] = json!({"KHR_lights_punctual": {"lights": [
+        {"type": "point", "color": [1, 0, 0], "intensity": 2500, "range": 20}
+    ]}});
+    let lamp = put_content(&place, glb_of(&json, bin));
+    let front = json!({"yaw": 0, "pitch": 0, "distance": 4, "target": [0, 0, 0]});
+    // Both scenes show the same model, one asset, and have no ambient light. The first does not load its lights and
+    // holds a light of no strength, so that no neutral sun lights it; the second loads them, which take the neutral
+    // sun's place.
+    let document = json!({
+        "title": "A model's lights",
+        "items": [
+            {"id": "unlit", "content": {"kind": "scene", "size": [200, 150], "background": "#402030",
+                "ground": false, "ambient": 0, "camera": front,
+                "nodes": [{"model": lamp}, {"light": "point", "strength": 0}]}},
+            {"id": "lit", "content": {"kind": "scene", "size": [200, 150], "background": "#203040",
+                "ground": false, "ambient": 0, "camera": front, "nodes": [{"model": lamp, "lights": true}]}}
+        ]
+    });
+    let file = place.dir.join("lights.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "lights",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let got = place.run(&["board", "get", "lights", "--session", "s1"]);
+    let facts = &result(&got)["items"][1]["content"]["models"][&lamp];
+    assert_eq!(
+        (&facts["point_lights"], &facts["entities"]),
+        (&json!(1), &json!(4)),
+        "its point light, and two nodes, a primitive and a light"
+    );
+    let board = place.dir.join("board.png");
+    let shot = place.run(&[
+        "snapshot",
+        "lights",
+        "--out",
+        board.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(shot.is_ok(), "{:?}", shot.answer());
+    let board = picture(&board, 1280, 800);
+    let centre = |colour: [u8; 3], name: &str| {
+        let [x, y, width, height] =
+            box_of(&board, colour).unwrap_or_else(|| panic!("the {name} scene's background shows"));
+        assert_eq!(
+            (width, height),
+            (200, 150),
+            "the {name} scene's panel at {x}, {y}"
+        );
+        (x + width / 2, y + height / 2)
+    };
+    // Where every scene's stage lights at once: the lit cube's face is red, its own light's colour, not the grey the
+    // neutral sun would give it ...
+    let (x, y) = centre([0x20, 0x30, 0x40], "lit");
+    for (dx, dy) in [(0, 0), (-15, -15), (15, 15)] {
+        let [red, green, blue] = board
+            .get_pixel(x.wrapping_add_signed(dx), y.wrapping_add_signed(dy))
+            .0;
+        assert!(
+            red > 60 && green < red / 3 && blue < red / 3,
+            "{:?} on the lit cube's face",
+            [red, green, blue]
+        );
+    }
+    // ... and the cube of the scene that does not load them is dark: neither its own instance's light, which the
+    // canvas took off, nor the light of the other scene's, which stands at the same place in its own stage, reaches it.
+    let (x, y) = centre([0x40, 0x20, 0x30], "unlit");
+    for (dx, dy) in [(0, 0), (-15, -15), (15, 15)] {
+        let pixel = board
+            .get_pixel(x.wrapping_add_signed(dx), y.wrapping_add_signed(dy))
+            .0;
+        assert!(near(pixel, [0, 0, 0]), "{pixel:?} on the unlit cube's face");
+    }
+}
+
+/// What an `item_put` of `item` on session `s1`'s board `board` answers.
+fn put_item(place: &Place, board: &str, item: Value) -> Answer {
+    let call = Call::new(
+        Some(Id::new("s1").unwrap()),
+        Request::ItemPut {
+            board: Id::new(board).unwrap(),
+            item: serde_json::from_value(item).unwrap(),
+        },
+    );
+    client::call(&place.socket(), &call).unwrap().answer
+}
+
+#[test]
+fn a_scene_without_a_renderer_is_held_with_its_models_facts_and_the_rest_of_its_board_works() {
+    let place = Place::new("scene-plain");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let cube = put_content(
+        &place,
+        cube_glb(
+            &json!({"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.3, 0.1, 1.0]}}),
+            &[],
+        ),
+    );
+    let document = json!({
+        "title": "A scene and a button",
+        "items": [
+            {"id": "view", "content": {"kind": "scene", "nodes": [{"id": "cube", "model": cube, "move": [2, 0, 0]}]}},
+            {"id": "go", "content": {"kind": "button", "label": "Go", "value": "presses"}}
+        ],
+        "state": {"presses": 0}
+    });
+    fs::write(place.dir.join("scene.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "plain",
+        "--file",
+        place.dir.join("scene.json").to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+    // The stand-in draws the board, the scene a plain panel, which it reaches, and presses the button below it. What
+    // the panel says, its nodes and models, a unit test of `shown` reads from egui's shapes.
+    assert_eq!(
+        stand_in(
+            &place,
+            "plain",
+            json!([{"scroll": "view", "by": [0, 10]}, {"click": "go"}])
+        ),
+        json!({"presses": 1})
+    );
+    let got = result(&place.run(&["board", "get", "plain", "--session", "s1"])).clone();
+    let held = &got["items"][0]["content"];
+    assert_eq!(held["kind"], "scene", "{held}");
+    assert_eq!(held["nodes"][0]["move"], json!([2.0, 0.0, 0.0]), "{held}");
+    assert_eq!(held["models"][&cube]["triangles"], 12, "{held}");
+    assert_eq!(
+        held["bounds"],
+        json!([[1.5, -0.5, -0.5], [2.5, 0.5, 0.5]]),
+        "{held}"
+    );
+
+    // A model the store lacks, and one that names a file beside it, are refused as the scene is put.
+    let refused = |item: Value| match put_item(&place, "plain", item) {
+        Answer::Failed(failure) => failure,
+        Answer::Done(result) => panic!("done: {result}"),
+    };
+    let lacking = refused(json!({"id": "view", "content": {"kind": "scene",
+        "nodes": [{"model": "0e7d91c4b2f35a6819e2d3c4b5a69788"}]}}));
+    assert_eq!(lacking.code, Code::NoSuchContent, "{lacking:?}");
+    let beside = put_content(
+        &place,
+        json!({"asset": {"version": "2.0"}, "buffers": [{"uri": "cube.bin", "byteLength": 4}]})
+            .to_string()
+            .into_bytes(),
+    );
+    let failure =
+        refused(json!({"id": "view", "content": {"kind": "scene", "nodes": [{"model": beside}]}}));
+    assert_eq!(failure.code, Code::BadContent, "{failure:?}");
+    assert_eq!(
+        failure.message,
+        "the model names a file beside it, `cube.bin`, and the canvas reads a model's files from its store, by \
+         their store names alone"
+    );
+    assert!(
+        failure
+            .hint
+            .contains("gltf-transform copy model.gltf model.glb"),
+        "{failure:?}"
+    );
+    // The critic's hostile models (canvas #22) are refused too: an accessor of no element, which made the loader
+    // panic; positions of 1e308 scaled by 10, whose bounds read as no number and lost the board at the next start;
+    // and a sparse accessor that claims a billion elements in a mesh no node shows, which the loader would make room
+    // for.
+    let cube_bytes = cube_glb(
+        &json!({"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.3, 0.1, 1.0]}}),
+        &[],
+    );
+    let zero = repack(&cube_bytes, |json| json["accessors"][0]["count"] = json!(0));
+    let huge = repack(&cube_bytes, |json| {
+        json["accessors"][0]["min"] = json!([-1e308, -1e308, -1e308]);
+        json["accessors"][0]["max"] = json!([1e308, 1e308, 1e308]);
+        json["nodes"][0]["scale"] = json!([10, 10, 10]);
+    });
+    let claims = repack(&cube_bytes, |json| {
+        json["accessors"].as_array_mut().unwrap().push(json!({
+            "componentType": 5126, "count": 1_000_000_000_u64, "type": "VEC3",
+            "min": [0, 0, 0], "max": [0, 0, 0],
+            "sparse": {"count": 1, "indices": {"bufferView": 2, "componentType": 5123},
+                       "values": {"bufferView": 0}}}));
+        json["meshes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"primitives": [{"attributes": {"POSITION": 3}, "mode": 0}]}));
+    });
+    for (bytes, code, says) in [
+        (zero, Code::BadContent, "`accessors[0]` holds no element"),
+        (huge, Code::BadContent, "holds -1e308"),
+        (
+            claims,
+            Code::TooLarge,
+            "`accessors[3]` says it holds 1000000000 elements",
+        ),
+    ] {
+        let model = put_content(&place, bytes);
+        let failure = refused(
+            json!({"id": "view", "content": {"kind": "scene", "nodes": [{"model": model}]}}),
+        );
+        assert_eq!(failure.code, code, "{failure:?}");
+        assert!(failure.message.contains(says), "{failure:?}");
+    }
+    // The board is as it was.
+    assert_eq!(
+        result(&place.run(&["board", "get", "plain", "--session", "s1"]))["revision"],
+        1
+    );
+}
+
+/// The GLB `file` with its JSON chunk changed by `change`, its binary chunk as it was.
+fn repack(file: &[u8], change: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let json_length =
+        usize::try_from(u32::from_le_bytes(file[12..16].try_into().unwrap())).unwrap();
+    let mut json: Value = serde_json::from_slice(&file[20..20 + json_length]).unwrap();
+    let rest = &file[20 + json_length..];
+    change(&mut json);
+    let mut text = json.to_string().into_bytes();
+    while !text.len().is_multiple_of(4) {
+        text.push(b' ');
+    }
+    let length = u32::try_from(12 + 8 + text.len() + rest.len()).unwrap();
+    let mut out = b"glTF".to_vec();
+    out.extend_from_slice(&2_u32.to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(&u32::try_from(text.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(b"JSON");
+    out.extend_from_slice(&text);
+    out.extend_from_slice(rest);
+    out
+}
+
+#[test]
+fn a_model_whose_nodes_nest_as_deep_as_a_model_may_renders_and_the_canvas_lives_on() {
+    // The loader spawns a model's nodes, and Bevy propagates their transforms, one call deeper per level: a chain as
+    // deep as `MAX_MODEL_DEPTH` must render on their threads' stacks.
+    let place = Place::rendering("scene-deep");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let deep = repack(
+        &cube_glb(
+            &json!({"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.3, 0.1, 1.0]}}),
+            &[],
+        ),
+        |json| {
+            let depth = symbios_canvas_protocol::scene::MAX_MODEL_DEPTH;
+            let nodes: Vec<Value> = (0..depth)
+                .map(|index| {
+                    if index + 1 == depth {
+                        json!({"mesh": 0})
+                    } else {
+                        json!({"children": [index + 1], "translation": [0.0, 0.0, 0.0]})
+                    }
+                })
+                .collect();
+            json["nodes"] = json!(nodes);
+        },
+    );
+    let model = put_content(&place, deep);
+    let background = format!(
+        "#{:02x}{:02x}{:02x}",
+        SCENE_GROUND[0], SCENE_GROUND[1], SCENE_GROUND[2]
+    );
+    let document = json!({"title": "Deep", "items": [
+        {"id": "view", "content": {"kind": "scene", "size": [320, 200], "background": background,
+            "nodes": [{"model": model}]}}]});
+    let file = |name: &str| place.dir.join(name);
+    fs::write(file("deep.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "deep",
+        "--file",
+        file("deep.json").to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+    let got = result(&place.run(&["board", "get", "deep", "--session", "s1"])).clone();
+    let entities = &got["items"][0]["content"]["models"][&model]["entities"];
+    assert_eq!(
+        entities,
+        &json!(symbios_canvas_protocol::scene::MAX_MODEL_DEPTH + 1)
+    );
+    let alone = place.run(&[
+        "snapshot",
+        "deep",
+        "--item",
+        "view",
+        "--out",
+        file("deep.png").to_str().unwrap(),
+        "--size",
+        "400x260",
+        "--session",
+        "s1",
+    ]);
+    assert!(alone.is_ok(), "{:?}", alone.answer());
+    let shot = picture(&file("deep.png"), 400, 260);
+    let [x, y, width, height] = box_of(&shot, SCENE_GROUND).expect("the scene's background shows");
+    let panel = image::imageops::crop_imm(&shot, x, y, width, height).to_image();
+    let drawn = panel
+        .pixels()
+        .filter(|pixel| !near(pixel.0, SCENE_GROUND))
+        .count();
+    assert!(
+        drawn > 4_000,
+        "{drawn} of the panel's pixels are the cube's"
+    );
+    assert!(place.run(&["status"]).is_ok(), "the canvas lives on");
+}
+
+#[test]
+fn a_scenes_camera_follows_the_values_it_names_which_the_stand_in_turns_and_a_document_naming_none_is_refused()
+ {
+    let place = Place::new("scene-camera");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let scene = |camera: Value| {
+        json!({"kind": "scene", "size": [320, 200], "nodes": [{"box": [1, 1, 1]}],
+                                      "camera": camera})
+    };
+    let apply = |document: Value| {
+        let file = place.dir.join("views.json");
+        fs::write(&file, document.to_string()).unwrap();
+        place.run(&[
+            "board",
+            "apply",
+            "views",
+            "--file",
+            file.to_str().unwrap(),
+            "--session",
+            "s1",
+        ])
+    };
+
+    // The command line finds a name the state does not declare, and one of another type, at their places.
+    let refused = apply(json!({
+        "title": "Views",
+        "state": {"yaw": 0, "mood": "calm"},
+        "items": [{"id": "a", "content": scene(json!({"yaw": "turn", "target": [0, "mood", 0]}))}]
+    }));
+    match refused.answer() {
+        Answer::Failed(failure) => {
+            let told: Vec<(&str, Code)> = failure
+                .problems
+                .iter()
+                .map(|problem| (problem.at.as_str(), problem.code))
+                .collect();
+            assert_eq!(
+                told,
+                [
+                    ("items[0].content.camera.yaw", Code::NoSuchState),
+                    ("items[0].content.camera.target[1]", Code::BadDocument)
+                ],
+                "{failure:?}"
+            );
+        }
+        Answer::Done(result) => panic!("done: {result}"),
+    }
+
+    // Two views naming the same values: the stand-in's drag on one sets them, as the person's would, with no event.
+    let applied = apply(json!({
+        "title": "Views",
+        "state": {"yaw": 0, "pitch": 10},
+        "layout": {"row": [{"item": "a"}, {"item": "b"}]},
+        "items": [
+            {"id": "a", "content": scene(json!({"yaw": "yaw", "pitch": "pitch", "distance": 4}))},
+            {"id": "b", "content": scene(json!({"yaw": "yaw", "pitch": "pitch"}))}
+        ]
+    }));
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let turned = stand_in(
+        &place,
+        "views",
+        json!([{"drag": "b", "from": [0.5, 0.5], "to": [0.3, 0.5]}]),
+    );
+    let yaw = turned["yaw"].as_f64().unwrap();
+    assert!(yaw > 0.0 && turned["pitch"] == 10, "{turned}");
+    let got = result(&place.run(&["state", "get", "views", "--session", "s1"])).clone();
+    assert_eq!(got["state"]["yaw"], turned["yaw"], "{got}");
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+    assert_eq!(events, json!([]), "a turn of the camera is no event");
+    // A click picks nothing on a scene yet.
+    let clicked = stand_in_fails(&place, "views", json!([{"click": "a"}]));
+    assert_eq!(clicked.code, Code::BadRequest, "{clicked:?}");
+}
+
+#[test]
+fn a_scenes_snapshot_draws_its_camera_from_the_values_given_in_each_moment_without_moving_the_board()
+ {
+    let place = Place::rendering("scene-turned");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let background = format!(
+        "#{:02x}{:02x}{:02x}",
+        SCENE_GROUND[0], SCENE_GROUND[1], SCENE_GROUND[2]
+    );
+    const RED: [u8; 3] = [0xc0, 0x30, 0x30];
+    const BLUE: [u8; 3] = [0x30, 0x50, 0xc0];
+    // A red box to +x and a blue one to -x, seen level from yaw 0, from +z: the red one on the right.
+    let document = json!({
+        "title": "Turned",
+        "state": {"yaw": 0},
+        "items": [{"id": "view", "content": {"kind": "scene", "size": [320, 200], "background": background,
+            "ground": false, "tonemapping": false,
+            "camera": {"yaw": "yaw", "pitch": 0, "distance": 6, "target": [0, 0, 0]},
+            "nodes": [
+                {"box": [1, 1, 1], "move": [1.2, 0, 0], "color": "#c03030", "unlit": true},
+                {"box": [1, 1, 1], "move": [-1.2, 0, 0], "color": "#3050c0", "unlit": true}
+            ]}}]
+    });
+    let file = place.dir.join("turned.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "turned",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let red_right_of_blue = |picture: &image::RgbImage| {
+        let (red, _, _) = centre_of_colour(picture, RED).expect("the red box shows");
+        let (blue, _, _) = centre_of_colour(picture, BLUE).expect("the blue box shows");
+        red > blue
+    };
+
+    let (front, _) = scene_alone(&place, "turned", "view", 320, 200);
+    assert!(red_right_of_blue(&front));
+    // `--state yaw=180` draws it from behind, the red box on the left, and the board's yaw stays.
+    let path = place.dir.join("behind.png");
+    let behind = place.run(&[
+        "snapshot",
+        "turned",
+        "--item",
+        "view",
+        "--out",
+        path.to_str().unwrap(),
+        "--size",
+        "360x240",
+        "--state",
+        "yaw=180",
+        "--session",
+        "s1",
+    ]);
+    assert!(behind.is_ok(), "{:?}", behind.answer());
+    assert!(!red_right_of_blue(&picture(&path, 360, 240)));
+    let state = result(&place.run(&["state", "get", "turned", "--session", "s1"])).clone();
+    assert_eq!(state["state"]["yaw"], 0, "{state}");
+
+    // Moments of their own values: each frame of the strip from its own yaw.
+    let call = Call::new(
+        Some(Id::new("s1").unwrap()),
+        serde_json::from_value(
+            json!({"command": "snapshot", "board": "turned", "item": "view",
+            "size": {"width": 360, "height": 240},
+            "moments": [{"state": {"yaw": 180}}, {"state": {"yaw": 0}}]}),
+        )
+        .unwrap(),
+    );
+    let strip = match client::call(&place.socket(), &call).unwrap().answer {
+        Answer::Done(result) => result,
+        Answer::Failed(failure) => panic!("failed: {failure:?}"),
+    };
+    let png: symbios_canvas_protocol::Bytes = serde_json::from_value(strip["png"].clone()).unwrap();
+    let whole = image::load_from_memory(&png.0).unwrap().to_rgb8();
+    let frames = strip["frames"].as_array().expect("a strip's frames");
+    let frame = |index: usize| {
+        let at = |key: &str| u32::try_from(frames[index][key].as_u64().unwrap()).unwrap();
+        image::imageops::crop_imm(&whole, at("x"), at("y"), at("width"), at("height")).to_image()
+    };
+    assert!(
+        !red_right_of_blue(&frame(0)),
+        "the first moment, from behind"
+    );
+    assert!(red_right_of_blue(&frame(1)), "the second, from the front");
+    let state = result(&place.run(&["state", "get", "turned", "--session", "s1"])).clone();
+    assert_eq!(state["state"]["yaw"], 0, "{state}");
+}
+
+#[test]
+fn a_model_put_from_the_command_line_shows_in_a_scene_and_canvas_show_shows_one_alone_as_a_plain_panel()
+ {
+    let place = Place::new("model-cli");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    let cube = cube_glb(
+        &json!({"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.3, 0.1, 1.0]}}),
+        &[],
+    );
+    fs::write(file("cube.glb"), &cube).unwrap();
+    // `canvas content put` keeps a model, checked as the canvas checks one, and answers its hash.
+    let kept = place.run(&[
+        "content",
+        "put",
+        "--kind",
+        "model",
+        "--file",
+        &path("cube.glb"),
+    ]);
+    let hash = result(&kept)["hash"].as_str().unwrap().to_owned();
+    assert_eq!(
+        hash,
+        symbios_canvas_protocol::ContentHash::of(&cube).to_string()
+    );
+    // A scene names it by that hash, and another node by its file, which the command line puts first: one model.
+    fs::write(
+        file("scene.json"),
+        json!({"nodes": [{"id": "one", "model": hash},
+                         {"id": "two", "file": path("cube.glb"), "move": [2, 0, 0]}]})
+        .to_string(),
+    )
+    .unwrap();
+    result(&place.run(&[
+        "board",
+        "new",
+        "room",
+        "--title",
+        "A room",
+        "--session",
+        "s1",
+    ]));
+    let put = place.run(&[
+        "item",
+        "put",
+        "room",
+        "view",
+        "--kind",
+        "scene",
+        "--file",
+        &path("scene.json"),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&put)["revision"], 2, "{:?}", put.answer());
+    let got = result(&place.run(&["board", "get", "room", "--session", "s1"])).clone();
+    let held = &got["items"][0]["content"];
+    assert_eq!(held["nodes"][1]["model"], json!(hash), "{held}");
+    assert_eq!(held["models"][&hash]["triangles"], 12, "{held}");
+    assert_eq!(held["models"][&hash]["pixels"], 0, "{held}");
+    assert_eq!(
+        held["bounds"],
+        json!([[-0.5, -0.5, -0.5], [2.5, 0.5, 0.5]]),
+        "{held}"
+    );
+
+    // `canvas show` shows a model alone, in a scene of one node whose camera frames it.
+    let shown = place.run(&["show", &path("cube.glb"), "--session", "s1"]);
+    assert_eq!(
+        result(&shown)["files"],
+        json!([{"file": path("cube.glb"), "item": "cube", "kind": "scene"}])
+    );
+    let got = result(&place.run(&["board", "get", "show", "--session", "s1"])).clone();
+    let held = &got["items"][0]["content"];
+    assert_eq!(held["kind"], "scene", "{held}");
+    assert_eq!(held["nodes"], json!([{"model": hash}]), "{held}");
+    assert_eq!(
+        held.get("camera"),
+        None,
+        "the camera frames the model: {held}"
+    );
+    assert_eq!(held["bounds"], json!([[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]]));
+    // Without a renderer the scene is a plain panel, which the stand-in reaches: what it says, a unit test of `shown`
+    // reads from egui's shapes.
+    assert!(stand_in(&place, "show", json!([{"scroll": "cube", "by": [0, 10]}])).is_object());
+
+    // A model the canvas would refuse is refused by the command line before it is sent: the store never holds it.
+    let draco = repack(&cube, |json| {
+        json["extensionsUsed"] = json!(["KHR_draco_mesh_compression"]);
+        json["extensionsRequired"] = json!(["KHR_draco_mesh_compression"]);
+    });
+    fs::write(file("draco.glb"), &draco).unwrap();
+    let refused = place.run(&[
+        "content",
+        "put",
+        "--kind",
+        "model",
+        "--file",
+        &path("draco.glb"),
+    ]);
+    assert_eq!(code(&refused), Code::BadContent);
+    let draco_hash = symbios_canvas_protocol::ContentHash::of(&draco).to_string();
+    assert_eq!(
+        result(&place.run(&["content", "has", &draco_hash]))["lacking"],
+        json!([draco_hash])
+    );
+    // A model whose image is a WebP, shown, is a problem of its item, and the board stays as it was.
+    let webp = cube_glb_of(
+        &json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}),
+        &[],
+        Some((b"RIFF\x10\0\0\0WEBPVP8 rest", "image/webp")),
+    );
+    fs::write(file("webp.glb"), &webp).unwrap();
+    let refused = place.run(&["show", &path("webp.glb"), "--session", "s1"]);
+    let Answer::Failed(failure) = refused.answer() else {
+        panic!("shown: {:?}", refused.answer());
+    };
+    assert_eq!(failure.code, Code::BadDocument, "{failure:?}");
+    assert_eq!(failure.problems[0].at, "items[0]", "{failure:?}");
+    assert!(
+        failure.problems[0]
+            .message
+            .contains("the model's `images[0]` is a WebP"),
+        "{failure:?}"
+    );
+    assert_eq!(
+        result(&place.run(&["board", "get", "show", "--session", "s1"]))["revision"],
+        1
+    );
+}
+
+/// The JPEG of `image`, at quality 90.
+fn jpeg_of(image: &image::RgbImage) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
+        .encode_image(image)
+        .unwrap();
+    bytes
+}
+
+/// How many pixels of `picture` are mostly the channel `channel`, each other channel at least 60 steps under it.
+fn mostly(picture: &image::RgbImage, channel: usize) -> usize {
+    picture
+        .pixels()
+        .filter(|pixel| {
+            (0..3).all(|other| {
+                other == channel || pixel.0[channel] >= pixel.0[other].saturating_add(60)
+            })
+        })
+        .count()
+}
+
+#[test]
+fn canvas_show_of_a_model_renders_it_framed_with_its_png_or_jpeg_texture_showing() {
+    let place = Place::rendering("model-show");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    // A texture of two halves, each face of the cube the whole texture, unlit, so that its colours show as they are.
+    let halves = |left: [u8; 3], right: [u8; 3]| {
+        image::RgbImage::from_fn(64, 64, |x, _| image::Rgb(if x < 32 { left } else { right }))
+    };
+    let (red, green, blue) = ([200, 40, 40], [40, 200, 40], [40, 40, 200]);
+    let unlit = json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                       "extensions": {"KHR_materials_unlit": {}}});
+    let painted = cube_glb_of(
+        &unlit,
+        &["KHR_materials_unlit"],
+        Some((&png_of(&halves(red, blue)), "image/png")),
+    );
+    let photo = cube_glb_of(
+        &unlit,
+        &["KHR_materials_unlit"],
+        Some((&jpeg_of(&halves(green, blue)), "image/jpeg")),
+    );
+    fs::write(file("painted.glb"), &painted).unwrap();
+    fs::write(file("photo.glb"), &photo).unwrap();
+    let shown = place.run(&[
+        "show",
+        &path("painted.glb"),
+        &path("photo.glb"),
+        "--session",
+        "s1",
+    ]);
+    assert!(shown.is_ok(), "{:?}", shown.answer());
+    let got = result(&place.run(&["board", "get", "show", "--session", "s1"])).clone();
+    let painted_hash = symbios_canvas_protocol::ContentHash::of(&painted).to_string();
+    assert_eq!(
+        got["items"][0]["content"]["models"][&painted_hash]["pixels"],
+        64 * 64
+    );
+    for (item, colours) in [("painted", [0, 2]), ("photo", [1, 2])] {
+        let out = path(&format!("{item}.png"));
+        let taken = place.run(&[
+            "snapshot",
+            "show",
+            "--item",
+            item,
+            "--out",
+            &out,
+            "--size",
+            "700x480",
+            "--session",
+            "s1",
+        ]);
+        assert!(taken.is_ok(), "{item}: {:?}", taken.answer());
+        let shot = picture(Path::new(&out), 700, 480);
+        // The model shows, and its texture on it: both halves' colours, each over a good share of its faces.
+        for channel in colours {
+            let count = mostly(&shot, channel);
+            eprintln!("{item}: {count} pixels mostly of channel {channel}");
+            assert!(
+                count > 2_000,
+                "{item}: {count} pixels mostly of channel {channel}"
+            );
+        }
+        let other = 3 - colours[0] - colours[1];
+        assert!(
+            mostly(&shot, other) < 50,
+            "{item}: no colour of the other texture"
+        );
+    }
+}
+
+#[test]
+fn canvas_show_of_a_gltf_with_its_bin_and_png_beside_it_puts_each_file_and_renders_its_texture() {
+    let place = Place::rendering("gltf-beside");
+    place.watch(pid(result(&place.run(&["start"]))));
+    // A cube's glTF, its buffer in `cube.bin` beside it and its texture of two halves, red and blue, in a subfolder,
+    // the space in its name percent-encoded as glTF's URIs are; unlit, so that its colours show as they are.
+    let folder = place.dir.join("model");
+    fs::create_dir_all(folder.join("textures")).unwrap();
+    let halves = image::RgbImage::from_fn(64, 64, |x, _| {
+        image::Rgb(if x < 32 { [200, 40, 40] } else { [40, 40, 200] })
+    });
+    let png = png_of(&halves);
+    let unlit = json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                       "extensions": {"KHR_materials_unlit": {}}});
+    let (mut json, bin) = cube_parts(
+        &unlit,
+        &["KHR_materials_unlit"],
+        Some(Texture::Named("textures/red%20blue.png")),
+    );
+    json["buffers"][0]["uri"] = json!("cube.bin");
+    fs::write(folder.join("cube.bin"), &bin).unwrap();
+    fs::write(folder.join("textures").join("red blue.png"), &png).unwrap();
+    let gltf = folder.join("cube.gltf");
+    fs::write(&gltf, json.to_string()).unwrap();
+    let shown = place.run(&["show", gltf.to_str().unwrap(), "--session", "s1"]);
+    assert!(shown.is_ok(), "{:?}", shown.answer());
+    // The store holds the model, its buffer and its image, each by its hash, and the model's facts count them.
+    let (bin_hash, png_hash) = (
+        symbios_canvas_protocol::ContentHash::of(&bin).to_string(),
+        symbios_canvas_protocol::ContentHash::of(&png).to_string(),
+    );
+    let lacking = place.run(&["content", "has", &bin_hash, &png_hash]);
+    assert_eq!(result(&lacking)["lacking"], json!([]));
+    let got = result(&place.run(&["board", "get", "show", "--session", "s1"])).clone();
+    let models = got["items"][0]["content"]["models"].as_object().unwrap();
+    let facts = models.values().next().unwrap();
+    assert_eq!(
+        (facts["format"].as_str(), facts["pixels"].as_u64()),
+        (Some("gltf"), Some(64 * 64))
+    );
+    assert!(
+        facts["decoded"].as_u64().unwrap() > (bin.len() + png.len()) as u64,
+        "{facts}"
+    );
+    let out = place.dir.join("cube.png");
+    let taken = place.run(&[
+        "snapshot",
+        "show",
+        "--item",
+        "cube",
+        "--out",
+        out.to_str().unwrap(),
+        "--size",
+        "700x480",
+        "--session",
+        "s1",
+    ]);
+    assert!(taken.is_ok(), "{:?}", taken.answer());
+    let shot = picture(&out, 700, 480);
+    // The model shows with its texture from its file: both halves' colours, each over a good share of its faces.
+    for channel in [0, 2] {
+        let count = mostly(&shot, channel);
+        eprintln!("gltf beside: {count} pixels mostly of channel {channel}");
+        assert!(count > 2_000, "{count} pixels mostly of channel {channel}");
+    }
+    assert!(mostly(&shot, 1) < 50, "no green");
+
+    // `canvas content put` of a glTF with a file beside it puts the file too, here another buffer.
+    let mut longer = bin.clone();
+    longer.extend_from_slice(&[0; 4]);
+    fs::write(folder.join("longer.bin"), &longer).unwrap();
+    json["buffers"][0]["uri"] = json!("longer.bin");
+    let other = folder.join("other.gltf");
+    fs::write(&other, json.to_string()).unwrap();
+    let put = place.run(&[
+        "content",
+        "put",
+        "--kind",
+        "model",
+        "--file",
+        other.to_str().unwrap(),
+    ]);
+    assert!(put.is_ok(), "{:?}", put.answer());
+    let longer_hash = symbios_canvas_protocol::ContentHash::of(&longer).to_string();
+    let lacking = place.run(&[
+        "content",
+        "has",
+        &longer_hash,
+        result(&put)["hash"].as_str().unwrap(),
+    ]);
+    assert_eq!(result(&lacking)["lacking"], json!([]));
+    // A model that names a file of the store by its store name, which the store lacks, is refused as it is shown.
+    let absent = symbios_canvas_protocol::ContentHash::of(b"never put");
+    json["buffers"][0]["uri"] = json!(format!("{absent}.bin"));
+    let model = put_content(&place, json.to_string().into_bytes());
+    let failure = match put_item(
+        &place,
+        "show",
+        json!({"id": "absent", "content": {"kind": "scene", "nodes": [{"model": model}]}}),
+    ) {
+        Answer::Failed(failure) => failure,
+        Answer::Done(result) => panic!("done: {result}"),
+    };
+    assert_eq!(failure.code, Code::BadContent, "{failure:?}");
+    assert_eq!(
+        failure.message,
+        format!(
+            "the model's `buffers[0]` names `{absent}.bin`, a file the canvas's store does not hold"
+        )
+    );
+    assert!(
+        failure.hint.starts_with("put the file first"),
+        "{failure:?}"
+    );
+}
+
+#[test]
+fn a_gltf_whose_png_beside_it_does_not_decode_shows_its_view_failed_and_a_snapshot_of_it_answers_at_once()
+ {
+    let place = Place::rendering("gltf-bad-png");
+    place.watch(pid(result(&place.run(&["start"]))));
+    // The cube of the test above, its texture a PNG whose signature and header are whole and whose rest is spoiled:
+    // the put checks an image file by its header alone, so the canvas keeps the model, and its image fails as it loads.
+    let folder = place.dir.join("model");
+    fs::create_dir_all(&folder).unwrap();
+    let halves = image::RgbImage::from_fn(64, 64, |x, _| {
+        image::Rgb(if x < 32 { [200, 40, 40] } else { [40, 40, 200] })
+    });
+    let mut png = png_of(&halves);
+    for byte in png.iter_mut().skip(40) {
+        *byte = 0x55;
+    }
+    let unlit = json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+                       "extensions": {"KHR_materials_unlit": {}}});
+    let (mut json, bin) = cube_parts(
+        &unlit,
+        &["KHR_materials_unlit"],
+        Some(Texture::Named("bad.png")),
+    );
+    json["buffers"][0]["uri"] = json!("cube.bin");
+    fs::write(folder.join("cube.bin"), &bin).unwrap();
+    fs::write(folder.join("bad.png"), &png).unwrap();
+    let gltf = folder.join("cube.gltf");
+    fs::write(&gltf, json.to_string()).unwrap();
+    let shown = place.run(&["show", gltf.to_str().unwrap(), "--session", "s1"]);
+    assert!(shown.is_ok(), "{:?}", shown.answer());
+    // Its view ends failed, as one whose model fails to load does, rather than loading for good: a snapshot, which
+    // waits for every view it shows to be ready or failed, answers well within the 20 s it is given.
+    let out = place.dir.join("cube.png");
+    let started = Instant::now();
+    let taken = place.run(&[
+        "snapshot",
+        "show",
+        "--item",
+        "cube",
+        "--out",
+        out.to_str().unwrap(),
+        "--size",
+        "700x480",
+        "--session",
+        "s1",
+    ]);
+    let took = started.elapsed();
+    assert!(taken.is_ok(), "after {took:?}: {:?}", taken.answer());
+    assert!(took < Duration::from_secs(15), "{took:?}");
+    // What it shows is why, in the theme's colour of errors, a pure red, and no face of the model: none of its blue.
+    let shot = picture(&out, 700, 480);
+    let said = shot
+        .pixels()
+        .filter(|pixel| pixel.0[0] >= 230 && pixel.0[1] <= 40 && pixel.0[2] <= 40)
+        .count();
+    let blue = mostly(&shot, 2);
+    eprintln!("bad png: after {took:?}, {said} pixels of the error's red, {blue} mostly blue");
+    assert!(said > 500, "{said} pixels of the error's red");
+    assert!(
+        blue < 1_000,
+        "{blue} pixels mostly blue, as a face of the model shows thousands"
+    );
+}
+
+#[test]
+fn a_model_with_an_animation_and_a_morph_target_spawns_and_renders_in_its_scene() {
+    let place = Place::rendering("animated");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let unlit = json!({"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.1, 0.1, 1.0]},
+                       "extensions": {"KHR_materials_unlit": {}}});
+    let (mut json, mut bin) = cube_parts(&unlit, &["KHR_materials_unlit"], None);
+    // Times 0 and 1, translations of node 0 there and back again; a morph target of the cube's positions, its weight
+    // 0. With animations the loader spawns an animation player and the targets of its channels, through reflection,
+    // whose failure would end the app.
+    let start = bin.len();
+    for time in [0.0_f32, 1.0] {
+        bin.extend_from_slice(&time.to_le_bytes());
+    }
+    for value in [0.0_f32, 0.0, 0.0, 0.0, 0.2, 0.0] {
+        bin.extend_from_slice(&value.to_le_bytes());
+    }
+    let views = json["bufferViews"].as_array_mut().unwrap();
+    views.push(json!({"buffer": 0, "byteOffset": start, "byteLength": 8}));
+    views.push(json!({"buffer": 0, "byteOffset": start + 8, "byteLength": 24}));
+    let accessors = json["accessors"].as_array_mut().unwrap();
+    accessors.push(
+        json!({"bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR",
+                          "min": [0], "max": [1]}),
+    );
+    accessors.push(json!({"bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3"}));
+    json["buffers"][0]["byteLength"] = json!(bin.len());
+    json["nodes"][0]["name"] = json!("cube");
+    json["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION": 0}]);
+    json["meshes"][0]["weights"] = json!([0.0]);
+    json["animations"] = json!([{
+        "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}},
+                     {"sampler": 1, "target": {"node": 0, "path": "weights"}}],
+        "samplers": [{"input": 3, "output": 4}, {"input": 3, "output": 3}]
+    }]);
+    let model = put_content(&place, glb_of(&json, bin));
+    let document = json!({"title": "anim", "items": [{"id": "cube", "content": {"kind": "scene",
+        "nodes": [{"model": model}], "background": "#203040", "ground": false}}]});
+    let file = place.dir.join("anim.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let put = place.run(&[
+        "board",
+        "apply",
+        "anim",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(put.is_ok(), "{:?}", put.answer());
+    let out = place.dir.join("anim.png");
+    let taken = place.run(&[
+        "snapshot",
+        "anim",
+        "--item",
+        "cube",
+        "--out",
+        out.to_str().unwrap(),
+        "--size",
+        "400x300",
+        "--session",
+        "s1",
+    ]);
+    assert!(taken.is_ok(), "{:?}", taken.answer());
+    let shot = picture(&out, 400, 300);
+    let red = mostly(&shot, 0);
+    eprintln!("animated: {red} pixels mostly red");
+    assert!(red > 2_000, "{red}");
+}
+
 /// How many pixels of `one` and `other`, of one size, differ by more than [`STEPS`] in a channel.
 fn differ(one: &image::RgbImage, other: &image::RgbImage) -> usize {
     one.pixels()

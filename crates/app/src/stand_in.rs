@@ -141,6 +141,8 @@ struct Page {
     /// Where each image was drawn in the last pass, its picture's own place, by its item's id, and whether its
     /// picture was there.
     images: HashMap<Id, (Place, bool)>,
+    /// Where each 3D view was drawn in the last pass, its own place within its item's, by its item's id.
+    views: HashMap<Id, Place>,
     /// Where the board's "Allow sound here" was drawn in the last pass, when it was, and whether a press at the
     /// pointer would have reached it (canvas #30).
     allow: Option<(Place, bool)>,
@@ -174,6 +176,7 @@ impl Page {
             disabled: HashSet::new(),
             no_value: HashSet::new(),
             images: HashMap::new(),
+            views: HashMap::new(),
             allow: None,
         })
     }
@@ -251,6 +254,7 @@ impl Pass<'_> {
             &found.values,
             egui::Id::new(("board", self.session, self.board)),
         )
+        .with_starts(&found.state)
         .with_clocks(found.clocks_shown(Instant::now()))
         .with_tracks(&found.tracks)
         .with_keys(&found.keys)
@@ -281,6 +285,7 @@ impl Pass<'_> {
         page.disabled = drawn.disabled;
         page.no_value = drawn.no_value;
         page.images = drawn.images;
+        page.views = drawn.views;
         page.allow = drawn.allow;
         if typing {
             world
@@ -415,18 +420,38 @@ impl Pass<'_> {
                 self.draw(world, page, vec![button(spot, true)])?;
                 self.draw(world, page, vec![button(spot, false)])?;
             }
-            Step::Drag { item, from, to } => {
+            Step::Drag {
+                item,
+                from,
+                to,
+                shift,
+            } => {
                 let start = self.spot_now(page, index, item, *from)?;
                 let end = self.spot_now(page, index, item, *to)?;
                 self.enabled(page, index, item)?;
                 self.draw(world, page, vec![egui::Event::PointerMoved(start)])?;
                 self.reached(page, index, item)?;
-                self.draw(world, page, vec![button(start, true)])?;
+                let held = egui::Modifiers {
+                    shift: *shift,
+                    ..egui::Modifiers::NONE
+                };
+                self.draw(
+                    world,
+                    page,
+                    vec![egui::Event::ModifiersChanged(held), button(start, true)],
+                )?;
                 for done in 1..=DRAG_MOVES {
                     let at = start.lerp(end, done as f32 / DRAG_MOVES as f32);
                     self.draw(world, page, vec![egui::Event::PointerMoved(at)])?;
                 }
-                self.draw(world, page, vec![button(end, false)])?;
+                self.draw(
+                    world,
+                    page,
+                    vec![
+                        button(end, false),
+                        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                    ],
+                )?;
             }
             Step::Type { text } => {
                 self.draw(world, page, vec![egui::Event::Text(text.clone())])?;
@@ -444,23 +469,30 @@ impl Pass<'_> {
                 self.draw(world, page, vec![key(egui::Key::Enter, true)])?;
                 self.draw(world, page, vec![key(egui::Key::Enter, false)])?;
             }
-            Step::Scroll { item, by } => {
+            Step::Scroll { item, by, ctrl } => {
                 let spot = self.centre_now(page, index, item)?;
                 self.draw(world, page, vec![egui::Event::PointerMoved(spot)])?;
                 // As a touchpad's scroll comes, which egui takes at once, where a wheel's notches it eases out over
                 // frames: the region moves by `by` in this pass. A positive `by` brings what is further down into
-                // sight, which egui calls moving the content up.
+                // sight, which egui calls moving the content up. With Ctrl held, egui takes it as a zoom, which a
+                // scene under the pointer takes (canvas #22).
+                let held = egui::Modifiers {
+                    ctrl: *ctrl,
+                    command: *ctrl,
+                    ..egui::Modifiers::NONE
+                };
                 let wheel = |delta: egui::Vec2, phase| egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
                     delta,
                     phase,
-                    modifiers: egui::Modifiers::NONE,
+                    modifiers: held,
                 };
                 let delta = -egui::vec2(by[0] as f32, by[1] as f32);
                 self.draw(
                     world,
                     page,
                     vec![
+                        egui::Event::ModifiersChanged(held),
                         wheel(egui::Vec2::ZERO, egui::TouchPhase::Start),
                         wheel(delta, egui::TouchPhase::Move),
                     ],
@@ -468,7 +500,10 @@ impl Pass<'_> {
                 self.draw(
                     world,
                     page,
-                    vec![wheel(egui::Vec2::ZERO, egui::TouchPhase::End)],
+                    vec![
+                        wheel(egui::Vec2::ZERO, egui::TouchPhase::End),
+                        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+                    ],
                 )?;
             }
             Step::Note { text, on, at } => {
@@ -692,12 +727,13 @@ impl Pass<'_> {
         )
     }
 
-    /// The centre of the part of the item in sight, as the last pass drew it, where a `scroll` step turns the wheel;
-    /// refused when none of it is in sight.
+    /// The centre of the part of the item in sight, as the last pass drew it, where a `scroll` step turns the wheel, of
+    /// a scene's view itself, which may be narrower than its item; refused when none of it is in sight.
     fn centre(&self, page: &Page, index: usize, item: &Id) -> Result<egui::Pos2, Failure> {
         let place = page
-            .items
+            .views
             .get(item)
+            .or_else(|| page.items.get(item))
             .ok_or_else(|| self.not_drawn(page, index, "item", item))?;
         if place.seen.is_positive() {
             return Ok(place.seen.center());
@@ -1072,6 +1108,34 @@ fn check_link(index: usize, board: &Id, held: &HeldItem, link: &Id) -> Result<()
     Ok(())
 }
 
+/// Whether the `index`th step, `step`, a click or a drag at the scene `item` of `board` whose `orbit` is `orbit`, can
+/// run: a drag turns its camera, as the person's does, unless `orbit` is false; a click picks nothing on a scene yet,
+/// which canvas #23 brings. Each refusal is [`Code::BadRequest`].
+fn check_scene(
+    index: usize,
+    board: &Id,
+    item: &Id,
+    step: &Step,
+    orbit: Option<bool>,
+) -> Result<(), Failure> {
+    let (message, hint) = match step {
+        Step::Drag { .. } if orbit != Some(false) => return Ok(()),
+        Step::Drag { .. } => (
+            format!(
+                "input[{index}]: the scene `{item}` has `orbit` false, which keeps the person's hand off its camera"
+            ),
+            format!(
+                "set its camera's values with `canvas state set {board}`, or put the scene without `orbit: false`"
+            ),
+        ),
+        _ => (
+            format!("input[{index}]: the scene `{item}` takes no click: a click picks nothing on a scene yet"),
+            "turn its camera with a `drag`, with `shift` to pan it, or zoom it with a `scroll` with `ctrl`".to_owned(),
+        ),
+    };
+    Err(Failure::new(Code::BadRequest, message, hint))
+}
+
 /// The failure for a `stand_in` that reached a canvas with a window.
 fn refused() -> Failure {
     Failure::new(
@@ -1162,6 +1226,14 @@ pub fn answer(
             if matches!(step, Step::Chat { .. }) {
                 check_chat(index, board, held)?;
             }
+            // A scene takes a drag, which turns its camera, while its `orbit` lets the person's hand on it; a click
+            // on it picks nothing yet (canvas #23).
+            if let HeldContent::Scene { orbit, .. } = &held.content
+                && matches!(step, Step::Click { .. } | Step::Drag { .. })
+            {
+                check_scene(index, board, item, step, *orbit)?;
+                continue;
+            }
             // A click reaches a control, or an item with a `do`, which runs as it is clicked; a drag only a control.
             let reaches = match step {
                 Step::Scroll { .. } | Step::Note { .. } | Step::Link { .. } | Step::Chat { .. } => {
@@ -1249,7 +1321,7 @@ pub fn answer(
                         pass.spot(page, index, item, at.unwrap_or([0.5, 0.5]))?;
                     }
                 }
-                Step::Drag { item, from, to } => {
+                Step::Drag { item, from, to, .. } => {
                     if index == 0 || page.places.contains_key(item) {
                         pass.spot(page, index, item, *from)?;
                         pass.spot(page, index, item, *to)?;
@@ -1435,6 +1507,111 @@ mod tests {
     ) -> Result<State, Failure> {
         let input: Vec<Step> = serde_json::from_value(input).unwrap();
         answer(world, &id("s1"), &id("song"), &input, size).map(|read| read.state)
+    }
+
+    /// A scene item `item` of one box, whose camera is `camera`, with `more` of its fields.
+    fn scene(item: &str, camera: serde_json::Value, more: serde_json::Value) -> HeldItem {
+        let mut content = json!({
+            "kind": "scene", "nodes": [{"box": [1, 1, 1]}], "camera": camera, "size": [320, 200],
+            "models": {}, "bounds": [[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]]
+        });
+        content
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        control(item, content)
+    }
+
+    #[test]
+    fn a_drag_on_a_scene_turns_its_camera_and_a_scroll_zooms_it_as_the_persons_wheel_does() {
+        let dir = TestDir::new("stand-in-scene");
+        let mut world = canvas(
+            &dir,
+            vec![
+                scene(
+                    "view",
+                    json!({"yaw": "yaw", "pitch": "pitch", "distance": "far", "target": ["x", 0, 0]}),
+                    json!({}),
+                ),
+                scene("still", json!({"yaw": "yaw"}), json!({"orbit": false})),
+            ],
+            &json!({"yaw": 0, "pitch": 0, "far": 4, "x": 0}),
+        );
+        let number = |state: &State, name: &str| match state[&id(name)] {
+            StateValue::Number(number) => number,
+            ref other => panic!("{other:?}"),
+        };
+
+        // The plain wheel over a scene not pressed on scrolls the board, as over any item: no zoom.
+        let scrolled = run(
+            &mut world,
+            json!([{"scroll": "view", "by": [0, 100]}]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(number(&scrolled, "far"), 4.0);
+        // A drag to the left turns the scene with the hand: its yaw grows, as the person's drag sets it.
+        let dragged = run(
+            &mut world,
+            json!([{"drag": "view", "from": [0.5, 0.5], "to": [0.3, 0.5]}]),
+            None,
+        )
+        .unwrap();
+        assert!(number(&dragged, "yaw") > 0.0, "{dragged:?}");
+        assert_eq!(number(&dragged, "pitch"), 0.0);
+        // Pressed on, the wheel zooms it: turned toward the person, farther away.
+        let farther = run(
+            &mut world,
+            json!([{"scroll": "view", "by": [0, 100]}]),
+            None,
+        )
+        .unwrap();
+        assert!(number(&farther, "far") > 4.0, "{farther:?}");
+        // With Ctrl, the wheel always zooms.
+        let nearer = run(
+            &mut world,
+            json!([{"scroll": "view", "by": [0, -300], "ctrl": true}]),
+            None,
+        )
+        .unwrap();
+        assert!(
+            number(&nearer, "far") < number(&farther, "far"),
+            "{nearer:?}"
+        );
+        // Shift pans: the target moves, here its named x, to the left as the hand goes right.
+        let panned = run(
+            &mut world,
+            json!([{"drag": "view", "from": [0.5, 0.5], "to": [0.7, 0.5], "shift": true}]),
+            None,
+        )
+        .unwrap();
+        assert_ne!(number(&panned, "x"), 0.0, "{panned:?}");
+        assert_eq!(
+            number(&panned, "yaw"),
+            number(&nearer, "yaw"),
+            "a pan turns nothing"
+        );
+
+        // A click picks nothing on a scene yet, and a scene whose `orbit` is false takes no drag.
+        let clicked = run(&mut world, json!([{"click": "view"}]), None).unwrap_err();
+        assert_eq!(clicked.code, Code::BadRequest);
+        assert!(
+            clicked.message.contains("takes no click"),
+            "{}",
+            clicked.message
+        );
+        let kept_off = run(
+            &mut world,
+            json!([{"drag": "still", "from": [0.5, 0.5], "to": [0.1, 0.5]}]),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(kept_off.code, Code::BadRequest);
+        assert!(
+            kept_off.message.contains("`orbit` false"),
+            "{}",
+            kept_off.message
+        );
     }
 
     #[test]

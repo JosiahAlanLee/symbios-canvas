@@ -2,21 +2,23 @@
 //! of the items a patch puts ([`keep_patch`]), and how an image is read, for a put and for showing it ([`decode`]).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Cursor};
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
 
 use image::{DynamicImage, ImageReader, Limits};
+use symbios_canvas_protocol::scene::MAX_BOARD_DECODED;
 use symbios_canvas_protocol::sound::SoundSource;
 use symbios_canvas_protocol::span::missing_link;
 use symbios_canvas_protocol::track::{self, Listed, Track, Transition};
 use symbios_canvas_protocol::{
     Change, Clocks, Code, Content, ContentHash, Failure, HeldContent, HeldItem, Id, ImageFormat,
-    Item, Keys, Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Node,
-    Problem, State, When, action_problems, board_expression_problem, board_marks_problem,
+    Item, Keys, Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
+    ModelFacts, Node, Problem, State, When, action_problems, board_costs_past,
+    board_decoded_failure, board_expression_problem, board_marks_problem, board_scenes_problem,
     clock_problems, clock_use_problems, control_problems, document_problems, doing_problems,
-    live_problems, page_problems, read_code, read_draw, read_sound, read_styled, read_table,
-    sound_use_problems, span_links, state_problems, track_problems,
+    live_problems, page_problems, read_code, read_draw, read_model, read_sound, read_styled,
+    read_table, sound_use_problems, span_links, state_problems, track_problems,
 };
 
 use crate::sound::check_decodes;
@@ -71,9 +73,14 @@ impl Drop for Turn {
 /// names one content for many items reads it and checks it once: a 16 MiB text that a thousand items name is read
 /// once, not a thousand times. A content the store lacked is looked for again, as an item after it may carry it. A
 /// styled text comes with the place of the first span that names each of its links, for the check of its item's
-/// `links` ([`Found`]).
+/// `links` ([`Found`]). The models it read, with the bytes they take together as the loader reads them, each distinct
+/// model once, which bound what the call reads ([`ReadBack::model`]).
 #[derive(Default)]
-struct ReadBack(HashMap<(Kind, ContentHash), Result<Found, Failure>>);
+struct ReadBack(
+    HashMap<(Kind, ContentHash), Result<Found, Failure>>,
+    HashMap<ContentHash, Result<ModelFacts, Failure>>,
+    u64,
+);
 
 /// A content read back from the store, as the board will hold it, and for a styled text each link its spans name, with
 /// the index of the first span that names it, sorted by name.
@@ -109,6 +116,67 @@ impl ReadBack {
             *words = alt.map(str::to_owned);
         }
         Ok(found)
+    }
+
+    /// The facts of the model under `hash`, read back from the store and read as a model the first time the call asks
+    /// for it ([`read_model`]), the files its glTF names by their store names read from the store too, one at a time
+    /// ([`model_file`]); one the store lacked is looked for again, as a content is. Once the distinct models the call
+    /// has read take more together than a board's take ([`MAX_BOARD_DECODED`]), the model that passes them and every
+    /// model the call has not read yet are refused as a board past it is ([`board_decoded_failure`]), and no more
+    /// is read: a board that holds the call's models would be refused anyway, and each model costs up to
+    /// [`MAX_MODEL_DECODED`](symbios_canvas_protocol::scene::MAX_MODEL_DECODED) of reading and hashing its files,
+    /// which a call of many models would multiply.
+    fn model(&mut self, store: &Store, hash: &ContentHash) -> Result<ModelFacts, Failure> {
+        if let Some(found) = self.1.get(hash) {
+            return found.clone();
+        }
+        if self.2 > MAX_BOARD_DECODED {
+            return Err(board_decoded_failure(self.2));
+        }
+        let found = store
+            .get(hash.as_str())
+            .map_err(|error| not_in_store(hash, &error))
+            .and_then(|bytes| {
+                if bytes.len() > MAX_CONTENT_BYTES {
+                    return Err(Failure::new(
+                        Code::TooLarge,
+                        format!(
+                            "the model `{hash}` holds {} bytes, past the cap of {MAX_CONTENT_BYTES}",
+                            bytes.len()
+                        ),
+                        "decimate it, or scale its textures down, until its GLB keeps to the cap",
+                    ));
+                }
+                read_model(&bytes, &mut |file: &ContentHash| model_file(store, file))
+            });
+        if !matches!(&found, Err(failure) if failure.code == Code::NoSuchContent) {
+            self.1.insert(hash.clone(), found.clone());
+        }
+        if let Ok(facts) = &found {
+            self.2 = self.2.saturating_add(facts.decoded);
+            if self.2 > MAX_BOARD_DECODED {
+                return Err(board_decoded_failure(self.2));
+            }
+        }
+        found
+    }
+}
+
+/// The file of the store `hash` that a model names by its store name, for [`read_model`]: none when the store lacks it
+/// or holds only a spoiled copy, so that the model is refused with what to put first; a file the store cannot read is
+/// [`Code::Io`].
+fn model_file(store: &Store, hash: &ContentHash) -> Result<Option<Vec<u8>>, Failure> {
+    match store.get(hash.as_str()) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(not_in_store(hash, &error)),
     }
 }
 
@@ -188,6 +256,32 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
             };
             (content, Vec::new())
         }
+        // A scene is held as it was put, with the facts of each model it shows, each read back from the store and read
+        // as a model once for the call, and the bounds of what its nodes show together, every number of them finite,
+        // and its models' entities together within their cap (canvas #22).
+        Content::Scene(scene) => {
+            scene.check()?;
+            let mut models = BTreeMap::new();
+            for hash in scene.models() {
+                models.insert(hash.to_string(), read.model(store, hash)?);
+            }
+            let bounds = scene.check_models(&models)?;
+            (
+                HeldContent::Scene {
+                    nodes: scene.nodes.clone(),
+                    camera: scene.camera.clone().map(Box::new),
+                    orbit: scene.orbit,
+                    size: scene.size,
+                    background: scene.background.clone(),
+                    ground: scene.ground.clone().map(Box::new),
+                    ambient: scene.ambient,
+                    tonemapping: scene.tonemapping,
+                    models,
+                    bounds,
+                },
+                Vec::new(),
+            )
+        }
         // A feed holds no content: its entries are kept beside the board (canvas #45), and it is held as it was put.
         Content::Feed(feed) => (
             HeldContent::Feed {
@@ -232,10 +326,11 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
 /// in its keys and whens, as [`action_problems`] finds them in the values its actions and whens name, as
 /// [`live_problems`] finds them in the expressions of its items' and its layout's live properties (its clocks checked
 /// before them, as [`clock_problems`] finds their problems, and after them as [`clock_use_problems`] finds the clocks
-/// the board names that it does not declare), as [`board_marks_problem`] finds its images' marks past their cap
-/// together, and last as [`board_expression_problem`] finds its expressions past their cap together. A failure that
-/// is the canvas's rather than the document's, a store that is full or a disk that fails, ends the check: no item
-/// after it is kept, and the call fails with it.
+/// the board names that it does not declare), as [`board_scenes_problem`] finds its scenes past their cap, as
+/// [`board_costs_past`] finds what its scenes cost together past their caps, as
+/// [`board_marks_problem`] finds its images' marks past their cap together, and last as [`board_expression_problem`]
+/// finds its expressions past their cap together. A failure that is the canvas's rather than the document's, a store
+/// that is full or a disk that fails, ends the check: no item after it is kept, and the call fails with it.
 pub fn keep_document(
     store: &Store,
     title: Option<&str>,
@@ -358,6 +453,23 @@ pub fn keep_document(
         (items, &held, &held_at),
         layout,
     ));
+    problems.extend(board_scenes_problem(held_at.iter().map(|index| {
+        let item = &items[*index];
+        (*index, &item.id, matches!(item.content, Content::Scene(_)))
+    })));
+    problems.extend(
+        board_costs_past(held.iter().zip(&held_at).filter_map(
+            |(kept, index)| match &kept.content {
+                HeldContent::Scene { nodes, models, .. } => {
+                    Some((*index, nodes.as_slice(), models))
+                }
+                _ => None,
+            },
+        ))
+        .map(|(index, failure)| {
+            Problem::new(format!("items[{index}]"), Some(&items[index].id), failure)
+        }),
+    );
     problems.extend(board_marks_problem(held_at.iter().map(|index| {
         (*index, &items[*index].id, items[*index].marks.as_slice())
     })));
@@ -535,6 +647,14 @@ fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure
                 "this is a bug in the canvas: report it with the command",
             ));
         }
+        // None comes here: `keep` holds a scene as it was put, and `stored` above refuses one.
+        Content::Scene(_) => {
+            return Err(Failure::new(
+                Code::Internal,
+                "a scene came to be kept as a content an item carries, and a scene carries none",
+                "this is a bug in the canvas: report it with the command",
+            ));
+        }
         // None comes here: `keep` holds a feed as it was put, and `stored` above refuses one.
         Content::Feed(_) => {
             return Err(Failure::new(
@@ -586,11 +706,12 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Fa
         | Kind::Number
         | Kind::Field
         | Kind::Transport
-        | Kind::Feed => {
+        | Kind::Feed
+        | Kind::Scene => {
             return Err(Failure::new(
                 Code::Internal,
                 format!(
-                    "a {} came to be read from the store, and a control or a feed holds no content",
+                    "a {} came to be read from the store, and a control, a feed or a scene holds no content",
                     kind.name()
                 ),
                 "this is a bug in the canvas: report it with the command",
@@ -1386,6 +1507,138 @@ pub(crate) mod tests {
         assert!(
             (1..=DECODES_AT_ONCE).contains(&most),
             "{most} decoded at once"
+        );
+    }
+
+    #[test]
+    fn a_documents_scenes_together_past_their_shadowed_lamps_are_told_at_the_scene_that_passes_them()
+     {
+        let dir = TestDir::new("items-document-lamps");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let lamps = |id: &str, count: usize| {
+            item(
+                id,
+                serde_json::from_value(serde_json::json!({"kind": "scene",
+                    "nodes": vec![serde_json::json!({"light": "point", "shadows": true}); count]}))
+                .unwrap(),
+            )
+        };
+        let keep = |items: &[Item]| {
+            keep_document(
+                &store,
+                None,
+                items,
+                None,
+                &State::default(),
+                (&Default::default(), &[], &Default::default()),
+                (&[], &[]),
+            )
+        };
+        assert!(keep(&[lamps("a", 4), lamps("b", 4)]).is_ok());
+        let refused = keep(&[lamps("a", 4), lamps("b", 4), lamps("c", 1)]).unwrap_err();
+        let problems: Vec<_> = refused
+            .problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code, problem.message.as_str()))
+            .collect();
+        assert_eq!(
+            problems,
+            [(
+                "items[2]",
+                Code::TooLarge,
+                "the board's scenes hold 9 point and spot lights that cast shadows, their models' among them, \
+                 and a board's hold at most 8"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_calls_models_past_what_a_board_takes_are_refused_from_the_one_that_passes_it_and_none_after_it_is_read()
+     {
+        let dir = TestDir::new("items-document-decoded");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        // A file of 200 KiB that each model names in a thousand buffers: about 195 MiB a model as the loader reads it,
+        // so that two models keep within a board's 512 MiB and three pass it.
+        let bin = vec![0_u8; 200 * 1024];
+        let bin_hash = store.put(&bin).unwrap();
+        let model = |name: &str| -> Vec<u8> {
+            serde_json::json!({
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": [{"mesh": 0, "name": name}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                               "min": [0, 0, 0], "max": [0, 0, 0]}],
+                "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+                "buffers": vec![serde_json::json!({"byteLength": bin.len(), "uri": format!("{bin_hash}.bin")}); 1000]
+            })
+            .to_string()
+            .into_bytes()
+        };
+        let decoded = read_model(&model("one"), &mut |_: &ContentHash| Ok(Some(bin.clone())))
+            .unwrap()
+            .decoded;
+        assert!(2 * decoded <= MAX_BOARD_DECODED && 3 * decoded > MAX_BOARD_DECODED);
+        let scene = |id: &str, hash: &ContentHash| {
+            item(
+                id,
+                serde_json::from_value(
+                    serde_json::json!({"kind": "scene", "nodes": [{"model": hash.as_str()}]}),
+                )
+                .unwrap(),
+            )
+        };
+        let keep = |items: &[Item]| {
+            keep_document(
+                &store,
+                None,
+                items,
+                None,
+                &State::default(),
+                (&Default::default(), &[], &Default::default()),
+                (&[], &[]),
+            )
+        };
+        // Three models alike but for their node's name, each of three letters, so that each takes as many bytes.
+        let models: Vec<ContentHash> = ["one", "two", "six"]
+            .iter()
+            .map(|name| store.put(&model(name)).unwrap())
+            .collect();
+        // A model the store lacks is refused as lacking when it is read.
+        let lacking = ContentHash::of(b"a model never put");
+        let alone = keep(&[scene("d", &lacking)]).unwrap_err();
+        assert_eq!(alone.problems[0].code, Code::NoSuchContent, "{alone:?}");
+        assert!(keep(&[scene("a", &models[0]), scene("b", &models[1])]).is_ok());
+        // The third model takes the call's past a board's cap, and is refused as a board past it is; the lacking model
+        // after it is not read, and is refused the same; a model read before stays read.
+        let refused = keep(&[
+            scene("a", &models[0]),
+            scene("b", &models[1]),
+            scene("c", &models[2]),
+            scene("d", &lacking),
+            scene("e", &models[1]),
+        ])
+        .unwrap_err();
+        let past = board_decoded_failure(3 * decoded);
+        let problems: Vec<_> = refused
+            .problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code, problem.message.as_str()))
+            .collect();
+        assert_eq!(
+            problems,
+            [
+                ("items[2]", Code::TooLarge, past.message.as_str()),
+                ("items[3]", Code::TooLarge, past.message.as_str())
+            ]
+        );
+        assert!(
+            past.message.starts_with(&format!(
+                "the board's scenes show models that take {} bytes as the canvas reads them",
+                3 * decoded
+            )),
+            "{past:?}"
         );
     }
 

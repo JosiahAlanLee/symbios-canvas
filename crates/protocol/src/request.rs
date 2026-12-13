@@ -1572,6 +1572,7 @@ mod tests {
                         item: id("bars"),
                         from: [0.5, 0.5],
                         to: [0.9, 0.5],
+                        shift: false,
                     },
                     Step::Type {
                         text: "a note".into(),

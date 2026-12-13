@@ -264,6 +264,7 @@ fn window(
             let no_feeds = Feeds::new();
             let salt = egui::Id::new(("board", &tab.session, &tab.board));
             let mut controls = Controls::live(found.map_or(&none, |board| &board.values), salt)
+                .with_starts(found.map_or(&none, |board| &board.state))
                 .with_clocks(
                     found
                         .map(|board| board.clocks_shown(Instant::now()))
@@ -304,6 +305,10 @@ fn window(
                 None => page(ui, &shows, shown, loader, &mut controls),
             }
             let drawn = controls.finish();
+            // A 3D view drawn before another one's turn of the values both name turns with it in this frame.
+            if let Some(link) = loader.views() {
+                crate::views::follow(link, &drawn.changed);
+            }
             spot = drawn.picked;
             if drawn.allowed {
                 allowed = Some((tab.session.clone(), tab.board.clone()));
@@ -586,6 +591,7 @@ pub fn page(
     controls: &mut Controls<'_>,
 ) {
     let widget_has_keyboard = ui.ctx().memory(|memory| memory.focused()).is_some();
+    shown.on_board(page.session, page.board);
     ui.heading(page.heading);
     let mut from = format!(
         "{} / {}, revision {}",
