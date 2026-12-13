@@ -1145,10 +1145,11 @@ impl<'v> Controls<'v> {
     /// Takes the keys the board binds that were pressed in the pass, in the order they were pressed, each with Ctrl
     /// and Shift as they were held and Alt not, when the controls are live: each runs its actions. Shift is left out
     /// for a character, which comes with Shift as the layout needs it ([`key_binding`]). The caller asks only when no
-    /// widget had the keyboard as the pass began, so that a key typed into a field, the Enter that sends from it, or
-    /// a key a focused button or slider takes, runs nothing more. A key held down runs its actions once, not again as
-    /// it repeats. The canvas's own keys, F5 and F6, run no binding, which a board kept from before them may hold
-    /// ([`CANVAS_KEYS`]); nor does Escape in the full view, which the canvas takes to leave it.
+    /// widget had the keyboard as the pass began, nor the "Chimes" menu was open, so that a key typed into a field, the
+    /// Enter that sends from it, a key a focused button or slider takes, or the Escape that closes the menu, runs
+    /// nothing more. A key held down runs its actions once, not again as it repeats. The canvas's own keys, F5 and F6,
+    /// run no binding, which a board kept from before them may hold ([`CANVAS_KEYS`]); nor does Escape in the full
+    /// view, which the canvas takes to leave it.
     pub fn press_keys(&mut self, ctx: &egui::Context) {
         let Some(keys) = self.keys.filter(|keys| self.live && !keys.is_empty()) else {
             return;

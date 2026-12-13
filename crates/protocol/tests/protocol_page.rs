@@ -7,7 +7,8 @@
 //! block holds what the command line prints in place of an answer. Notes, which serialize only as events do, are
 //! rebuilt from their fields. Every request must have an example, the tables
 //! of codes, kinds and limits must say what the crate says, and each kind's fields must be those the crate describes.
-//! A description shows the crate's limits and requests, and each field and kind it shows as the crate describes it.
+//! A description shows the crate's limits and requests, and each field, kind and chime it shows as the crate describes
+//! it.
 
 use std::collections::BTreeSet;
 use std::fmt::Display;
@@ -187,6 +188,7 @@ fn check_description(result: &Value) {
     let (actions, triggers) = (describe::action_fields(), describe::trigger_fields());
     let operators = describe::operator_fields();
     let moments = describe::moment_fields();
+    let chimes = describe::chime_fields();
     for (field, of) in shown
         .item
         .iter()
@@ -201,6 +203,7 @@ fn check_description(result: &Value) {
         .chain(shown.triggers.iter().map(|field| (field, &triggers)))
         .chain(shown.operators.iter().map(|field| (field, &operators)))
         .chain(shown.moments.iter().map(|field| (field, &moments)))
+        .chain(shown.chimes.iter().map(|field| (field, &chimes)))
     {
         assert!(
             of.contains(field),
@@ -241,6 +244,7 @@ fn check_description(result: &Value) {
             "`{name}` is no key the crate names"
         );
     }
+    assert!(!shown.chimes.is_empty(), "the page shows a kind of chime");
     // The page shows a canvas started for tests, which lists the keys of a stand-in's step.
     assert!(
         !shown.steps.is_empty(),

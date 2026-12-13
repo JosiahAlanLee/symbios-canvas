@@ -84,7 +84,9 @@
 //!   [`check_moments`] and [`check_moments_on`] check.
 //! - A `sound` item plays a WAV or an OGG Vorbis from the store, or a tone the canvas makes, with a button the person
 //!   presses (canvas #30, [`sound`]); a `sound` action plays and stops one, and `{"sounding": "<item>"}` says whether
-//!   it plays. Nothing sounds on a board before the person allows it there, by their own press.
+//!   it plays. Nothing sounds on a board before the person allows it there, by their own press. A chime is a short
+//!   sound the canvas makes of its own as an agent's request asks for the person, off until the person turns it on
+//!   (canvas #31, [`ChimeKind`]).
 //! - [`describe`] says what each kind of item shows, its fields and its limits, for a client to learn them from:
 //!   `canvas kinds` prints it.
 
@@ -143,15 +145,15 @@ pub use patch::{Change, ItemSet, check_layouts_len};
 pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_path, state_dir};
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
-    BoardSound, BoardSummary, ClockRead, ContentKept, ContentLacking, EventPage, Front,
-    ItemRemoved, ItemWritten, LayoutWritten, Listening, NoteAdded, NoteList, NoteRemoved, Said,
-    SnapshotFrame, SnapshotSaved, SnapshotTaken, SoundDevice, SoundSettings, SoundStatus,
+    BoardSound, BoardSummary, ChimeStatus, ClockRead, ContentKept, ContentLacking, EventPage,
+    Front, ItemRemoved, ItemWritten, LayoutWritten, Listening, NoteAdded, NoteList, NoteRemoved,
+    Said, SnapshotFrame, SnapshotSaved, SnapshotTaken, SoundDevice, SoundSettings, SoundStatus,
     StateRead, StateWritten, Status, Watching, WindowStatus,
 };
 pub use request::{Call, Request, Size, read_call};
 pub use sound::{
-    Sound, SoundFacts, SoundFormat, SoundSource, SoundTransport, Tone, ToneShape, read_sound,
-    sound_use_problems,
+    ChimeKind, Sound, SoundFacts, SoundFormat, SoundSource, SoundTransport, Tone, ToneShape,
+    read_sound, sound_use_problems,
 };
 pub use span::{
     CodeLine, CodeMark, CodeView, Color, ColorName, LineChange, LineWords, Span, check_span_links,

@@ -35,6 +35,9 @@
 //! computed is committed: a play before its horizon ([`Output::horizon`]) is in its buffer, and is never taken back to
 //! be placed again, only cut by a pause, a seek, or its item or board gone. Every other play starts at once, as
 //! before.
+//!
+//! A chime (canvas #31) plays through the same output, at the end of the frame whose agents' requests asked for it
+//! ([`Sounds::ring`], [`crate::chimes`]): it is the person's, no board's, and needs no consent.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::TAU;
@@ -53,11 +56,12 @@ use bevy::log::{debug, info, warn};
 use bevy::prelude::{Local, Res, ResMut};
 use symbios_canvas_protocol::sound::{SoundTransport, Tone, ToneShape};
 use symbios_canvas_protocol::{
-    BoardSound, Code, Failure, HeldContent, HeldItem, Id, MAX_SOUNDS, SoundDevice, SoundFacts,
-    SoundFormat, SoundSettings, SoundStatus,
+    BoardSound, ChimeKind, Code, Failure, HeldContent, HeldItem, Id, MAX_SOUNDS, SoundDevice,
+    SoundFacts, SoundFormat, SoundSettings, SoundStatus,
 };
 
 use crate::boards::{Boards, Source};
+use crate::chimes::{CHIME_VOLUME, ChimeSource, Chimes};
 use crate::clocks::Marks;
 use crate::control::Waker;
 use crate::store::Store;
@@ -98,7 +102,7 @@ pub const MAX_PLACED: usize = 8 * MAX_SOUNDS;
 const MOST_HEARD: usize = 4096;
 
 /// The sample rate a tone is made at.
-const TONE_RATE: u32 = 48_000;
+pub(crate) const TONE_RATE: u32 = 48_000;
 
 /// The longest a tone fades in and out over, so that it starts and ends without a click; a tone shorter than four of
 /// it fades over a quarter of its length.
@@ -139,6 +143,8 @@ pub enum Played {
     },
     /// A tone.
     Tone(Tone),
+    /// A chime the canvas makes of its own (canvas #31): its notes ([`crate::chimes::ChimeSource`]).
+    Chime(ChimeKind),
 }
 
 impl fmt::Display for Played {
@@ -151,6 +157,12 @@ impl fmt::Display for Played {
                 tone.shape.name(),
                 tone.hz(),
                 tone.secs()
+            ),
+            Self::Chime(kind) => write!(
+                f,
+                "the chime `{}`, {}",
+                kind.name(),
+                crate::chimes::described(*kind)
             ),
         }
     }
@@ -576,6 +588,9 @@ pub struct Sounds {
     /// Since when nothing has played, while the device may be open; none while a sound plays, and once the device
     /// was closed for the quiet.
     quiet_since: Option<Instant>,
+    /// The chimes (canvas #31): the kinds the person turned on, what agents' requests asked for in the frame, and the
+    /// counts `status` reports. A chime plays through the output, and is no sound of a board's ([`Sounds::ring`]).
+    pub chimes: Chimes,
 }
 
 impl fmt::Debug for Sounds {
@@ -590,6 +605,7 @@ impl fmt::Debug for Sounds {
             .field("started", &self.started)
             .field("lingering", &self.lingering)
             .field("quiet_since", &self.quiet_since)
+            .field("chimes", &self.chimes)
             .finish()
     }
 }
@@ -616,6 +632,7 @@ impl Sounds {
             again: Vec::new(),
             lingering: Vec::new(),
             quiet_since: None,
+            chimes: Chimes::default(),
         }
     }
 
@@ -668,11 +685,43 @@ impl Sounds {
             })
     }
 
-    /// What `status` says of the canvas's sound.
+    /// What `status` says of the canvas's sound, its chimes with it (canvas #31).
     pub fn status(&self) -> SoundStatus {
         SoundStatus {
             device: self.output.device(),
             settings: self.settings,
+            chimes: Some(self.chimes.status()),
+        }
+    }
+
+    /// Plays the chime that agents' requests asked for in this frame, at its end, at `now`, unless a rule passes it
+    /// over ([`Chimes::take`]) (canvas #31).
+    pub fn ring(&mut self, now: Instant) {
+        if let Some(kind) = self.chimes.take(now) {
+            self.chime(kind, now);
+        }
+    }
+
+    /// Plays the chime `kind` at `now`, as [`Sounds::ring`] does and as the person's press of its "Play" in the menu
+    /// does, whether or not it is on (canvas #31). It is the person's, no board's: it needs no consent, allows none,
+    /// stops no sound and is not one of the [`MAX_SOUNDS`], has no item, and no `sounding` reads it. It opens the
+    /// device as any sound does, and the quiet minute after which the device closes runs from its end, unless a sound
+    /// of a board plays, whose own end it then runs from. It plays whole however long the device takes to open, as a
+    /// chime is shorter than an open may take: its handle has no end, and its source ends it ([`Handle::over`]).
+    pub fn chime(&mut self, kind: ChimeKind, now: Instant) {
+        let ends = now.checked_add(crate::chimes::length(kind)).unwrap_or(now);
+        let handle = Handle::new(CHIME_VOLUME, None);
+        self.output.play(
+            Playable {
+                what: Played::Chime(kind),
+                looped: false,
+                volume: CHIME_VOLUME,
+            },
+            handle,
+            now,
+        );
+        if self.voices.is_empty() && self.placed.is_empty() {
+            self.quiet_since = self.quiet_since.max(Some(ends));
         }
     }
 
@@ -1311,7 +1360,9 @@ pub fn settings_path(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option
 /// What the settings file at `path` allows of sound, read as the canvas starts: `{"sound": "allowed"}` allows sound on
 /// every board, and anything else leaves it board by board. Other keys are passed over. A file that is not there says
 /// nothing; one that does not read, or whose `sound` is no word the canvas knows, leaves sound board by board, with why
-/// for the log. The file is the person's alone: the canvas only reads it, and an agent never writes it.
+/// for the log. The file is the person's: the canvas writes it only from the person's own change in the window's
+/// "Chimes" menu, which sets its `chimes` and keeps every other key ([`crate::chimes::write_chimes`]), and an agent
+/// never writes it.
 pub fn read_settings(path: &Path) -> (SoundSettings, Option<String>) {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -1675,8 +1726,13 @@ impl Serving {
             );
             return;
         }
+        // A chime's end changes nothing the window shows: it wakes no frame (canvas #31).
+        let wake = match sound.what {
+            Played::Chime(_) => None,
+            Played::File { .. } | Played::Tone(_) => self.wake.clone(),
+        };
         match source(files, &self.read, sound) {
-            Ok(source) => mixer.add(Stoppable::new(source, handle, self.wake.clone())),
+            Ok(source) => mixer.add(Stoppable::new(source, handle, wake)),
             Err(why) => warn!("a sound does not play: {why}"),
         }
     }
@@ -1737,7 +1793,7 @@ impl Files {
 
 /// The source that plays `sound`, made as it plays, at a gain of 1, as its handle gives the gain
 /// ([`Stoppable`]): a file's bytes from `files`, decoded as it plays, from the start again each time it ends while it
-/// loops ([`decoder`]); or a tone ([`ToneSource`]).
+/// loops ([`decoder`]); a tone ([`ToneSource`]); or a chime's notes ([`ChimeSource`]).
 fn source(
     files: &mut Files,
     read: &ReadFile,
@@ -1745,6 +1801,7 @@ fn source(
 ) -> Result<Box<dyn rodio::Source + Send>, String> {
     Ok(match &sound.what {
         Played::Tone(tone) => Box::new(ToneSource::new(tone, 1.0, sound.looped)),
+        Played::Chime(kind) => Box::new(ChimeSource::new(*kind)),
         Played::File { hash, format } => {
             let bytes = files.get(hash, read)?;
             decoder(bytes, *format, sound.looped)
@@ -2766,6 +2823,11 @@ mod tests {
             SoundStatus {
                 device: SoundDevice::Silent,
                 settings: SoundSettings::Allowed,
+                chimes: Some(symbios_canvas_protocol::ChimeStatus {
+                    on: Vec::new(),
+                    played: 0,
+                    passed_over: 0,
+                }),
             }
         );
     }
@@ -2938,6 +3000,79 @@ mod tests {
             (output.plays(), sounds.status().device),
             (3, SoundDevice::Open)
         );
+    }
+
+    #[test]
+    fn a_chime_opens_the_device_as_a_sound_does_and_is_no_boards_sound() {
+        let dir = TestDir::new("sound-chime-device");
+        let store = store(&dir);
+        let chime = tone(&store, "chime", 0.2);
+        let (s1, plan) = (id("s1"), id("plan"));
+        let output = Counted::default();
+        let mut sounds = Sounds::new(Box::new(output.clone()), SoundSettings::BoardByBoard);
+        sounds.chimes = Chimes::new(&[ChimeKind::Board], None);
+        let start = Instant::now();
+        let at = |secs: f64| start + Duration::from_secs_f64(secs);
+
+        // Agents' requests ask for one in a frame; it plays at its end, with no consent, at its gain.
+        sounds.chimes.ask(ChimeKind::Board, false);
+        sounds.chimes.ask(ChimeKind::Chat, false);
+        sounds.ring(start);
+        assert_eq!(
+            (output.plays(), sounds.status().device),
+            (1, SoundDevice::Open)
+        );
+        let handle = output.handle(0);
+        assert_eq!(handle.gain(), CHIME_VOLUME);
+        assert!(!sounds.allowed(&s1, &plan) && !sounds.asks(&s1, &plan));
+        assert!(
+            sounds.voices.is_empty(),
+            "no board's sound, of none of the cap"
+        );
+        assert_eq!(
+            sounds.status().chimes,
+            Some(symbios_canvas_protocol::ChimeStatus {
+                on: vec!["board".into()],
+                played: 1,
+                passed_over: 0,
+            }),
+            "`chat` is off, and counts for nothing"
+        );
+        assert!(
+            !handle.over(at(10.0)),
+            "it plays whole, however late the device opens"
+        );
+
+        // The quiet minute runs from its end, and closes the device.
+        sounds.tick(at(0.1));
+        assert_eq!(sounds.next_wake(), Some(at(60.21)));
+        sounds.tick(at(60.2));
+        assert_eq!(output.closes(), 0);
+        sounds.tick(at(60.21));
+        assert_eq!(
+            (output.closes(), sounds.status().device),
+            (1, SoundDevice::Closed)
+        );
+
+        // A press of "Play" plays one that is off, counted as no agent's; a board's sound beside a chime keeps its
+        // own time, and the chime stops none.
+        sounds.allow(&s1, &plan);
+        sounds.ask(
+            (Source::Person, true),
+            (&s1, &plan),
+            &chime,
+            SoundTransport::Play,
+            at(100.0),
+        );
+        sounds.chime(ChimeKind::Show, at(100.1));
+        assert_eq!(output.plays(), 3);
+        assert_eq!(
+            sounds.sounding_on(&s1, &plan),
+            std::slice::from_ref(&chime.id)
+        );
+        assert_eq!(sounds.status().chimes.unwrap().played, 1);
+        sounds.tick(at(100.2));
+        assert_eq!(sounds.next_wake(), Some(at(100.45)));
     }
 
     #[test]

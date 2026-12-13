@@ -483,6 +483,75 @@ impl SoundTransport {
     }
 }
 
+/// A kind of chime (canvas #31): a short sound the canvas makes as an agent's request asks for the person, each off
+/// until the person turns it on in the window's "Chimes" menu, which keeps the kinds turned on in the settings file. On
+/// the wire `board`, `show` or `chat`. A chime is the person's own, no board's: it needs no consent of a board's, plays
+/// on every board, and is no sound item of one. Only an agent's request sets one off, never the person, the stand-in,
+/// a clock's cue or a `when`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChimeKind {
+    /// An agent's request made a board its session did not have.
+    Board,
+    /// An agent's request brought a board to the front and marked its tab.
+    Show,
+    /// An agent's line in a feed, by `say`.
+    Chat,
+}
+
+impl ChimeKind {
+    /// Every kind, in the order the menu and a description list them.
+    pub const ALL: [Self; 3] = [Self::Board, Self::Show, Self::Chat];
+
+    /// Its name, as the wire and the settings file write it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Board => "board",
+            Self::Show => "show",
+            Self::Chat => "chat",
+        }
+    }
+
+    /// The kind of the name `name`; none for a name the protocol does not know.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// Its words in the window's "Chimes" menu.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Board => "A new board",
+            Self::Show => "A board brought to you",
+            Self::Chat => "A line in a chat",
+        }
+    }
+
+    /// What sets it off.
+    pub fn means(self) -> &'static str {
+        match self {
+            Self::Board => {
+                "an agent's request made a board its session did not have: a `board_new` that answers `created`, or \
+                 a `board_apply` that makes one"
+            }
+            Self::Show => {
+                "an agent's request brought a board to the front and marked its tab: a `board_show`, or a \
+                 `board_apply` or `board_patch` with `show`, as `canvas ask --show` sends one"
+            }
+            Self::Chat => "an agent's line in a feed, by `say`",
+        }
+    }
+
+    /// Which of several chimes asked for in one frame plays, the highest first: `show` before `chat` before
+    /// `board`, as a board brought to the person asks for their eyes most plainly, and a new board least.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Show => 2,
+            Self::Chat => 1,
+            Self::Board => 0,
+        }
+    }
+}
+
 /// The failure for a sound item that something names and the board does not hold as a sound: `what` says what names
 /// it, [`Code::BadDocument`].
 pub fn no_such_sound(what: &str, item: &Id) -> Failure {

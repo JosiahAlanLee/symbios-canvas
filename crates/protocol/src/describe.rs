@@ -4,12 +4,12 @@
 //! kinds of event it sends, each with its payload; the requests it answers and its limits by name ([`Description`]). A
 //! canvas describes too what a board does by itself: the keys of an action ([`action_fields`]), what runs a list of
 //! them ([`trigger_fields`]) and the keys a document may bind ([`bindable_key_names`]); and the operators of an
-//! expression ([`operator_fields`]), with each kind's live properties ([`live_fields`]). A
-//! canvas started for tests lists the requests for tests ([`FOR_TESTS`]) among those it answers; a canvas with a window
-//! does not answer them. A canvas answers `describe` with it, and `canvas kinds` prints the running canvas's, or the
-//! command line's own when none answers. Its tests read and write every field it names through the types it describes,
-//! and compare it with the lists of fields and kinds that serde derives from those types, so it cannot fall behind
-//! them.
+//! expression ([`operator_fields`]), with each kind's live properties ([`live_fields`]); and the kinds of chime the
+//! person may turn on ([`chime_fields`]). A canvas started for tests lists the requests for tests ([`FOR_TESTS`])
+//! among those it answers; a canvas with a window does not answer them. A canvas answers `describe` with it, and
+//! `canvas kinds` prints the running canvas's, or the command line's own when none answers. Its tests read and write
+//! every field it names through the types it describes, and compare it with the lists of fields and kinds that serde
+//! derives from those types, so it cannot fall behind them.
 //!
 //! A new kind, field or request never raises [`PROTOCOL_VERSION`]. Each kind and field says instead the first build
 //! of the canvas that has it, its `since`, to compare with the `app` version that a running canvas's `status`
@@ -205,6 +205,10 @@ pub struct Description {
     /// Since 0.1.0 (canvas #51): the fields of a moment of a `snapshot` ([`moment_fields`]).
     #[serde(default)]
     pub moments: Vec<FieldInfo>,
+    /// Since 0.1.0 (canvas #31): the kinds of chime, each with what sets it off ([`chime_fields`]): short sounds the
+    /// canvas makes of its own as an agent's request asks for the person, each off until the person turns it on.
+    #[serde(default)]
+    pub chimes: Vec<FieldInfo>,
     /// The keys of a step of a `stand_in` ([`step_fields`]): listed by a canvas started for tests, which alone takes
     /// one, and left out by a canvas with a window.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -939,6 +943,29 @@ pub fn ease_fields() -> Vec<FieldInfo> {
                 }
             };
             field(ease.name(), "string", false, means)
+        })
+        .collect()
+}
+
+/// The kinds of chime (canvas #31), each named as the settings file and `status` name it, with its words in the
+/// window's "Chimes" menu and what sets it off. A chime is the person's, never an agent's: no request turns one on or
+/// plays one, and none is an event.
+pub fn chime_fields() -> Vec<FieldInfo> {
+    crate::ChimeKind::ALL
+        .into_iter()
+        .map(|kind| {
+            field(
+                kind.name(),
+                "string",
+                false,
+                format!(
+                    "\"{}\": {}; off until the person turns it on in the window's \"Chimes\" menu, and passed over \
+                     while the person types in the canvas, for the board in front of the window that has the focus, \
+                     and within two seconds of the last chime",
+                    kind.words(),
+                    kind.means()
+                ),
+            )
         })
         .collect()
 }
@@ -2335,6 +2362,7 @@ pub fn description_when(for_tests: bool) -> Description {
         targets: target_fields(),
         eases: ease_fields(),
         moments: moment_fields(),
+        chimes: chime_fields(),
         steps: if for_tests { step_fields() } else { Vec::new() },
         limits: limits(),
     }
@@ -3117,6 +3145,21 @@ mod tests {
     }
 
     #[test]
+    fn the_chimes_are_the_crates_kinds_each_with_its_words_and_what_sets_it_off() {
+        let chimes = chime_fields();
+        let names: Vec<&str> = chimes.iter().map(|field| field.name.as_str()).collect();
+        assert_eq!(names, ["board", "show", "chat"]);
+        for field in &chimes {
+            let kind: crate::ChimeKind = serde_json::from_value(json!(field.name)).unwrap();
+            assert_eq!(crate::ChimeKind::named(&field.name), Some(kind));
+            assert!(field.means.contains(kind.words()), "{field:?}");
+            assert!(field.means.contains("agent's"), "{field:?}");
+            assert_eq!(field.since, FIRST, "{field:?}");
+        }
+        assert_eq!(crate::ChimeKind::named("bell"), None);
+    }
+
+    #[test]
     fn a_patchs_changes_are_the_crates_in_its_order_with_their_types() {
         let fields = change_fields();
         let names: Vec<&str> = fields.iter().map(|field| field.name.as_str()).collect();
@@ -3241,6 +3284,7 @@ mod tests {
         assert_eq!(described.limits["snapshot_moments"], 16);
         assert_eq!(described.limits["page_points"], 10_000);
         assert_eq!(described.moments, moment_fields());
+        assert_eq!(described.chimes, chime_fields());
         assert_eq!(described.limits["tracks"], 256);
         assert_eq!(described.limits["track_keys"], 1_000);
         assert_eq!(described.limits["board_track_keys"], 10_000);

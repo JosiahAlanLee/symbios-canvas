@@ -3739,6 +3739,7 @@ mod tests {
         assert_eq!(result["transitions"], json!(describe::transition_fields()));
         assert_eq!(result["targets"], json!(describe::target_fields()));
         assert_eq!(result["eases"], json!(describe::ease_fields()));
+        assert_eq!(result["chimes"], json!(describe::chime_fields()));
         let item: Vec<&str> = result["item"]
             .as_array()
             .unwrap()

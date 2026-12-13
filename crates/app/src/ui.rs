@@ -2,7 +2,9 @@
 //! the board's notes, where the person writes one (canvas #19); and the pair with which the person rates the board,
 //! Helpful or Not helpful (canvas #20). The board in front shows how it stands with the agent of its session (canvas
 //! #46): whether it listens, on the line under its title, and whether what the person sent was read ([`crate::heard`]).
-//! In the full view (canvas #52) the board in front fills the window, without the tab bar ([`crate::full`]).
+//! In the full view (canvas #52) the board in front fills the window, without the tab bar ([`crate::full`]). The
+//! "Chimes" menu at the right end of the tab bar, and alone at the top of a window with no board, turns the chimes on
+//! and off and plays each (canvas #31, [`crate::chimes`]).
 
 use std::time::Instant;
 
@@ -14,6 +16,7 @@ use symbios_canvas_protocol::{HeldContent, HeldItem, Id, Keys, Node, Part, State
 
 use crate::actions::{self, Run};
 use crate::boards::{Boards, Source};
+use crate::chimes;
 use crate::controls::{ClockMove, Controls, Press};
 use crate::events::EventLog;
 use crate::feeds::{self, Feeds};
@@ -75,16 +78,20 @@ pub fn draw(
 /// kept goes back into the field, which says why ([`feeds::not_sent`]).
 ///
 /// The board's keys run only when no widget has the keyboard as the pass begins, before the panel's line takes it or
-/// gives it up, so that a key typed into the line, or the Enter that writes from it, runs none of them; and not while
-/// the person picks a spot, which Esc, or a click outside every item, ends.
+/// gives it up, so that a key typed into the line, or the Enter that writes from it, runs none of them; not while
+/// the person picks a spot, which Esc, or a click outside every item, ends; and not while the "Chimes" menu is open
+/// as the pass begins, so that the Escape that closes it, or a key pressed in it, does only that (canvas #31).
 ///
 /// The canvas's own keys (canvas #52) are taken as the pass begins, so that the pass draws what they ask for: F5 turns
 /// the full view on, with the board in front, and off; F6 opens and closes the panel of notes, in either view; and
 /// Escape leaves the full view when the board's keys would run, so that an Escape that ends picking or takes the
 /// keyboard from a widget does only that. The "Full view" button at the right end of the tab bar turns it on for the
-/// next frame. In the full view the tab bar is not drawn, and the board in front fills the window, its page alone
-/// when its layout gives one a size ([`full::page`]), at the zoom that fits it ([`full::fit`]); the person's zoom
-/// comes back as it ends ([`full::give_back`]). The panel of notes keeps its room at the right.
+/// next frame, and the "Chimes" menu left of it turns each chime on and off, and plays it, after the pass (canvas #31,
+/// [`chimes::menu`]); a window with no board shows the menu alone at its top. A key the person presses in a field
+/// passes chimes over for a while ([`chimes::typing`]). In the full view the tab bar is not drawn, and the board in
+/// front fills the window, its page alone when its layout gives one a size ([`full::page`]), at the zoom that fits it
+/// ([`full::fit`]); the person's zoom comes back as it ends ([`full::give_back`]). The panel of notes keeps its room
+/// at the right.
 ///
 /// The board in front shows how it stands with the agent of its session as the pass begins ([`EventLog::heard`]):
 /// on the line under its title, on its items, its chat entries and its notes. A pass in which that changed, as the
@@ -106,7 +113,17 @@ fn window(
         panel.flip();
     }
     let picking = panel.picking();
-    let keys_run = !picking && ctx.memory(|memory| memory.focused()).is_none();
+    // Nor while the "Chimes" menu is open, whose Escape, or a key pressed in it, does only what it does there.
+    let keys_run = !picking
+        && !egui::Popup::is_id_open(ctx, chimes::menu_id())
+        && ctx.memory(|memory| memory.focused()).is_none();
+    if chimes::typing(ctx) {
+        boards.sounds.chimes.typed(Instant::now());
+    }
+    // As the menu shows them, read before the pass borrows the boards.
+    let chimes_on = boards.sounds.chimes.on().to_vec();
+    let unwritten = boards.sounds.chimes.unwritten().map(str::to_owned);
+    let mut chimes_asked = chimes::Asked::default();
     let was_full = tabs.full();
     if canvas_keys.full {
         tabs.set_full(!was_full);
@@ -151,8 +168,9 @@ fn window(
         egui::Panel::top("tabs")
             .resizable(false)
             .show(&mut root, |ui| {
-                // The button of the full view at the right end of the bar's first row, the toggle left of it, the
-                // pair left of that while a board is in front, and the tabs in the room to their left.
+                // The button of the full view at the right end of the bar's first row, the chimes' menu left of it,
+                // the toggle left of that, the pair left of that while a board is in front, and the tabs in the room
+                // to their left.
                 let bar = ui.available_rect_before_wrap();
                 let row = bar.with_max_y(bar.top() + ui.spacing().interact_size.y);
                 let mut right = ui.new_child(
@@ -167,6 +185,7 @@ fn window(
                          the notes",
                     )
                     .clicked();
+                chimes_asked = chimes::menu(&mut right, &chimes_on, unwritten.as_deref());
                 panel.toggle(&mut right, notes.len());
                 if let Some(found) = found {
                     rated = rating::pair(&mut right, found.rated);
@@ -187,6 +206,21 @@ fn window(
                     }
                 });
                 ui.advance_cursor_after_rect(left.min_rect().union(toggle));
+            });
+    } else if tabs.tabs().is_empty() {
+        // With no board, the chimes' menu alone at the right of a bar of its own, where the tab bar comes.
+        egui::Panel::top("tabs")
+            .resizable(false)
+            .show(&mut root, |ui| {
+                let bar = ui.available_rect_before_wrap();
+                let row = bar.with_max_y(bar.top() + ui.spacing().interact_size.y);
+                let mut right = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(row)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                );
+                chimes_asked = chimes::menu(&mut right, &chimes_on, unwritten.as_deref());
+                ui.advance_cursor_after_rect(right.min_rect());
             });
     }
     let mut beside = 0.0;
@@ -303,6 +337,14 @@ fn window(
         tabs.set_full(true);
         // The board fills the window in the next frame.
         ctx.request_repaint();
+    }
+    if let Some((kind, on)) = chimes_asked.turned {
+        // At once, and in the settings file; the box shows it in the next frame.
+        boards.sounds.chimes.turn(kind, on);
+        ctx.request_repaint();
+    }
+    if let Some(kind) = chimes_asked.play {
+        boards.sounds.chime(kind, Instant::now());
     }
     match spot {
         Some(spot) => panel.pick(spot),
@@ -3981,10 +4023,29 @@ mod tests {
         scale: f32,
         size: egui::Vec2,
     ) -> image::RgbImage {
+        painted_open(windowed, theme, scale, size, None)
+    }
+
+    /// The last frame of the window `windowed` draws, painted as [`painted`] paints it, with the popup `open` open from
+    /// its first pass, such as the "Chimes" menu (canvas #31).
+    fn painted_open(
+        windowed: &mut Windowed,
+        theme: egui::Theme,
+        scale: f32,
+        size: egui::Vec2,
+        open: Option<egui::Id>,
+    ) -> image::RgbImage {
         use std::collections::HashMap;
         windowed.ctx = egui::Context::default();
         windowed.ctx.set_theme(theme);
         windowed.ctx.set_pixels_per_point(scale);
+        if let Some(open) = open {
+            // Shown as it stands once open, not part way through the fade with which it opens.
+            windowed
+                .ctx
+                .all_styles_mut(|style| style.animation_time = 0.0);
+            egui::Popup::open_id(&windowed.ctx, open);
+        }
         let mut textures: HashMap<egui::TextureId, egui::ColorImage> = HashMap::new();
         let mut last = Vec::new();
         for _ in 0..4 {
@@ -5276,5 +5337,304 @@ mod tests {
         )
         .save(dir.join("board-full.png"))
         .unwrap();
+    }
+
+    /// The window of a board with a chat whose sounds play on `silent`, and whose settings file is `file` (canvas #31).
+    fn chiming(name: &str, silent: &crate::sound::Silent, file: &std::path::Path) -> Windowed {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new(name),
+            json!([{"id": "chat", "content": {"kind": "feed", "chat": true}}]),
+            (json!({}), json!({})),
+        );
+        windowed.boards.sounds = crate::sound::Sounds::new(
+            Box::new(silent.clone()),
+            symbios_canvas_protocol::SoundSettings::BoardByBoard,
+        );
+        windowed.boards.sounds.chimes = chimes::Chimes::new(&[], Some(file.to_owned()));
+        windowed
+    }
+
+    /// The rects of the words `words` in `drawn`, top first.
+    fn all_of(drawn: &[(String, egui::Rect)], words: &str) -> Vec<egui::Rect> {
+        let mut found: Vec<egui::Rect> = drawn
+            .iter()
+            .filter(|(text, _)| text == words)
+            .map(|(_, rect)| *rect)
+            .collect();
+        found.sort_by(|a, b| a.top().total_cmp(&b.top()));
+        found
+    }
+
+    #[test]
+    fn the_chimes_menu_turns_each_kind_on_and_off_in_the_settings_file_and_plays_each_even_while_off()
+     {
+        use symbios_canvas_protocol::ChimeKind;
+        let config = crate::control::tests::TestDir::new("ui-chimes-config");
+        let file = config.join("symbios-canvas").join("settings.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, r#"{"sound": "allowed", "theme": "dark"}"#).unwrap();
+        let silent = crate::sound::Silent::default();
+        let mut windowed = chiming("ui-chimes", &silent, &file);
+
+        // The button at the right end of the tab bar, left of "Full view" and right of the notes' toggle.
+        let drawn = windowed.pass(Vec::new());
+        let at = |words: &str| all_of(&drawn, words)[0];
+        assert!(at("Chimes").right() < at("Full view").left());
+        assert!(at("Chimes").left() > at("Notes (0)").right());
+        assert!(all_of(&drawn, "A new board").is_empty(), "closed at first");
+
+        windowed.click_words("Chimes");
+        windowed.pass(Vec::new());
+        let open = windowed.pass(Vec::new());
+        let words: Vec<&str> = ChimeKind::ALL.iter().map(|kind| kind.words()).collect();
+        for words in &words {
+            assert_eq!(all_of(&open, words).len(), 1, "{words}: {open:?}");
+        }
+        let plays = all_of(&open, "Play");
+        assert_eq!(plays.len(), 3, "a Play beside each box: {open:?}");
+        for (play, words) in plays.iter().zip(&words) {
+            let label = all_of(&open, words)[0];
+            assert!(
+                (play.center().y - label.center().y).abs() < 4.0 && play.left() > label.right(),
+                "{words}: beside it"
+            );
+        }
+
+        // A box turned on: at once, and in the file, which keeps its other keys; the menu stays open.
+        windowed.click_words("A line in a chat");
+        assert_eq!(windowed.boards.sounds.chimes.on(), [ChimeKind::Chat]);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            written,
+            json!({"sound": "allowed", "theme": "dark", "chimes": ["chat"]})
+        );
+        windowed.click_words("A new board");
+        windowed.click_words("A line in a chat");
+        assert_eq!(windowed.boards.sounds.chimes.on(), [ChimeKind::Board]);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(written["chimes"], json!(["board"]));
+        assert_eq!(chimes::read_chimes(&file).0, [ChimeKind::Board]);
+
+        // Play plays the chime, `show` while it is off, as the person's: no agent's chime is counted.
+        let open = windowed.pass(Vec::new());
+        windowed.click_at(all_of(&open, "Play")[1].center());
+        let heard: Vec<_> = silent.heard().into_iter().map(|heard| heard.what).collect();
+        assert_eq!(heard, [crate::sound::Played::Chime(ChimeKind::Show)]);
+        assert_eq!(windowed.boards.sounds.status().chimes.unwrap().played, 0);
+
+        // A file that does not read is left alone, and the menu says why; the change holds.
+        std::fs::write(&file, "{").unwrap();
+        windowed.click_words("A board brought to you");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
+        assert_eq!(
+            windowed.boards.sounds.chimes.on(),
+            [ChimeKind::Board, ChimeKind::Show]
+        );
+        let open = windowed.pass(Vec::new());
+        assert!(
+            open.iter().any(|(text, _)| text.contains("is not JSON")),
+            "{open:?}"
+        );
+
+        // A click aside closes it.
+        windowed.click_at(egui::pos2(500.0, 650.0));
+        let closed = windowed.pass(Vec::new());
+        assert!(all_of(&closed, "A new board").is_empty(), "{closed:?}");
+        assert_eq!(silent.heard().len(), 1, "the boxes play nothing");
+    }
+
+    #[test]
+    fn a_window_with_no_board_shows_the_chimes_menu_and_a_key_typed_in_a_field_passes_chimes_over()
+    {
+        use symbios_canvas_protocol::ChimeKind;
+        let config = crate::control::tests::TestDir::new("ui-chimes-typing-config");
+        let file = config.join("settings.json");
+        let silent = crate::sound::Silent::default();
+        let mut windowed = chiming("ui-chimes-typing", &silent, &file);
+        windowed.boards.sounds.chimes = chimes::Chimes::new(&[ChimeKind::Chat], Some(file));
+
+        // Typing in the feed's field: a chime asked for now is passed over, and one two seconds later is not.
+        windowed.pass(Vec::new());
+        let field = windowed.ctx.read_response(chat_field()).unwrap().rect;
+        windowed.click_at(field.center());
+        windowed.pass(vec![egui::Event::Text("Wai".into())]);
+        windowed.boards.sounds.chimes.ask(ChimeKind::Chat, false);
+        assert_eq!(
+            windowed
+                .boards
+                .sounds
+                .chimes
+                .take(std::time::Instant::now()),
+            None
+        );
+        windowed.boards.sounds.chimes.ask(ChimeKind::Chat, false);
+        assert_eq!(
+            windowed
+                .boards
+                .sounds
+                .chimes
+                .take(std::time::Instant::now() + chimes::TYPING_SPAN),
+            Some(ChimeKind::Chat)
+        );
+        let counted = windowed.boards.sounds.status().chimes.unwrap();
+        assert_eq!((counted.played, counted.passed_over), (1, 1));
+
+        // No board: the menu alone at the top, at the right, and the words in the middle.
+        let (s1, board) = (id("s1"), id("board"));
+        windowed.boards.remove(&s1, &board).unwrap();
+        windowed.tabs.remove(&s1, &board);
+        let drawn = windowed.pass(Vec::new());
+        let chimes = all_of(&drawn, "Chimes");
+        assert_eq!(chimes.len(), 1, "{drawn:?}");
+        assert!(
+            chimes[0].right() > 900.0 && chimes[0].top() < 30.0,
+            "{chimes:?}"
+        );
+        assert!(
+            drawn
+                .iter()
+                .any(|(text, _)| text.starts_with("No boards yet")),
+            "{drawn:?}"
+        );
+        windowed.click_words("Chimes");
+        windowed.pass(Vec::new());
+        let open = windowed.pass(Vec::new());
+        assert_eq!(all_of(&open, "Play").len(), 3, "{open:?}");
+    }
+
+    #[test]
+    fn while_the_chimes_menu_is_open_the_boards_keys_do_not_run_and_the_escape_that_closes_it_sends_nothing()
+     {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-chimes-escape"),
+            json!([{"id": "chat", "content": {"kind": "feed", "chat": true}}]),
+            (
+                json!({}),
+                json!({"Escape": [{"send": "escaped"}], "N": [{"send": "n"}]}),
+            ),
+        );
+        windowed.click_words("Chimes");
+        windowed.pass(Vec::new());
+        assert!(egui::Popup::is_id_open(&windowed.ctx, chimes::menu_id()));
+
+        // A key pressed in the menu, and the Escape that closes it, do only that.
+        windowed.pass(tap(egui::Key::N));
+        assert!(egui::Popup::is_id_open(&windowed.ctx, chimes::menu_id()));
+        windowed.pass(tap(egui::Key::Escape));
+        windowed.pass(Vec::new());
+        assert!(
+            !egui::Popup::is_id_open(&windowed.ctx, chimes::menu_id()),
+            "Escape closes it"
+        );
+        assert_eq!(sent(&mut windowed), Vec::<String>::new());
+
+        // Closed, the board's keys run again.
+        windowed.pass(tap(egui::Key::Escape));
+        assert_eq!(sent(&mut windowed), ["escaped"]);
+    }
+
+    #[test]
+    fn the_chimes_menu_frames_each_play_and_edges_each_box_in_the_light_theme_as_in_the_dark() {
+        use symbios_canvas_protocol::ChimeKind;
+        let config = crate::control::tests::TestDir::new("ui-chimes-framed-config");
+        let silent = crate::sound::Silent::default();
+        let mut windowed = chiming("ui-chimes-framed", &silent, &config.join("settings.json"));
+        windowed.boards.sounds.chimes = chimes::Chimes::new(&[ChimeKind::Board], None);
+        // Apart by at least this much in each of red, green and blue: clearly seen.
+        let apart = |a: egui::Color32, b: egui::Color32| {
+            [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())]
+                .iter()
+                .all(|(a, b)| a.abs_diff(*b) >= 50)
+        };
+        for theme in [egui::Theme::Dark, egui::Theme::Light] {
+            windowed.ctx.set_theme(theme);
+            if !egui::Popup::is_id_open(&windowed.ctx, chimes::menu_id()) {
+                windowed.click_words("Chimes");
+            }
+            // Past the fade with which it opens.
+            for _ in 0..30 {
+                windowed.pass(Vec::new());
+            }
+            let shapes = windowed.shapes(Vec::new());
+            let drawn = texts(&shapes);
+            let ground = windowed.ctx.global_style().visuals.window_fill;
+            let rects: Vec<&egui::epaint::RectShape> = shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect) => Some(rect),
+                    _ => None,
+                })
+                .collect();
+
+            // Each Play is a button: a fill of its own, and an edge.
+            let plays = all_of(&drawn, "Play");
+            assert_eq!(plays.len(), 3, "{theme:?}: {drawn:?}");
+            for play in plays {
+                let frame = rects
+                    .iter()
+                    .find(|rect| rect.rect.contains_rect(play) && rect.rect.width() < 80.0)
+                    .unwrap_or_else(|| panic!("{theme:?}: a frame round Play at {play:?}"));
+                assert!(
+                    frame.fill.a() == 255 && frame.fill != ground,
+                    "{theme:?}: {frame:?}"
+                );
+                assert!(
+                    frame.stroke.width >= 1.0 && apart(frame.stroke.color, ground),
+                    "{theme:?}: {frame:?}"
+                );
+            }
+
+            // An unticked box has an edge that stands out from the menu's ground.
+            let label = all_of(&drawn, ChimeKind::Show.words())[0];
+            let boxed = rects
+                .iter()
+                .find(|rect| {
+                    rect.rect.width() < 24.0
+                        && rect.rect.right() <= label.left()
+                        && rect.rect.right() > label.left() - 16.0
+                        && (rect.rect.center().y - label.center().y).abs() < 4.0
+                })
+                .unwrap_or_else(|| panic!("{theme:?}: the box left of its words"));
+            assert!(
+                boxed.stroke.width >= 1.0 && apart(boxed.stroke.color, ground),
+                "{theme:?}: {boxed:?} on {ground:?}"
+            );
+        }
+    }
+
+    /// The window with the "Chimes" menu open, drawn to pictures in the dark and the light theme for a person to look
+    /// at in the directory `CANVAS_EXPORT` names (canvas #31). Run it by hand: `CANVAS_EXPORT=$PWD/exports/31 cargo
+    /// test -p symbios-canvas --bin symbios-canvas -- --ignored chimes_menu_painted`.
+    #[test]
+    #[ignore = "draws pictures for a person to look at, by hand"]
+    fn the_chimes_menu_painted_open() {
+        use symbios_canvas_protocol::ChimeKind;
+        let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(std::path::PathBuf::from) else {
+            panic!("CANVAS_EXPORT names the directory the pictures go to");
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::control::tests::TestDir::new("ui-chimes-painted-config");
+        let silent = crate::sound::Silent::default();
+        let mut windowed = chiming("ui-chimes-painted", &silent, &config.join("settings.json"));
+        windowed.boards.sounds.chimes = chimes::Chimes::new(
+            &[ChimeKind::Board, ChimeKind::Chat],
+            Some(config.join("settings.json")),
+        );
+        for (name, theme) in [
+            ("chimes-menu-dark.png", egui::Theme::Dark),
+            ("chimes-menu-light.png", egui::Theme::Light),
+        ] {
+            painted_open(
+                &mut windowed,
+                theme,
+                1.0,
+                egui::vec2(1000.0, 400.0),
+                Some(chimes::menu_id()),
+            )
+            .save(dir.join(name))
+            .unwrap();
+        }
     }
 }

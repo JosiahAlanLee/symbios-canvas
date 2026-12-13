@@ -8255,8 +8255,9 @@ fn a_sound_plays_only_once_the_person_allowed_it_on_its_board_and_a_restart_forg
     assert!(applied.is_ok(), "{:?}", applied.answer());
     assert_eq!(
         result(&place.run(&["status"]))["sound"],
-        json!({"device": "silent", "settings": "board by board"}),
-        "a canvas started for tests opens no device"
+        json!({"device": "silent", "settings": "board by board",
+               "chimes": {"on": [], "played": 0, "passed_over": 0}}),
+        "a canvas started for tests opens no device, and no chime is on without the person"
     );
     assert_eq!(
         board_sound(&place, "chime"),
@@ -8460,6 +8461,95 @@ fn a_metronome_started_by_the_press_of_start_clicks_once_at_once_and_places_ever
         began.elapsed().as_secs_f64()
     );
     assert!(worst < 2e-6, "{worst} s from the beat");
+}
+
+#[test]
+fn the_chimes_the_settings_file_turns_on_play_for_an_agents_new_board_and_line_and_status_counts_them()
+ {
+    let place = Place::new("chimes");
+    // The canvas's own settings file, in this place (canvas #31): `board` and `chat` on, and a kind it does not know.
+    let settings = place.dir.join("config").join("symbios-canvas");
+    fs::create_dir_all(&settings).unwrap();
+    fs::write(
+        settings.join("settings.json"),
+        json!({"chimes": ["board", "chat", "bell"]}).to_string(),
+    )
+    .unwrap();
+    place.watch(pid(result(&place.run(&["start"]))));
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+
+    // A new board chimes; the second, within two seconds of it, is passed over. Each chime rings within its call, so
+    // the time from the first call's start to the second's end is the most there can be between them, and from the
+    // first's end to the second's start the least: on a machine too busy to make the second board within two seconds,
+    // both play, and the test says how long it took rather than fail.
+    let first = Instant::now();
+    assert_eq!(
+        result(&s1(&["board", "new", "plan", "--title", "Plan"]))["created"],
+        true
+    );
+    let between = Instant::now();
+    assert!(s1(&["chat", "talk"]).is_ok());
+    let (most, least) = (first.elapsed(), between.elapsed());
+    let folded = if most < Duration::from_secs(2) {
+        true
+    } else if least >= Duration::from_secs(2) {
+        false
+    } else {
+        // Between the two, only the canvas knows; its count says which, and the rest must agree with it.
+        result(&place.run(&["status"]))["sound"]["chimes"]["passed_over"] == 1
+    };
+    eprintln!("the two boards' calls took {most:?} in all; folded: {folded}");
+    // A line two seconds later chimes; a show, a kind that is off, does nothing and counts for nothing.
+    thread::sleep(Duration::from_millis(2_200));
+    let said = place.run_with_input(&["say", "talk", "--stdin", "--session", "s1"], b"Ready?");
+    assert!(said.is_ok(), "{:?}", said.answer());
+    assert!(s1(&["board", "show", "plan"]).is_ok());
+    let (played, passed_over) = if folded { (2, 1) } else { (3, 0) };
+    assert_eq!(
+        result(&place.run(&["status"]))["sound"],
+        json!({"device": "silent", "settings": "board by board",
+               "chimes": {"on": ["board", "chat"], "played": played, "passed_over": passed_over}})
+    );
+
+    // The silent output recorded each with its notes; the log is written off the frame, so wait for the second.
+    let chimes = |place: &Place| -> Vec<(String, bool, f64)> {
+        silent_plays(place)
+            .into_iter()
+            .filter(|(what, _, _)| what.starts_with("the chime"))
+            .collect()
+    };
+    let waited = Instant::now();
+    let mut heard = chimes(&place);
+    while heard.len() < played && waited.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(20));
+        heard = chimes(&place);
+    }
+    eprintln!("the silent output recorded: {heard:?}");
+    let what: Vec<&str> = heard.iter().map(|(what, _, _)| what.as_str()).collect();
+    let board = "the chime `board`, sines of 659.255 Hz, 880 Hz, each 0.09 s, 0.03 s apart";
+    let chat = "the chime `chat`, sines of 880 Hz, each 0.09 s, 0.03 s apart";
+    if folded {
+        assert_eq!(what, [board, chat]);
+    } else {
+        assert_eq!(what, [board, board, chat]);
+    }
+    assert!(heard.iter().all(|(_, placed, _)| !placed), "played at once");
+    assert!(
+        heard.windows(2).all(|pair| pair[1].2 - pair[0].2 >= 2.0),
+        "{heard:?}"
+    );
+    // No board's sound, and no consent asked or given.
+    let board = result(&s1(&["board", "get", "talk"])).clone();
+    assert_eq!(board.get("sound"), None, "{board}");
+    let log = fs::read_to_string(place.state().join("canvas.log")).unwrap();
+    assert!(
+        log.contains("the chime \"bell\", which the canvas does not know"),
+        "the log says the kind it passes over"
+    );
 }
 
 #[test]

@@ -7,11 +7,11 @@ example, `canvas help board` the board commands, and `-h` after a command that c
 prints what the running canvas has: its kinds of item, the requests it answers and its limits.
 [../protocol.md](../protocol.md) is the wire under them.
 
-**What works today (2026-12-12: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
+**What works today (2026-12-13: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
 scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts and whether
 the person is there, and of M3 drawings, charts, slides and their full view, clocks, tracks, transitions, snapshots at a
-moment, the guitar boards and helpers, and of M4 sound and the metronome):** `canvas help`, `start`, `status`, `stop`,
-`restart`, the
+moment, the guitar boards and helpers, and of M4 sound, the metronome and chimes):** `canvas help`, `start`, `status`,
+`stop`, `restart`, the
 board commands `board
 new`, `apply`, `patch`, `list`, `get`, `remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG
 or JPEG image, a table (CSV or JSON), or a styled text or a code view (JSON), or a drawing (JSON), or a WAV or OGG
@@ -434,6 +434,14 @@ silence. A sound is at most a day long. A clock's cue that plays a sound is plac
 at its beat's own sample, so that it sounds on the beat whatever the frames do, with the window minimized too; a pause,
 a seek or a new tempo takes back what was placed past it. Any other play, a press's, a key's, a `when`'s or yours,
 starts in the frame it runs. The protocol page's "Sound" has every field and limit.
+
+**Chimes.** The person can have the canvas chime when you make a board (two notes), bring one to them, with `board show`
+or a `--show` (three), or say a line in a chat (one). Each kind is off until they turn it on in the window's Chimes
+menu, which keeps their choice in their settings file: the canvas writes it only from that menu, and you never do. A
+chime plays only for your requests, never while the person types in the canvas, never for the board in front of the
+window they are working in, and at most once in two seconds, so ten boards at once make one. `canvas status` says in
+`sound.chimes` which kinds are on and how many played. Make a board, show one or say a line when it matters to the
+person, never to be heard.
 
 ## Guitar boards
 

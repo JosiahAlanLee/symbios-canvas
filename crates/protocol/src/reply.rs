@@ -57,6 +57,26 @@ pub struct SoundStatus {
     /// What the settings file allows: `allowed`, sound on every board, or `board by board`, each board once the person
     /// allows it there.
     pub settings: SoundSettings,
+    /// Since 0.1.0 (canvas #31): the chimes, which kinds are on and how many played or were passed over; null when a
+    /// canvas leaves it out.
+    #[serde(default)]
+    pub chimes: Option<ChimeStatus>,
+}
+
+/// The canvas's chimes (canvas #31), as `status` reports them in `sound`'s `chimes`: short sounds the canvas makes of
+/// its own as an agent's request asks for the person ([`ChimeKind`](crate::ChimeKind)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChimeStatus {
+    /// The names of the kinds the person turned on, in the order of [`ChimeKind::ALL`](crate::ChimeKind::ALL); none
+    /// until they do. Names rather than [`ChimeKind`](crate::ChimeKind)s, so that a kind a newer canvas has reads
+    /// here as its name: [`ChimeKind::named`](crate::ChimeKind::named) gives the kinds this build knows.
+    pub on: Vec<String>,
+    /// How many chimes played since the canvas started, set off by agents' requests.
+    pub played: u64,
+    /// How many chimes of a kind turned on were passed over since the canvas started, not played then or later: as the
+    /// person typed in the canvas, as the board was in front of the window that had the focus, as a chime had played
+    /// less than two seconds before, or as another chime of the same frame played in its place.
+    pub passed_over: u64,
 }
 
 /// The state of the canvas's sound device ([`SoundStatus`]).
@@ -587,6 +607,11 @@ mod tests {
                 sound: Some(SoundStatus {
                     device: SoundDevice::Closed,
                     settings: SoundSettings::BoardByBoard,
+                    chimes: Some(ChimeStatus {
+                        on: vec!["board".into(), "chat".into()],
+                        played: 3,
+                        passed_over: 1,
+                    }),
                 }),
             },
             json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5, "watchers": 1, "pid": 4242,
@@ -597,7 +622,8 @@ mod tests {
                     "window": {"focused": false, "visible": null, "last_input": 1_765_400_020.25,
                                "front": {"session": "s1", "board": "plan"},
                                "full": {"session": "s1", "board": "plan"}},
-                    "sound": {"device": "closed", "settings": "board by board"} }),
+                    "sound": {"device": "closed", "settings": "board by board",
+                              "chimes": {"on": ["board", "chat"], "played": 3, "passed_over": 1}} }),
         );
         round_trip(
             &WindowStatus {
@@ -910,6 +936,30 @@ mod tests {
                 sound: None,
             }
         );
+        // A canvas older than the chimes (canvas #31) leaves them out of its sound.
+        let before_chimes = json!({"device": "open", "settings": "allowed"});
+        assert_eq!(
+            serde_json::from_value::<SoundStatus>(before_chimes).unwrap(),
+            SoundStatus {
+                device: SoundDevice::Open,
+                settings: SoundSettings::Allowed,
+                chimes: None,
+            }
+        );
+        // A newer canvas's kind of chime reads as its name, beside the kinds this build knows.
+        let newer = json!({"device": "silent", "settings": "allowed",
+                           "chimes": {"on": ["board", "bell"], "played": 2, "passed_over": 0}});
+        let chimes = serde_json::from_value::<SoundStatus>(newer)
+            .unwrap()
+            .chimes
+            .unwrap();
+        assert_eq!(chimes.on, ["board", "bell"]);
+        let known: Vec<crate::ChimeKind> = chimes
+            .on
+            .iter()
+            .filter_map(|name| crate::ChimeKind::named(name))
+            .collect();
+        assert_eq!(known, [crate::ChimeKind::Board]);
     }
 
     #[test]

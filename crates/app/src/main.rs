@@ -16,6 +16,7 @@
 
 mod actions;
 mod boards;
+mod chimes;
 mod clock;
 mod clocks;
 mod control;
@@ -117,24 +118,30 @@ fn main() -> AppExit {
         Ok(boards) => boards,
         Err(message) => return refuse(&message),
     };
-    // What the settings file allows of sound, read once as the canvas starts (canvas #30); and what plays the boards'
-    // sounds: the sound device, opened at the first play the canvas allows, or, on a canvas started for tests,
-    // nothing aloud.
-    let settings = match sound::settings_path(env) {
+    // What the settings file allows of sound, read once as the canvas starts (canvas #30), and the chimes it turns on
+    // (canvas #31); and what plays the boards' sounds and the chimes: the sound device, opened at the first play the
+    // canvas allows, or, on a canvas started for tests, nothing aloud.
+    let settings_file = sound::settings_path(env);
+    let (settings, chimes_on) = match &settings_file {
         Some(path) => {
-            let (settings, why) = sound::read_settings(&path);
+            let (settings, why) = sound::read_settings(path);
             if let Some(why) = why {
                 warn!("{why}; sound is allowed board by board, as the person allows it");
             }
-            settings
+            let (on, passed_over) = chimes::read_chimes(path);
+            for why in passed_over {
+                warn!("{why}");
+            }
+            (settings, on)
         }
-        None => SoundSettings::BoardByBoard,
+        None => (SoundSettings::BoardByBoard, Vec::new()),
     };
     let output: Box<dyn sound::Output> = match mode {
         Mode::Window => Box::new(sound::Device::new(store.clone(), waker.clone())),
         Mode::Headless | Mode::Rendering => Box::new(sound::Silent::default()),
     };
     boards.sounds = sound::Sounds::new(output, settings);
+    boards.sounds.chimes = chimes::Chimes::new(&chimes_on, settings_file);
     let events = events.unwrap_or_else(|| {
         warn!(
             "there is no place for the events: neither XDG_STATE_HOME nor HOME is set to an absolute path; they are \

@@ -147,7 +147,8 @@ pub fn kinds(described: &Described) -> Value {
                   the keys a document's `keys` may bind, and `operators` the operators of an expression, which an \
                   item's `live` and each kind's `live` properties are worked out by; since 0.1.0, `tracks` the \
                   fields of a document's track, `transitions` those of its transition, `targets` what each moves \
-                  with the properties it takes, and `eases` the eases; `limits` are its caps by name. `from` says \
+                  with the properties it takes, and `eases` the eases; `chimes` the kinds of chime the person may turn \
+                  on in the window, each with what sets it off; `limits` are its caps by name. `from` says \
                   what the command line reads a kind from, and `options` what `canvas item put` takes for it; a \
                   control has no `options`, as only a document or a patch puts one, and a kind with neither is one \
                   this command line cannot put. A kind or a field is in a canvas \
@@ -171,6 +172,7 @@ pub fn kinds(described: &Described) -> Value {
         "transitions": description.transitions,
         "targets": description.targets,
         "eases": description.eases,
+        "chimes": description.chimes,
         "limits": description.limits,
     });
     match note {

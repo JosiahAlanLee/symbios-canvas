@@ -39,7 +39,9 @@
 //! An `allow` step presses the board's "Allow sound here" (canvas #30), the button under its title that the page shows
 //! once a sound of the board was refused, as the person's press does: sound is allowed on the board until the canvas
 //! ends. A `click` at a sound item presses its play button, which plays or stops it, and allows sound on the board as
-//! well. A canvas started for tests plays its sounds silently, keeping each one's time ([`crate::sound`]).
+//! well. A canvas started for tests plays its sounds silently, keeping each one's time ([`crate::sound`]). A key the
+//! stand-in presses in a field passes chimes over for a while, as the person's typing does ([`crate::chimes`]); nothing
+//! the stand-in does sets one off.
 
 use std::collections::{HashMap, HashSet, hash_map};
 use std::thread;
@@ -221,6 +223,8 @@ impl Pass<'_> {
         let found = boards
             .find(self.session, self.board)
             .ok_or_else(|| no_such_board(self.board))?;
+        // The stand-in types as the person does: a key it presses in a field passes chimes over (canvas #31).
+        let typing = page.ctx.text_edit_focused() && crate::chimes::keys_in(&events);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -278,6 +282,13 @@ impl Pass<'_> {
         page.no_value = drawn.no_value;
         page.images = drawn.images;
         page.allow = drawn.allow;
+        if typing {
+            world
+                .resource_mut::<Boards>()
+                .sounds
+                .chimes
+                .typed(Instant::now());
+        }
         if drawn.allowed {
             // The stand-in's press allows sound on the board as the person's does (canvas #30).
             world

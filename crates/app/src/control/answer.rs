@@ -6,9 +6,10 @@ use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Instant;
 
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use symbios_canvas_protocol::{
-    Answer, BoardShown, Call, Code, Failure, Id, NoteAdded, PROTOCOL_VERSION, Request, Said,
-    Status, check_label, describe,
+    Answer, BoardShown, Call, ChimeKind, Code, Failure, Id, NoteAdded, PROTOCOL_VERSION, Request,
+    Said, Status, check_label, describe,
 };
 
 use super::{Envelope, Kept, Waiting, Watch};
@@ -44,7 +45,8 @@ pub struct Started(pub Instant);
 
 /// Answers every call waiting, in the order they came. A `snapshot` is taken over a few frames, and answered once its
 /// picture is taken ([`crate::snapshot`]); it shows the board as this call's turn finds it. An `events` call that asks
-/// to wait and finds no event is answered by its session's next event ([`answer_events`]).
+/// to wait and finds no event is answered by its session's next event ([`answer_events`]). Once every call is
+/// answered, the chime the calls asked for plays, one of them at most (canvas #31, [`crate::sound::Sounds::ring`]).
 ///
 /// Exclusive, as later requests may need any part of the world; a frame with nothing waiting costs one `try_recv`.
 pub fn answer_calls(world: &mut World) {
@@ -64,6 +66,13 @@ pub fn answer_calls(world: &mut World) {
         let answer = answer(world, &envelope.call, envelope.kept);
         // INTENTIONAL: the client may have stopped waiting; there is nobody left to tell.
         let _ = envelope.reply.send(answer);
+    }
+    // Read first, so that a frame that asked for no chime leaves the boards unchanged.
+    if world
+        .get_resource::<Boards>()
+        .is_some_and(|boards| boards.sounds.chimes.asked())
+    {
+        world.resource_mut::<Boards>().sounds.ring(Instant::now());
     }
 }
 
@@ -173,8 +182,12 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
         Request::BoardNew { board, title } => {
             let session = call.require_session()?;
             check_label("title", title)?;
+            let looked_at = looked_at(world, session, board);
             let made = world.resource_mut::<Boards>().make(session, board, title)?;
             retab(world, session, board);
+            if made.created {
+                chime(world, ChimeKind::Board, looked_at);
+            }
             Answer::done(made)
         }
         Request::BoardApply {
@@ -195,6 +208,7 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             let Some(Kept::Items(items)) = kept else {
                 return Err(not_kept(call));
             };
+            let looked_at = looked_at(world, session, board);
             let document = Document {
                 title: title.as_deref().unwrap_or(board.as_str()).to_owned(),
                 items,
@@ -213,6 +227,10 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             retab(world, session, board);
             if *show {
                 world.resource_mut::<Tabs>().show(session, board);
+                chime(world, ChimeKind::Show, looked_at);
+            }
+            if applied.created {
+                chime(world, ChimeKind::Board, looked_at);
             }
             Answer::done(applied)
         }
@@ -225,12 +243,14 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             let Some(Kept::Changes(kept)) = kept else {
                 return Err(not_kept(call));
             };
+            let looked_at = looked_at(world, session, board);
             let patched = world
                 .resource_mut::<Boards>()
                 .patch(session, board, changes, kept)?;
             retab(world, session, board);
             if *show {
                 world.resource_mut::<Tabs>().show(session, board);
+                chime(world, ChimeKind::Show, looked_at);
             }
             Answer::done(patched)
         }
@@ -336,15 +356,18 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             if world.resource::<Boards>().find(session, board).is_none() {
                 return Err(no_such_board(board));
             }
+            let looked_at = looked_at(world, session, board);
             let mut tabs = world.resource_mut::<Tabs>();
             tabs.show(session, board);
             if let Some(full) = full {
                 tabs.set_full(*full);
             }
-            Answer::done(BoardShown {
+            let shown = BoardShown {
                 board: board.clone(),
                 full: tabs.full(),
-            })
+            };
+            chime(world, ChimeKind::Show, looked_at);
+            Answer::done(shown)
         }
         Request::ContentPut { .. } | Request::ContentHas { .. } => {
             return Err(Failure::new(
@@ -405,6 +428,7 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
         // person's comes between, so that the events after it are exactly those that came after the entry.
         Request::Say { board, item, spans } => {
             let session = call.require_session()?;
+            let looked_at = looked_at(world, session, board);
             let entry = world.resource_mut::<Boards>().say(
                 session,
                 board,
@@ -414,6 +438,7 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             )?;
             let since = event_log(world)?.newest(session);
             world.resource_mut::<Tabs>().call(session, board);
+            chime(world, ChimeKind::Chat, looked_at);
             Answer::done(Said {
                 board: board.clone(),
                 item: item.clone(),
@@ -455,6 +480,32 @@ fn not_kept(call: &Call) -> Failure {
         ),
         "this is a bug in the canvas: report it with the command",
     )
+}
+
+/// Whether the person looks at the session's board as a request comes (canvas #31): it is in front, in the window that
+/// has the keyboard focus. A canvas without a window has nobody looking.
+fn looked_at(world: &mut World, session: &Id, board: &Id) -> bool {
+    let focused = world
+        .query_filtered::<&Window, With<PrimaryWindow>>()
+        .iter(world)
+        .next()
+        .is_some_and(|window| window.focused);
+    focused
+        && world
+            .resource::<Tabs>()
+            .front_tab()
+            .is_some_and(|tab| tab.session == *session && tab.board == *board)
+}
+
+/// An agent's request asks for the chime `kind`, `looked_at` when the person looked at its board as it came: it plays
+/// at the end of the frame, unless a rule passes it over (canvas #31, [`crate::chimes::Chimes::ask`]). Only the
+/// requests of an agent ask for one; the stand-in's input, the person's and what a board does by itself never do.
+fn chime(world: &mut World, kind: ChimeKind, looked_at: bool) {
+    world
+        .resource_mut::<Boards>()
+        .sounds
+        .chimes
+        .ask(kind, looked_at);
 }
 
 /// Brings the board's tab up to date with the board: its title, and its revision, which marks the tab when it
@@ -2137,5 +2188,306 @@ mod tests {
             assert!(failure.hint.contains("CANVAS_SESSION"), "{}", failure.hint);
         }
         assert!(from(&mut world, None, Request::BoardList { all: true }).is_ok());
+    }
+
+    /// A world as [`world_with_inbox`] makes it, whose sounds play on `silent` with every chime on, and that takes the
+    /// stand-in's input (canvas #31); with the board `talk` of `s1`, a feed `chat` and the value `n` a `when` follows,
+    /// made without a request, so that it sets off no chime, its tab in front and seen.
+    fn chiming(name: &str, silent: &crate::sound::Silent) -> (World, TestDir) {
+        let (mut world, _calls) = world_with_inbox();
+        let dir = TestDir::new(name);
+        world.insert_resource(
+            Store::open(&dir.join("store"), symbios_canvas_protocol::MAX_STORE_BYTES).unwrap(),
+        );
+        world.insert_resource(crate::control::Waker::Headless(mpsc::channel().0));
+        world.init_resource::<StandIn>();
+        let mut boards = world.resource_mut::<Boards>();
+        boards.sounds = crate::sound::Sounds::new(
+            Box::new(silent.clone()),
+            symbios_canvas_protocol::SoundSettings::BoardByBoard,
+        );
+        boards.sounds.chimes = crate::chimes::Chimes::new(&ChimeKind::ALL, None);
+        let document = Document {
+            title: "Talk".into(),
+            items: serde_json::from_value(serde_json::json!([
+                {"id": "chat", "content": {"kind": "feed", "chat": true}},
+                {"id": "go", "content": {"kind": "button", "label": "Go"}, "do": [{"set": {"n": 1}}]}
+            ]))
+            .unwrap(),
+            layout: None,
+            state: serde_json::from_value(serde_json::json!({"n": 0})).unwrap(),
+            keys: Default::default(),
+            when: serde_json::from_value(
+                serde_json::json!([{"changes": "n", "do": [{"send": "counted"}]}]),
+            )
+            .unwrap(),
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
+        };
+        boards
+            .apply(&id("s1"), &id("talk"), document, false)
+            .unwrap();
+        world
+            .resource_mut::<Tabs>()
+            .restore(&id("s1"), &id("talk"), "Talk", 1);
+        (world, dir)
+    }
+
+    /// The chimes `silent` played, oldest first, each with its notes as the output's log says them.
+    fn chimed(silent: &crate::sound::Silent) -> Vec<String> {
+        silent
+            .heard()
+            .into_iter()
+            .filter(|heard| matches!(heard.what, crate::sound::Played::Chime(_)))
+            .map(|heard| heard.what.to_string())
+            .collect()
+    }
+
+    fn say(board: &str) -> Request {
+        Request::Say {
+            board: id(board),
+            item: id("chat"),
+            spans: vec![symbios_canvas_protocol::Span::plain("Ship it?")],
+        }
+    }
+
+    fn show(board: &str) -> Request {
+        Request::BoardShow {
+            board: id(board),
+            full: None,
+        }
+    }
+
+    /// What `status` says of the chimes.
+    fn chime_status(world: &mut World) -> serde_json::Value {
+        serde_json::to_value(status(world).sound.unwrap().chimes).unwrap()
+    }
+
+    #[test]
+    fn each_chime_plays_from_its_agents_request_with_its_notes_and_nothing_else_sets_one_off() {
+        let silent = crate::sound::Silent::default();
+        let (mut world, _dir) = chiming("answer-chimes", &silent);
+        let start = Instant::now();
+        // Each frame three seconds after the one before, so that no chime is passed over for the one before it.
+        let mut frame = 0;
+        let mut ring = |world: &mut World| {
+            frame += 1;
+            world
+                .resource_mut::<Boards>()
+                .sounds
+                .ring(start + std::time::Duration::from_secs(3 * frame));
+        };
+        let chime = |kind: ChimeKind| crate::sound::Played::Chime(kind).to_string();
+
+        done(from(&mut world, Some("s1"), board_new("plan", "Plan")));
+        ring(&mut world);
+        assert_eq!(chimed(&silent), [chime(ChimeKind::Board)]);
+        assert!(
+            chimed(&silent)[0].contains("659.255 Hz, 880 Hz, each 0.09 s, 0.03 s apart"),
+            "{:?}",
+            chimed(&silent)
+        );
+        // No consent asked, none given, and no board's sound.
+        let sounds = &world.resource::<Boards>().sounds;
+        assert!(!sounds.allowed(&id("s1"), &id("plan")) && !sounds.asks(&id("s1"), &id("plan")));
+        assert!(sounds.sounding_on(&id("s1"), &id("plan")).is_empty());
+
+        // The board again is no new board, and a change of a board is none either.
+        done(from(&mut world, Some("s1"), board_new("plan", "Plan B")));
+        ring(&mut world);
+        assert_eq!(chimed(&silent).len(), 1);
+
+        done(from(&mut world, Some("s1"), say("talk")));
+        ring(&mut world);
+        done(from(&mut world, Some("s1"), show("plan")));
+        ring(&mut world);
+        assert_eq!(
+            chimed(&silent),
+            [
+                chime(ChimeKind::Board),
+                chime(ChimeKind::Chat),
+                chime(ChimeKind::Show)
+            ]
+        );
+        assert!(
+            chimed(&silent)[2].contains("523.251 Hz, 659.255 Hz, 783.991 Hz"),
+            "{:?}",
+            chimed(&silent)
+        );
+        assert!(chimed(&silent)[1].contains("of 880 Hz, each"));
+
+        // The stand-in's line, its press, and the `when` an agent's `state_set` sets off set off none.
+        done(from(
+            &mut world,
+            Some("s1"),
+            Request::StandIn {
+                board: id("talk"),
+                input: serde_json::from_value(serde_json::json!([
+                    {"chat": "chat", "text": "Yes"}, {"click": "go"}
+                ]))
+                .unwrap(),
+                size: None,
+            },
+        ));
+        ring(&mut world);
+        let set = Request::StateSet {
+            board: id("talk"),
+            values: serde_json::from_value(serde_json::json!({"n": 5})).unwrap(),
+        };
+        done(from(&mut world, Some("s1"), set));
+        ring(&mut world);
+        assert_eq!(chimed(&silent).len(), 3, "{:?}", chimed(&silent));
+        let entries = world
+            .resource::<Boards>()
+            .find(&id("s1"), &id("talk"))
+            .unwrap()
+            .feeds
+            .get(&id("chat"))
+            .unwrap()
+            .entries
+            .len();
+        assert_eq!(entries, 2, "the stand-in's line was sent");
+        assert_eq!(
+            chime_status(&mut world),
+            serde_json::json!({"on": ["board", "show", "chat"], "played": 3, "passed_over": 0})
+        );
+    }
+
+    #[test]
+    fn a_chime_is_passed_over_for_the_board_in_front_of_the_focused_window_while_typing_and_within_two_seconds()
+     {
+        let silent = crate::sound::Silent::default();
+        let (mut world, _dir) = chiming("answer-chimes-passed", &silent);
+        done(from(&mut world, Some("s1"), board_new("plan", "Plan")));
+        let now = Instant::now();
+        world.resource_mut::<Boards>().sounds.ring(now);
+        assert_eq!(chimed(&silent).len(), 1);
+        let at = |secs: u64| now + std::time::Duration::from_secs(secs);
+
+        // Within two seconds of it, whatever the kind.
+        done(from(&mut world, Some("s1"), say("talk")));
+        world
+            .resource_mut::<Boards>()
+            .sounds
+            .ring(now + std::time::Duration::from_millis(1_500));
+        assert_eq!(chimed(&silent).len(), 1);
+
+        // The board in front, `talk`, in a window that has the focus: its line and its show are passed over; the
+        // show of another board is not, nor a line of the board in front of a window the person is not in.
+        let window = world
+            .spawn((
+                Window {
+                    focused: true,
+                    ..default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        done(from(&mut world, Some("s1"), say("talk")));
+        world.resource_mut::<Boards>().sounds.ring(at(3));
+        done(from(&mut world, Some("s1"), show("talk")));
+        world.resource_mut::<Boards>().sounds.ring(at(6));
+        assert_eq!(chimed(&silent).len(), 1);
+        done(from(&mut world, Some("s1"), show("plan")));
+        world.resource_mut::<Boards>().sounds.ring(at(9));
+        assert_eq!(chimed(&silent).len(), 2, "the show of a board behind");
+        world.get_mut::<Window>(window).unwrap().focused = false;
+        done(from(&mut world, Some("s1"), show("talk")));
+        world.resource_mut::<Boards>().sounds.ring(at(12));
+        assert_eq!(chimed(&silent).len(), 3, "a window the person is not in");
+        assert_eq!(
+            chime_status(&mut world),
+            serde_json::json!({"on": ["board", "show", "chat"], "played": 3, "passed_over": 3})
+        );
+
+        // Typing, on a canvas of its own: the stand-in types in the feed's field; the agent's line a moment later is
+        // passed over, and one two seconds after the last key is not.
+        let silent = crate::sound::Silent::default();
+        let (mut world, _dir) = chiming("answer-chimes-typing", &silent);
+        done(from(
+            &mut world,
+            Some("s1"),
+            Request::StandIn {
+                board: id("talk"),
+                input: serde_json::from_value(
+                    serde_json::json!([{"chat": "chat", "text": "Wait"}]),
+                )
+                .unwrap(),
+                size: None,
+            },
+        ));
+        let typed = Instant::now();
+        done(from(&mut world, Some("s1"), say("talk")));
+        world.resource_mut::<Boards>().sounds.ring(typed);
+        assert!(chimed(&silent).is_empty(), "while the person types");
+        done(from(&mut world, Some("s1"), say("talk")));
+        world
+            .resource_mut::<Boards>()
+            .sounds
+            .ring(typed + crate::chimes::TYPING_SPAN);
+        assert_eq!(chimed(&silent).len(), 1);
+        assert_eq!(
+            chime_status(&mut world),
+            serde_json::json!({"on": ["board", "show", "chat"], "played": 1, "passed_over": 1})
+        );
+    }
+
+    #[test]
+    fn of_the_chimes_one_frame_asks_for_one_plays_show_before_chat_before_board() {
+        let silent = crate::sound::Silent::default();
+        let (mut world, dir) = chiming("answer-chimes-frame", &silent);
+        let store = Store::open(&dir.join("store"), u64::MAX).unwrap();
+        let kept = items::keep_document(
+            &store,
+            None,
+            &[],
+            None,
+            &Default::default(),
+            (&Default::default(), &[], &Default::default()),
+            (&[], &[]),
+        )
+        .unwrap();
+        // A board made and brought to the front at once, and a line, in one frame.
+        let request = Request::BoardApply {
+            keys: Default::default(),
+            when: Vec::new(),
+            board: id("plan"),
+            title: None,
+            items: vec![],
+            layout: None,
+            state: Default::default(),
+            show: true,
+            reset_state: false,
+            clocks: Default::default(),
+            tracks: Vec::new(),
+            transitions: Vec::new(),
+        };
+        done(answer(
+            &mut world,
+            &Call::new(Some(id("s1")), request),
+            Some(Kept::Items(kept)),
+        ));
+        done(from(&mut world, Some("s1"), say("talk")));
+        world.resource_mut::<Boards>().sounds.ring(Instant::now());
+        assert_eq!(
+            chimed(&silent),
+            [crate::sound::Played::Chime(ChimeKind::Show).to_string()]
+        );
+        assert_eq!(
+            chime_status(&mut world),
+            serde_json::json!({"on": ["board", "show", "chat"], "played": 1, "passed_over": 2})
+        );
+
+        // The frame's end of the inbox plays them: a line and a show, then nothing more after.
+        let (calls, inbox) = mpsc::channel();
+        world.insert_resource(Inbox::new(inbox));
+        let line = ask(&calls, say("talk"));
+        let shown = ask(&calls, show("talk"));
+        answer_calls(&mut world);
+        assert!(line.recv().unwrap().is_ok() && shown.recv().unwrap().is_ok());
+        // Within two seconds of the first: both passed over.
+        assert_eq!(chimed(&silent).len(), 1);
+        assert_eq!(chime_status(&mut world)["passed_over"], 4);
     }
 }
