@@ -16,9 +16,11 @@
 //! region is scrolled, and goes when the board goes ([`StandIn::forget`]).
 //!
 //! A `note` step writes a note as the person writes one in the window's panel of notes (canvas #19), by the stand-in:
-//! on the board, on an item, or at the pixel of an image that a spot of it, as the page draws it, falls on
-//! ([`Pass::pixel_now`]); it is kept, and recorded as a `note` event by the stand-in ([`notes::write`]). The page has
-//! no panel: the stand-in's page draws the board's notes, and a click on a pin or a badge does nothing there.
+//! on the board, on an item, at the pixel of an image that a spot of it, as the page draws it, falls on
+//! ([`Pass::pixel_now`]), or at the point of a 3D view's scene that the ray through a spot of the view hits, with its
+//! node, as the panel's pick of a spot puts it (canvas #23, [`Pass::point_now`]); it is kept, and recorded as a
+//! `note` event by the stand-in ([`notes::write`]). The page has no panel: the stand-in's page draws the board's
+//! notes, and a click on a pin or a badge does nothing there.
 //!
 //! A `rate` step rates the board as the person rates it with the pair in the window's tab bar (canvas #20), by the
 //! stand-in, at the board's latest revision ([`rating::rate`]): the same pick as the last one at that revision records
@@ -50,8 +52,8 @@ use std::time::{Duration, Instant};
 use bevy::prelude::{Mut, Resource, World};
 use bevy_egui::egui;
 use symbios_canvas_protocol::{
-    Code, Failure, HeldContent, HeldItem, Id, MAX_NOTES, Size, StateRead, Step, check_chat_line,
-    check_note,
+    Code, Failure, HeldContent, HeldItem, Id, MAX_NOTES, NotePlace, Size, StateRead, Step,
+    check_chat_line, check_note,
 };
 
 use crate::boards::{Boards, Source, no_such_board};
@@ -60,9 +62,11 @@ use crate::controls::{Controls, Place, pixel_at};
 use crate::events::EventLog;
 use crate::feeds;
 use crate::notes::{self, Spot};
+use crate::picks::View;
 use crate::rating;
 use crate::shown::{Loader, Shown};
 use crate::store::Store;
+use crate::views;
 use crate::{tabs, ui};
 
 /// The size of the page the steps meet when the call names none, as a snapshot's without a window.
@@ -143,14 +147,18 @@ struct Page {
     images: HashMap<Id, (Place, bool)>,
     /// Where each 3D view was drawn in the last pass, its own place within its item's, by its item's id.
     views: HashMap<Id, Place>,
+    /// The 3D views a click could pick a point of in the last pass, as it drew them, by their items' ids (canvas
+    /// #23).
+    picks: HashMap<Id, View>,
     /// Where the board's "Allow sound here" was drawn in the last pass, when it was, and whether a press at the
     /// pointer would have reached it (canvas #30).
     allow: Option<(Place, bool)>,
 }
 
 impl Page {
-    /// A page whose loaders read from `store` and wake the loop with `waker`.
-    fn new(store: Store, waker: Waker) -> Result<Self, Failure> {
+    /// A page whose loaders read from `store` and wake the loop with `waker`, and whose scenes are drawn on stages of
+    /// their own through `views`, in a canvas that renders, so that a click on one picks a point of it (canvas #23).
+    fn new(store: Store, waker: Waker, views: Option<views::Link>) -> Result<Self, Failure> {
         let loader = Loader::start(store, waker).map_err(|why| {
             Failure::new(
                 Code::Internal,
@@ -158,6 +166,10 @@ impl Page {
                 "the canvas's log may say more",
             )
         })?;
+        let loader = match views {
+            Some(link) => loader.with_views(link),
+            None => loader,
+        };
         let ctx = egui::Context::default();
         ctx.set_theme(egui::Theme::Dark);
         // As in the window, where a blinking cursor would keep drawing frames.
@@ -177,6 +189,7 @@ impl Page {
             no_value: HashSet::new(),
             images: HashMap::new(),
             views: HashMap::new(),
+            picks: HashMap::new(),
             allow: None,
         })
     }
@@ -286,6 +299,7 @@ impl Pass<'_> {
         page.no_value = drawn.no_value;
         page.images = drawn.images;
         page.views = drawn.views;
+        page.picks = drawn.picks;
         page.allow = drawn.allow;
         if typing {
             world
@@ -339,6 +353,34 @@ impl Pass<'_> {
             );
         });
         Ok(())
+    }
+
+    /// Whether a click at the item `item`, the `index`th step, can pick a point if it is a 3D view (canvas #23): the
+    /// last pass drew the view with what a click on it hits. A view whose stage is still building its scene, or one
+    /// of a canvas that draws no scenes, fails the step with [`Code::BadRequest`] before the pointer moves, so that the
+    /// `send` of its `do` never lacks the point because the stand-in clicked too soon.
+    fn picks(&self, world: &World, page: &Page, index: usize, item: &Id) -> Result<(), Failure> {
+        if !page.views.contains_key(item) || page.picks.contains_key(item) {
+            return Ok(());
+        }
+        let (message, hint) = if world.contains_resource::<views::Views>() {
+            (
+                format!(
+                    "input[{index}]: the scene `{item}` is not ready to pick yet: its stage is still building what it \
+                     shows"
+                ),
+                "run the step again in a moment; `canvas snapshot` shows the scene once it is ready",
+            )
+        } else {
+            (
+                format!(
+                    "input[{index}]: the scene `{item}` cannot pick a point: this canvas draws no scenes, as it was \
+                     started with CANVAS_HEADLESS=1"
+                ),
+                "start the canvas for tests with CANVAS_HEADLESS=render, which draws scenes as the window does",
+            )
+        };
+        Err(Failure::new(Code::BadRequest, message, hint))
     }
 
     /// Whether the full view shows the board (canvas #52): it is in front, and the window shows it without its tabs.
@@ -406,6 +448,7 @@ impl Pass<'_> {
             Step::Click { item, at } => {
                 let spot = self.spot_now(page, index, item, at.unwrap_or([0.5, 0.5]))?;
                 self.enabled(page, index, item)?;
+                self.picks(world, page, index, item)?;
                 self.draw(world, page, vec![egui::Event::PointerMoved(spot)])?;
                 self.reached(page, index, item)?;
                 self.draw(world, page, vec![button(spot, true)])?;
@@ -507,13 +550,15 @@ impl Pass<'_> {
                 )?;
             }
             Step::Note { text, on, at } => {
-                let point = match (on, at) {
-                    (Some(item), Some(at)) => self.pixel_now(page, index, item, *at)?,
-                    _ => None,
-                };
-                let spot = Spot {
-                    item: on.clone(),
-                    point,
+                let spot = match (on, at) {
+                    (Some(item), Some(at)) if page.views.contains_key(item) => {
+                        self.point_now(world, page, index, item, *at)?
+                    }
+                    (Some(item), Some(at)) => Spot {
+                        point: self.pixel_now(page, index, item, *at)?,
+                        ..Spot::on(Some(item.clone()))
+                    },
+                    _ => Spot::on(on.clone()),
                 };
                 world
                     .resource_scope(|world, mut events: Mut<EventLog>| {
@@ -649,6 +694,55 @@ impl Pass<'_> {
             Some(pixels) if ready => pixel_at(place.rect, pixels, spot),
             _ => None,
         })
+    }
+
+    /// The spot `at` names of the 3D view `item`, two fractions of its own place as the last pass drew it ([`aim`]);
+    /// refused when the view is not in sight there, as a click's spot is.
+    fn view_spot(
+        &self,
+        page: &Page,
+        index: usize,
+        item: &Id,
+        at: [f64; 2],
+    ) -> Result<egui::Pos2, Failure> {
+        let place = page
+            .views
+            .get(item)
+            .ok_or_else(|| self.not_drawn(page, index, "3D view", item))?;
+        let spot = aim(place, at);
+        if place.seen.contains(spot) {
+            return Ok(spot);
+        }
+        Err(self.out_of_sight(index, "3D view", item, place))
+    }
+
+    /// Where a `note` step at the spot `at` of the 3D view `item`, for the step about to run, puts the note, as the
+    /// person's pick of that spot in the window's panel of notes puts it ([`Controls::pickable`]): at the point the ray
+    /// through the spot hits, in the space of the innermost node with an id round the surface hit, with that node, or
+    /// in the scene's own without one; on the view as a whole where the ray hits nothing. Refused while the view's
+    /// stage is not ready to pick, as a click is ([`Self::picks`]), so that the note never lacks its point because the
+    /// stand-in wrote it too soon; a failure says that the steps before it ran, as [`Self::spot_now`]'s does.
+    ///
+    /// [`Controls::pickable`]: crate::controls::Controls::pickable
+    fn point_now(
+        &self,
+        world: &World,
+        page: &Page,
+        index: usize,
+        item: &Id,
+        at: [f64; 2],
+    ) -> Result<Spot, Failure> {
+        let spot = self
+            .view_spot(page, index, item, at)
+            .map_err(moved_by_a_step)?;
+        self.picks(world, page, index, item)?;
+        let mut noted = Spot::on(Some(item.clone()));
+        if let Some(hit) = page.picks.get(item).and_then(|view| view.hit_at(spot)) {
+            let (at, node) = hit.noted();
+            noted.at = Some(at);
+            noted.node = node;
+        }
+        Ok(noted)
     }
 
     /// The spot where a `click` step with `link` clicks the link `link` of the styled text `item`, as the last pass
@@ -1108,32 +1202,27 @@ fn check_link(index: usize, board: &Id, held: &HeldItem, link: &Id) -> Result<()
     Ok(())
 }
 
-/// Whether the `index`th step, `step`, a click or a drag at the scene `item` of `board` whose `orbit` is `orbit`, can
-/// run: a drag turns its camera, as the person's does, unless `orbit` is false; a click picks nothing on a scene yet,
-/// which canvas #23 brings. Each refusal is [`Code::BadRequest`].
-fn check_scene(
+/// Whether the `index`th step, a drag at the scene `item` of `board` whose `orbit` is `orbit`, can run: a drag turns
+/// its camera, as the person's does, unless `orbit` is false, a refusal of [`Code::BadRequest`]. A click on a scene
+/// is checked as a click on any item that is no control: it reaches one with a `do` (canvas #23).
+fn check_scene_drag(
     index: usize,
     board: &Id,
     item: &Id,
-    step: &Step,
     orbit: Option<bool>,
 ) -> Result<(), Failure> {
-    let (message, hint) = match step {
-        Step::Drag { .. } if orbit != Some(false) => return Ok(()),
-        Step::Drag { .. } => (
-            format!(
-                "input[{index}]: the scene `{item}` has `orbit` false, which keeps the person's hand off its camera"
-            ),
-            format!(
-                "set its camera's values with `canvas state set {board}`, or put the scene without `orbit: false`"
-            ),
+    if orbit != Some(false) {
+        return Ok(());
+    }
+    Err(Failure::new(
+        Code::BadRequest,
+        format!(
+            "input[{index}]: the scene `{item}` has `orbit` false, which keeps the person's hand off its camera"
         ),
-        _ => (
-            format!("input[{index}]: the scene `{item}` takes no click: a click picks nothing on a scene yet"),
-            "turn its camera with a `drag`, with `shift` to pan it, or zoom it with a `scroll` with `ctrl`".to_owned(),
+        format!(
+            "set its camera's values with `canvas state set {board}`, or put the scene without `orbit: false`"
         ),
-    };
-    Err(Failure::new(Code::BadRequest, message, hint))
+    ))
 }
 
 /// The failure for a `stand_in` that reached a canvas with a window.
@@ -1152,8 +1241,8 @@ fn refused() -> Failure {
 /// before any step runs: one of more than [`Step::MOST_IN_A_CALL`] steps, of a size out of range, or with a step that
 /// aims at an item the board lacks, a click at an item that is no control and has no `do`, a click on a link of an item
 /// that is no styled text, of a link the item lacks or no span of it names, a drag at an item that is no control, a key
-/// egui does not name, a note whose text `note_add` would refuse, a note's `at` on an item that is no
-/// image, a note past the board's cap of notes, or a step before the first `scroll` step that aims at a control or an
+/// egui does not name, a note whose text `note_add` would refuse, a note's `at` on an item that is neither an image
+/// nor a 3D view, a note past the board's cap of notes, or a step before the first `scroll` step that aims at a control or an
 /// item out of sight on the page as it stands before the steps. A step can still move a later step's control out of
 /// sight, as text typed into a field of several lines grows the field, and a `scroll` step moves what is after it: the
 /// later step's aim is checked as it runs, and one out of sight fails the call, after the steps before it ran, and what
@@ -1195,7 +1284,7 @@ pub fn answer(
     for (index, step) in input.iter().enumerate() {
         // A note's text is checked as `note_add` checks one, first, and a chat line's as the field takes one.
         if let Step::Note { text, .. } = step {
-            check_note(text, None, None, None).map_err(|failure| Failure {
+            check_note(text, NotePlace::default(), None).map_err(|failure| Failure {
                 message: format!("input[{index}]: {}", failure.message),
                 ..failure
             })?;
@@ -1227,14 +1316,15 @@ pub fn answer(
                 check_chat(index, board, held)?;
             }
             // A scene takes a drag, which turns its camera, while its `orbit` lets the person's hand on it; a click
-            // on it picks nothing yet (canvas #23).
+            // on it, as on any item with a `do`, picks a point of it (canvas #23).
             if let HeldContent::Scene { orbit, .. } = &held.content
-                && matches!(step, Step::Click { .. } | Step::Drag { .. })
+                && matches!(step, Step::Drag { .. })
             {
-                check_scene(index, board, item, step, *orbit)?;
+                check_scene_drag(index, board, item, *orbit)?;
                 continue;
             }
-            // A click reaches a control, or an item with a `do`, which runs as it is clicked; a drag only a control.
+            // A click reaches a control, or an item with a `do`, or a scene a node of which has one (canvas #56), which
+            // runs as it is clicked; a drag only a control.
             let reaches = match step {
                 Step::Scroll { .. } | Step::Note { .. } | Step::Link { .. } | Step::Chat { .. } => {
                     true
@@ -1244,6 +1334,7 @@ pub fn answer(
                         held.content,
                         HeldContent::Control(_) | HeldContent::Sound { .. }
                     ) || !held.actions.is_empty()
+                        || crate::controls::node_does(held)
                 }
                 _ => matches!(held.content, HeldContent::Control(_)),
             };
@@ -1267,12 +1358,16 @@ pub fn answer(
                 ));
             }
             if matches!(step, Step::Note { at: Some(_), .. })
-                && !matches!(held.content, HeldContent::Image { .. })
+                && !matches!(
+                    held.content,
+                    HeldContent::Image { .. } | HeldContent::Scene { .. }
+                )
             {
                 return Err(Failure::new(
                     Code::BadContent,
                     format!(
-                        "input[{index}]: the item `{item}` is a {}, and a `note` step's `at` is a spot of an image",
+                        "input[{index}]: the item `{item}` is a {}, and a `note` step's `at` is a spot of an image or \
+                         of a 3D view",
                         held.content.kind()
                     ),
                     "leave `at` out for a note on the whole item",
@@ -1301,7 +1396,13 @@ pub fn answer(
     world.resource_scope(|world, mut stand_in: Mut<StandIn>| {
         let page = match stand_in.pages.entry((session.clone(), board.clone())) {
             hash_map::Entry::Occupied(page) => page.into_mut(),
-            hash_map::Entry::Vacant(place) => place.insert(Page::new(store, waker)?),
+            hash_map::Entry::Vacant(place) => {
+                // In a canvas that renders, its scenes on stages of their own, as a picture's are.
+                let link = world
+                    .get_resource_mut::<views::Views>()
+                    .map(|mut views| views.link(false));
+                place.insert(Page::new(store, waker, link)?)
+            }
         };
         let pass = Pass {
             session,
@@ -1343,7 +1444,9 @@ pub fn answer(
                     at: Some(at),
                     ..
                 } => {
-                    if index == 0 || page.images.contains_key(item) {
+                    if page.views.contains_key(item) {
+                        pass.view_spot(page, index, item, *at)?;
+                    } else if index == 0 || page.images.contains_key(item) {
                         pass.image_spot(page, index, item, *at)?;
                     }
                 }
@@ -1534,6 +1637,10 @@ mod tests {
                     json!({}),
                 ),
                 scene("still", json!({"yaw": "yaw"}), json!({"orbit": false})),
+                HeldItem {
+                    actions: serde_json::from_value(json!([{"send": "picked"}])).unwrap(),
+                    ..scene("sends", json!({}), json!({}))
+                },
             ],
             &json!({"yaw": 0, "pitch": 0, "far": 4, "x": 0}),
         );
@@ -1592,13 +1699,21 @@ mod tests {
             "a pan turns nothing"
         );
 
-        // A click picks nothing on a scene yet, and a scene whose `orbit` is false takes no drag.
+        // A click reaches a scene with a `do` alone, and picks a point of it only where scenes are drawn: not in a
+        // canvas without a renderer, as this one. A scene whose `orbit` is false takes no drag.
         let clicked = run(&mut world, json!([{"click": "view"}]), None).unwrap_err();
         assert_eq!(clicked.code, Code::BadRequest);
         assert!(
-            clicked.message.contains("takes no click"),
+            clicked.message.contains("is a scene without a `do`"),
             "{}",
             clicked.message
+        );
+        let unpicked = run(&mut world, json!([{"click": "sends"}]), None).unwrap_err();
+        assert_eq!(unpicked.code, Code::BadRequest);
+        assert!(
+            unpicked.message.contains("draws no scenes")
+                && unpicked.hint.contains("CANVAS_HEADLESS=render"),
+            "{unpicked:?}"
         );
         let kept_off = run(
             &mut world,
@@ -1925,9 +2040,13 @@ mod tests {
                         label: Some("Notes".into()),
                         point: None,
                         shape: None,
+                        node: None,
+                        normal: None,
+                        mesh: None,
                         key: None,
                         when: None,
                         clock: None,
+                        beat: None,
                         at: None,
                     }
                 ),
@@ -1941,9 +2060,13 @@ mod tests {
                         label: Some("Story".into()),
                         point: None,
                         shape: None,
+                        node: None,
+                        normal: None,
+                        mesh: None,
                         key: None,
                         when: None,
                         clock: None,
+                        beat: None,
                         at: None,
                     }
                 )
@@ -2209,6 +2332,8 @@ mod tests {
                 note: 3,
                 item: Some(id("plain")),
                 point: Some([750, 1499]),
+                at: None,
+                node: None,
                 text: "Here.".into()
             }
         );

@@ -25,9 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::control::write_some_number;
 use crate::{
-    Action, Clocks, Code, ContentHash, Expression, Failure, Id, Keys, Links, Live, MAX_CLOCKS,
-    MAX_CUES, MAX_KEYS, MAX_LAYOUT_NODES, MAX_LINKS, MAX_SOUND_SECS, MAX_WHENS, Node, Problem,
-    When,
+    Action, Clocks, Code, ContentHash, Expression, Failure, Id, Keys, Lists, Live, MAX_CLOCKS,
+    MAX_CUES, MAX_KEYS, MAX_LAYOUT_NODES, MAX_SOUND_SECS, MAX_WHENS, Node, Problem, When,
 };
 
 /// The lowest a tone's `hz` goes: the low end of hearing.
@@ -596,21 +595,19 @@ pub fn actions_sounds(actions: &[Action]) -> Vec<(String, &Id)> {
 /// ([`actions_sounds`]), and those its live properties read, at `live.<property>`.
 pub fn item_sounds<'a>(
     actions: &'a [Action],
-    links: &'a Links,
+    lists: impl Into<Lists<'a>>,
     live: &'a Live,
 ) -> Vec<(String, &'a Id)> {
     let mut found: Vec<(String, &Id)> = actions_sounds(actions)
         .into_iter()
         .map(|(at, sound)| (format!("do{at}"), sound))
         .collect();
-    if links.0.len() <= MAX_LINKS {
-        for (name, actions) in &links.0 {
-            found.extend(
-                actions_sounds(actions)
-                    .into_iter()
-                    .map(|(at, sound)| (format!("links.{name}{at}"), sound)),
-            );
-        }
+    for (place, actions) in lists.into().each() {
+        found.extend(
+            actions_sounds(actions)
+                .into_iter()
+                .map(|(at, sound)| (format!("{place}{at}"), sound)),
+        );
     }
     for (property, expression) in live.given() {
         found.extend(
@@ -625,13 +622,13 @@ pub fn item_sounds<'a>(
 
 /// The first sound item an item names that is no sound item of the board, as `is_sound` tells them, with its place in
 /// the item ([`item_sounds`]).
-pub fn item_sound_failure(
-    actions: &[Action],
-    links: &Links,
-    live: &Live,
+pub fn item_sound_failure<'a>(
+    actions: &'a [Action],
+    lists: impl Into<Lists<'a>>,
+    live: &'a Live,
     is_sound: impl Fn(&Id) -> bool,
 ) -> Option<(String, Failure)> {
-    item_sounds(actions, links, live)
+    item_sounds(actions, lists, live)
         .into_iter()
         .find(|(_, sound)| !is_sound(sound))
         .map(|(at, sound)| (at, no_such_sound("the item", sound)))
@@ -682,8 +679,8 @@ pub fn layout_sounds_without<'a>(layout: &'a Node, gone: &Id) -> Vec<(String, &'
 /// its place among the document's items, its id, its `do`, its `links` and its `live`. Lists past their caps are
 /// problems of their own, and are not read. The canvas and the command line check a document with it after
 /// [`clock_use_problems`](crate::clock_use_problems).
-pub fn sound_use_problems<'a>(
-    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Action], &'a Links, &'a Live)>,
+pub fn sound_use_problems<'a, L: Into<Lists<'a>>>(
+    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Action], L, &'a Live)>,
     is_sound: impl Fn(&Id) -> bool,
     layout: Option<&Node>,
     keys: &Keys,
@@ -776,6 +773,7 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::Links;
     use crate::{Content, Item, StateValue};
 
     fn id(name: &str) -> Id {

@@ -265,7 +265,7 @@ pub struct Number {
 
 /// Writes a number as a value of a board's state is written: a whole number within 2^53 as one, `40` and never
 /// `40.0`, so that a control reads back as it was put.
-fn write_number<S: Serializer>(number: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn write_number<S: Serializer>(number: &f64, serializer: S) -> Result<S::Ok, S::Error> {
     StateValue::Number(*number).serialize(serializer)
 }
 
@@ -623,7 +623,8 @@ pub fn shown(value: &StateValue) -> String {
 /// ([`SceneCamera::shows`](crate::SceneCamera::shows)), and is checked alike, its kind `scene`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shows<'a> {
-    /// The control's kind, or `scene` for a scene's camera, for what a failure says.
+    /// The control's kind, `scene` for a scene's camera, or `node` for a scene's node (canvas #56), for what a failure
+    /// says.
     pub kind: &'static str,
     /// The name of the value, which the board's state must declare.
     pub name: &'a Id,
@@ -664,10 +665,13 @@ impl Shows<'_> {
         }
     }
 
-    /// What shows the value, as a failure says it: `the slider control shows`, or `the scene's camera follows`.
+    /// What shows the value, as a failure says it: `the slider control shows`, `the scene's camera follows`, or `a
+    /// node of the scene follows`.
     pub fn what(&self) -> String {
         if self.kind == "scene" {
             "the scene's camera follows".to_owned()
+        } else if self.kind == "node" {
+            "a node of the scene follows".to_owned()
         } else {
             format!("the {} control shows", self.kind)
         }
@@ -677,6 +681,8 @@ impl Shows<'_> {
     pub fn shows_what(&self) -> String {
         if self.kind == "scene" {
             format!("a scene's camera follows {}", self.needs.a_value())
+        } else if self.kind == "node" {
+            format!("a scene's node follows {}", self.needs.a_value())
         } else if self.kind == "choice" {
             format!(
                 "this choice shows {}, as its options are",
@@ -709,11 +715,15 @@ pub fn control_problems<'a>(
                     .map(|shows| ("content.value".to_owned(), shows))
                     .into_iter()
                     .collect(),
-                crate::Content::Scene(scene) => scene
-                    .camera
-                    .as_ref()
-                    .map(crate::SceneCamera::shows)
-                    .unwrap_or_default(),
+                crate::Content::Scene(scene) => {
+                    let mut shown = scene
+                        .camera
+                        .as_ref()
+                        .map(crate::SceneCamera::shows)
+                        .unwrap_or_default();
+                    shown.extend(crate::scene::nodes_shows(&scene.nodes));
+                    shown
+                }
                 _ => Vec::new(),
             };
             let declared = &declared;
@@ -1104,6 +1114,53 @@ mod tests {
             problems
                 .iter()
                 .all(|problem| problem.item == Some(id("view")))
+        );
+    }
+
+    #[test]
+    fn a_scenes_nodes_name_numbers_its_state_declares_each_told_at_its_field() {
+        let item: Item = serde_json::from_value(json!({
+            "id": "view",
+            "content": {"kind": "scene", "nodes": [
+                {"box": [1, 1, 1], "move": ["x", 0, "lost"], "turn": "spin"},
+                {"group": [{"light": "point", "strength": "mood"}], "scale": [1, "tall", 1]}
+            ]}
+        }))
+        .unwrap();
+        let state = State::from([
+            (id("x"), StateValue::Number(1.0)),
+            (id("spin"), StateValue::Number(90.0)),
+            (id("tall"), StateValue::Number(2.0)),
+            (id("mood"), StateValue::Text("calm".into())),
+        ]);
+        let declared = |name: &Id| state.get(name).map(|value| Some(value.type_of()));
+
+        let problems = control_problems([(0, &item)], declared);
+
+        let told: Vec<(&str, Code)> = problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("items[0].content.nodes[0].move[2]", Code::NoSuchState),
+                (
+                    "items[0].content.nodes[1].group[0].strength",
+                    Code::BadDocument
+                ),
+            ]
+        );
+        assert_eq!(
+            problems[0].message,
+            "a node of the scene follows `lost`, which the board's state does not declare"
+        );
+        assert!(
+            problems[1]
+                .message
+                .ends_with("which is text, and a scene's node follows a number"),
+            "{}",
+            problems[1].message
         );
     }
 

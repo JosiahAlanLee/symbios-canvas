@@ -22,6 +22,7 @@ pub mod chart;
 pub mod chat;
 pub mod code;
 pub mod colour;
+pub mod compare;
 pub mod diff;
 pub mod guitar;
 pub mod helper;
@@ -53,6 +54,9 @@ pub enum Kit {
     /// `canvas slides`: a Markdown file as a deck of pages that turn by key and by button, with build steps
     /// ([`slides`]).
     Slides,
+    /// `canvas compare`: a before and an after, a wipe from one picture to the other or two 3D views that turn
+    /// together ([`compare`]).
+    Compare,
     /// `canvas guitar chord`: a box for each chord, with its fingering ([`guitar::chord`]).
     GuitarChord,
     /// `canvas guitar scale`: a scale's notes on a fretboard ([`guitar::scale`]).
@@ -79,6 +83,7 @@ impl Kit {
             Self::Chat => chat::board(words),
             Self::Chart => chart::board(words),
             Self::Slides => slides::board(words),
+            Self::Compare => compare::board(words),
             Self::GuitarChord
             | Self::GuitarScale
             | Self::GuitarCircle
@@ -98,6 +103,7 @@ impl Kit {
             Self::Chat => chat::write(words),
             Self::Chart => chart::write(words, env),
             Self::Slides => slides::write(words, env),
+            Self::Compare => compare::write(words, env),
             Self::GuitarChord => guitar::chord::write(words),
             Self::GuitarScale => guitar::scale::write(words),
             Self::GuitarCircle => guitar::circle::write(words),

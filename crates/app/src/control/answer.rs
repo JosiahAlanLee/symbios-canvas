@@ -369,7 +369,7 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             chime(world, ChimeKind::Show, looked_at);
             Answer::done(shown)
         }
-        Request::ContentPut { .. } | Request::ContentHas { .. } => {
+        Request::ContentPut { .. } | Request::ContentPart { .. } | Request::ContentHas { .. } => {
             return Err(Failure::new(
                 Code::Internal,
                 format!(
@@ -402,12 +402,16 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             text,
             item,
             point,
+            at,
+            node,
             to,
         } => {
             let session = call.require_session()?;
             let spot = Spot {
                 item: item.clone(),
                 point: *point,
+                at: *at,
+                node: node.clone(),
             };
             let note = world.resource_mut::<Boards>().add_note(
                 session,
@@ -1132,6 +1136,12 @@ mod tests {
             Request::ContentPut {
                 bytes: symbios_canvas_protocol::Bytes(b"n".to_vec()),
             },
+            Request::ContentPart {
+                hash: symbios_canvas_protocol::ContentHash::of(b"n"),
+                size: 1,
+                offset: 0,
+                bytes: symbios_canvas_protocol::Bytes(b"n".to_vec()),
+            },
             Request::ContentHas { hashes: vec![] },
             Request::Snapshot {
                 board: id("plan"),
@@ -1151,6 +1161,8 @@ mod tests {
                 text: "n".into(),
                 item: None,
                 point: None,
+                at: None,
+                node: None,
                 to: None,
             },
             Request::NoteList { board: id("plan") },
@@ -1321,6 +1333,8 @@ mod tests {
             text: text.into(),
             item: None,
             point: None,
+            at: None,
+            node: None,
             to,
         };
 

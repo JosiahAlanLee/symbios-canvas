@@ -22,6 +22,11 @@
 //!   caller gives, each image a PNG or a JPEG of a size its header says, its buffer views and accessors inside
 //!   their buffers, and its sizes, numbers and nesting within their caps; and its facts, its triangles, its entities,
 //!   its images' pixels and its bounds through the node transforms of the scene the canvas shows ([`ModelFacts`]).
+//! - A scene moves (canvas #56): each of a node's `move`, `turn` and `scale` components, and a light's `strength`, may
+//!   name a number of the board's state, as the camera's fields do ([`SceneNode::follows`]); a track moves a node by
+//!   its id, and the camera's fields as the item's own properties ([`crate::track`]); a model node plays one of its
+//!   model's animations on a clock ([`NodeAnimation`]); and a click on a node runs its `do`, and a drag moves a node
+//!   marked `drag`, writing its `move` ([`node_round`]).
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -35,7 +40,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::draw::MAX_GROUP_DEPTH;
 use crate::span::Color;
 use crate::{
-    Code, ContentHash, Failure, Id, ImageFormat, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, Shows, StateType,
+    Action, Code, ContentHash, Failure, Id, ImageFormat, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS,
+    MAX_IMAGE_SIDE, MAX_LABEL_BYTES, MAX_PARTED_BYTES, Shows, StateType,
 };
 
 /// The most nodes a scene holds, its groups and what they hold counted.
@@ -71,11 +77,14 @@ pub const MAX_ACCESSOR_COUNT: u64 = 3 * MAX_MODEL_TRIANGLES;
 /// loader reads beside them; with its morph targets' bytes, which the loader copies into one list a primitive, 48 a
 /// vertex a target ([`MAX_MODEL_MORPH`]); with its animations' keyframes, each channel's times and values read anew;
 /// and with the path of names the loader builds to each node of its scenes, which it builds for an animation to find
-/// the node by, 32 bytes a name beside its text, every name of the path held again for each node. 256 MiB is sixteen
-/// times the largest content, which an honest model, whose accessors take in memory about what they take in its file,
-/// keeps well within, while a model that claims elements its file does not hold, or nests long names deep, makes the
-/// canvas allocate no more than this.
-pub const MAX_MODEL_DECODED: u64 = 256 * 1024 * 1024;
+/// the node by, 32 bytes a name beside its text, every name of the path held again for each node; and with a GLB's
+/// binary chunk, which the loader holds beside what it reads from it, as it holds a file. 1 GiB is four times the
+/// largest model file, [`MAX_PARTED_BYTES`] (owner, canvas #60): an honest model's accessors take in memory about what
+/// they take in its file, and up to twice that once widened to four bytes a component and read again for each
+/// primitive, so that a model of the largest file that is mostly geometry keeps within it with its chunk or its files
+/// beside; while a model that claims elements its file does not hold, or nests long names deep, makes the canvas
+/// allocate no more than this.
+pub const MAX_MODEL_DECODED: u64 = 1024 * 1024 * 1024;
 
 /// The most entities a model's scene spawns: one for each node, one for each primitive of a node's mesh, and one for
 /// each light a node names, as the canvas's loader spawns a model's lights and takes them off a node that does not
@@ -128,9 +137,9 @@ pub const MAX_BOARD_SHADOWED_LAMPS: usize = 8;
 pub const MAX_BOARD_TRIANGLES: u64 = 20_000_000;
 
 /// The most bytes the models of a board's scenes take as the loader reads them together, each distinct model once,
-/// each as [`ModelFacts::decoded`] counts them: two models of the largest. The canvas holds each model once, however
-/// many nodes show it.
-pub const MAX_BOARD_DECODED: u64 = 512 * 1024 * 1024;
+/// each as [`ModelFacts::decoded`] counts them: two models of the largest ([`MAX_MODEL_DECODED`], owner, canvas #60).
+/// The canvas holds each model once, however many nodes show it.
+pub const MAX_BOARD_DECODED: u64 = 2 * 1024 * 1024 * 1024;
 
 /// The most pixels the images of a board's models hold together, each distinct model once: 400 MB as the GPU holds
 /// them, four bytes a pixel, before their mipmaps.
@@ -278,7 +287,7 @@ pub const NODE_GEOMETRIES: [&str; 8] = [
 ];
 
 /// Every field a node reads, its geometry keys first, as a message lists them.
-pub const NODE_FIELDS: [&str; 22] = [
+pub const NODE_FIELDS: [&str; 25] = [
     "model",
     "box",
     "sphere",
@@ -301,6 +310,9 @@ pub const NODE_FIELDS: [&str; 22] = [
     "aim",
     "shadows",
     "lights",
+    "do",
+    "drag",
+    "animation",
 ];
 
 /// A 3D view: its nodes, its camera, its size, its background, its ground, its ambient light, its tonemapping and
@@ -559,10 +571,10 @@ impl NodeGeometry {
     /// The fields beside the ones every node takes that it takes.
     fn takes(&self) -> &'static [&'static str] {
         match self {
-            Self::Model(_) => &["lights"],
-            Self::Group(_) => &[],
+            Self::Model(_) => &["lights", "do", "drag", "animation"],
+            Self::Group(_) => &["do", "drag"],
             Self::Box(_) | Self::Sphere(_) | Self::Cylinder(_) | Self::Cone(_) | Self::Plane(_) => {
-                &["color", "roughness", "metallic", "unlit"]
+                &["color", "roughness", "metallic", "unlit", "do", "drag"]
             }
             Self::Light(LightKind::Sun) => &["color", "strength", "aim", "shadows"],
             Self::Light(LightKind::Point) => &["color", "strength", "range", "shadows"],
@@ -580,18 +592,23 @@ impl NodeGeometry {
 /// {"id": "chair", "model": "0e7d91c4b2f35a6819e2d3c4b5a69788", "move": [0, 0, 0], "turn": 30}
 /// {"box": [1.2, 0.1, 1.2], "move": [0, -0.05, 0], "color": "gray", "roughness": 0.8}
 /// {"group": [{"light": "spot", "move": [2, 3, 2], "aim": [0, 0.5, 0], "strength": 2}], "turn": 45}
+/// {"id": "crate", "box": [1, 1, 1], "move": ["x", 0.5, "z"], "turn": "spin", "drag": true, "do": [{"send": "crate"}]}
 /// ```
 ///
-/// A field its geometry does not take, such as `range` on a box, reads, and is [`Code::BadContent`] at its place
-/// ([`Scene::check`]).
+/// Each component of its `move`, `turn` and `scale`, and a light's `strength`, is a number or the name of a number of
+/// the board's state, which it follows (canvas #56, [`SceneNode::follows`]). A model, a solid or a group may give `do`,
+/// the actions a click on it runs, and `drag`, whether a drag moves it; a model `animation`, one of its model's
+/// animations played on a clock ([`NodeAnimation`]). A field its geometry does not take, such as `range` on a box,
+/// reads, and is [`Code::BadContent`] at its place ([`Scene::check`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneNode {
     /// What it is.
     pub geometry: NodeGeometry,
     /// Its id, unique in its item, its groups' nodes included.
     pub id: Option<Id>,
-    /// Where it stands, `[x, y, z]`, in its parent's units: `move` on the wire; the origin when not given.
-    pub at: Option<[f64; 3]>,
+    /// Where it stands, `[x, y, z]`, in its parent's units: `move` on the wire; the origin when not given. Each a
+    /// number, or the name of a number of the board's state.
+    pub at: Option<[CameraValue; 3]>,
     /// How it is turned, in degrees: a number about y, or `[x, y, z]` applied about the parent's x, then y, then z.
     pub turn: Option<Triple>,
     /// How it is scaled: a number for all three axes, or `[sx, sy, sz]`.
@@ -605,8 +622,9 @@ pub struct SceneNode {
     pub metallic: Option<f64>,
     /// Whether a solid is drawn in its colour as it is, unlit and unshaded: for diagrams. False when not given.
     pub unlit: Option<bool>,
-    /// A light's strength, a factor of the neutral light of its kind, at least 0: 1 when not given.
-    pub strength: Option<f64>,
+    /// A light's strength, a factor of the neutral light of its kind, at least 0: 1 when not given. A number, or the
+    /// name of a number of the board's state.
+    pub strength: Option<CameraValue>,
     /// How far a point or a spot light reaches, in metres, above 0: [`LAMP_RANGE`] when not given.
     pub range: Option<f64>,
     /// The angle from a spot light's axis to the edge of its cone, in degrees, above 0 to 90: [`SPOT_ANGLE`] when not
@@ -621,6 +639,30 @@ pub struct SceneNode {
     /// Whether a model's own lights load, its `KHR_lights_punctual` lights, and whether they cast shadows
     /// ([`ModelLights`]): none load when not given.
     pub lights: Option<ModelLights>,
+    /// What a click on it runs, `do` on the wire (canvas #56): in place of its item's `do`, with the point the click
+    /// picked, as the innermost node round the surface hit that gives one. Empty when not given.
+    pub actions: Vec<Action>,
+    /// Whether a drag on it moves it, writing its `move`, three names of the board's state (canvas #56); false when not
+    /// given.
+    pub drag: Option<bool>,
+    /// A model's animation it plays on a clock of the board (canvas #56).
+    pub animation: Option<NodeAnimation>,
+}
+
+/// An animation of a model a model node plays (canvas #56): its name, one the model's file gives an animation, and the
+/// clock it plays on, whose position in beats is the animation's time in seconds, round the animation's own length,
+/// so that it plays at its own speed at a tempo of 60.
+///
+/// ```json
+/// {"name": "Walk", "clock": "c"}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeAnimation {
+    /// The animation's name, as the model's file gives it ([`ModelFacts::animation_names`]).
+    pub name: String,
+    /// The clock it plays on, which the board's document declares.
+    pub clock: Id,
 }
 
 impl SceneNode {
@@ -642,25 +684,113 @@ impl SceneNode {
             aim: None,
             shadows: None,
             lights: None,
+            actions: Vec::new(),
+            drag: None,
+            animation: None,
         }
     }
 
-    /// Its turn as degrees about x, y and z, applied in that order about the parent's axes.
+    /// Where it stands at rest, as it was put: each name of the board's state counted as 0.
+    pub fn place(&self) -> [f64; 3] {
+        self.place_with(&|_| None)
+    }
+
+    /// Where it stands, each name read with `number`, which gives the number a value of the board's state holds: a
+    /// name that holds none counts as 0, and the number a name holds is held within [`MAX_SCENE_NUMBER`] either side
+    /// ([`held_number`]), as a put holds a number given.
+    pub fn place_with(&self, number: &dyn Fn(&Id) -> Option<f64>) -> [f64; 3] {
+        self.at.as_ref().map_or([0.0; 3], |at| {
+            at.each_ref()
+                .map(|value| value.read_held(number, 0.0, |read| held_number(read, 0.0)))
+        })
+    }
+
+    /// Its turn at rest as degrees about x, y and z, applied in that order about the parent's axes: each name counted
+    /// as 0.
     pub fn turn_degrees(&self) -> [f64; 3] {
-        match self.turn {
+        self.turn_with(&|_| None)
+    }
+
+    /// Its turn as degrees about x, y and z, each name read with `number`, one that holds none counted as 0, and the
+    /// number a name holds held within [`MAX_SCENE_NUMBER`] either side ([`held_number`]), as a put holds one given.
+    pub fn turn_with(&self, number: &dyn Fn(&Id) -> Option<f64>) -> [f64; 3] {
+        let read = |turn: &CameraValue| turn.read_held(number, 0.0, |read| held_number(read, 0.0));
+        match &self.turn {
             None => [0.0; 3],
-            Some(Triple::One(about_y)) => [0.0, about_y, 0.0],
-            Some(Triple::Three(turns)) => turns,
+            Some(Triple::One(about_y)) => [0.0, read(about_y), 0.0],
+            Some(Triple::Three(turns)) => turns.each_ref().map(read),
         }
     }
 
-    /// Its scale along x, y and z.
+    /// Its scale along x, y and z at rest: each name counted as 1.
     pub fn scale_factors(&self) -> [f64; 3] {
-        match self.scale {
+        self.scale_with(&|_| None)
+    }
+
+    /// Its scale along x, y and z, each name read with `number`, one that holds none counted as 1, and the factor a
+    /// name holds held to [`MIN_SCENE_SCALE`] to [`MAX_SCENE_SCALE`] in magnitude ([`held_scale`]), as a track's are. A
+    /// factor given as a number is as the put checked it, its own times its groups' within that range.
+    pub fn scale_with(&self, number: &dyn Fn(&Id) -> Option<f64>) -> [f64; 3] {
+        let read = |factor: &CameraValue| factor.read_held(number, 1.0, held_scale);
+        match &self.scale {
             None => [1.0; 3],
-            Some(Triple::One(all)) => [all; 3],
-            Some(Triple::Three(each)) => each,
+            Some(Triple::One(all)) => [read(all); 3],
+            Some(Triple::Three(each)) => each.each_ref().map(read),
         }
+    }
+
+    /// A light's strength, its name read with `number`: 1 when not given, or for a name that holds no number; the
+    /// number a name holds held to 0 to [`MAX_SCENE_NUMBER`] ([`held_strength`]), as a put holds one given.
+    pub fn strength_with(&self, number: &dyn Fn(&Id) -> Option<f64>) -> f64 {
+        self.strength.as_ref().map_or(1.0, |strength| {
+            strength.read_held(number, 1.0, held_strength)
+        })
+    }
+
+    /// The values of the board's state its fields name, each with the place of the field in the node, such as
+    /// `move[1]`, `turn`, `scale[2]` or `strength`, in that order.
+    pub fn follows<'s>(&'s self) -> Vec<(String, &'s Id)> {
+        let mut found = Vec::new();
+        let mut three = |field: &str, values: &'s [CameraValue], one: bool| {
+            for (index, value) in values.iter().enumerate() {
+                if let Some(name) = value.name() {
+                    let place = if one {
+                        field.to_owned()
+                    } else {
+                        format!("{field}[{index}]")
+                    };
+                    found.push((place, name));
+                }
+            }
+        };
+        if let Some(at) = &self.at {
+            three("move", at, false);
+        }
+        for (field, triple) in [("turn", &self.turn), ("scale", &self.scale)] {
+            match triple {
+                Some(Triple::One(one)) => three(field, std::slice::from_ref(one), true),
+                Some(Triple::Three(each)) => three(field, each, false),
+                None => {}
+            }
+        }
+        if let Some(strength) = &self.strength {
+            three("strength", std::slice::from_ref(strength), true);
+        }
+        found
+    }
+
+    /// Whether the field a track would move as `property`, `move`, `turn`, `scale` or `strength`, names a value of
+    /// the board's state: a field a track moves names none.
+    pub fn names(&self, property: &str) -> bool {
+        self.follows()
+            .iter()
+            .any(|(place, _)| place.split('[').next() == Some(property))
+    }
+
+    /// The names its `move` gives, when each of its three components is one: what a drag writes.
+    pub fn dragged_names(&self) -> Option<[&Id; 3]> {
+        let at = self.at.as_ref()?;
+        Some([at[0].name()?, at[1].name()?, at[2].name()?])
     }
 
     /// The model it shows, when it is a model.
@@ -706,6 +836,9 @@ impl SceneNode {
             turn: None,
             scale: None,
             aim: None,
+            // What a click or a drag does changes nothing of what the stage holds.
+            actions: Vec::new(),
+            drag: None,
             ..node.clone()
         };
         unplaced(self) == unplaced(other)
@@ -719,7 +852,7 @@ impl SceneNode {
 
     /// Its fields as they are written, with whether each is given, but its geometry: those every node takes, then
     /// those some take.
-    fn fields(&self) -> [(&'static str, bool); 14] {
+    fn fields(&self) -> [(&'static str, bool); 17] {
         [
             ("id", self.id.is_some()),
             ("move", self.at.is_some()),
@@ -735,8 +868,143 @@ impl SceneNode {
             ("aim", self.aim.is_some()),
             ("shadows", self.shadows.is_some()),
             ("lights", self.lights.is_some()),
+            ("do", !self.actions.is_empty()),
+            ("drag", self.drag.is_some()),
+            ("animation", self.animation.is_some()),
         ]
     }
+}
+
+/// A number of a node's `move` or `turn` as a scene holds it, read from the board's state or a track (canvas #56):
+/// within [`MAX_SCENE_NUMBER`] either side, the bounds a put holds a number the node gives to, and a track's keys;
+/// `rest` for one that is no number.
+pub fn held_number(number: f64, rest: f64) -> f64 {
+    if number.is_nan() {
+        rest
+    } else {
+        number.clamp(-MAX_SCENE_NUMBER, MAX_SCENE_NUMBER)
+    }
+}
+
+/// A node's own scale along an axis as a scene holds it, read from the board's state or a track (canvas #56): its
+/// magnitude within [`MIN_SCENE_SCALE`] to [`MAX_SCENE_SCALE`], as a put holds a scale and a track's keys, and its sign
+/// kept, so that 0 is the least scale and a mirror stays one; 1 for one that is no number.
+pub fn held_scale(factor: f64) -> f64 {
+    if factor.is_nan() {
+        1.0
+    } else {
+        factor
+            .abs()
+            .clamp(MIN_SCENE_SCALE, MAX_SCENE_SCALE)
+            .copysign(factor)
+    }
+}
+
+/// A light's strength as a scene holds it, read from the board's state or a track (canvas #56): 0 to
+/// [`MAX_SCENE_NUMBER`], as a put holds a strength and a track's keys; 1 for one that is no number.
+pub fn held_strength(strength: f64) -> f64 {
+    if strength.is_nan() {
+        1.0
+    } else {
+        strength.clamp(0.0, MAX_SCENE_NUMBER)
+    }
+}
+
+impl CameraValue {
+    /// Its number: as given, or as `number` reads its name; `rest` for a name that holds none.
+    pub fn read(&self, number: &dyn Fn(&Id) -> Option<f64>, rest: f64) -> f64 {
+        match self {
+            Self::Number(given) => *given,
+            Self::Named(name) => number(name).unwrap_or(rest),
+        }
+    }
+
+    /// Its number: as given, which a put checked, or as `number` reads its name, `rest` for a name that holds none,
+    /// held by `hold` to what a put lets the field give (canvas #56).
+    pub fn read_held(
+        &self,
+        number: &dyn Fn(&Id) -> Option<f64>,
+        rest: f64,
+        hold: impl Fn(f64) -> f64,
+    ) -> f64 {
+        match self {
+            Self::Number(given) => *given,
+            Self::Named(name) => hold(number(name).unwrap_or(rest)),
+        }
+    }
+
+    /// Its number when it is given as one.
+    pub fn given(&self) -> Option<f64> {
+        match self {
+            Self::Number(given) => Some(*given),
+            Self::Named(_) => None,
+        }
+    }
+}
+
+/// Every node of `nodes` with its place in an item, from `content.nodes`: `content.nodes[3]`, and a group's nodes
+/// after it, at `content.nodes[3].group[0]`; groups before what they hold, in the order [`walk_nodes`] visits them.
+pub fn node_places(nodes: &[SceneNode]) -> Vec<(String, &SceneNode)> {
+    fn walk<'a>(nodes: &'a [SceneNode], at: &str, found: &mut Vec<(String, &'a SceneNode)>) {
+        for (index, node) in nodes.iter().enumerate() {
+            let place = format!("{at}[{index}]");
+            let inner = format!("{place}.group");
+            found.push((place, node));
+            walk(node.held(), &inner, found);
+        }
+    }
+    let mut found = Vec::new();
+    walk(nodes, "content.nodes", &mut found);
+    found
+}
+
+/// The node of `nodes` whose id is `id`, groups' nodes included, and the nodes round it, outermost first: none when no
+/// node gives the id.
+pub fn node_path<'a>(nodes: &'a [SceneNode], id: &Id) -> Option<Vec<&'a SceneNode>> {
+    for node in nodes {
+        if node.id.as_ref() == Some(id) {
+            return Some(vec![node]);
+        }
+        if let Some(mut path) = node_path(node.held(), id) {
+            path.insert(0, node);
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// The innermost of the node `id` of `nodes` and the nodes round it, itself first, of which `which` holds: the node
+/// whose `do` a click on the node runs, or the one a drag on it moves. None when none is, or no node gives the id.
+pub fn node_round<'a>(
+    nodes: &'a [SceneNode],
+    id: &Id,
+    which: impl Fn(&SceneNode) -> bool,
+) -> Option<&'a SceneNode> {
+    node_path(nodes, id)?
+        .into_iter()
+        .rev()
+        .find(|node| which(node))
+}
+
+/// The values of the board's state the nodes of a scene name ([`SceneNode::follows`]), each with the place of the
+/// field that names it in its item, such as `content.nodes[2].move[1]`, and what it needs to be, a number ([`Shows`]),
+/// its kind `node`: what a board's state must declare while the scene is there.
+pub fn nodes_shows(nodes: &[SceneNode]) -> Vec<(String, Shows<'_>)> {
+    node_places(nodes)
+        .into_iter()
+        .flat_map(|(place, node)| {
+            node.follows().into_iter().map(move |(field, name)| {
+                (
+                    format!("{place}.{field}"),
+                    Shows {
+                        kind: "node",
+                        name,
+                        needs: StateType::Number,
+                    },
+                )
+            })
+        })
+        .collect()
 }
 
 /// Every node of `nodes`, groups before what they hold, in their order.
@@ -773,7 +1041,7 @@ impl Serialize for SceneNode {
             map.serialize_entry("id", id)?;
         }
         if let Some(at) = &self.at {
-            map.serialize_entry("move", at)?;
+            map.serialize_entry("move", &at.each_ref().map(NodeNumber))?;
         }
         if let Some(turn) = &self.turn {
             map.serialize_entry("turn", turn)?;
@@ -794,7 +1062,7 @@ impl Serialize for SceneNode {
             map.serialize_entry("unlit", unlit)?;
         }
         if let Some(strength) = &self.strength {
-            map.serialize_entry("strength", strength)?;
+            map.serialize_entry("strength", &NodeNumber(strength))?;
         }
         if let Some(range) = &self.range {
             map.serialize_entry("range", range)?;
@@ -810,6 +1078,15 @@ impl Serialize for SceneNode {
         }
         if let Some(lights) = &self.lights {
             map.serialize_entry("lights", lights)?;
+        }
+        if !self.actions.is_empty() {
+            map.serialize_entry("do", &self.actions)?;
+        }
+        if let Some(drag) = &self.drag {
+            map.serialize_entry("drag", drag)?;
+        }
+        if let Some(animation) = &self.animation {
+            map.serialize_entry("animation", animation)?;
         }
         map.end()
     }
@@ -899,7 +1176,10 @@ impl<'de> Deserialize<'de> for SceneNode {
                         "angle" => node.angle = Some(map.next_value()?),
                         "aim" => node.aim = Some(map.next_value()?),
                         "shadows" => node.shadows = Some(map.next_value()?),
-                        _ => node.lights = Some(map.next_value()?),
+                        "lights" => node.lights = Some(map.next_value()?),
+                        "do" => node.actions = map.next_value()?,
+                        "drag" => node.drag = Some(map.next_value()?),
+                        _ => node.animation = Some(map.next_value()?),
                     }
                 }
                 node.geometry = geometry.ok_or_else(|| {
@@ -916,30 +1196,46 @@ impl<'de> Deserialize<'de> for SceneNode {
     }
 }
 
-/// A number, or three: a node's `turn` and `scale` take either.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A number, or three: a node's `turn` and `scale` take either. Each is a number, or the name of a number of the
+/// board's state (canvas #56).
+#[derive(Debug, Clone, PartialEq)]
 pub enum Triple {
     /// One number.
-    One(f64),
+    One(CameraValue),
     /// Three numbers, x, y and z.
-    Three([f64; 3]),
+    Three([CameraValue; 3]),
 }
 
 impl Triple {
-    /// Its numbers.
-    fn numbers(&self) -> &[f64] {
-        match self {
+    /// The numbers it gives as numbers, its names left out.
+    fn numbers(&self) -> Vec<f64> {
+        let values = match self {
             Self::One(one) => std::slice::from_ref(one),
-            Self::Three(three) => three,
-        }
+            Self::Three(three) => three.as_slice(),
+        };
+        values.iter().filter_map(CameraValue::given).collect()
     }
 }
 
 impl Serialize for Triple {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::One(one) => one.serialize(serializer),
-            Self::Three(three) => three.serialize(serializer),
+            Self::One(one) => NodeNumber(one).serialize(serializer),
+            Self::Three(three) => three.each_ref().map(NodeNumber).serialize(serializer),
+        }
+    }
+}
+
+/// A node's number as its wire form writes it: a number always as a floating-point one, as node fields were written
+/// before they could name values of the board's state, so that a scene put before reads back the same; a name as
+/// itself.
+struct NodeNumber<'a>(&'a CameraValue);
+
+impl Serialize for NodeNumber<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            CameraValue::Number(number) => serializer.serialize_f64(*number),
+            CameraValue::Named(name) => name.serialize(serializer),
         }
     }
 }
@@ -952,25 +1248,36 @@ impl<'de> Deserialize<'de> for Triple {
             type Value = Triple;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a number, or three numbers [x, y, z]")
+                f.write_str(
+                    "a number, or three numbers [x, y, z], each a number or the name of a number of the board's state",
+                )
             }
 
             fn visit_f64<E: de::Error>(self, number: f64) -> Result<Triple, E> {
-                Ok(Triple::One(number))
+                Ok(Triple::One(CameraValue::Number(number)))
             }
 
             fn visit_i64<E: de::Error>(self, number: i64) -> Result<Triple, E> {
                 // INTENTIONAL: a whole number this large is past the scene's numbers anyway, which the check tells.
-                Ok(Triple::One(number as f64))
+                Ok(Triple::One(CameraValue::Number(number as f64)))
             }
 
             fn visit_u64<E: de::Error>(self, number: u64) -> Result<Triple, E> {
                 // INTENTIONAL: as above.
-                Ok(Triple::One(number as f64))
+                Ok(Triple::One(CameraValue::Number(number as f64)))
+            }
+
+            fn visit_str<E: de::Error>(self, name: &str) -> Result<Triple, E> {
+                CameraValue::deserialize(de::value::StrDeserializer::<E>::new(name))
+                    .map(Triple::One)
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Triple, A::Error> {
-                let mut three = [0.0; 3];
+                let mut three = [
+                    CameraValue::Number(0.0),
+                    CameraValue::Number(0.0),
+                    CameraValue::Number(0.0),
+                ];
                 for (index, slot) in three.iter_mut().enumerate() {
                     *slot = seq
                         .next_element()?
@@ -1066,7 +1373,7 @@ impl<'de> Deserialize<'de> for CameraValue {
             fn visit_str<E: de::Error>(self, name: &str) -> Result<CameraValue, E> {
                 Id::new(name).map(CameraValue::Named).map_err(|error| {
                     E::custom(format!(
-                        "a camera's number names a value of the board's state, and `{name}` is no name: {error}"
+                        "a scene's number names a value of the board's state, and `{name}` is no name: {error}"
                     ))
                 })
             }
@@ -1512,6 +1819,32 @@ impl Scene {
                 ));
             }
         }
+        for (place, node) in node_places(&self.nodes) {
+            if let (Some(animation), Some(hash)) = (&node.animation, node.model())
+                && let Some(facts) = models.get(hash.as_str())
+                && !facts.animation_names.contains(&animation.name)
+            {
+                let named: Vec<&str> = facts
+                    .animation_names
+                    .iter()
+                    .filter(|name| !name.is_empty())
+                    .map(String::as_str)
+                    .collect();
+                let has = if named.is_empty() {
+                    "it names none".to_owned()
+                } else {
+                    format!("it names {}", named.join(", "))
+                };
+                return Err(bad(
+                    format!(
+                        "`{place}.animation.name` is `{}`, and the node's model has no animation of that name: {has}",
+                        animation.name
+                    ),
+                    "name one of the model's animations, as `canvas board get` lists them in its models' \
+                     `animation_names`",
+                ));
+            }
+        }
         let bounds = self.bounds(models);
         if bounds.is_some_and(|bounds| {
             bounds
@@ -1779,13 +2112,14 @@ fn check_node(
         ));
     }
     if let Some(at) = &node.at {
-        check_numbers(&format!("{place}.move"), at)?;
+        let given: Vec<f64> = at.iter().filter_map(CameraValue::given).collect();
+        check_numbers(&format!("{place}.move"), &given)?;
     }
     if let Some(turn) = &node.turn {
-        check_numbers(&format!("{place}.turn"), turn.numbers())?;
+        check_numbers(&format!("{place}.turn"), &turn.numbers())?;
     }
     if let Some(scale) = &node.scale {
-        check_numbers(&format!("{place}.scale"), scale.numbers())?;
+        check_numbers(&format!("{place}.scale"), &scale.numbers())?;
     }
     let own = node.scale_factors();
     let scaled = [0, 1, 2].map(|axis| scaled[axis] * own[axis]);
@@ -1815,7 +2149,7 @@ fn check_node(
             ));
         }
     }
-    if let Some(strength) = node.strength {
+    if let Some(strength) = node.strength.as_ref().and_then(CameraValue::given) {
         check_numbers(&format!("{place}.strength"), &[strength])?;
         if strength < 0.0 {
             return Err(bad(
@@ -1852,7 +2186,8 @@ fn check_node(
                 "give `aim`, the point the light shines at, or `turn`, and not both",
             ));
         }
-        let at = node.at.unwrap_or([0.0; 3]);
+        // A name of the board's state counts as 0 here, where the light stands as it was put.
+        let at = node.place();
         if (0..3).all(|axis| (aim[axis] - at[axis]).abs() < 1e-9) {
             return Err(bad(
                 format!("`{place}.aim` is where the light stands, which gives it no way to shine"),
@@ -1860,6 +2195,7 @@ fn check_node(
             ));
         }
     }
+    check_moving(node, place)?;
     let at = format!("{place}.{}", node.geometry.key());
     let positive = |numbers: &[f64], what: &str, hint: &str| -> Result<(), Failure> {
         check_numbers(&at, numbers)?;
@@ -1942,9 +2278,59 @@ fn check_node(
     Ok(())
 }
 
+/// Whether what moves `node`, at `place`, keeps its rules (canvas #56): a node with a `do` or a `drag` gives an `id`,
+/// which a click names; its `do` as an item's ([`crate::action::check_actions`]), at `<place>.do`; a node that a drag
+/// moves gives its `move` as three names of the board's state, which the drag writes; and an animation names one, of
+/// at most [`MAX_LABEL_BYTES`]. Each fault is [`Code::BadContent`] at its place, but an action's, which has its own.
+fn check_moving(node: &SceneNode, place: &str) -> Result<(), Failure> {
+    let clicked = !node.actions.is_empty() || node.drag == Some(true);
+    if clicked && node.id.is_none() {
+        let field = if node.actions.is_empty() {
+            "drag"
+        } else {
+            "do"
+        };
+        return Err(bad(
+            format!(
+                "`{place}` gives `{field}` and no `id`, and a node a click or a drag reaches gives one"
+            ),
+            "give the node an `id`, unique in the item, which the click's event names as its `node`",
+        ));
+    }
+    if !node.actions.is_empty() {
+        crate::action::check_actions(&format!("{place}.do"), &node.actions)?;
+    }
+    if node.drag == Some(true) && node.dragged_names().is_none() {
+        return Err(bad(
+            format!(
+                "`{place}.drag` is true, and a node a drag moves gives its `move` as three names of the board's \
+                 state, which the drag writes"
+            ),
+            "give the node `\"move\": [\"x\", \"y\", \"z\"]`, three numbers the board's `state` declares, or leave \
+             `drag` out",
+        ));
+    }
+    if let Some(animation) = &node.animation
+        && (animation.name.is_empty() || animation.name.len() > MAX_LABEL_BYTES)
+    {
+        return Err(bad(
+            format!(
+                "`{place}.animation.name` holds {} bytes, and an animation's name holds 1 to {MAX_LABEL_BYTES}",
+                animation.name.len()
+            ),
+            "name one of the model's animations, as `canvas board get` lists them in its models' `animation_names`",
+        ));
+    }
+    Ok(())
+}
+
 /// What to do about a field a node's geometry does not take.
 fn node_field_hint(field: &str) -> &'static str {
     match field {
+        "do" | "drag" => {
+            "`do` and `drag` are a model's, a solid's or a group's, which a click reaches: leave them out of a light"
+        }
+        "animation" => "`animation` plays a model's own animation: leave it out of other nodes",
         "color" => "`color` is a solid's or a light's: leave it out of a model or a group",
         "roughness" | "metallic" | "unlit" => {
             "`roughness`, `metallic` and `unlit` are a solid's surface: leave them out of other nodes"
@@ -2189,7 +2575,7 @@ pub fn turn_quaternion(degrees: [f64; 3]) -> [f64; 4] {
 /// counts for no bounds.
 fn node_matrix(node: &SceneNode) -> Matrix {
     trs(
-        node.at.unwrap_or([0.0; 3]),
+        node.place(),
         turn_quaternion(node.turn_degrees()),
         node.scale_factors(),
     )
@@ -2333,13 +2719,18 @@ pub struct ModelFacts {
     /// image, and in a fact kept before the canvas read it.
     #[serde(default)]
     pub pixels: u64,
-    /// How many bytes its accessors take as the loader reads them, with the bytes of the files it names, its morph
-    /// targets', its animations' keyframes' and its nodes' paths of names, as [`MAX_MODEL_DECODED`] counts them; 0 in
-    /// a fact kept before the canvas counted them.
+    /// How many bytes its accessors take as the loader reads them, with the bytes of a GLB's binary chunk, of the files
+    /// it names, its morph targets', its animations' keyframes' and its nodes' paths of names, as [`MAX_MODEL_DECODED`]
+    /// counts them; 0 in a fact kept before the canvas counted them.
     #[serde(default)]
     pub decoded: u64,
     /// How many animations it holds.
     pub animations: u64,
+    /// The name of each of its animations, in the file's order, an animation without one as an empty string (canvas
+    /// #56): what a model node's `animation` names. Left out for a model of no animation, and empty in a fact kept
+    /// before the canvas read them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animation_names: Vec<String>,
     /// What that scene shows: its least and greatest corner, `[[x, y, z], [x, y, z]]`.
     pub bounds: Bounds,
     /// How many suns, its `KHR_lights_punctual` lights of the type `directional`, that scene instances through its
@@ -2473,6 +2864,7 @@ struct SpotCone {
 /// its keyframes' times and values.
 #[derive(Deserialize)]
 struct Animation {
+    name: Option<String>,
     #[serde(default)]
     channels: Vec<Channel>,
     #[serde(default)]
@@ -2917,8 +3309,9 @@ fn not_gltf(what: &str, error: &serde_json::Error) -> Failure {
     )
 }
 
-/// What the model file `bytes` says of itself, as a put of a model reads it: a GLB's header, magic, version 2 and
-/// length, and its JSON and binary chunks, or a glTF's JSON; its lists counted before it is read, without holding an
+/// What the model file `bytes` says of itself, as a put of a model reads it: the file at most [`MAX_PARTED_BYTES`] and
+/// its JSON at most [`MAX_CONTENT_BYTES`] ([`check_model_size`]); a GLB's header, magic, version 2 and length, and its
+/// JSON and binary chunks, or a glTF's JSON; its lists counted before it is read, without holding an
 /// element, each at most its cap ([`MAX_MODEL_SCENES`], [`MAX_MODEL_ENTITIES`] nodes, [`MAX_MODEL_MESHES`],
 /// [`MAX_MODEL_PRIMITIVES`], [`MAX_MODEL_MATERIALS`], [`MAX_MODEL_ACCESSORS`] and [`MAX_MODEL_LIST`], and
 /// [`MAX_MODEL_CHANNELS`] for its animations' channels and samplers together); its nodes, every node of the file,
@@ -2935,8 +3328,8 @@ fn not_gltf(what: &str, error: &serde_json::Error) -> Failure {
 /// too; every mesh of the file, as the loader loads them all, its accessors there and its triangles at most
 /// [`MAX_MODEL_TRIANGLES`], and every primitive's morph targets as the loader reads them (`read_meshes`); its
 /// animations' channels as the loader reads them (`check_animations`); the bytes the loader reads it into, its
-/// accessors' as it reads them, its files', its morph targets', its animations' keyframes' and its nodes' paths of
-/// names', at most [`MAX_MODEL_DECODED`] together; and its scene's nodes nested at most [`MAX_MODEL_DEPTH`] deep and
+/// accessors' as it reads them, a GLB's binary chunk's, its files', its morph targets', its animations' keyframes' and
+/// its nodes' paths of names', at most [`MAX_MODEL_DECODED`] together; and its scene's nodes nested at most [`MAX_MODEL_DEPTH`] deep and
 /// spawning at most [`MAX_MODEL_ENTITIES`], every number of their transforms and positions, and every corner of what
 /// they show, at most [`MAX_MODEL_NUMBER`] in magnitude, and the lights that scene's nodes show counted by their kind.
 /// A fault is [`Code::BadContent`], a cap passed [`Code::TooLarge`], and a failure `files` gives is passed on. Nothing
@@ -2945,6 +3338,7 @@ fn not_gltf(what: &str, error: &serde_json::Error) -> Failure {
 /// each distinct file once, for its length and the headers of every image in it, however often the model names it
 /// (`read_files`); its bytes count towards what the model takes once for each naming of it.
 pub fn read_model(bytes: &[u8], files: &mut ModelFiles<'_>) -> Result<ModelFacts, Failure> {
+    check_model_size(bytes)?;
     let (format, json, bin) = if bytes.starts_with(GLB_MAGIC) {
         let (json, bin) = glb_chunks(bytes)?;
         (ModelFormat::Glb, json, bin)
@@ -2993,10 +3387,13 @@ pub fn read_model(bytes: &[u8], files: &mut ModelFiles<'_>) -> Result<ModelFacts
             MORPH_HINT,
         ));
     }
-    let decoded = sum(&mut [accessed, filed, morphed, animated, named].into_iter());
+    // The loader holds a GLB's binary chunk whole beside what it reads from it, as it holds a file beside a glTF.
+    let binned = bin.map_or(0, |bin| u64::try_from(bin.len()).unwrap_or(u64::MAX));
+    let decoded = sum(&mut [accessed, binned, filed, morphed, animated, named].into_iter());
     if decoded > MAX_MODEL_DECODED {
         let parts: Vec<String> = [
             (accessed, "its accessors"),
+            (binned, "its binary chunk"),
             (filed, "its files"),
             (morphed, "its morph targets"),
             (animated, "its animations' keyframes"),
@@ -3046,11 +3443,56 @@ pub fn read_model(bytes: &[u8], files: &mut ModelFiles<'_>) -> Result<ModelFacts
         pixels,
         decoded,
         animations: u64::try_from(gltf.animations.len()).unwrap_or(u64::MAX),
+        animation_names: gltf
+            .animations
+            .iter()
+            .map(|animation| animation.name.clone().unwrap_or_default())
+            .collect(),
         bounds,
         suns: drawn.lights[0],
         point_lights: drawn.lights[1],
         spot_lights: drawn.lights[2],
     })
+}
+
+/// Whether the model file `bytes` keeps to the sizes a model's file has (canvas #60): the file at most
+/// [`MAX_PARTED_BYTES`], and its JSON at most [`MAX_CONTENT_BYTES`], a `.gltf` whole or a GLB's JSON chunk by the
+/// length its header gives, checked before any of it is read, as JSON costs many times its size in memory while it is
+/// read. Past either, [`Code::TooLarge`]. The JSON chunk's length is read only from a GLB of version 2 whose first
+/// chunk says it is JSON: in any other GLB, such as one of glTF 1.0, whose word there is the whole content's length, or
+/// one whose binary chunk comes first, that word is no JSON's length, and the GLB is left to [`read_model`], which
+/// says what is wrong with it, as it does with a GLB whose header is cut short.
+pub fn check_model_size(bytes: &[u8]) -> Result<(), Failure> {
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if size > MAX_PARTED_BYTES {
+        return Err(Failure::new(
+            Code::TooLarge,
+            format!("the model holds {size} bytes, past the cap of {MAX_PARTED_BYTES}"),
+            "decimate it, or scale its textures down, until its file keeps to the cap",
+        ));
+    }
+    let (json, what) = if bytes.starts_with(GLB_MAGIC) {
+        // The JSON chunk's length is the first word after the GLB's header of twelve bytes, and its type the second.
+        if u32_at(bytes, 4) != Some(2) || u32_at(bytes, 16) != Some(JSON_CHUNK) {
+            return Ok(());
+        }
+        let said =
+            u32_at(bytes, 12).map_or(0, |length| usize::try_from(length).unwrap_or(usize::MAX));
+        (said, "the GLB's JSON chunk")
+    } else {
+        (bytes.len(), "the glTF")
+    };
+    if json > MAX_CONTENT_BYTES {
+        return Err(Failure::new(
+            Code::TooLarge,
+            format!(
+                "{what} holds {json} bytes of JSON, and a model's JSON holds at most {MAX_CONTENT_BYTES}"
+            ),
+            "keep the model's geometry and images out of its JSON: in a GLB's binary chunk, or in files beside the \
+             .gltf rather than `data:` URIs; Blender's glTF Binary (.glb) export does so",
+        ));
+    }
+    Ok(())
 }
 
 /// The failure of a model that holds or draws `count` triangles, past [`MAX_MODEL_TRIANGLES`]: `what` says which.
@@ -3885,8 +4327,9 @@ fn image_kind(bytes: &[u8]) -> &'static str {
 }
 
 /// The width and height an image's header says, `[w, h]`: a PNG's in its first chunk, its IHDR, and a JPEG's in its
-/// frame header, the first of its SOF markers; none when the header does not say it within the bytes.
-fn image_size(format: ImageFormat, bytes: &[u8]) -> Option<[u32; 2]> {
+/// frame header, the first of its SOF markers; none when the header does not say it within the bytes. `canvas compare`
+/// reads its pictures' sizes so too (canvas #24).
+pub fn image_size(format: ImageFormat, bytes: &[u8]) -> Option<[u32; 2]> {
     let be16 = |at: usize| -> Option<u32> {
         let end = at.checked_add(2)?;
         Some(u32::from(u16::from_be_bytes(
@@ -4721,10 +5164,12 @@ pub(crate) mod tests {
                 entities: 2,
                 images: 0,
                 pixels: 0,
-                // Its accessors' 480 bytes, and the path of names to its one node, as the loader builds one for each
-                // node: a name of 32 bytes beside its text, `GltfNode0`.
-                decoded: 521,
+                // Its accessors' 480 bytes, its binary chunk's 168, which the loader holds beside them (canvas #60),
+                // and the path of names to its one node, as the loader builds one for each node: a name of 32 bytes
+                // beside its text, `GltfNode0`.
+                decoded: 480 + 168 + 41,
                 animations: 0,
+                animation_names: Vec::new(),
                 suns: 0,
                 point_lights: 0,
                 spot_lights: 0,
@@ -4802,6 +5247,113 @@ pub(crate) mod tests {
                 .contains("says 400 bytes")
         );
         assert_eq!(refused(b"not a model").code, Code::BadContent);
+    }
+
+    #[test]
+    fn a_model_file_keeps_to_the_parted_cap_its_json_to_the_content_cap_and_a_glbs_chunk_counts_as_read()
+     {
+        // A model's file may be as large as a content put in parts, and no larger (canvas #60): a file of zeros, which
+        // the allocator gives without touching, is refused by its length alone.
+        let past = vec![0_u8; usize::try_from(MAX_PARTED_BYTES).unwrap() + 1];
+        let failure = refused(&past);
+        assert_eq!(
+            (failure.code, failure.message),
+            (
+                Code::TooLarge,
+                format!(
+                    "the model holds {} bytes, past the cap of {MAX_PARTED_BYTES}",
+                    MAX_PARTED_BYTES + 1
+                )
+            )
+        );
+        // Its JSON keeps to one content's cap, checked before it is read: a GLB whose header says a JSON chunk past
+        // it, which it does not even hold, is refused for that, and a glTF of more JSON than that is too.
+        let mut header = b"glTF".to_vec();
+        header.extend_from_slice(&2_u32.to_le_bytes());
+        header.extend_from_slice(&20_u32.to_le_bytes());
+        header.extend_from_slice(&u32::try_from(MAX_CONTENT_BYTES + 1).unwrap().to_le_bytes());
+        header.extend_from_slice(b"JSON");
+        let failure = refused(&header);
+        assert_eq!(
+            (failure.code, failure.message),
+            (
+                Code::TooLarge,
+                format!(
+                    "the GLB's JSON chunk holds {} bytes of JSON, and a model's JSON holds at most \
+                     {MAX_CONTENT_BYTES}",
+                    MAX_CONTENT_BYTES + 1
+                )
+            )
+        );
+        let mut gltf = cube_json(json!({"byteLength": 168}), [0.0; 3], 1.0)
+            .to_string()
+            .into_bytes();
+        gltf.resize(MAX_CONTENT_BYTES + 1, b' ');
+        let failure = refused(&gltf);
+        assert_eq!(failure.code, Code::TooLarge);
+        assert!(
+            failure
+                .message
+                .starts_with("the glTF holds 16777217 bytes of JSON"),
+            "{failure:?}"
+        );
+        // Only a GLB of version 2 that starts with its JSON chunk says its JSON's length there: a GLB of glTF 1.0,
+        // whose word there is its whole length, and one whose binary chunk comes first, are refused for what they
+        // are, not for JSON they do not hold.
+        let mut first = b"glTF".to_vec();
+        first.extend_from_slice(&1_u32.to_le_bytes());
+        first.extend_from_slice(&40_u32.to_le_bytes());
+        first.extend_from_slice(&(20_u32 * 1024 * 1024).to_le_bytes());
+        first.extend_from_slice(&0_u32.to_le_bytes());
+        first.resize(40, b' ');
+        let failure = refused(&first);
+        assert_eq!(
+            (failure.code, failure.message.as_str()),
+            (
+                Code::BadContent,
+                "the GLB is of version 1, and the canvas reads version 2"
+            )
+        );
+        let mut bin_first = b"glTF".to_vec();
+        bin_first.extend_from_slice(&2_u32.to_le_bytes());
+        bin_first.extend_from_slice(&28_u32.to_le_bytes());
+        bin_first.extend_from_slice(&(20_u32 * 1024 * 1024).to_le_bytes());
+        bin_first.extend_from_slice(&BIN_CHUNK.to_le_bytes());
+        bin_first.resize(28, 0);
+        let failure = refused(&bin_first);
+        assert_eq!(failure.code, Code::BadContent, "{failure:?}");
+        // Its first chunk, as the header says, runs past the file's end; one that fits is refused as no JSON.
+        assert!(failure.message.contains("cut short"), "{failure:?}");
+        let mut bin_fits = b"glTF".to_vec();
+        bin_fits.extend_from_slice(&2_u32.to_le_bytes());
+        bin_fits.extend_from_slice(&24_u32.to_le_bytes());
+        bin_fits.extend_from_slice(&4_u32.to_le_bytes());
+        bin_fits.extend_from_slice(&BIN_CHUNK.to_le_bytes());
+        bin_fits.resize(24, 0);
+        assert_eq!(
+            refused(&bin_fits).message,
+            "the GLB does not start with its JSON chunk"
+        );
+        // A file past one content's cap that is no GLB is read as a glTF, all JSON, and refused as one.
+        let failure = refused(&vec![7_u8; MAX_CONTENT_BYTES + 1]);
+        assert_eq!(failure.code, Code::TooLarge);
+        assert!(
+            failure
+                .message
+                .starts_with("the glTF holds 16777217 bytes of JSON"),
+            "{failure:?}"
+        );
+        // A GLB's binary chunk counts in what it takes as read, whole, as the loader holds it: bytes no accessor reads
+        // count too.
+        let still = read_model(&cube_with(|_| {}), &mut no_files).unwrap();
+        let mut longer = cube_buffer();
+        longer.resize(longer.len() + 4000, 0);
+        let padded = glb(
+            &cube_json(json!({"byteLength": 168}), [0.0; 3], 1.0),
+            &longer,
+        );
+        let facts = read_model(&padded, &mut no_files).unwrap();
+        assert_eq!(facts.decoded, still.decoded + 4000);
     }
 
     /// A cube's GLB with its JSON changed by `change`.
@@ -4934,20 +5486,23 @@ pub(crate) mod tests {
             refused(&unshown(sparse(1_000_000_000, 1, "VEC3"), 0)).code,
             Code::TooLarge
         );
-        // Each accessor within the cap, together they take more than the loader may read: 5,000,000 4x4 matrices,
-        // 320,000,000 bytes, with the cube's accessors, 240 bytes once and 240 again as its primitive reads them.
+        // Each accessor within the cap, together they take more than the loader may read: four accessors of
+        // 5,000,000 4x4 matrices, 320,000,000 bytes each, with the cube's accessors, 240 bytes once and 240 again as
+        // its primitive reads them, and its binary chunk's 168.
         let matrices = refused(&cube_with(|json| {
             let mut matrices = sparse(5_000_000, 1, "MAT4");
             matrices.as_object_mut().unwrap().remove("min");
-            push(json, "accessors", matrices);
+            for _ in 0..4 {
+                push(json, "accessors", matrices.clone());
+            }
         }));
         assert_eq!(matrices.code, Code::TooLarge);
         assert!(
             matrices
                 .message
                 .starts_with(
-                    "the model takes 320000521 bytes as the canvas reads it, 320000480 for its accessors, 41 for its \
-                     nodes' paths of names, and"
+                    "the model takes 1280000689 bytes as the canvas reads it, 1280000480 for its accessors, 168 for \
+                     its binary chunk, 41 for its nodes' paths of names, and"
                 ),
             "{matrices:?}"
         );
@@ -5622,6 +6177,222 @@ pub(crate) mod tests {
                 fov: 30.0
             }
         );
+    }
+
+    #[test]
+    fn a_number_a_nodes_field_reads_from_the_state_is_held_to_what_a_put_lets_the_field_give() {
+        let scene: Scene = serde_json::from_value(json!({"nodes": [
+            {"box": [1.0, 1.0, 1.0], "move": ["far", "deep", "none"], "turn": ["wild", "none", 0.0],
+             "scale": ["flat", "huge", "mirror"]},
+            {"light": "point", "strength": "dark"},
+            {"light": "point", "strength": "blinding"},
+            {"box": [1.0, 1.0, 1.0], "scale": "none"}
+        ]}))
+        .unwrap();
+        assert_eq!(scene.check(), Ok(()));
+        let number = |name: &Id| match name.as_str() {
+            "far" => Some(1e300),
+            "deep" => Some(-1e300),
+            "wild" => Some(-2e6),
+            "flat" => Some(0.0),
+            "huge" => Some(1e9),
+            "mirror" => Some(-1e-9),
+            "dark" => Some(-2.0),
+            "blinding" => Some(1e300),
+            "none" => Some(f64::NAN),
+            _ => None,
+        };
+        let [boxed, dark, blinding, plain] = [0, 1, 2, 3].map(|index| &scene.nodes[index]);
+        assert_eq!(
+            boxed.place_with(&number),
+            [MAX_SCENE_NUMBER, -MAX_SCENE_NUMBER, 0.0],
+            "a move within the bounds either side, a number that is none as 0"
+        );
+        assert_eq!(boxed.turn_with(&number), [-MAX_SCENE_NUMBER, 0.0, 0.0]);
+        assert_eq!(
+            boxed.scale_with(&number),
+            [MIN_SCENE_SCALE, MAX_SCENE_SCALE, -MIN_SCENE_SCALE],
+            "a scale of 0 at the least, a mirror kept"
+        );
+        assert_eq!(plain.scale_with(&number), [1.0; 3]);
+        assert_eq!(dark.strength_with(&number), 0.0, "a strength at least 0");
+        assert_eq!(blinding.strength_with(&number), MAX_SCENE_NUMBER);
+        assert_eq!(held_number(5.0, 0.0), 5.0);
+        assert_eq!(held_scale(-2.0), -2.0);
+        assert_eq!(held_strength(0.5), 0.5);
+    }
+
+    #[test]
+    fn a_nodes_fields_may_name_values_and_its_do_drag_and_animation_read_back_and_keep_their_rules()
+    {
+        let id = |name: &str| Id::new(name).unwrap();
+        let walker = ContentHash::of(b"walker");
+        let wire = json!({"nodes": [
+            {"box": [1.0, 1.0, 1.0], "id": "crate", "move": ["x", 0.0, "z"], "turn": "spin", "scale": [1.0, "tall", 1.0],
+             "do": [{"send": "crate"}]},
+            {"group": [{"light": "point", "strength": "glow"}], "id": "rig", "move": ["rx", "ry", "rz"], "drag": true},
+            {"model": walker.as_str(), "id": "walker", "animation": {"name": "Walk", "clock": "song"}, "drag": false}
+        ]});
+        let scene: Scene = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(scene.check(), Ok(()));
+        assert_eq!(serde_json::to_value(&scene).unwrap(), wire);
+        let [crate_, rig, model] = [&scene.nodes[0], &scene.nodes[1], &scene.nodes[2]];
+        let follows: Vec<(String, &str)> = crate_
+            .follows()
+            .into_iter()
+            .map(|(place, name)| (place, name.as_str()))
+            .collect();
+        assert_eq!(
+            follows,
+            [
+                ("move[0]".to_owned(), "x"),
+                ("move[2]".to_owned(), "z"),
+                ("turn".to_owned(), "spin"),
+                ("scale[1]".to_owned(), "tall")
+            ]
+        );
+        let places: Vec<String> = nodes_shows(&scene.nodes)
+            .into_iter()
+            .map(|(place, _)| place)
+            .collect();
+        assert_eq!(
+            places,
+            [
+                "content.nodes[0].move[0]",
+                "content.nodes[0].move[2]",
+                "content.nodes[0].turn",
+                "content.nodes[0].scale[1]",
+                "content.nodes[1].move[0]",
+                "content.nodes[1].move[1]",
+                "content.nodes[1].move[2]",
+                "content.nodes[1].group[0].strength"
+            ]
+        );
+        // A name reads the number the state holds; one that holds none counts as 0, or 1 for a scale or a strength.
+        let number = |name: &Id| match name.as_str() {
+            "x" => Some(2.0),
+            "spin" => Some(90.0),
+            _ => None,
+        };
+        assert_eq!(crate_.place_with(&number), [2.0, 0.0, 0.0]);
+        assert_eq!(crate_.turn_with(&number), [0.0, 90.0, 0.0]);
+        assert_eq!(crate_.scale_with(&number), [1.0; 3]);
+        assert_eq!(rig.held()[0].strength_with(&number), 1.0);
+        assert_eq!(crate_.place(), [0.0; 3], "at rest, as put");
+        assert!(crate_.names("move") && crate_.names("turn") && !rig.names("turn"));
+        assert_eq!(
+            rig.dragged_names().map(|names| names.map(Id::as_str)),
+            Some(["rx", "ry", "rz"])
+        );
+        assert_eq!(crate_.dragged_names(), None);
+        // A click on what a node holds runs the innermost `do` round it; a drag moves the innermost marked node.
+        assert_eq!(
+            node_round(&scene.nodes, &id("crate"), |node| !node.actions.is_empty())
+                .and_then(|node| node.id.clone()),
+            Some(id("crate"))
+        );
+        assert!(node_round(&scene.nodes, &id("walker"), |node| !node.actions.is_empty()).is_none());
+        assert_eq!(
+            model
+                .animation
+                .as_ref()
+                .map(|animation| animation.name.as_str()),
+            Some("Walk")
+        );
+
+        let one = |node: serde_json::Value| refused_scene(json!([node]), json!({}));
+        for (node, said) in [
+            (
+                json!({"box": [1, 1, 1], "do": [{"send": "x"}]}),
+                "`content.nodes[0]` gives `do` and no `id`",
+            ),
+            (
+                json!({"box": [1, 1, 1], "drag": true, "move": ["x", "y", "z"]}),
+                "`content.nodes[0]` gives `drag` and no `id`",
+            ),
+            (
+                json!({"box": [1, 1, 1], "id": "a", "drag": true, "move": ["x", 0, "z"]}),
+                "`content.nodes[0].drag` is true",
+            ),
+            (
+                json!({"box": [1, 1, 1], "id": "a", "drag": true}),
+                "`content.nodes[0].drag` is true",
+            ),
+            (
+                json!({"model": walker.as_str(), "animation": {"name": "", "clock": "song"}}),
+                "`content.nodes[0].animation.name` holds 0 bytes",
+            ),
+            (
+                json!({"light": "point", "id": "a", "do": [{"send": "x"}]}),
+                "`content.nodes[0].do`",
+            ),
+            (
+                json!({"box": [1, 1, 1], "animation": {"name": "Walk", "clock": "song"}}),
+                "`content.nodes[0].animation`",
+            ),
+            (
+                json!({"light": "sun", "aim": [0, 1, 1], "move": ["x", 1, 1]}),
+                "`content.nodes[0].aim`",
+            ),
+        ] {
+            let (code, message) = one(node.clone());
+            assert_eq!(code, Code::BadContent, "{node}");
+            assert!(message.starts_with(said), "{node}: {message}");
+        }
+        // A `do` is checked as an item's is, at its place.
+        let many = vec![json!({"send": "x"}); crate::MAX_ACTIONS + 1];
+        let (code, message) = one(json!({"box": [1, 1, 1], "id": "a", "do": many}));
+        assert_eq!(code, Code::TooLarge);
+        assert!(
+            message.starts_with("`content.nodes[0].do` holds"),
+            "{message}"
+        );
+        // A name of no id's form, or a value neither a number nor a name, does not read.
+        for wrong in [
+            json!({"box": [1, 1, 1], "move": ["two words", 0, 0]}),
+            json!({"box": [1, 1, 1], "turn": [true, 0, 0]}),
+            json!({"light": "point", "strength": [1]}),
+            json!({"model": walker.as_str(), "animation": {"name": "Walk"}}),
+            json!({"model": walker.as_str(), "animation": {"name": "Walk", "clock": "song", "speed": 2}}),
+        ] {
+            assert!(
+                serde_json::from_value::<Scene>(json!({"nodes": [wrong]})).is_err(),
+                "{wrong}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_nodes_animation_is_one_its_model_names_and_the_facts_name_them_in_the_files_order() {
+        let file = animated_cube("translation", [2, 0], |json| {
+            json["animations"][0]["name"] = json!("Walk");
+            let second = json["animations"][0].clone();
+            push(json, "animations", second);
+            json["animations"][1]["name"] = serde_json::Value::Null;
+        });
+        let facts = read_model(&file, &mut no_files).unwrap();
+        assert_eq!(facts.animations, 2);
+        assert_eq!(facts.animation_names, ["Walk", ""]);
+        let hash = ContentHash::of(&file);
+        let models = BTreeMap::from([(hash.as_str().to_owned(), facts)]);
+        let scene = |name: &str| -> Scene {
+            serde_json::from_value(json!({"nodes": [
+                {"group": [{"model": hash.as_str(), "animation": {"name": name, "clock": "song"}}]}
+            ]}))
+            .unwrap()
+        };
+        assert!(scene("Walk").check_models(&models).is_ok());
+        let failure = scene("Run").check_models(&models).unwrap_err();
+        assert_eq!(failure.code, Code::BadContent);
+        assert_eq!(
+            failure.message,
+            "`content.nodes[0].group[0].animation.name` is `Run`, and the node's model has no animation of that \
+             name: it names Walk"
+        );
+        // The facts carry the names only when there are some, so that a model put before reads back the same.
+        let still = read_model(&cube_with(|_| {}), &mut no_files).unwrap();
+        let written = serde_json::to_value(&still).unwrap();
+        assert!(written.get("animation_names").is_none(), "{written}");
     }
 
     #[test]
@@ -6689,11 +7460,13 @@ pub(crate) mod tests {
         assert_eq!((facts.images, facts.pixels), (2, 4 * 2 + 16 * 8));
         assert_eq!(facts.triangles, 12);
         // The accessors take 96 bytes of positions and 72 of indices, each component counted as four bytes: 240, as
-        // a model of the cube inside it; and the three files' bytes with them.
+        // a model of the cube inside it, without the GLB's binary chunk, which holds the same bytes as the file; and the
+        // three files' bytes with them.
         let inside = read_model(&cube_with(|_| {}), &mut no_files).unwrap();
+        let inside = inside.decoded - cube_buffer().len() as u64;
         assert_eq!(
             facts.decoded,
-            inside.decoded + (bin.len() + png.len() + jpeg.len()) as u64
+            inside + (bin.len() + png.len() + jpeg.len()) as u64
         );
         // Each file is asked for once, in the order the model names them.
         assert_eq!(
@@ -6718,7 +7491,7 @@ pub(crate) mod tests {
         let mut asked = Vec::new();
         let facts = read_model(&file, &mut lookup(&[&both], &mut asked)).unwrap();
         assert_eq!((facts.images, facts.pixels), (2, 2 * 4 * 2));
-        assert_eq!(facts.decoded, inside.decoded + both.len() as u64);
+        assert_eq!(facts.decoded, inside + both.len() as u64);
         assert_eq!(asked.len(), 1, "once for the buffer and both images");
         // Images in two buffers' files, in turn, and one inside the model between them: each file is read once, for
         // its buffer and all its images, one file after the other, however the images take turns.
@@ -6951,7 +7724,9 @@ pub(crate) mod tests {
         let inside = read_model(&cube_with(|_| {}), &mut no_files).unwrap();
         assert_eq!(
             facts.decoded,
-            inside.decoded + 16 * both.len() as u64 + 2 * png.len() as u64
+            inside.decoded - cube_buffer().len() as u64
+                + 16 * both.len() as u64
+                + 2 * png.len() as u64
         );
         // A fault of a use after the first is told at its place, from the one reading: a buffer that says more than
         // the file holds, an image in a view of a later buffer that is no image.
@@ -7711,13 +8486,25 @@ pub(crate) mod tests {
             |count: u64, name: u64| 41 * (count + 1) + (32 + name) * count * (count + 1) / 2;
         let facts = read_model(&chained(3, 100), &mut no_files).unwrap();
         assert_eq!(facts.decoded, still.decoded - 41 + paths(3, 100));
-        // 60 nodes deep of names of 150,000 bytes, a file of 9 MB, would make the loader hold 275 MB of names.
-        let failure = refused(&chained(60, 150_000));
+        // 60 nodes deep of names of 150,000 bytes, a file of 9 MB, would make the loader hold 275 MB of names; and with
+        // 100 nodes named `x` under the deepest, each holding the whole chain's names again, 1.2 GB.
+        let leaves = 100;
+        let bushy = cube_with(|json| {
+            for index in 1..=60 {
+                push(json, "nodes", json!({"name": "n".repeat(150_000)}));
+                json["nodes"][index - 1]["children"] = json!([index]);
+            }
+            json["nodes"][60]["children"] = json!((61..61 + leaves).collect::<Vec<u64>>());
+            for _ in 0..leaves {
+                push(json, "nodes", json!({"name": "x"}));
+            }
+        });
+        let failure = refused(&bushy);
         assert_eq!(failure.code, Code::TooLarge);
         assert!(
             failure.message.ends_with(&format!(
                 ", {} for its nodes' paths of names, and a model takes at most {MAX_MODEL_DECODED}",
-                paths(60, 150_000)
+                paths(60, 150_000) + leaves * (41 + 60 * (32 + 150_000) + 32 + 1)
             )),
             "{}",
             &failure.message[..200.min(failure.message.len())]

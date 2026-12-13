@@ -32,6 +32,11 @@
 //! takes that one answer ([`Laying::shows`]). Each item keeps the live document it gave last, parsed, which it parses
 //! again only as its text changes, while it is drawn ([`LIVE_KEPT_FRAMES`]).
 //!
+//! An item's clip edges (canvas #24), live or moved by a track, cut all it draws, its title and caption with it, at
+//! fractions of its box, and nothing it draws outside them takes the pointer, so that a click there reaches what lies
+//! under it: an image over another in layers, its left edge following a value, wipes from the one to the other
+//! ([`Shown::draw_clipped`]). An item that gives no edge is drawn as it always was.
+//!
 //! An item the agent marks (canvas #18), by its `mark` or while its live `mark` gives true, is drawn with a frame round
 //! what it draws, a button's own rect rather than its share of a row (canvas #59, [`draw_frame`]), and an image's
 //! `marks` over it, as it is scaled, once its picture is there ([`draw_marks`]). Neither moves anything, and both are
@@ -48,19 +53,22 @@
 //! is under way the page asks egui for the next frame. A snapshot's and the stand-in's pages draw each as it ends.
 //!
 //! A board's notes (canvas #19) show on their items the same way, in nothing's room: a note at a pixel of an image is
-//! a numbered pin over its picture, over its marks ([`draw_pins`]), and an item's other notes are a badge with their
-//! count at its top right ([`draw_badge`]). The pointer over one shows its notes' words, and in the window a click on
-//! one opens the panel of notes there ([`Shown::draw_placed`]).
+//! a numbered pin over its picture, over its marks ([`draw_pins`]), a note at a point of a scene a pin over its view
+//! where the point shows, unless something stands in front of it (canvas #23, [`draw_scene_pins`]), and an item's
+//! other notes are a badge with their count beside the top right of what it draws, or over that corner where its place
+//! leaves no room ([`draw_badge`]). The pointer over one shows its notes' words, and in the window a click on one opens
+//! the panel of notes there ([`Shown::draw_placed`]).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bevy::log::warn;
 use bevy::prelude::Resource;
 use bevy_egui::egui;
+use symbios_canvas_protocol::scene::Pose;
 use symbios_canvas_protocol::track::{Ease, Transition};
 use symbios_canvas_protocol::{
     CameraAt, Cell, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable, read_code, read_draw,
@@ -68,12 +76,13 @@ use symbios_canvas_protocol::{
 };
 
 use crate::control::Waker;
-use crate::controls::{Controls, Guard, Surface};
+use crate::controls::{Clip, Controls, Guard, Surface};
 use crate::draw::{self, Motion, Placed, ShownDrawing};
 use crate::feeds;
 use crate::items;
 use crate::markdown::{self, Block};
 use crate::notes::{Note, Spot};
+use crate::picks::{Picking, View};
 use crate::store::Store;
 use crate::styled::{self, ShownCode, ShownStyled};
 use crate::views::{self, Showing, ViewKey};
@@ -455,6 +464,13 @@ pub struct Shown {
     /// The session and the board whose items the pass draws, which name their scenes' stages
     /// ([`Shown::on_board`]).
     board: Option<(Id, Id)>,
+    /// The factor the layers being drawn narrow what they hold by, when they narrow it ([`Shown::draw_layers`]): the
+    /// 8 points above each item in them narrow with them, as an image does, so that what a place was sized to hold
+    /// still fits it.
+    narrowed: Option<f32>,
+    /// The words of the item being drawn whose content cannot be shown, whole, where its place cut them, with the
+    /// place ([`draw_image`]): what the pointer over the place shows, over the item's click ([`Shown::draw_whole`]).
+    cut_words: Option<(egui::Rect, String)>,
 }
 
 impl Shown {
@@ -901,6 +917,12 @@ impl Shown {
     /// with the place's `room` when it has one; one with `at` starts there, in points from the place's top left
     /// corner, and one with `size` is that large, its content cut at its edges. The place is as wide as the room it
     /// is drawn in, and as tall as the tallest of its nodes, or as its `room` but for the spacing after it.
+    ///
+    /// Layers whose nodes' `at` and `size` reach past the room's width are narrowed to it, keeping their shape, as an
+    /// image too wide for its room is ([`layers_scale`]): each node's `at` and `size` by the same factor, so that a
+    /// composition of pictures, or a map with pins at points of it, stays whole and in register in any window. What
+    /// the nodes hold is laid out in their narrowed places as anywhere: an image or a drawing narrows with its place,
+    /// and so do the 8 points above each item, while words keep their font size.
     fn draw_layers(
         &mut self,
         ui: &mut egui::Ui,
@@ -915,21 +937,38 @@ impl Shown {
         let bottom = ui.max_rect().bottom().max(top_left.y);
         let clip = ui.clip_rect();
         let mut lowest = top_left.y + room.map_or(0.0, |room| within(ui, room));
+        let shown: Vec<bool> = children
+            .iter()
+            .map(|child| laying.shows(child).holds())
+            .collect();
+        let scale = layers_scale(
+            children
+                .iter()
+                .zip(&shown)
+                .filter(|(_, shown)| **shown)
+                .map(|(child, _)| child),
+            width,
+        );
+        // What the layers hold narrows with them, the space above each item too ([`Shown::draw_item`]).
+        let outer = self.narrowed;
+        if scale < 1.0 {
+            self.narrowed = Some(outer.unwrap_or(1.0) * scale);
+        }
         for (index, child) in children.iter().enumerate() {
-            if !laying.shows(child).holds() {
+            if !shown[index] {
                 // A node its `shown` hides takes no place, even one with a size of its own.
                 self.draw_node(ui, child, None, path.with(index), laying);
                 continue;
             }
-            let at = child
-                .at
-                .map_or(egui::Vec2::ZERO, |[x, y]| egui::vec2(x as f32, y as f32));
+            let at = child.at.map_or(egui::Vec2::ZERO, |[x, y]| {
+                egui::vec2(x as f32, y as f32) * scale
+            });
             let start = top_left + at;
             let (place, room) = match child.size {
                 // The room of a node in a place of its own size: what it draws ends at the place's bottom.
                 Some([w, h]) => (
-                    egui::Rect::from_min_size(start, egui::vec2(w as f32, h as f32)),
-                    Some(h as f32 + ui.spacing().item_spacing.y),
+                    egui::Rect::from_min_size(start, egui::vec2(w as f32, h as f32) * scale),
+                    Some(h as f32 * scale + ui.spacing().item_spacing.y),
                 ),
                 None => (
                     egui::Rect::from_min_max(
@@ -956,6 +995,7 @@ impl Shown {
                 lowest = lowest.max(place.bottom());
             }
         }
+        self.narrowed = outer;
         ui.advance_cursor_after_rect(egui::Rect::from_min_max(
             top_left,
             egui::pos2(right, lowest),
@@ -1050,7 +1090,9 @@ impl Shown {
                 // An item its `shown` hides draws nothing and takes no room; it is noted as not drawn.
                 controls.hide(&item.id, guard);
             }
-            None => self.draw_shown(ui, item, room, loader, controls),
+            None => {
+                self.draw_shown(ui, item, room, loader, controls);
+            }
             // Fading in: drawn as it is, fainter, and taking its room at once.
             Some((_, t)) if guard.holds() => {
                 ui.scope(|ui| {
@@ -1058,15 +1100,21 @@ impl Shown {
                     self.draw_shown(ui, item, room, loader, controls);
                 });
             }
-            // Fading out: in its room until it has faded, taking nothing; it is not there for the stand-in.
+            // Fading out: in its room until it has faded, taking nothing; it is not there for the stand-in. The cover
+            // that keeps a click from what lies under it is cut at its clip edges as its drawing is, so that a click
+            // on the part they cut away reaches what lies under it, as it does while the item is shown.
             Some((_, t)) => {
                 controls.hide(&item.id, guard);
                 let mut leaving = controls.leaving();
                 let drawn = ui.scope(|ui| {
                     ui.multiply_opacity(1.0 - t);
-                    self.draw_shown(ui, item, room, loader, &mut leaving);
+                    self.draw_shown(ui, item, room, loader, &mut leaving)
                 });
-                let cover = drawn.response.rect.intersect(ui.clip_rect());
+                let cover = drawn
+                    .response
+                    .rect
+                    .intersect(ui.clip_rect())
+                    .intersect(drawn.inner);
                 if cover.is_positive() {
                     ui.interact(
                         cover,
@@ -1078,7 +1126,9 @@ impl Shown {
         }
     }
 
-    /// Draws `item`, which is shown, as [`Shown::draw_placed`] says.
+    /// Draws `item`, which is shown, as [`Shown::draw_placed`] says: within its clip edges when it gives any
+    /// ([`Shown::draw_clipped`]), and whole otherwise, as an item always was. Gives back what its edges leave of the
+    /// page: the rect they cut its box to, or all of it for an item without them.
     fn draw_shown(
         &mut self,
         ui: &mut egui::Ui,
@@ -1086,17 +1136,97 @@ impl Shown {
         room: Option<f32>,
         loader: &Loader,
         controls: &mut Controls<'_>,
-    ) {
+    ) -> egui::Rect {
+        match controls.clip_of(item) {
+            Some(clip) => self.draw_clipped(ui, item, room, loader, controls, clip),
+            None => {
+                self.draw_whole(ui, item, room, loader, controls, false);
+                egui::Rect::EVERYTHING
+            }
+        }
+    }
+
+    /// Draws `item` within the edges `clip` (canvas #24), fractions of its box, the box a mark frames
+    /// ([`Shown::draw_whole`]): all it draws, its title, caption, frame, notes and mark included, is cut at them, and
+    /// nothing of it outside them takes the pointer, so that a click there reaches what lies under it.
+    ///
+    /// The box is known only once the item is drawn, and egui takes a widget's place as it is drawn. So the item is
+    /// drawn in a `ui` cut at the edges of the box it had in the pass before, which its widgets take the pointer within
+    /// (none in the first pass, which takes no input, as egui answers the pointer with the places of the pass before),
+    /// and every shape it drew is then cut at the edges of its box as it is now, so that the pass draws exactly what
+    /// the edges leave, a snapshot's too. A box that moved asks egui for a repaint, so that the places its widgets
+    /// take the pointer in follow it; egui answers one request with two more passes, and a box that stays asks for
+    /// none, so the window rests once the box does. Widgets that cull what they draw against the `ui`'s clip do so
+    /// against the box of the pass before: in a pass where the box moved, a strip as wide as the move may be missing
+    /// along a cut edge, and an image whose old clip shows none of it is not drawn, until the next pass mends it, as a
+    /// snapshot, which settles over a few frames, never shows. Gives back the rect the edges cut the box to.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_clipped(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        room: Option<f32>,
+        loader: &Loader,
+        controls: &mut Controls<'_>,
+        clip: Clip,
+    ) -> egui::Rect {
+        let key = controls.salt().with(("clip", item.id.as_str()));
+        let before: Option<egui::Rect> = ui.data(|data| data.get_temp(key));
+        let layer = ui.layer_id();
+        let first = ui
+            .ctx()
+            .graphics(|graphics| graphics.get(layer).map_or(0, |shapes| shapes.next_idx().0));
+        let outside = ui.clip_rect();
+        let bounds = ui
+            .scope(|ui| {
+                if let Some(before) = before {
+                    ui.set_clip_rect(clip.of(before).intersect(outside));
+                }
+                self.draw_whole(ui, item, room, loader, controls, true)
+            })
+            .inner;
+        let cut = clip.of(bounds);
+        ui.ctx().graphics_mut(|graphics| {
+            let shapes = graphics.entry(layer);
+            for index in first..shapes.next_idx().0 {
+                shapes.mutate_shape(egui::layers::ShapeIdx(index), |shape| {
+                    shape.clip_rect = shape.clip_rect.intersect(cut);
+                });
+            }
+        });
+        if before != Some(bounds) {
+            ui.data_mut(|data| data.insert_temp(key, bounds));
+            ui.ctx().request_repaint();
+        }
+        cut
+    }
+
+    /// Draws `item`, which is shown, whole, and gives back its box: the rect a mark frames, round what it drew, its
+    /// title, its content or control and its caption, across no more than the room it was drawn in. `clipped` says
+    /// that it is drawn within its clip edges ([`Shown::draw_clipped`]), which cut what it draws at fractions of that
+    /// box: its notes' badge then goes over the box's corner, where it stays as the edges move, rather than beside it,
+    /// where an edge would cut it away ([`draw_badge`]).
+    fn draw_whole(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        room: Option<f32>,
+        loader: &Loader,
+        controls: &mut Controls<'_>,
+        clipped: bool,
+    ) -> egui::Rect {
         let top_left = ui.cursor().min;
         let width = ui.available_width().max(0.0);
         // In a scope of its own, whose rect grows with what the item draws, and not with the width of its room.
         let drawn = ui.scope(|ui| self.draw_item(ui, item, room, loader, controls));
         let (image, over, title_line) = drawn.inner;
+        let cut_words = self.cut_words.take();
         let bottom = ui.min_rect().bottom().max(top_left.y);
         let rect = egui::Rect::from_min_max(top_left, egui::pos2(top_left.x + width, bottom));
         controls.placed(&item.id, rect, ui.clip_rect());
+        let bounds = drawn.response.rect.intersect(rect);
         if controls.marked(item) {
-            draw_frame(ui, drawn.response.rect.intersect(rect));
+            draw_frame(ui, bounds);
         }
         // An item that is no control runs its `do` as the person clicks anywhere on it.
         if !matches!(item.content, HeldContent::Control(_)) {
@@ -1106,6 +1236,7 @@ impl Shown {
                     ready: image.ready,
                 }),
                 (None, Some(Over::Drawn(drawn))) => Some(Surface::Drawing(drawn)),
+                (None, Some(Over::Scene(viewed))) => Some(Surface::Scene(&viewed.view)),
                 _ => None,
             };
             controls.clickable(ui, item, rect, surface);
@@ -1126,18 +1257,18 @@ impl Shown {
                 over.on_hover_text(egui::RichText::from(cut(words, SHOWN_LABEL_CHARS)));
             }
         }
-        match over {
+        match &over {
             // And over the click too, the words of the marks of the code view's line the pointer is over.
             Some(Over::Words(line, words)) => {
                 ui.interact(
-                    line,
+                    *line,
                     controls.salt().with(("code-marks", item.id.as_str())),
                     egui::Sense::hover(),
                 )
-                .on_hover_text(egui::RichText::from(cut(&words, SHOWN_LABEL_CHARS)));
+                .on_hover_text(egui::RichText::from(cut(words, SHOWN_LABEL_CHARS)));
             }
             // And over it, a styled text's links, which a click runs in place of the `do`.
-            Some(Over::Links(linked)) => controls.links(ui, item, &linked),
+            Some(Over::Links(linked)) => controls.links(ui, item, linked),
             // And over the click too, the tip of the drawing's shape the pointer is over.
             Some(Over::Drawn(drawn))
                 if drawn
@@ -1154,16 +1285,38 @@ impl Shown {
                     over.on_hover_text(egui::RichText::from(cut(&tip, SHOWN_LABEL_CHARS)));
                 }
             }
-            Some(Over::Drawn(_)) | None => {}
+            Some(Over::Drawn(_) | Over::Scene(_)) | None => {}
         }
-        controls.pickable(
-            ui,
-            item,
-            rect,
-            image.as_ref().map(|image| (image.place, image.ready)),
-        );
+        let viewed = match &over {
+            Some(Over::Scene(viewed)) => Some(viewed),
+            _ => None,
+        };
+        let surface = match (&image, viewed) {
+            (Some(image), _) => Some(Surface::Image {
+                place: image.place,
+                ready: image.ready,
+            }),
+            (None, Some(viewed)) => Some(Surface::Scene(&viewed.view)),
+            (None, None) => None,
+        };
+        controls.pickable(ui, item, rect, surface);
+        // Over the click and the picking too, but under the notes' pins and badge, which show their own words: the
+        // words of a content that cannot be shown, whole, where its place cut them.
+        if let Some((place, words)) = cut_words {
+            ui.interact(
+                place,
+                controls.salt().with(("cut-words", item.id.as_str())),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(egui::RichText::from(cut(&words, SHOWN_LABEL_CHARS)));
+        }
         if !controls.notes_on(&item.id).is_empty() {
-            draw_notes(ui, item, rect, image.as_ref(), controls);
+            let badge = Badge {
+                drawn: bounds,
+                place: rect,
+                beside: !clipped,
+            };
+            draw_notes(ui, item, badge, (image.as_ref(), viewed), controls);
         }
         if let Some(mark) = controls.mark_of(&item.id) {
             let centre = match title_line {
@@ -1172,6 +1325,7 @@ impl Shown {
             };
             crate::heard::draw_mark(ui.painter(), centre, mark, ui.visuals());
         }
+        bounds
     }
 
     /// Draws one item: its title, its content or its control, and its caption, one under another, each as its live
@@ -1192,7 +1346,8 @@ impl Shown {
     ) -> (Option<Picture<'i>>, Option<Over>, Option<egui::Rect>) {
         let (mut image, mut over, mut title_line) = (None, None, None);
         let top = ui.cursor().min.y;
-        ui.add_space(8.0);
+        // 8 points above the item, fewer in layers that narrow it ([`Shown::draw_layers`]).
+        ui.add_space(8.0 * self.narrowed.unwrap_or(1.0));
         if let Some(title) = &controls.title_of(item) {
             let size = egui::TextStyle::Body.resolve(ui.style()).size * 1.2;
             let words = egui::Label::new(
@@ -1234,7 +1389,11 @@ impl Shown {
                     // The marks, the notes' pins and a click's pixel, only over the picture: not over the patch of one
                     // still loading, or one that failed.
                     ready = matches!(entry, Entry::Image(_));
-                    draw_image(ui, entry, place);
+                    let failed_cut = draw_image(ui, entry, place);
+                    let words_cut = failed_cut.is_some();
+                    if let Some(words) = failed_cut {
+                        self.cut_words = Some((place, words));
+                    }
                     let pointed = if ready && !item.marks.is_empty() {
                         draw_marks(ui, &item.marks, [*width, *height], place)
                     } else {
@@ -1245,7 +1404,9 @@ impl Shown {
                         pins = draw_pins(ui, notes, [*width, *height], place);
                     }
                     marked = pointed;
-                    let alt = alt.as_deref().filter(|alt| !alt.is_empty());
+                    // Where the place cut the words of why the image cannot be shown, the pointer shows those, not its
+                    // alt.
+                    let alt = alt.as_deref().filter(|alt| !alt.is_empty() && !words_cut);
                     if controls.takes_click(item) {
                         // The click drawn over the image would leave its own words unhovered: those of a mark go over
                         // the click ([`Shown::draw_placed`]).
@@ -1283,7 +1444,11 @@ impl Shown {
                             let frame = draw::paint(ui, drawing, place, &values);
                             ready = Some((Arc::clone(drawing), frame));
                         }
-                        other => draw_image(ui, other, place),
+                        other => {
+                            if let Some(words) = draw_image(ui, other, place) {
+                                self.cut_words = Some((place, words));
+                            }
+                        }
                     }
                 }
                 over = Some(Over::Drawn(Placed {
@@ -1299,7 +1464,19 @@ impl Shown {
                 let seen = place.intersect(ui.clip_rect());
                 if ui.is_visible() && seen.width() >= 1.0 && seen.height() >= 1.0 {
                     let hand = controls.scene(ui, item, place);
-                    self.draw_scene(ui, item, (place, hand.camera), loader);
+                    let view = self.draw_scene(ui, item, (place, hand.camera, hand.moves), loader);
+                    if let Some(view) = view {
+                        let notes = controls.notes_on(&item.id);
+                        let pins = if view.picking.is_some()
+                            && notes.iter().any(|note| note.at.is_some())
+                        {
+                            let salt = controls.salt().with(("scene-pins", item.id.as_str()));
+                            draw_scene_pins(ui, notes, &view, salt)
+                        } else {
+                            Vec::new()
+                        };
+                        over = Some(Over::Scene(Viewed { view, pins }));
+                    }
                     if hand.focused {
                         // The view has the keyboard, reached with Tab: a ring shows it, as a widget's focus does.
                         let stroke = ui.visuals().selection.stroke;
@@ -1335,19 +1512,29 @@ impl Shown {
         (image, over, title_line)
     }
 
-    /// Draws the scene `item` at `place`, seen through its camera's numbers `camera` as the pass has them: its stage's
+    /// Draws the scene `item` at `place`, seen through its camera's numbers `camera` as the pass has them, its nodes as
+    /// `moves` has them, none for a scene of which nothing moves (canvas #56): its stage's
     /// picture, the last one while its stage loads new models, "loading" until its stage has one, or why it cannot be
     /// shown. A context without stages, as a canvas without a renderer has, draws a plain panel that names its nodes
-    /// and models.
+    /// and models. Gives back the view as it drew it, with what a click on it hits while its stage's picture of the
+    /// scene drawn is there (canvas #23); none for an item that is no scene. Words of why that its place cuts are kept
+    /// for the pointer over it ([`Shown::draw_whole`]).
     fn draw_scene(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         item: &HeldItem,
-        (place, camera): (egui::Rect, CameraAt),
+        (place, camera, moves): (egui::Rect, CameraAt, Option<crate::views::Moves>),
         loader: &Loader,
-    ) {
+    ) -> Option<View> {
         let HeldContent::Scene { nodes, models, .. } = &item.content else {
-            return;
+            return None;
+        };
+        let pixels = views::pixels_of(place.size(), ui.ctx().pixels_per_point());
+        let mut view = View {
+            place,
+            pixels,
+            pose: views::pose_of(&item.content, &camera, pixels)?,
+            picking: None,
         };
         let (Some(link), Some((session, board))) = (loader.views(), &self.board) else {
             plain_scene(
@@ -1356,7 +1543,7 @@ impl Shown {
                 symbios_canvas_protocol::scene::count_nodes(nodes),
                 models.len(),
             );
-            return;
+            return Some(view);
         };
         let visuals = ui.visuals();
         let [red, green, blue, _] = visuals.faint_bg_color.to_opaque().to_array();
@@ -1365,30 +1552,36 @@ impl Shown {
             board: board.clone(),
             item: item.id.clone(),
         };
-        let pixels = views::pixels_of(place.size(), ui.ctx().pixels_per_point());
-        match views::want(
+        let (showing, picking) = views::want(
             link,
             key,
-            (&item.content, camera),
+            (&item.content, camera, moves),
             pixels,
             [red, green, blue],
             visuals.dark_mode,
-        ) {
+        );
+        match showing {
             Showing::Ready(texture) | Showing::Kept(texture) => {
                 let whole = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                 ui.painter()
                     .image(texture, place, whole, egui::Color32::WHITE);
+                // What a click hits, only while the picture of what it hits is there.
+                view.picking = picking;
             }
-            Showing::Loading => draw_image(ui, &Entry::Loading, place),
-            Showing::Failed(why) => draw_image(
-                ui,
-                &Entry::Failed {
+            Showing::Loading => {
+                draw_image(ui, &Entry::Loading, place);
+            }
+            Showing::Failed(why) => {
+                let failed = Entry::Failed {
                     why,
                     at: Instant::now(),
-                },
-                place,
-            ),
+                };
+                if let Some(words) = draw_image(ui, &failed, place) {
+                    self.cut_words = Some((place, words));
+                }
+            }
         }
+        Some(view)
     }
 
     /// Draws what the live `text` or `markdown` of `item` gives in place of its content, as the content would be
@@ -1670,6 +1863,26 @@ fn takes_room(node: &Node, laying: &mut Laying<'_, '_, '_>) -> bool {
     }
 }
 
+/// The factor layers drawn in a room `width` points wide narrow their nodes' `at` and `size` by
+/// ([`Shown::draw_layers`]): the room's width over the width the nodes reach, the farthest of each `at`'s x plus its
+/// `size`'s width, when they reach past the room, and 1 when they do not, so that layers are never enlarged. A node
+/// with neither reaches nothing of its own, as it fills the place.
+fn layers_scale<'n>(nodes: impl IntoIterator<Item = &'n Node>, width: f32) -> f32 {
+    let reach = nodes
+        .into_iter()
+        .map(|node| {
+            let x = node.at.map_or(0.0, |[x, _]| x);
+            let w = node.size.map_or(0.0, |[w, _]| w);
+            x + w
+        })
+        .fold(0.0, f64::max) as f32;
+    if reach > width && reach.is_finite() {
+        (width.max(0.0) / reach).min(1.0)
+    } else {
+        1.0
+    }
+}
+
 /// The height a node given `room` draws in, in `ui`: `room` but for the spacing after it, never below 0.
 fn within(ui: &egui::Ui, room: f32) -> f32 {
     (room - ui.spacing().item_spacing.y).max(0.0)
@@ -1800,11 +2013,62 @@ const BADGE_PAD: egui::Vec2 = egui::vec2(5.0, 1.0);
 /// the panel lists.
 const HOVER_NOTES: usize = 5;
 
-/// A pin as [`draw_pins`] drew it: its rect, and the pixel of the image its notes are at.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A pin as [`draw_pins`] or [`draw_scene_pins`] drew it: its rect, and where its notes are.
+#[derive(Debug, Clone, PartialEq)]
 struct Pin {
     rect: egui::Rect,
-    point: [u32; 2],
+    anchor: Anchor,
+}
+
+/// Where the notes of a pin are: at a pixel of an image, or at a point of a scene, in the space of a node or in the
+/// scene's own.
+#[derive(Debug, Clone, PartialEq)]
+enum Anchor {
+    Pixel([u32; 2]),
+    Scene([f64; 3], Option<Id>),
+}
+
+impl Anchor {
+    /// Whether `note` is at this place.
+    fn holds(&self, note: &Note) -> bool {
+        match self {
+            Self::Pixel(point) => note.point == Some(*point),
+            Self::Scene(at, node) => note.at == Some(*at) && note.node == *node,
+        }
+    }
+
+    /// The spot of `item` a click on the pin picks.
+    fn spot(&self, item: &Id) -> Spot {
+        let mut spot = Spot::on(Some(item.clone()));
+        match self {
+            Self::Pixel(point) => spot.point = Some(*point),
+            Self::Scene(at, node) => {
+                spot.at = Some(*at);
+                spot.node.clone_from(node);
+            }
+        }
+        spot
+    }
+}
+
+/// A 3D view as the pass drew it, and the pins of its notes over it ([`draw_scene_pins`]).
+struct Viewed {
+    view: View,
+    pins: Vec<Pin>,
+}
+
+/// Draws one pin, of the note numbered `latest`, at `centre`: a filled circle in the theme's accent colour, with a rim
+/// of the darkest or lightest colour of the theme and the number in that colour, as large whatever the scale of what
+/// it is over. Gives back its rect.
+fn draw_pin(ui: &egui::Ui, painter: &egui::Painter, centre: egui::Pos2, latest: u64) -> egui::Rect {
+    let accent = ui.visuals().selection.stroke.color;
+    let rim = ui.visuals().extreme_bg_color;
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let galley = painter.layout_no_wrap(latest.to_string(), font, rim);
+    let radius = PIN_RADIUS.max(galley.size().x / 2.0 + 3.0);
+    painter.circle(centre, radius, accent, egui::Stroke::new(1.5, rim));
+    painter.galley(centre - galley.size() / 2.0, galley, rim);
+    egui::Rect::from_center_size(centre, egui::Vec2::splat(radius * 2.0))
 }
 
 /// Draws a pin over an image drawn at `place` from its `size` in pixels for each pixel of it that `notes` are at:
@@ -1815,9 +2079,6 @@ struct Pin {
 /// their first notes, the later drawn over the earlier.
 fn draw_pins(ui: &egui::Ui, notes: &[&Note], size: [u32; 2], place: egui::Rect) -> Vec<Pin> {
     let painter = ui.painter().with_clip_rect(place);
-    let accent = ui.visuals().selection.stroke.color;
-    let rim = ui.visuals().extreme_bg_color;
-    let font = egui::TextStyle::Small.resolve(ui.style());
     let mut at: Vec<([u32; 2], u64)> = Vec::new();
     for note in notes {
         let Some(point) = note.point.filter(|[x, y]| *x < size[0] && *y < size[1]) else {
@@ -1836,22 +2097,128 @@ fn draw_pins(ui: &egui::Ui, notes: &[&Note], size: [u32; 2], place: egui::Rect) 
                     (point[0] as f32 + 0.5) / pixels[0] * place.width(),
                     (point[1] as f32 + 0.5) / pixels[1] * place.height(),
                 );
-            let galley = painter.layout_no_wrap(latest.to_string(), font.clone(), rim);
-            let radius = PIN_RADIUS.max(galley.size().x / 2.0 + 3.0);
-            painter.circle(centre, radius, accent, egui::Stroke::new(1.5, rim));
-            painter.galley(centre - galley.size() / 2.0, galley, rim);
             Pin {
-                rect: egui::Rect::from_center_size(centre, egui::Vec2::splat(radius * 2.0)),
-                point,
+                rect: draw_pin(ui, &painter, centre, latest),
+                anchor: Anchor::Pixel(point),
             }
         })
         .collect()
 }
 
-/// Draws the badge of `count` notes of an item at the top right of its place `rect`: their count, "1 note" or
-/// "3 notes", on a rounded patch of the accent colour with the theme's rim round it, in the room above the item's title
-/// and over its corner, cut where the item is cut. Gives back its rect.
-fn draw_badge(ui: &egui::Ui, rect: egui::Rect, count: usize) -> egui::Rect {
+/// Where the pins of a view's notes were placed, kept in the context's memory under the view's own id: for the
+/// camera, the picking and whether it was ready ([`Picking::ready`]), the size of the view and the points they were
+/// placed for, each pin's offset from the view's top left, or none for one hidden. A view rests while nothing in it
+/// moves (canvas #22), and its pins with it: a pass that draws it as the last did casts no ray.
+#[derive(Clone)]
+struct PinsPlaced {
+    pose: Pose,
+    picking: Weak<Picking>,
+    ready: bool,
+    size: egui::Vec2,
+    anchors: Vec<Anchored>,
+    shown: Vec<Option<egui::Vec2>>,
+}
+
+/// A point of a scene a note is at, and the node whose space it is in, if any.
+type Anchored = ([f64; 3], Option<Id>);
+
+/// Draws a pin over the 3D view `view` for each point of its scene that `notes` are at, as an image's pin is drawn
+/// ([`draw_pin`]), at the spot of the view where the point shows through its camera, cut at the view's edges. A point
+/// off the view, behind the camera, hidden by a surface in front of it by more than [`crate::picks::PIN_TOLERANCE`]
+/// of its distance, or in a node the scene has no more, has no pin ([`View::pins`]); a point it shows again, as the
+/// camera turns, has its pin again. No pin shows while the picking waits for the hierarchy of a large model's copy,
+/// which the views keep busy for, so that the pass that finds it there places them. Where each pin goes is kept under
+/// `salt` ([`PinsPlaced`]). Gives back the pins drawn, in the order of their first notes, the later drawn over the
+/// earlier.
+fn draw_scene_pins(ui: &egui::Ui, notes: &[&Note], view: &View, salt: egui::Id) -> Vec<Pin> {
+    let Some(picking) = &view.picking else {
+        return Vec::new();
+    };
+    let mut at: Vec<(Anchored, u64)> = Vec::new();
+    for note in notes {
+        let Some(point) = note.at else {
+            continue;
+        };
+        let anchor = (point, note.node.clone());
+        match at.iter_mut().find(|(seen, _)| *seen == anchor) {
+            Some((_, latest)) => *latest = (*latest).max(note.note),
+            None => at.push((anchor, note.note)),
+        }
+    }
+    let anchors: Vec<Anchored> = at.iter().map(|(anchor, _)| anchor.clone()).collect();
+    let size = view.place.size();
+    let ready = picking.ready();
+    let kept = ui
+        .data(|data| data.get_temp::<PinsPlaced>(salt))
+        .filter(|kept| {
+            kept.pose == view.pose
+                && Weak::ptr_eq(&kept.picking, &Arc::downgrade(picking))
+                && kept.ready == ready
+                && kept.size == size
+                && kept.anchors == anchors
+        });
+    let shown = match kept {
+        Some(kept) => kept.shown,
+        None => {
+            let shown: Vec<Option<egui::Vec2>> = view
+                .pins(&anchors)
+                .into_iter()
+                .map(|pin| pin.map(|pin| pin - view.place.min))
+                .collect();
+            ui.data_mut(|data| {
+                data.insert_temp(
+                    salt,
+                    PinsPlaced {
+                        pose: view.pose,
+                        picking: Arc::downgrade(picking),
+                        ready,
+                        size,
+                        anchors,
+                        shown: shown.clone(),
+                    },
+                );
+            });
+            shown
+        }
+    };
+    let painter = ui.painter().with_clip_rect(view.place);
+    at.into_iter()
+        .zip(shown)
+        .filter_map(|(((point, node), latest), shown)| {
+            let centre = view.place.min + shown?;
+            Some(Pin {
+                rect: draw_pin(ui, &painter, centre, latest),
+                anchor: Anchor::Scene(point, node),
+            })
+        })
+        .collect()
+}
+
+/// Where an item's notes' badge goes ([`draw_badge`]): by `drawn`, what the item drew, from the top of its place, the
+/// box its mark frames (canvas #59), and within `place`, the item's place; beside that box only where `beside` holds,
+/// which it does not for an item drawn within its clip edges, as they cut what it draws at fractions of the box.
+#[derive(Debug, Clone, Copy)]
+struct Badge {
+    drawn: egui::Rect,
+    place: egui::Rect,
+    beside: bool,
+}
+
+/// The room a badge beside an item leaves between it and the line of a mark's frame round the item, in points.
+const BADGE_CLEAR: f32 = 2.0;
+
+/// How far a badge beside an item stands off what the item drew, in points ([`draw_badge`]): clear of a mark's frame
+/// round it, whose line runs [`FRAME_OFF`] off it, half its width to each side ([`frame_width`]), by [`BADGE_CLEAR`].
+fn badge_gap(visuals: &egui::Visuals) -> f32 {
+    FRAME_OFF.x + frame_width(visuals) / 2.0 + BADGE_CLEAR
+}
+
+/// Draws the badge of `count` notes of an item where `at` says: beside the top right of what the item drew, clear of
+/// its mark's frame, so that it sits by the item and covers none of it, where the item's place leaves the room and
+/// its clip edges do not forbid it; over that corner otherwise, as on an item that fills its place; and never further
+/// left than the place begins. Their count, "1 note" or "3 notes", on a rounded patch of the accent colour with the
+/// theme's rim round it, in the room above the item's title, cut where the item is cut. Gives back its rect.
+fn draw_badge(ui: &egui::Ui, at: Badge, count: usize) -> egui::Rect {
     let accent = ui.visuals().selection.stroke.color;
     let rim = ui.visuals().extreme_bg_color;
     let words = if count == 1 {
@@ -1862,8 +2229,14 @@ fn draw_badge(ui: &egui::Ui, rect: egui::Rect, count: usize) -> egui::Rect {
     let painter = ui.painter();
     let galley = painter.layout_no_wrap(words, egui::TextStyle::Small.resolve(ui.style()), rim);
     let size = galley.size() + 2.0 * BADGE_PAD;
+    let beside = at.drawn.right() + badge_gap(ui.visuals());
+    let left = if at.beside && beside + size.x + 1.0 <= at.place.right() {
+        beside
+    } else {
+        at.drawn.right() - size.x - 1.0
+    };
     let badge = egui::Rect::from_min_size(
-        egui::pos2(rect.right() - size.x - 1.0, rect.top() + 1.0),
+        egui::pos2(left.max(at.place.left()), at.place.top() + 1.0),
         size,
     );
     painter.rect(
@@ -1899,17 +2272,21 @@ fn notes_words(notes: &[&Note], mark: Option<&str>) -> String {
     lines.join("\n")
 }
 
-/// Draws the badge of the notes on `item`, drawn at `rect`, that no pin shows ([`draw_badge`]): those on the item as a
-/// whole, and those at a point past the pixels of the image it shows now, or on an item that shows no image now. A
-/// note at a pixel of an image whose picture is not there, or is out of sight, shows in neither, and its pin comes
-/// with the picture. On a page that takes input, the pointer over a pin or the badge shows its notes' words, over a
-/// pin before those of a mark there, and in the window a click on one opens the panel of notes with its place picked,
-/// and runs no `do` of the item ([`Controls::pick`]); on the stand-in's page, it does nothing.
+/// Draws the badge of the notes on `item`, where `badge_at` says, of the notes that no pin shows ([`draw_badge`]):
+/// those on the item as a whole, those at a point past the pixels of the image it shows now, or on an item that shows
+/// no image now, and those at a point of a scene in a node the scene has no more, at a point no place of the scene
+/// stands at, its numbers past what the GPU's hold or carried there by its node, or on an item that shows no scene now
+/// (canvas #23). A note at a pixel of an image whose picture is not there, or is out of sight, shows in neither, and
+/// its pin comes with the picture; so does a note at a point of a scene, whose pin comes with the view's picture, and
+/// hides while the point does ([`draw_scene_pins`]). On a page that takes input, the pointer over a pin or the badge
+/// shows its notes' words, over a pin before those of a mark there, and in the window a click on one opens the panel of
+/// notes with its place picked, and runs no `do` of the item ([`Controls::pick`]); on the stand-in's page, it does
+/// nothing.
 fn draw_notes(
     ui: &mut egui::Ui,
     item: &HeldItem,
-    rect: egui::Rect,
-    image: Option<&Picture<'_>>,
+    badge_at: Badge,
+    (image, scene): (Option<&Picture<'_>>, Option<&Viewed>),
     controls: &mut Controls<'_>,
 ) {
     let notes: Vec<&Note> = controls.notes_on(&item.id).to_vec();
@@ -1918,44 +2295,67 @@ fn draw_notes(
         _ => None,
     };
     let within = |[x, y]: [u32; 2]| pixels.is_some_and(|[width, height]| x < width && y < height);
+    // The ids of the scene's nodes, groups' and what they hold, for the notes in the space of one.
+    let mut nodes: HashSet<&Id> = HashSet::new();
+    let is_scene = if let HeldContent::Scene { nodes: held, .. } = &item.content {
+        symbios_canvas_protocol::scene::walk_nodes(held, &mut |node| {
+            nodes.extend(node.id.as_ref());
+        });
+        true
+    } else {
+        false
+    };
+    let in_scene = |node: Option<&Id>| is_scene && node.is_none_or(|node| nodes.contains(node));
+    // A point whose numbers 32-bit floats do not hold, or that its node's place carries past them, never has a pin.
+    let picking = scene.and_then(|viewed| viewed.view.picking.as_deref());
+    let stands = |at: [f64; 3], node: Option<&Id>| {
+        crate::picks::scene_point(at).is_finite()
+            && picking.is_none_or(|picking| picking.anchor(at, node).is_some())
+    };
     let badged: Vec<&Note> = notes
         .iter()
-        .filter(|note| note.point.is_none_or(|point| !within(point)))
+        .filter(|note| match (note.point, note.at) {
+            (Some(point), _) => !within(point),
+            (None, Some(at)) => !in_scene(note.node.as_ref()) || !stands(at, note.node.as_ref()),
+            (None, None) => true,
+        })
         .copied()
         .collect();
     let live = controls.takes_input();
-    if let Some(picture) = image.filter(|_| live) {
-        for pin in &picture.pins {
+    let pinned = match (image, scene) {
+        (Some(picture), _) => Some((picture.pins.as_slice(), picture.place, picture.marked)),
+        (None, Some(viewed)) => Some((viewed.pins.as_slice(), viewed.view.place, None)),
+        (None, None) => None,
+    };
+    if let Some((pins, place, marked)) = pinned.filter(|_| live) {
+        for (index, pin) in pins.iter().enumerate() {
             let at: Vec<&Note> = notes
                 .iter()
-                .filter(|note| note.point == Some(pin.point))
+                .filter(|note| pin.anchor.holds(note))
                 .copied()
                 .collect();
             let response = ui
                 .interact(
-                    pin.rect.intersect(picture.place),
-                    controls.salt().with(("pin", item.id.as_str(), pin.point)),
+                    pin.rect.intersect(place),
+                    controls.salt().with(("pin", item.id.as_str(), index)),
                     // A drag too, so that a press on it reaches nothing under it, such as a slider.
                     egui::Sense::click_and_drag(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             let response = if response.hovered() {
-                response.on_hover_text(notes_words(&at, picture.marked))
+                response.on_hover_text(notes_words(&at, marked))
             } else {
                 response
             };
             if response.clicked() {
-                controls.pick(Spot {
-                    item: Some(item.id.clone()),
-                    point: Some(pin.point),
-                });
+                controls.pick(pin.anchor.spot(&item.id));
             }
         }
     }
     if badged.is_empty() {
         return;
     }
-    let badge = draw_badge(ui, rect, badged.len());
+    let badge = draw_badge(ui, badge_at, badged.len());
     if live {
         let response = ui
             .interact(
@@ -1972,21 +2372,18 @@ fn draw_notes(
             response
         };
         if response.clicked() {
-            controls.pick(Spot {
-                item: Some(item.id.clone()),
-                point: None,
-            });
+            controls.pick(Spot::on(Some(item.id.clone())));
         }
     }
 }
 
 /// Whether the title of `item` keeps room before its first line for the mark of the item's latest send
-/// ([`crate::heard::MARK_ROOM`]): that of an item that is no control but sends, by its `do` or by its links; a
-/// control's mark goes on its control. It keeps it on every page, a snapshot's too, so that a title starts and wraps
-/// where the window has it.
+/// ([`crate::heard::MARK_ROOM`]): that of an item that is no control but sends, by its `do`, by its links or by the
+/// `do` of a node of its scene (canvas #56); a control's mark goes on its control. It keeps it on every page, a
+/// snapshot's too, so that a title starts and wraps where the window has it.
 fn keeps_mark_room(item: &HeldItem) -> bool {
     !matches!(item.content, HeldContent::Control(_))
-        && (!item.actions.is_empty() || !item.links.is_empty())
+        && (!item.actions.is_empty() || !item.links.is_empty() || crate::controls::node_does(item))
 }
 
 /// Frames what a marked item drew, `rect`, from the top of its place, so that the person sees which one is meant
@@ -1994,8 +2391,10 @@ fn keeps_mark_room(item: &HeldItem) -> bool {
 /// it ([`FRAME_OFF`]), so that it hides nothing of the item, and nothing moves as the mark comes and goes. It is cut
 /// where the item is cut, but for the frame's own room to each side, which a row's gaps leave.
 fn draw_frame(ui: &egui::Ui, rect: egui::Rect) {
-    let accent = ui.visuals().selection.stroke;
-    let stroke = egui::Stroke::new(accent.width.max(1.0) * 2.0, accent.color);
+    let stroke = egui::Stroke::new(
+        frame_width(ui.visuals()),
+        ui.visuals().selection.stroke.color,
+    );
     let frame = egui::Rect::from_min_max(
         egui::pos2(rect.left() - FRAME_OFF.x, rect.top() + 4.0),
         rect.max + FRAME_OFF,
@@ -2012,6 +2411,11 @@ fn draw_frame(ui: &egui::Ui, rect: egui::Rect) {
         stroke,
         egui::StrokeKind::Middle,
     );
+}
+
+/// The width of the line of a marked item's frame ([`draw_frame`]), in points: twice egui's selection stroke.
+fn frame_width(visuals: &egui::Visuals) -> f32 {
+    visuals.selection.stroke.width.max(1.0) * 2.0
 }
 
 /// Draws an image's marks over it, as it is drawn at `place` from its `size` in pixels, and gives back the words of the
@@ -2198,8 +2602,10 @@ fn beside(drawn: egui::Rect, size: egui::Vec2, place: egui::Rect, ring: bool) ->
 }
 
 /// Draws an image's content in its place: the picture once it is ready, and until then a plain patch of its size
-/// that says it is loading. One that cannot be shown says why under its place.
-fn draw_image(ui: &mut egui::Ui, entry: &Entry, place: egui::Rect) {
+/// that says it is loading. One that cannot be shown says why on the patch, from its top left, wrapped to its width
+/// and cut at its edges, so that the words sit where the content would, and nothing below moves; gives back the words
+/// whole when the patch cut them, for the pointer over it to show ([`Shown::draw_whole`]).
+fn draw_image(ui: &mut egui::Ui, entry: &Entry, place: egui::Rect) -> Option<String> {
     match entry {
         Entry::Image(texture) => egui::Image::from_texture(texture).paint_at(ui, place),
         Entry::Loading => {
@@ -2216,10 +2622,22 @@ fn draw_image(ui: &mut egui::Ui, entry: &Entry, place: egui::Rect) {
         Entry::Failed { why, .. } => {
             ui.painter()
                 .rect_filled(place, 0.0, ui.visuals().faint_bg_color);
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("this content cannot be shown: {why}"),
+            let words = format!("this content cannot be shown: {why}");
+            let room = place.shrink2(FAILED_PAD);
+            let colour = ui.visuals().error_fg_color;
+            let galley = ui.painter().layout(
+                words.clone(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                colour,
+                room.width().max(0.0),
             );
+            let size = galley.size();
+            ui.painter()
+                .with_clip_rect(place.intersect(ui.clip_rect()))
+                .galley(room.min, galley, colour);
+            if size.x > room.width() + 0.5 || size.y > room.height() + 0.5 {
+                return Some(words);
+            }
         }
         // A content asked for as an image is made ready as nothing else.
         Entry::Text { .. }
@@ -2229,7 +2647,12 @@ fn draw_image(ui: &mut egui::Ui, entry: &Entry, place: egui::Rect) {
         | Entry::Code(_)
         | Entry::Draw(_) => {}
     }
+    None
 }
+
+/// The room between the patch of a content that cannot be shown and the words that say why, in points: as much as a
+/// loading patch leaves before its word.
+const FAILED_PAD: egui::Vec2 = egui::vec2(4.0, 2.0);
 
 /// What goes over an item's content once it is drawn, as [`draw_entry`] gives it back.
 enum Over {
@@ -2239,6 +2662,8 @@ enum Over {
     Links(styled::Linked),
     /// A drawing as the pass drew it, which a click and the pointer look at.
     Drawn(Placed),
+    /// A 3D view as the pass drew it, which a click looks at, and its notes' pins.
+    Scene(Viewed),
 }
 
 /// Draws the content of an item that is not an image ([`draw_image`]) as the window has it. Gives back, for a code
@@ -2812,6 +3237,7 @@ mod tests {
             pixels: 0,
             decoded: 0,
             animations: 0,
+            animation_names: Vec::new(),
             suns: 0,
             point_lights: 0,
             spot_lights: 0,
@@ -3951,6 +4377,8 @@ mod tests {
             time: 1.0,
             item: Some(Id::new(item).unwrap()),
             point,
+            at: None,
+            node: None,
             to: None,
             text: text.into(),
             event: None,
@@ -4056,19 +4484,24 @@ mod tests {
     }
 
     #[test]
-    fn an_items_notes_without_a_pin_are_a_badge_at_its_top_right_and_a_board_without_notes_draws_none()
+    fn an_items_notes_without_a_pin_are_a_badge_beside_what_it_draws_and_a_board_without_notes_draws_none()
      {
-        let text = |id: &str| {
-            item(serde_json::json!({
-                "id": id, "title": "A text",
-                "content": {"kind": "text", "hash": "00000000000000000000000000000000", "size": 3},
-            }))
-        };
-        let items = [text("first"), text("second")];
         let dir = TestDir::new("shown-note-badge");
         let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
-        let mut passes = Passes::new(store);
-        let (bare, _) = passes.pass(&items, egui::vec2(800.0, 600.0), FRAME, Vec::new());
+        let text = |id: &str| {
+            held(
+                &store,
+                id,
+                |hash, size| HeldContent::Text { hash, size },
+                b"three short words",
+            )
+        };
+        // Marked, so that its frame shows where the badge must stay clear of.
+        let mut marked = text("second");
+        marked.mark = true;
+        let items = [text("first"), marked];
+        let mut passes = Passes::new(store.clone());
+        let (bare, _) = passes.ready(&items, egui::vec2(800.0, 600.0));
         passes.notes = vec![
             note(1, "second", None, "one"),
             // A point on an item that is no image shows in the badge too.
@@ -4079,12 +4512,32 @@ mod tests {
         let (accent, _) = passes.colours();
 
         let second = places[&Id::new("second").unwrap()].rect;
+        // What the item drew, its title, its text and its caption, from the top of its place: the box a mark frames.
+        let drawn = words_drawn(&shapes)
+            .into_iter()
+            .filter(|(galley, at, _)| second.contains(*at) && !galley.text().ends_with("notes"))
+            .map(|(galley, at, _)| at.x + galley.size().x)
+            .fold(second.left(), f32::max);
+        assert!(
+            drawn < second.center().x,
+            "the item draws far less than its place: to {drawn} of {second:?}"
+        );
         let badges = filled(&shapes, accent);
         assert_eq!(badges.len(), 1, "{badges:?}");
+        // Beside it, past the line of its frame, half the line's 2 points past the frame's rect, and the room past
+        // that, from the top of its place.
+        let frames = stroked(&shapes, accent, 2.0);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let frame = frames[0].0;
         assert!(
-            (badges[0].right() - (second.right() - 1.0)).abs() < 0.01
-                && (badges[0].top() - (second.top() + 1.0)).abs() < 0.01,
-            "{:?} at the top right of {second:?}",
+            (frame.right() - (drawn + FRAME_OFF.x)).abs() < 0.1,
+            "{frame:?} round what the item drew, to {drawn}"
+        );
+        assert!(
+            (badges[0].left() - (frame.right() + 1.0 + BADGE_CLEAR)).abs() < 0.1
+                && (badges[0].top() - (second.top() + 1.0)).abs() < 0.01
+                && badges[0].right() < second.right(),
+            "{:?} beside what the item drew, clear of its frame {frame:?}, from the top of {second:?}",
             badges[0]
         );
         assert!(
@@ -4098,6 +4551,233 @@ mod tests {
             second.height(),
             "the badge takes no room"
         );
+    }
+
+    #[test]
+    fn a_note_at_a_point_of_a_scene_is_a_pin_where_it_shows_none_behind_a_box_and_in_the_badge_once_its_node_is_gone()
+     {
+        use bevy::math::Affine3A;
+        use bevy::prelude::{Cuboid, Mesh};
+
+        use crate::picks::{PickMesh, Picking, Sides, Surface};
+
+        let dir = TestDir::new("shown-scene-pins");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        // A box of 1 metre at the origin, its node `crate`, seen level from +z.
+        let scene = item(serde_json::json!({
+            "id": "view",
+            "content": {"kind": "scene", "size": [320, 200], "models": {},
+                "bounds": [[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+                "camera": {"yaw": 0, "pitch": 0, "distance": 5, "target": [0, 0, 0]},
+                "nodes": [{"id": "crate", "box": [1, 1, 1]}]},
+        }));
+        let picking = Picking {
+            surfaces: vec![Surface {
+                mesh: Arc::new(PickMesh::of(&Mesh::from(Cuboid::new(1.0, 1.0, 1.0))).unwrap()),
+                to_scene: Affine3A::IDENTITY,
+                node: Some(0),
+                mesh_name: None,
+                sides: Sides::Front,
+            }],
+            nodes: vec![(Id::new("crate").unwrap(), Affine3A::IDENTITY)],
+        };
+        let link = crate::views::Link::default();
+        let key = ViewKey {
+            session: Id::new("s1").unwrap(),
+            board: Id::new("plan").unwrap(),
+            item: Id::new("view").unwrap(),
+        };
+        crate::views::show_ready(&link, key, &scene.content, picking);
+        let mut passes = Passes::new(store.clone());
+        let (wake, _wakes) = mpsc::channel();
+        passes.loader = Loader::start(store, Waker::Headless(wake))
+            .unwrap()
+            .with_views(link);
+        passes
+            .shown
+            .on_board(&Id::new("s1").unwrap(), &Id::new("plan").unwrap());
+        let at = |number: u64, at: [f64; 3], node: Option<&str>| Note {
+            at: Some(at),
+            node: node.map(|node| Id::new(node).unwrap()),
+            ..note(number, "view", None, "here")
+        };
+        passes.notes = vec![
+            // On the box's front face: a pin at the middle of the view.
+            at(1, [0.0, 0.0, 0.5], Some("crate")),
+            // On its back face, behind it: no pin, and not in the badge.
+            at(2, [0.0, 0.0, -0.5], Some("crate")),
+            // In a node the scene has no more: in the badge.
+            at(3, [0.0, 0.0, 0.5], Some("gone")),
+            // On the scene as a whole: in the badge.
+            note(4, "view", None, "all of it"),
+            // At a point past what the GPU's numbers hold, which no place of the scene stands at: in the badge.
+            at(5, [1e39, 0.0, 0.0], None),
+        ];
+
+        let (shapes, places) = passes.pass(&[scene], egui::vec2(800.0, 600.0), FRAME, Vec::new());
+        let (accent, _) = passes.colours();
+
+        let item = places[&Id::new("view").unwrap()].rect;
+        let pins = discs(&shapes, accent);
+        assert_eq!(pins.len(), 1, "{pins:?}");
+        let view = pins[0].2;
+        assert!(
+            view.size() == egui::vec2(320.0, 200.0) && item.contains_rect(view),
+            "cut at the view's edges: {view:?} in {item:?}"
+        );
+        assert!((pins[0].0 - view.center()).length() < 0.01, "{pins:?}");
+        let words: Vec<String> = words_drawn(&shapes)
+            .into_iter()
+            .map(|(galley, _, _)| galley.text().to_owned())
+            .filter(|text| text.parse::<u64>().is_ok() || text.contains("note"))
+            .collect();
+        assert_eq!(
+            words,
+            ["1", "3 notes"],
+            "the pin's number, and the badge of the other three"
+        );
+        // The badge sits beside the top right of what the item drew, the view, and not at the far end of its place,
+        // which spans the board.
+        let badges = filled(&shapes, accent);
+        assert_eq!(badges.len(), 1, "{badges:?}");
+        assert!(item.width() > 2.0 * view.width(), "{item:?}");
+        let gap = badge_gap(&passes.ctx.global_style().visuals);
+        assert!(
+            (badges[0].left() - (view.right() + gap)).abs() < 0.1
+                && (badges[0].top() - (item.top() + 1.0)).abs() < 0.01,
+            "{:?} beside the top right of the view {view:?}, from the top of {item:?}",
+            badges[0]
+        );
+    }
+
+    #[test]
+    fn a_badge_goes_beside_what_an_item_drew_where_it_may_and_its_place_has_room_and_else_over_its_corner()
+     {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let place = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(400.0, 100.0));
+        let drawn = egui::Rect::from_min_size(place.min, egui::vec2(200.0, 80.0));
+        let narrow = egui::Rect::from_min_size(egui::pos2(10.0, 200.0), egui::vec2(20.0, 100.0));
+        let (mut badges, mut gap, mut accent) = (Vec::new(), 0.0, egui::Color32::TRANSPARENT);
+        let mut output = egui::Context::default().run_ui(input, |ui| {
+            let at = |drawn, place, beside| Badge {
+                drawn,
+                place,
+                beside,
+            };
+            badges = vec![
+                draw_badge(ui, at(drawn, place, true), 2),
+                draw_badge(ui, at(drawn, place, false), 2),
+                draw_badge(ui, at(place, place, true), 2),
+                draw_badge(ui, at(narrow, narrow, true), 2),
+            ];
+            gap = badge_gap(ui.visuals());
+            accent = ui.visuals().selection.stroke.color;
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(
+            filled(&output.shapes, accent),
+            badges,
+            "drawn where given back"
+        );
+        let size = badges[0].size();
+        assert!(
+            badges.iter().all(|badge| badge.size() == size),
+            "{badges:?}"
+        );
+        let near = |at: egui::Pos2, to: egui::Pos2| (at - to).length() < 0.01;
+        // Beside what the item drew, where its place has the room, from the top of the place.
+        assert!(
+            near(
+                badges[0].min,
+                egui::pos2(drawn.right() + gap, place.top() + 1.0)
+            ),
+            "{badges:?}"
+        );
+        // Over the corner of what it drew where it may not go beside it, as on an item drawn within its clip edges,
+        // and where its place leaves no room beside it, as on an item that fills its place.
+        assert!(
+            near(
+                badges[1].right_top(),
+                egui::pos2(drawn.right() - 1.0, place.top() + 1.0)
+            ),
+            "{badges:?}"
+        );
+        assert!(
+            near(
+                badges[2].right_top(),
+                egui::pos2(place.right() - 1.0, place.top() + 1.0)
+            ),
+            "{badges:?}"
+        );
+        // And never further left than the place begins, in one narrower than the badge.
+        assert!(size.x > narrow.width(), "{size:?}");
+        assert!(
+            near(badges[3].min, egui::pos2(narrow.left(), narrow.top() + 1.0)),
+            "{badges:?}"
+        );
+    }
+
+    #[test]
+    fn a_content_that_cannot_be_shown_says_why_on_its_patch_in_no_room_and_gives_back_the_words_a_small_patch_cuts()
+     {
+        let failed = Entry::Failed {
+            why: "one of the model's images, a PNG, does not decode; the canvas's log says why"
+                .to_owned(),
+            at: Instant::now(),
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let large = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(640.0, 420.0));
+        let small = egui::Rect::from_min_size(egui::pos2(10.0, 460.0), egui::vec2(60.0, 30.0));
+        let (mut given, mut moved) = ((None, None), egui::Vec2::ZERO);
+        let mut output = egui::Context::default().run_ui(input, |ui| {
+            let before = ui.cursor().min;
+            given = (
+                draw_image(ui, &failed, large),
+                draw_image(ui, &failed, small),
+            );
+            moved = ui.cursor().min - before;
+        });
+        output.textures_delta.clear();
+
+        assert_eq!(
+            moved,
+            egui::Vec2::ZERO,
+            "the words take no room after the patch"
+        );
+        let words = words_drawn(&output.shapes);
+        assert_eq!(words.len(), 2, "{words:?}");
+        let said = "this content cannot be shown: one of the model's images, a PNG, does not decode; the canvas's \
+                    log says why";
+        // On the large patch, from its top left, wrapped to its width, whole.
+        let (galley, at, clip) = &words[0];
+        assert_eq!(galley.text(), said);
+        assert_eq!(*at, large.min + FAILED_PAD);
+        assert!(
+            large.contains_rect(egui::Rect::from_min_size(*at, galley.size())),
+            "{:?} at {at:?} on {large:?}",
+            galley.size()
+        );
+        assert_eq!(*clip, large);
+        assert_eq!(given.0, None, "the large patch holds its words whole");
+        // On the small one, cut at its edges, and given back whole for the pointer over it.
+        let (galley, at, clip) = &words[1];
+        assert_eq!(*at, small.min + FAILED_PAD);
+        assert!(galley.size().y > small.height(), "{:?}", galley.size());
+        assert_eq!(*clip, small);
+        assert_eq!(given.1.as_deref(), Some(said));
     }
 
     #[test]
@@ -4215,6 +4895,271 @@ mod tests {
         assert!(
             framed(serde_json::json!({"count": 0})).is_empty(),
             "a value the board lacks gives none, which frames nothing"
+        );
+    }
+
+    #[test]
+    fn an_item_is_drawn_only_within_its_clip_edges_title_caption_and_frame_too_and_nothing_where_they_cross()
+     {
+        let button = |live: serde_json::Value| {
+            item(serde_json::json!({
+                "id": "go", "title": "A title above", "caption": "and a caption below", "mark": true,
+                "content": {"kind": "button", "label": "The button's own words", "value": "count"},
+                "live": live,
+            }))
+        };
+        let values = serde_json::json!({"count": 0, "top": 0.25});
+        let (whole, visuals, _) =
+            drawn_laid_out(&[button(serde_json::json!({}))], None, values.clone());
+        // The box, the rect the frame goes round, off it by the frame's own room.
+        let frames = stroked(&whole, visuals.selection.stroke.color, 2.0);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let frame = frames[0].0;
+        let bounds = egui::Rect::from_min_max(
+            egui::pos2(frame.left() + FRAME_OFF.x, frame.top() - 4.0),
+            frame.max - FRAME_OFF,
+        );
+        // The clips of the shapes the item draws with `live`: the same shapes as drawn whole, each cut.
+        let cut = |live: serde_json::Value| -> Vec<egui::Rect> {
+            let (shapes, _, _) = drawn_laid_out(&[button(live.clone())], None, values.clone());
+            assert_eq!(shapes.len(), whole.len(), "{live}");
+            shapes
+                .iter()
+                .zip(&whole)
+                .map(|(cut, whole)| {
+                    assert_eq!(cut.shape, whole.shape, "{live}: drawn as it is whole");
+                    cut.clip_rect
+                })
+                .collect()
+        };
+        let edges = |left: f32, top: f32, right: f32, bottom: f32| {
+            let clip = Clip {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            whole
+                .iter()
+                .map(|shape| shape.clip_rect.intersect(clip.of(bounds)))
+                .collect::<Vec<_>>()
+        };
+        let drawn = |clips: &[egui::Rect]| clips.iter().filter(|clip| clip.is_positive()).count();
+
+        // Clipped at 0.5 on the right: its left half, title, words, caption and frame alike.
+        let left_half = cut(serde_json::json!({"clip_right": 0.5}));
+        assert_eq!(left_half, edges(0.0, 0.0, 0.5, 1.0));
+        assert!(
+            left_half
+                .iter()
+                .all(|clip| clip.right() <= bounds.center().x + 0.01),
+            "{left_half:?} past {bounds:?}"
+        );
+        assert_eq!(drawn(&left_half), whole.len(), "every shape shows a part");
+        // By a value: from a quarter down.
+        assert_eq!(
+            cut(serde_json::json!({"clip_top": {"value": "top"}})),
+            edges(0.0, 0.25, 1.0, 1.0)
+        );
+        // At 0 and 1, past them, or with no value, the box's own edges cut nothing, the frame off the box neither.
+        let clips: Vec<egui::Rect> = whole.iter().map(|shape| shape.clip_rect).collect();
+        for live in [
+            serde_json::json!({"clip_left": 0, "clip_right": 1}),
+            serde_json::json!({"clip_left": -3, "clip_top": -1, "clip_right": 7, "clip_bottom": 2}),
+            serde_json::json!({"clip_left": {"value": "lost"}}),
+        ] {
+            assert_eq!(cut(live.clone()), clips, "{live}: whole");
+        }
+        // A left edge at the right one, or past it, draws nothing; so does a top past the bottom.
+        for live in [
+            serde_json::json!({"clip_left": 1}),
+            serde_json::json!({"clip_left": 0.7, "clip_right": 0.3}),
+            serde_json::json!({"clip_top": 0.9, "clip_bottom": {"value": "top"}}),
+        ] {
+            assert_eq!(drawn(&cut(live.clone())), 0, "{live}: nothing");
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_part_of_an_item_its_clip_edges_cut_away_reaches_the_item_under_it_in_layers()
+    {
+        let dir = TestDir::new("shown-clip-click");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let (wake, _wakes) = mpsc::channel();
+        let loader = Loader::start(store, Waker::Headless(wake)).unwrap();
+        let pick = |id: &str, live: serde_json::Value| {
+            item(serde_json::json!({
+                "id": id, "content": {"kind": "button", "label": "Pick this one, please"},
+                "do": [{"send": "picked"}], "live": live,
+            }))
+        };
+        let items = [
+            pick("under", serde_json::json!({})),
+            pick("over", serde_json::json!({"clip_left": {"value": "wipe"}})),
+        ];
+        let layout: Node = serde_json::from_value(
+            serde_json::json!({"layers": [{"item": "under"}, {"item": "over"}]}),
+        )
+        .unwrap();
+        let values: State = serde_json::from_value(serde_json::json!({"wipe": 0.5})).unwrap();
+        let ctx = egui::Context::default();
+        let mut shown = Shown::default();
+        let mut time = 0.0;
+        // One pass with `events`: the items whose `do` it ran, and where `over` was drawn.
+        let mut pass = |events: Vec<egui::Event>| -> (Vec<String>, egui::Rect) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..egui::RawInput::default()
+            };
+            time += 1.0 / 60.0;
+            let mut drawn = None;
+            ctx.run_ui(input, |ui| {
+                let mut controls = Controls::live(&values, egui::Id::new("bench"));
+                shown.draw(ui, &items, Some(&layout), &loader, &mut controls);
+                drawn = Some(controls.finish());
+            })
+            .drop_without_applying_deltas();
+            let drawn = drawn.unwrap();
+            let ran = drawn
+                .runs
+                .iter()
+                .filter_map(|run| match &run.trigger {
+                    crate::actions::Trigger::Item { item, .. } => Some(item.to_string()),
+                    _ => None,
+                })
+                .collect();
+            (ran, drawn.places[&Id::new("over").unwrap()].rect)
+        };
+        // The first pass draws the box; the next takes the pointer within its edges.
+        pass(Vec::new());
+        let (_, button) = pass(Vec::new());
+        let mut click = |at: egui::Pos2| -> Vec<String> {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut ran = pass(vec![egui::Event::PointerMoved(at)]).0;
+            ran.extend(pass(vec![press(true)]).0);
+            ran.extend(pass(vec![press(false)]).0);
+            ran.extend(pass(vec![egui::Event::PointerGone]).0);
+            ran
+        };
+
+        let y = button.center().y;
+        assert_eq!(
+            click(egui::pos2(button.left() + button.width() * 0.25, y)),
+            ["under"],
+            "the cut-away left of `over`: `under` takes it"
+        );
+        assert_eq!(
+            click(egui::pos2(button.left() + button.width() * 0.75, y)),
+            ["over"],
+            "the right of `over`, which shows"
+        );
+    }
+
+    #[test]
+    fn a_clipped_item_fading_out_keeps_no_click_from_what_lies_under_the_part_its_edges_cut_away() {
+        let dir = TestDir::new("shown-clip-leaving");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let (wake, _wakes) = mpsc::channel();
+        let loader = Loader::start(store, Waker::Headless(wake)).unwrap();
+        let pick = |id: &str, live: serde_json::Value| {
+            item(serde_json::json!({
+                "id": id, "content": {"kind": "button", "label": "Pick this one, please"},
+                "do": [{"send": "picked"}], "live": live,
+            }))
+        };
+        let items = [
+            pick("under", serde_json::json!({})),
+            pick(
+                "over",
+                serde_json::json!({"clip_left": {"value": "wipe"}, "shown": {"value": "on"}}),
+            ),
+        ];
+        let layout: Node = serde_json::from_value(
+            serde_json::json!({"layers": [{"item": "under"}, {"item": "over"}]}),
+        )
+        .unwrap();
+        // A fade of ten seconds, which the clicks below fall well within.
+        let transitions: Vec<symbios_canvas_protocol::track::Transition> = serde_json::from_value(
+            serde_json::json!([{"item": "over", "property": "shown", "secs": 10}]),
+        )
+        .unwrap();
+        let shown_values: State =
+            serde_json::from_value(serde_json::json!({"wipe": 0.5, "on": true})).unwrap();
+        let hidden_values: State =
+            serde_json::from_value(serde_json::json!({"wipe": 0.5, "on": false})).unwrap();
+        let ctx = egui::Context::default();
+        let mut shown = Shown::default();
+        let mut time = 0.0;
+        // One pass with `events` and `values`: the items whose `do` it ran, and where `under` was drawn.
+        let mut pass = |events: Vec<egui::Event>, values: &State| -> (Vec<String>, egui::Rect) {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(time),
+                events,
+                ..egui::RawInput::default()
+            };
+            let now = time;
+            time += 1.0 / 60.0;
+            let mut drawn = None;
+            ctx.run_ui(input, |ui| {
+                let mut controls = Controls::live(values, egui::Id::new("bench"))
+                    .with_transitions(&transitions, now);
+                shown.draw(ui, &items, Some(&layout), &loader, &mut controls);
+                drawn = Some(controls.finish());
+            })
+            .drop_without_applying_deltas();
+            let drawn = drawn.unwrap();
+            let ran = drawn
+                .runs
+                .iter()
+                .filter_map(|run| match &run.trigger {
+                    crate::actions::Trigger::Item { item, .. } => Some(item.to_string()),
+                    _ => None,
+                })
+                .collect();
+            (ran, drawn.places[&Id::new("under").unwrap()].rect)
+        };
+        pass(Vec::new(), &shown_values);
+        let (_, button) = pass(Vec::new(), &shown_values);
+        // Hidden: it starts to fade out, over `under`, cut at the middle of its box.
+        pass(Vec::new(), &hidden_values);
+        let mut click = |at: egui::Pos2| -> Vec<String> {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut ran = pass(vec![egui::Event::PointerMoved(at)], &hidden_values).0;
+            ran.extend(pass(vec![press(true)], &hidden_values).0);
+            ran.extend(pass(vec![press(false)], &hidden_values).0);
+            ran.extend(pass(vec![egui::Event::PointerGone], &hidden_values).0);
+            ran
+        };
+
+        let y = button.center().y;
+        assert_eq!(
+            click(egui::pos2(button.left() + button.width() * 0.25, y)),
+            ["under"],
+            "the part of `over` its edges cut away covers nothing as it fades"
+        );
+        assert_eq!(
+            click(egui::pos2(button.left() + button.width() * 0.75, y)),
+            Vec::<String>::new(),
+            "the part that shows, fading, takes the click and runs nothing"
         );
     }
 
@@ -4621,6 +5566,104 @@ mod tests {
     }
 
     #[test]
+    fn layers_whose_places_reach_past_their_room_are_narrowed_to_it_keeping_their_shape_and_register()
+     {
+        let items = buttons(&[
+            "map".to_owned(),
+            "pin".to_owned(),
+            "tag".to_owned(),
+            "under".to_owned(),
+            "after".to_owned(),
+        ]);
+        // Reaching 1,600 points across, on a board of 800: each `at` and `size` at half.
+        let layout = serde_json::json!({"column": [
+            {"layers": [
+                {"item": "map", "size": [1200, 400]},
+                {"item": "pin", "at": [1000, 300], "size": [600, 200]},
+                {"item": "tag", "at": [400, 40]},
+                {"item": "under"}
+            ]},
+            {"item": "after"}
+        ]});
+
+        let drawn = places(&items, layout, serde_json::json!({"presses": 0}), false);
+
+        let place = |name: &str| drawn[&Id::new(name).unwrap()].rect;
+        assert_eq!(place("map").min, egui::Pos2::ZERO);
+        assert_eq!(place("map").width(), 600.0, "its size at half");
+        assert_eq!(
+            place("pin").min,
+            egui::pos2(500.0, 150.0),
+            "its `at` at half"
+        );
+        assert_eq!(place("pin").width(), 300.0);
+        assert_eq!(
+            place("pin").right(),
+            800.0,
+            "the farthest reach at the board's edge"
+        );
+        assert_eq!(place("tag").min, egui::pos2(200.0, 20.0));
+        assert_eq!(place("tag").width(), 600.0, "to the place's right edge");
+        assert_eq!(
+            place("under").width(),
+            800.0,
+            "a node with neither fills the narrowed place"
+        );
+        // The place is as tall as its tallest node narrowed, the pin's bottom at 250, and what follows below it.
+        assert!(place("after").top() >= 250.0, "{:?}", place("after"));
+        assert!(place("after").top() < 270.0, "{:?}", place("after"));
+
+        // Layers within their room are never enlarged.
+        let layout =
+            serde_json::json!({"layers": [{"item": "map", "at": [100, 0], "size": [300, 100]}]});
+        let drawn = places(&items, layout, serde_json::json!({"presses": 0}), false);
+        let map = drawn[&Id::new("map").unwrap()].rect;
+        assert_eq!((map.min, map.width()), (egui::pos2(100.0, 0.0), 300.0));
+    }
+
+    #[test]
+    fn the_8_points_above_an_item_narrow_with_the_layers_it_is_in_so_that_a_place_sized_for_it_still_holds_it()
+     {
+        let items = buttons(&["map".to_owned(), "pin".to_owned(), "after".to_owned()]);
+        // How far below the top of its item each button is drawn: the space above the item.
+        let spaces = |layout: serde_json::Value| -> Vec<f32> {
+            let (_, _, drawn) =
+                drawn_laid_out(&items, Some(layout), serde_json::json!({"presses": 0}));
+            ["map", "pin", "after"]
+                .into_iter()
+                .map(|name| {
+                    let id = Id::new(name).unwrap();
+                    drawn.places[&id].rect.top() - drawn.items[&id].rect.top()
+                })
+                .collect()
+        };
+        // Within a 16th of a point, as egui rounds where it places what it draws.
+        let near = |spaces: &[f32], expected: [f32; 3]| {
+            spaces
+                .iter()
+                .zip(expected)
+                .all(|(space, expected)| (space - expected).abs() <= 1.0 / 16.0)
+        };
+        let layout = |reach: u32| {
+            serde_json::json!({"column": [
+                {"layers": [
+                    {"item": "map", "size": [reach, 100]},
+                    {"item": "pin", "at": [100, 10]}
+                ]},
+                {"item": "after"}
+            ]})
+        };
+
+        // Reaching 2,000 points across, on a board of 800: at 0.4, the pin with the map, and what follows the
+        // layers not at all.
+        let narrowed = spaces(layout(2000));
+        assert!(near(&narrowed, [3.2, 3.2, 8.0]), "{narrowed:?}");
+        // Layers within their room keep the 8 points.
+        let within = spaces(layout(400));
+        assert!(near(&within, [8.0, 8.0, 8.0]), "{within:?}");
+    }
+
+    #[test]
     fn a_drawing_a_track_moves_is_made_ready_once_and_never_again_as_its_clock_moves() {
         let dir = TestDir::new("shown-tracked");
         let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
@@ -4709,5 +5752,29 @@ mod tests {
             "nothing more was asked of the loaders"
         );
         assert_eq!(shown.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_title_keeps_room_for_the_send_mark_of_an_item_that_sends_by_its_do_its_links_or_its_scenes_nodes()
+     {
+        let scene = |node: serde_json::Value| {
+            item(
+                serde_json::json!({"id": "view", "title": "The stand", "content": {
+                    "kind": "scene", "nodes": [{"group": [node], "id": "cart"}],
+                    "models": {}, "bounds": [[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]]
+                }}),
+            )
+        };
+        let plain = scene(serde_json::json!({"box": [1, 1, 1]}));
+        assert!(!keeps_mark_room(&plain));
+        let mut sends = plain.clone();
+        sends.actions = serde_json::from_value(serde_json::json!([{"send": "spot"}])).unwrap();
+        assert!(keeps_mark_room(&sends));
+        assert!(
+            keeps_mark_room(&scene(
+                serde_json::json!({"box": [1, 1, 1], "id": "crate", "do": [{"send": "crate"}]})
+            )),
+            "a node's `do` sends as the item's"
+        );
     }
 }

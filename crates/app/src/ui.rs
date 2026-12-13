@@ -1869,6 +1869,7 @@ mod tests {
                 notes::Spot {
                     item: Some(id("intro")),
                     point: None,
+                    ..notes::Spot::default()
                 },
                 None,
             )
@@ -1917,6 +1918,8 @@ mod tests {
                 note: 2,
                 item: None,
                 point: None,
+                at: None,
+                node: None,
                 text: "No, less shine here.".into()
             }
         );
@@ -2018,6 +2021,7 @@ mod tests {
                 notes::Spot {
                     item: Some(id("small")),
                     point: Some([50, 40]),
+                    ..notes::Spot::default()
                 },
                 None,
             )
@@ -2187,6 +2191,7 @@ mod tests {
                 notes::Spot {
                     item: Some(id("level")),
                     point: None,
+                    ..notes::Spot::default()
                 },
                 None,
             )

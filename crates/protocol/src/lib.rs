@@ -134,32 +134,32 @@ pub use draw::{Drawing, Geometry, Shape, read_draw};
 pub use event::{By, Event, EventKind, Point};
 pub use expression::{Expression, Live, Operator, board_expression_problem, live_problems};
 pub use feed::{Feed, check_chat_line, check_say};
-pub use hash::{ContentHash, HashError};
+pub use hash::{ContentHash, ContentHasher, HashError};
 pub use id::{Id, IdError};
 pub use item::{
-    Cell, Content, HeldContent, HeldItem, ImageFormat, Item, KINDS_WITH_DO, Kind, Links, Mark,
-    SharedCells, StoredTable, board_marks_problem, check_label, check_marks, check_marks_kind,
-    content_cap_failure, past_board_marks, read_table,
+    Cell, Content, HeldContent, HeldItem, ImageFormat, Item, KINDS_WITH_DO, Kind, Links, Lists,
+    Mark, SharedCells, StoredTable, board_marks_problem, check_label, check_marks,
+    check_marks_kind, content_cap_failure, past_board_marks, read_table,
 };
 pub use layout::{Node, Part, page_failure, page_problems};
 pub use line::read_line;
 pub use moment::{MAX_BAND_CHARS, MAX_MOMENTS, Moment, check_moments, check_moments_on};
-pub use note::{Note, check_note};
+pub use note::{Note, NotePlace, check_note};
 pub use patch::{Change, ItemSet, check_layouts_len};
 pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_path, state_dir};
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
-    BoardSound, BoardSummary, ChimeStatus, ClockRead, ContentKept, ContentLacking, EventPage,
-    Front, ItemRemoved, ItemWritten, LayoutWritten, Listening, NoteAdded, NoteList, NoteRemoved,
-    Said, SnapshotFrame, SnapshotSaved, SnapshotTaken, SoundDevice, SoundSettings, SoundStatus,
-    StateRead, StateWritten, Status, Watching, WindowStatus,
+    BoardSound, BoardSummary, ChimeStatus, ClockRead, ContentKept, ContentLacking, ContentPartKept,
+    EventPage, Front, ItemRemoved, ItemWritten, LayoutWritten, Listening, NoteAdded, NoteList,
+    NoteRemoved, Said, SnapshotFrame, SnapshotSaved, SnapshotTaken, SoundDevice, SoundSettings,
+    SoundStatus, StateRead, StateWritten, Status, Watching, WindowStatus,
 };
 pub use request::{Call, Request, Size, read_call};
 pub use scene::{
     CameraAt, CameraField, CameraValue, Ground, GroundDisc, LightKind, ModelFacts, ModelFile,
-    ModelFiles, ModelFormat, ModelLights, ModelLightsWith, NodeGeometry, Scene, SceneCamera,
-    SceneNode, board_costs_past, board_decoded_failure, board_scenes_failure, board_scenes_problem,
-    no_files, read_model,
+    ModelFiles, ModelFormat, ModelLights, ModelLightsWith, NodeAnimation, NodeGeometry, Scene,
+    SceneCamera, SceneNode, board_costs_past, board_decoded_failure, board_scenes_failure,
+    board_scenes_problem, check_model_size, no_files, read_model,
 };
 pub use sound::{
     ChimeKind, Sound, SoundFacts, SoundFormat, SoundSource, SoundTransport, Tone, ToneShape,
@@ -173,16 +173,37 @@ pub use stand_in::Step;
 pub use state::{
     State, StateType, StateValue, check_state_change, check_state_len, state_problems,
 };
-pub use track::{Ease, Track, Transition, track_problems};
+pub use track::{Ease, SceneOf, Track, Transition, track_problems};
 
 /// The protocol version. The app compares it on every request and refuses a client that speaks another, with a
 /// hint; the command line compares it with what `status` reports. `status` and `stop` are answered whatever the
 /// version, so a command line from another build can always see and stop a running canvas.
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// The most bytes one piece of content may hold: an image's file, a text, a table written as JSON. Past it, a put
-/// is refused with [`Code::TooLarge`]. A snapshot's PNG is held to it too.
+/// The most bytes one piece of content may hold when it travels in one call: the bytes of a `content_put`, of one
+/// part of a `content_part`, and an item's content carried inline, such as an image's file, a text, a table written as
+/// JSON. A text, a Markdown source, a table, a styled text, a code view and a drawing hold no more in the store
+/// either, as their caps of cells, spans, lines and points bind well before it and their JSON costs many times its
+/// size as it is read; and neither does a model's JSON, a `.gltf` or a GLB's JSON chunk. Past it, a put is refused
+/// with [`Code::TooLarge`]. A snapshot's PNG is held to it too, as it travels in its answer.
 pub const MAX_CONTENT_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most bytes a content put in parts may hold (canvas #60): a picture's file, a sound's, a model's (a GLB or a
+/// `.gltf`) and a file beside a glTF, sent with `content_part` in parts of at most [`MAX_CONTENT_BYTES`] each. Each of
+/// those kinds may hold up to it in the store, and is checked as its kind is; the rest keep to
+/// [`MAX_CONTENT_BYTES`]. Past it, a put is refused with [`Code::TooLarge`].
+pub const MAX_PARTED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The most contents the canvas puts in parts at once, each reserving its whole size in the store until it ends or is
+/// dropped: a fifth put's first part is refused with [`Code::TooLarge`], so that clients that start puts and never end
+/// them cannot hold the store's room.
+pub const MAX_OPEN_PUTS: usize = 4;
+
+/// How long a put in parts waits for its next part, in seconds. A put whose client sent no part for that long is
+/// dropped, with the bytes it holds and the room it reserves, at the next put of any kind: a `content_put`, a part of
+/// any `content_part`, or a content an `item_put`, a `board_apply` or a `board_patch` carries. A client that keeps
+/// sending parts keeps its put, however slowly it sends.
+pub const MAX_PART_IDLE_SECS: u64 = 600;
 
 /// The widest and the tallest image the canvas shows, in pixels. Past it, a put is refused with [`Code::TooLarge`].
 pub const MAX_IMAGE_SIDE: u32 = 16_384;
@@ -192,21 +213,23 @@ pub const MAX_IMAGE_SIDE: u32 = 16_384;
 pub const MAX_IMAGE_PIXELS: u64 = 50_000_000;
 
 /// The most bytes the canvas's store keeps in all: every content its boards show, and every content put for them,
-/// each kept once. Past it, a put of new content is refused with [`Code::StoreFull`].
-pub const MAX_STORE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// each kept once, and the whole size of each put in parts under way. Sixty-four contents of [`MAX_PARTED_BYTES`]
+/// (owner, canvas #60): nothing is collected yet, so a store of 2 GiB would be full after some eight large models.
+/// Past it, a put of new content is refused with [`Code::StoreFull`].
+pub const MAX_STORE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-/// The longest call line the canvas reads: an `item_put`, a `content_put`, a `board_apply` or a `board_patch`
-/// carrying an image at [`MAX_CONTENT_BYTES`] in base64, with a mebibyte to spare for the rest of it, or a
+/// The longest call line the canvas reads: an `item_put`, a `content_put`, a `content_part`, a `board_apply` or a
+/// `board_patch` carrying an image or a part at [`MAX_CONTENT_BYTES`] in base64, with a mebibyte to spare for the rest of it, or a
 /// `state_set` of as long a line. An answer has no cap of its own: a board's answer describes its items, a snapshot's
 /// PNG keeps to [`MAX_CONTENT_BYTES`], a board's state to [`MAX_STATE_NAMES`] values of [`MAX_STATE_BYTES`] of
 /// text, and a `note_list` to [`MAX_NOTES`] notes of [`MAX_NOTE_BYTES`] each, some 5 MB written with every byte
 /// escaped. A client reads an answer's line up to this cap.
 pub const MAX_LINE_BYTES: usize = MAX_CONTENT_BYTES.div_ceil(3) * 4 + 1024 * 1024;
 
-/// The longest line of any call but `item_put`, `content_put`, `board_apply`, `board_patch` and `state_set`, which
-/// alone carry content or long values ([`Request::carries_content`]); the most a `board_apply`'s layout may hold
-/// ([`Node::check_text_len`]), and the layouts of a `board_patch` together ([`check_layouts_len`]). A tighter cap for
-/// the rest keeps what reading a call may cost small.
+/// The longest line of any call but `item_put`, `content_put`, `content_part`, `board_apply`, `board_patch` and
+/// `state_set`, which alone carry content or long values ([`Request::carries_content`]); the most a `board_apply`'s
+/// layout may hold ([`Node::check_text_len`]), and the layouts of a `board_patch` together ([`check_layouts_len`]). A
+/// tighter cap for the rest keeps what reading a call may cost small.
 pub const MAX_SMALL_LINE_BYTES: usize = 1024 * 1024;
 
 /// The most columns a table may have.

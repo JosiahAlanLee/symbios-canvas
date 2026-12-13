@@ -31,6 +31,7 @@ mod items;
 mod markdown;
 mod notes;
 mod persist;
+mod picks;
 mod presence;
 mod rating;
 mod shown;

@@ -1,6 +1,6 @@
-//! A board's notes (canvas #19): remarks fixed to the board, to one of its items, or to a pixel of an image item,
-//! written by the person in the window, by the stand-in in the person's place, or by the agent of the board's session
-//! with `note_add` ([`crate::boards::Boards::add_note`]).
+//! A board's notes (canvas #19): remarks fixed to the board, to one of its items, to a pixel of an image item, or to
+//! a point of a scene item (canvas #23), written by the person in the window, by the stand-in in the person's place,
+//! or by the agent of the board's session with `note_add` ([`crate::boards::Boards::add_note`]).
 //!
 //! A board's notes are kept beside it, in a file of their own in its directory, never in a revision
 //! ([`crate::persist::Disk::save_notes`]): a note makes no revision, and a document applied or patched leaves the notes
@@ -9,13 +9,14 @@
 //! as a `note` event once it is kept ([`write()`]), and only the person removes it, in the window.
 //!
 //! The window lists the notes of the board in front in a panel at its right, which a toggle at the right end of the
-//! tab bar opens, and the person writes a note there, on the board or on a spot picked on it ([`Panel`]). On the
-//! board, a note at a pixel is a pin over the image, and an item's other notes a badge with their count
-//! ([`crate::shown`]); a snapshot draws them, but not the panel.
+//! tab bar opens, and the person writes a note there, on the board or on a spot picked on it ([`Panel`]): an item, a
+//! pixel of an image, or a point of a 3D view, which the click's ray hits ([`crate::picks`]). On the board, a note at
+//! a pixel is a pin over the image, one at a point of a scene a pin over the view where the point shows, and an item's
+//! other notes a badge with their count ([`crate::shown`]); a snapshot draws them, but not the panel.
 
 use bevy_egui::egui;
 use serde::{Deserialize, Serialize};
-use symbios_canvas_protocol::{Failure, HeldItem, Id, MAX_NOTES};
+use symbios_canvas_protocol::{Failure, HeldContent, HeldItem, Id, MAX_NOTES};
 
 use crate::boards::{Boards, Source};
 use crate::events::{EventLog, Happened};
@@ -48,6 +49,12 @@ pub struct Note {
     /// The pixel of the item's image it is at, in the stored image's pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub point: Option<[u32; 2]>,
+    /// The point of the item's scene it is at, in the space of `node`, or in the scene's own without one (canvas #23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
+    /// The node of the item's scene whose space `at` is in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Id>,
     /// The note it answers, whose place it took: an agent's only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<u64>,
@@ -69,6 +76,8 @@ impl Note {
             time: self.time,
             item: self.item.clone(),
             point: self.point,
+            at: self.at,
+            node: self.node.clone(),
             to: self.to,
             text: self.text.clone(),
         }
@@ -89,6 +98,8 @@ impl Note {
         Spot {
             item: self.item.clone(),
             point: self.point,
+            at: self.at,
+            node: self.node.clone(),
         }
     }
 }
@@ -111,13 +122,27 @@ impl Default for Notes {
     }
 }
 
-/// Where a note is, or goes: on the board, on an item, or at a pixel of an image item.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+/// Where a note is, or goes: on the board, on an item, at a pixel of an image item, or at a point of a scene item.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Spot {
     /// The item; none for the board.
     pub item: Option<Id>,
     /// With an item, an image: the pixel, in the stored image's pixels.
     pub point: Option<[u32; 2]>,
+    /// With an item, a scene: the point, in the space of `node`, or in the scene's own without one.
+    pub at: Option<[f64; 3]>,
+    /// With `at`: the node of the scene whose space it is in.
+    pub node: Option<Id>,
+}
+
+impl Spot {
+    /// On `item`, or on the board for none.
+    pub fn on(item: Option<Id>) -> Self {
+        Self {
+            item,
+            ..Self::default()
+        }
+    }
 }
 
 /// Writes a note of `by`, the person in the window or the stand-in in the person's place, with `text` at `spot` on
@@ -143,6 +168,8 @@ pub fn write(
             note: number,
             item: note.item,
             point: note.point,
+            at: note.at,
+            node: note.node,
             text: note.text,
         },
     );
@@ -151,12 +178,15 @@ pub fn write(
 }
 
 /// Where a note is, as the panel says it: on the board; on an item, by its title, or by its id when it has none; at a
-/// pixel of one; or on an item the board lacks now, by its id, saying so.
+/// pixel of one, or at a point of a scene, of its node when it names one, saying so when the scene holds that node no
+/// more, as the badge that shows such a note says nothing of why; or on an item the board lacks now, by its id, saying
+/// so.
 pub fn place_words(spot: &Spot, items: &[HeldItem]) -> String {
     let Some(item) = &spot.item else {
         return "on the board".to_owned();
     };
-    let name = match items.iter().find(|held| held.id == *item) {
+    let held = items.iter().find(|held| held.id == *item);
+    let name = match held {
         Some(held) => {
             let title = held
                 .title
@@ -173,10 +203,32 @@ pub fn place_words(spot: &Spot, items: &[HeldItem]) -> String {
         }
         None => format!("{item} (not on the board now)"),
     };
-    match spot.point {
-        Some([x, y]) => format!("at {x}, {y} on {name}"),
-        None => format!("on {name}"),
+    match (spot.point, spot.at, &spot.node) {
+        (Some([x, y]), ..) => format!("at {x}, {y} on {name}"),
+        (None, Some([x, y, z]), Some(node)) => {
+            // An item the board lacks says so already, for all it held.
+            let gone = if held.is_some_and(|held| !holds_node(held, node)) {
+                " (not in the scene now)"
+            } else {
+                ""
+            };
+            format!("at {x}, {y}, {z} of {node}{gone} on {name}")
+        }
+        (None, Some([x, y, z]), None) => format!("at {x}, {y}, {z} on {name}"),
+        (None, None, _) => format!("on {name}"),
     }
+}
+
+/// Whether `item` is a scene that holds a node of the id `node`, in a group's nodes too.
+fn holds_node(item: &HeldItem, node: &Id) -> bool {
+    let HeldContent::Scene { nodes, .. } = &item.content else {
+        return false;
+    };
+    let mut holds = false;
+    symbios_canvas_protocol::scene::walk_nodes(nodes, &mut |held| {
+        holds |= held.id.as_ref() == Some(node);
+    });
+    holds
 }
 
 /// What the person asked for in the panel in a pass, which the window does after it ([`crate::ui::draw`]).
@@ -333,7 +385,7 @@ impl Panel {
             }
         });
         let pick = if self.picking {
-            "Picking: click an item or a spot of an image, or Esc"
+            "Picking: click an item, a spot of an image or of a 3D view, or Esc"
         } else {
             "Pick a spot"
         };
@@ -414,6 +466,7 @@ mod tests {
         let spot = |item: Option<&str>, point| Spot {
             item: item.map(id),
             point,
+            ..Spot::default()
         };
 
         assert_eq!(place_words(&spot(None, None), &items), "on the board");
@@ -430,6 +483,51 @@ mod tests {
             place_words(&spot(Some("gone"), Some([1, 2])), &items),
             "at 1, 2 on gone (not on the board now)"
         );
+        let mut scene = spot(Some("plain"), None);
+        scene.at = Some([0.25, 1.0, -0.5]);
+        assert_eq!(place_words(&scene, &items), "at 0.25, 1, -0.5 on plain");
+    }
+
+    #[test]
+    fn a_note_at_a_point_of_a_scene_names_its_node_and_says_so_when_the_scene_holds_it_no_more() {
+        let items: Vec<HeldItem> = serde_json::from_value(serde_json::json!([
+            {"id": "stand", "title": "The stand", "content": {"kind": "scene", "size": [320, 200], "models": {},
+                "bounds": [[-0.5, -0.5, -0.5], [0.5, 1.0, 0.5]],
+                "camera": {"yaw": 0, "pitch": 0, "distance": 5, "target": [0, 0, 0]},
+                "nodes": [{"id": "stack", "group": [{"id": "low", "box": [1, 0.5, 1]}]}]}},
+            {"id": "plain", "content": {"kind": "text", "hash": "00", "size": 1}}
+        ]))
+        .unwrap();
+        let at = |item: &str, node: &str| Spot {
+            item: Some(id(item)),
+            at: Some([0.25, 1.0, -0.5]),
+            node: Some(id(node)),
+            ..Spot::default()
+        };
+
+        // A node the scene holds, in a group too.
+        assert_eq!(
+            place_words(&at("stand", "stack"), &items),
+            "at 0.25, 1, -0.5 of stack on The stand"
+        );
+        assert_eq!(
+            place_words(&at("stand", "low"), &items),
+            "at 0.25, 1, -0.5 of low on The stand"
+        );
+        // One it holds no more, as after a patch that took its group out, and one on an item that shows no scene now.
+        assert_eq!(
+            place_words(&at("stand", "lamp"), &items),
+            "at 0.25, 1, -0.5 of lamp (not in the scene now) on The stand"
+        );
+        assert_eq!(
+            place_words(&at("plain", "low"), &items),
+            "at 0.25, 1, -0.5 of low (not in the scene now) on plain"
+        );
+        // On an item the board lacks, which says so for all it held.
+        assert_eq!(
+            place_words(&at("gone", "low"), &items),
+            "at 0.25, 1, -0.5 of low on gone (not on the board now)"
+        );
     }
 
     #[test]
@@ -440,6 +538,8 @@ mod tests {
             time: 1_765_400_031.25,
             item: Some(id("after")),
             point: Some([240, 160]),
+            at: None,
+            node: None,
             to: Some(1),
             text: "Toned down.".into(),
             event: None,

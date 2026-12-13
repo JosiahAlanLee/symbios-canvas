@@ -11,10 +11,13 @@
 //! ```
 //!
 //! A track moves an item's live property (`shown`, `mark` and `enabled`, true or false; `title`, `caption`, `label`,
-//! `text` and `markdown`, strings), where its kind takes it; a layout node's `shown`, and a `pages` node's `page`, a
+//! `text` and `markdown`, strings; and the clip edges, numbers from 0 to 1, so that a deck wipes a picture in), where
+//! its kind takes it; a layout node's `shown`, and a `pages` node's `page`, a
 //! number; or a drawing's shape, by its id: `shown`, `opacity`, `fill`, `stroke` and `stroke_width`, and a group's
-//! `move`, `turn` and `scale` ([`Takes`]). At most one track moves a property, and a property a track moves has no
-//! live expression.
+//! `move`, `turn` and `scale` ([`Takes`]). Since canvas #56 it moves a scene's node by its id, given as `shape`:
+//! `move`, `turn` and `scale`, a light's `strength` and `color`; and a scene's camera, as the scene item's own `yaw`,
+//! `pitch`, `distance` and `target`, a point of three numbers ([`KeyValue::Triple`]). At most one track moves a
+//! property, and a property a track moves has no live expression, and names no value of the board's state.
 //!
 //! A document may give `transitions` as well, at most [`MAX_TRANSITIONS`] ([`Transition`]): a `pages` node's `page`
 //! slides, and an item's or a node's `shown` fades, over `secs`, at most [`MAX_TRANSITION_SECS`], as its ease takes
@@ -32,6 +35,10 @@ use serde::{Deserialize, Serialize, Serializer};
 
 use crate::clock::{Clocks, MAX_BEATS, no_such_clock};
 use crate::draw::MAX_NUMBER;
+use crate::scene::{
+    CameraField, LightKind, MAX_PITCH, MAX_SCENE_NUMBER, MAX_SCENE_SCALE, MIN_DISTANCE,
+    MIN_SCENE_SCALE, NodeGeometry, SceneCamera, SceneNode,
+};
 use crate::{
     Code, Color, Failure, Id, Live, MAX_LABEL_BYTES, MAX_STATE_TEXT_BYTES, Node, Part, Problem,
     StateValue,
@@ -113,7 +120,8 @@ impl Ease {
     }
 }
 
-/// A value of a key: true or false, a number, a point `[x, y]`, or a string, which a colour is too.
+/// A value of a key: true or false, a number, a point `[x, y]`, three numbers `[x, y, z]`, or a string, which a colour
+/// is too.
 #[derive(Debug, Clone, PartialEq)]
 pub enum KeyValue {
     /// True or false.
@@ -122,6 +130,9 @@ pub enum KeyValue {
     Number(f64),
     /// A point, or a scale of two numbers: `[x, y]`.
     Point([f64; 2]),
+    /// Three numbers, `[x, y, z]`: a scene's point, a node's turn in degrees about x, y and z, or its scale along
+    /// them (canvas #56).
+    Triple([f64; 3]),
     /// A string: words, or a colour's name or `#rrggbb`.
     Text(String),
 }
@@ -133,6 +144,7 @@ impl KeyValue {
             Self::Bool(_) => "true or false",
             Self::Number(_) => "a number",
             Self::Point(_) => "a point [x, y]",
+            Self::Triple(_) => "three numbers [x, y, z]",
             Self::Text(_) => "a string",
         }
     }
@@ -147,6 +159,18 @@ impl KeyValue {
     }
 }
 
+impl KeyValue {
+    /// Its three numbers, for a scene's point or scale (canvas #56): a number all three ways, or three numbers; none
+    /// for anything else.
+    pub fn triple(&self) -> Option<[f64; 3]> {
+        match self {
+            Self::Number(number) => Some([*number; 3]),
+            Self::Triple(triple) => Some(*triple),
+            _ => None,
+        }
+    }
+}
+
 impl Serialize for KeyValue {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
@@ -155,6 +179,7 @@ impl Serialize for KeyValue {
             Self::Point([x, y]) => {
                 [StateValue::Number(*x), StateValue::Number(*y)].serialize(serializer)
             }
+            Self::Triple(three) => three.map(StateValue::Number).serialize(serializer),
             Self::Text(text) => serializer.serialize_str(text),
         }
     }
@@ -168,7 +193,9 @@ impl<'de> Deserialize<'de> for KeyValue {
             type Value = KeyValue;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a key's value: true or false, a number, a point [x, y], or a string")
+                f.write_str(
+                    "a key's value: true or false, a number, a point [x, y], three numbers [x, y, z], or a string",
+                )
             }
 
             fn visit_bool<E: de::Error>(self, value: bool) -> Result<KeyValue, E> {
@@ -197,9 +224,21 @@ impl<'de> Deserialize<'de> for KeyValue {
                 Ok(KeyValue::Text(value))
             }
 
-            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<KeyValue, A::Error> {
-                <[f64; 2]>::deserialize(de::value::SeqAccessDeserializer::new(seq))
-                    .map(KeyValue::Point)
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<KeyValue, A::Error> {
+                let mut numbers = [0.0; 3];
+                let mut count = 0;
+                while let Some(number) = seq.next_element::<f64>()? {
+                    if count == 3 {
+                        return Err(de::Error::invalid_length(4, &self));
+                    }
+                    numbers[count] = number;
+                    count += 1;
+                }
+                match count {
+                    2 => Ok(KeyValue::Point([numbers[0], numbers[1]])),
+                    3 => Ok(KeyValue::Triple(numbers)),
+                    _ => Err(de::Error::invalid_length(count, &self)),
+                }
             }
         }
 
@@ -239,9 +278,9 @@ impl<'de> Deserialize<'de> for Key {
 /// {"clock": "song", "node": "deck", "property": "page", "keys": [[0, 0], [4, 1], [8, 2]], "ease": "step"}
 /// ```
 ///
-/// Its target is `item`, an item's id, with `shape`, optionally, the id of a shape in that item's drawing; or
-/// `node`, the id of a layout's node. What reads but breaks a rule is a problem of its document, at its place
-/// ([`track_problems`]).
+/// Its target is `item`, an item's id, with `shape`, optionally, the id of a shape in that item's drawing, or of a node
+/// of its scene; or `node`, the id of a layout's node. What reads but breaks a rule is a problem of its document, at
+/// its place ([`track_problems`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Track {
@@ -250,7 +289,7 @@ pub struct Track {
     /// The item it moves, or whose drawing's shape it moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<Id>,
-    /// The shape of the item's drawing it moves.
+    /// The shape of the item's drawing it moves, or the node of its scene (canvas #56): a part of the item by its id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<Id>,
     /// The layout's node it moves.
@@ -323,9 +362,9 @@ impl Track {
         Some(Sample::Between(&before.value, &next.value, ease.apply(t)))
     }
 
-    /// Whether it moves a colour: `fill` or `stroke`, whose strings go from key to key.
+    /// Whether it moves a colour: a shape's `fill` or `stroke`, or a light's `color`, whose strings go from key to key.
     fn colours(&self) -> bool {
-        self.shape.is_some() && matches!(self.property.as_str(), "fill" | "stroke")
+        self.shape.is_some() && matches!(self.property.as_str(), "fill" | "stroke" | "color")
     }
 }
 
@@ -334,11 +373,11 @@ impl Track {
 pub enum Target {
     /// An item of the board.
     Item(Id),
-    /// A shape of an item's drawing, by its id.
+    /// A shape of an item's drawing, or a node of its scene, by its id.
     Shape {
         /// The item.
         item: Id,
-        /// The shape's id in its drawing.
+        /// The shape's id in its drawing, or the node's in its scene.
         shape: Id,
     },
     /// A node of the board's layout, by its id.
@@ -419,6 +458,13 @@ pub enum On<'a> {
         /// Whether it is a `pages` node.
         pages: bool,
     },
+    /// A node of a scene (canvas #56), a light or not, and a light that aims or not, which takes no `turn`.
+    SceneNode {
+        /// Whether it is a light.
+        light: bool,
+        /// Whether it is a light that aims at a point, its `aim` turning it, or a point light, which shines every way.
+        aims: bool,
+    },
 }
 
 /// The properties a shape takes, in the order `describe` lists them.
@@ -426,6 +472,15 @@ pub const SHAPE_PROPERTIES: [&str; 5] = ["shown", "opacity", "fill", "stroke", "
 
 /// The properties a group takes besides a shape's.
 pub const GROUP_PROPERTIES: [&str; 3] = ["move", "turn", "scale"];
+
+/// The properties every node of a scene takes (canvas #56); a light that aims takes no `turn`, as its `aim` turns it.
+pub const SCENE_NODE_PROPERTIES: [&str; 3] = ["move", "turn", "scale"];
+
+/// The properties a light of a scene takes besides a node's.
+pub const LIGHT_PROPERTIES: [&str; 2] = ["strength", "color"];
+
+/// The properties of a scene's camera, which a scene item takes besides its live properties (canvas #56).
+pub const CAMERA_PROPERTIES: [&str; 4] = ["yaw", "pitch", "distance", "target"];
 
 /// What a property a track moves takes, as each key's value.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -442,15 +497,35 @@ pub enum Takes {
     Colour,
     /// A scale: a number, or `[sx, sy]`, each at most [`MAX_NUMBER`] in magnitude.
     Scale,
+    /// Three numbers `[x, y, z]`, each at most [`MAX_SCENE_NUMBER`] in magnitude: a scene's point (canvas #56).
+    Triple,
+    /// A node's turn in degrees: a number about y, or `[x, y, z]`, each at most [`MAX_SCENE_NUMBER`] in magnitude.
+    Turn,
+    /// A node's scale: a number, or `[sx, sy, sz]`, each [`MIN_SCENE_SCALE`] to [`MAX_SCENE_SCALE`] in magnitude.
+    Scale3,
 }
 
 impl Takes {
     /// What the property `property` of a target that is `on` takes; none for a property the target lacks.
     pub fn of(on: On<'_>, property: &str) -> Option<Self> {
         match on {
+            On::Item("scene") if CAMERA_PROPERTIES.contains(&property) => Some(match property {
+                "yaw" => Self::Number(-MAX_SCENE_NUMBER, MAX_SCENE_NUMBER),
+                "pitch" => Self::Number(-MAX_PITCH, MAX_PITCH),
+                "distance" => Self::Number(MIN_DISTANCE, MAX_SCENE_NUMBER),
+                _ => Self::Triple,
+            }),
             On::Item(kind) => Live::of_kind(kind)
                 .contains(&property)
                 .then(|| item_takes(property)),
+            On::SceneNode { light, aims } => match property {
+                "move" => Some(Self::Triple),
+                "turn" if !aims => Some(Self::Turn),
+                "scale" => Some(Self::Scale3),
+                "strength" if light => Some(Self::Number(0.0, MAX_SCENE_NUMBER)),
+                "color" if light => Some(Self::Colour),
+                _ => None,
+            },
             On::Node { pages } => match property {
                 "shown" => Some(Self::Bool),
                 "page" if pages => Some(Self::Number(-MAX_NUMBER, MAX_NUMBER)),
@@ -472,7 +547,22 @@ impl Takes {
     /// The properties a target that is `on` takes, in their order.
     pub fn properties(on: On<'_>) -> Vec<&'static str> {
         match on {
+            On::Item("scene") => {
+                let mut all = Live::of_kind("scene");
+                all.extend(CAMERA_PROPERTIES);
+                all
+            }
             On::Item(kind) => Live::of_kind(kind),
+            On::SceneNode { light, aims } => {
+                let mut all: Vec<&str> = SCENE_NODE_PROPERTIES
+                    .into_iter()
+                    .filter(|property| !(aims && *property == "turn"))
+                    .collect();
+                if light {
+                    all.extend(LIGHT_PROPERTIES);
+                }
+                all
+            }
             On::Node { pages: false } => vec!["shown"],
             On::Node { pages: true } => vec!["shown", "page"],
             On::Shape { group } => {
@@ -499,6 +589,15 @@ impl Takes {
             Self::Point => format!("a point [x, y], each at most {MAX_NUMBER} in magnitude"),
             Self::Colour => "a colour: a name such as \"blue\", or \"#rrggbb\"".to_owned(),
             Self::Scale => format!("a number or [sx, sy], each at most {MAX_NUMBER} in magnitude"),
+            Self::Triple => {
+                format!("three numbers [x, y, z], each at most {MAX_SCENE_NUMBER} in magnitude")
+            }
+            Self::Turn => format!(
+                "degrees, a number about y or [x, y, z], each at most {MAX_SCENE_NUMBER} in magnitude"
+            ),
+            Self::Scale3 => format!(
+                "a number or [sx, sy, sz], each {MIN_SCENE_SCALE:e} to {MAX_SCENE_SCALE:e} in magnitude"
+            ),
         }
     }
 
@@ -532,6 +631,18 @@ impl Takes {
             (Self::Scale, KeyValue::Point(point)) => {
                 point.iter().all(|n| within(*n, -MAX_NUMBER, MAX_NUMBER))
             }
+            (Self::Triple | Self::Turn, KeyValue::Triple(three)) => three
+                .iter()
+                .all(|n| within(*n, -MAX_SCENE_NUMBER, MAX_SCENE_NUMBER)),
+            (Self::Turn, KeyValue::Number(number)) => {
+                within(*number, -MAX_SCENE_NUMBER, MAX_SCENE_NUMBER)
+            }
+            (Self::Scale3, KeyValue::Number(number)) => {
+                within(number.abs(), MIN_SCENE_SCALE, MAX_SCENE_SCALE)
+            }
+            (Self::Scale3, KeyValue::Triple(three)) => three
+                .iter()
+                .all(|n| within(n.abs(), MIN_SCENE_SCALE, MAX_SCENE_SCALE)),
             _ => false,
         };
         if fits {
@@ -554,17 +665,19 @@ fn said_value(value: &KeyValue) -> String {
     match value {
         KeyValue::Number(number) => format!("the number {number}"),
         KeyValue::Point([x, y]) => format!("the point [{x}, {y}]"),
+        KeyValue::Triple([x, y, z]) => format!("the numbers [{x}, {y}, {z}]"),
         KeyValue::Text(text) if text.len() <= 40 => format!("the string {text:?}"),
         other => other.what().to_owned(),
     }
 }
 
-/// What an item's live property `property` takes: true or false for `shown`, `enabled` and `mark`; a string of at
-/// most [`MAX_LABEL_BYTES`] for a title, a caption and a label, and of at most [`MAX_STATE_TEXT_BYTES`] for a text and
-/// a Markdown.
+/// What an item's live property `property` takes: true or false for `shown`, `enabled` and `mark`; a number from 0 to
+/// 1 for a clip edge, which goes from key to key as the track's ease takes it; a string of at most [`MAX_LABEL_BYTES`]
+/// for a title, a caption and a label, and of at most [`MAX_STATE_TEXT_BYTES`] for a text and a Markdown.
 fn item_takes(property: &str) -> Takes {
     match property {
         "shown" | "enabled" | "mark" => Takes::Bool,
+        "clip_left" | "clip_top" | "clip_right" | "clip_bottom" => Takes::Number(0.0, 1.0),
         "title" | "caption" | "label" => Takes::Text(MAX_LABEL_BYTES),
         _ => Takes::Text(MAX_STATE_TEXT_BYTES),
     }
@@ -591,6 +704,16 @@ impl<'t, T> Listed<'t, T> {
     }
 }
 
+/// What a document's checks know of a scene item, for the tracks that move its nodes and its camera (canvas #56): its
+/// nodes, and its camera when it gives one.
+#[derive(Debug, Clone, Copy)]
+pub struct SceneOf<'a> {
+    /// Its nodes.
+    pub nodes: &'a [SceneNode],
+    /// Its camera.
+    pub camera: Option<&'a SceneCamera>,
+}
+
 /// What a document's checks know of one of its items, for its tracks and transitions ([`track_problems`]).
 #[derive(Debug, Clone, Copy)]
 pub enum Found<'a> {
@@ -607,18 +730,65 @@ pub enum Found<'a> {
         /// For a drawing, the id of each of its shapes, with whether it is a group; none when the side that checks
         /// does not have the drawing, as the command line lacks one named by its hash.
         shapes: Option<&'a HashMap<Id, bool>>,
+        /// For a scene, its nodes and its camera (canvas #56); none for any other item.
+        scene: Option<SceneOf<'a>>,
     },
+}
+
+/// The part of a scene a track moves, for whether the property it moves names a value of the board's state: a node,
+/// or the scene's camera, when it gives one.
+#[derive(Debug, Clone, Copy)]
+enum ScenePart<'a> {
+    /// A node of the scene.
+    Node(&'a SceneNode),
+    /// The scene's camera, when it gives one.
+    Camera(Option<&'a SceneCamera>),
+}
+
+impl ScenePart<'_> {
+    /// Whether the field `property` moves names a value of the board's state: a node's `move`, `turn`, `scale` or
+    /// `strength` component, or a camera's field, any element of `target`.
+    fn names(self, property: &str) -> bool {
+        match self {
+            Self::Node(node) => node.names(property),
+            Self::Camera(camera) => {
+                let fields: &[CameraField] = match property {
+                    "yaw" => &[CameraField::Yaw],
+                    "pitch" => &[CameraField::Pitch],
+                    "distance" => &[CameraField::Distance],
+                    "target" => &[
+                        CameraField::Target(0),
+                        CameraField::Target(1),
+                        CameraField::Target(2),
+                    ],
+                    _ => &[],
+                };
+                camera.is_some_and(|camera| {
+                    fields.iter().any(|field| {
+                        camera
+                            .value(*field)
+                            .and_then(|value| value.name())
+                            .is_some()
+                    })
+                })
+            }
+        }
+    }
 }
 
 /// What a problem of a track or a transition has to say of its target: the problem, and the place in it.
 type TargetProblem = (&'static str, Failure);
 
-/// What a target is, as the document has it, or the problem of it, at its place: `item`, `shape` or `node`.
+/// What a target is as the document has it: what it is, the item's live properties, and the part of a scene it moves.
+type Targeted<'a> = (On<'a>, Option<&'a Live>, Option<ScenePart<'a>>);
+
+/// What a target is, as the document has it, or the problem of it, at its place: `item`, `shape` or `node`. A scene's
+/// node is found by its id among the scene's nodes, its groups' included.
 fn find_target<'a>(
     target: &Target,
     items: &impl Fn(&Id) -> Found<'a>,
     layout: Option<&Node>,
-) -> Result<Option<(On<'a>, Option<&'a Live>)>, TargetProblem> {
+) -> Result<Option<Targeted<'a>>, TargetProblem> {
     match target {
         Target::Item(item) | Target::Shape { item, .. } => match items(item) {
             Found::Missing => Err((
@@ -630,7 +800,44 @@ fn find_target<'a>(
                 ),
             )),
             Found::Unread => Ok(None),
-            Found::Item { kind, live, shapes } => match target {
+            Found::Item {
+                kind,
+                live,
+                shapes,
+                scene,
+            } => match target {
+                Target::Shape { shape, .. } if kind == "scene" => {
+                    let Some(scene) = scene else {
+                        return Ok(None);
+                    };
+                    let mut found = None;
+                    crate::scene::walk_nodes(scene.nodes, &mut |node| {
+                        if found.is_none() && node.id.as_ref() == Some(shape) {
+                            found = Some(node);
+                        }
+                    });
+                    let Some(node) = found else {
+                        return Err((
+                            "shape",
+                            Failure::new(
+                                Code::BadDocument,
+                                format!(
+                                    "the scene of the item `{item}` has no node of the id `{shape}`"
+                                ),
+                                "give the node an `id` in the scene, or name one it has",
+                            ),
+                        ));
+                    };
+                    let light = matches!(node.geometry, NodeGeometry::Light(_));
+                    let aims = light
+                        && (node.aim.is_some()
+                            || node.geometry == NodeGeometry::Light(LightKind::Point));
+                    Ok(Some((
+                        On::SceneNode { light, aims },
+                        None,
+                        Some(ScenePart::Node(node)),
+                    )))
+                }
                 Target::Shape { shape, .. } => {
                     if kind != "draw" {
                         return Err((
@@ -638,16 +845,18 @@ fn find_target<'a>(
                             Failure::new(
                                 Code::BadContent,
                                 format!(
-                                    "the item `{item}` is a {kind} item, and only a drawing has shapes"
+                                    "the item `{item}` is a {kind} item, and only a drawing has shapes and only a \
+                                     scene nodes"
                                 ),
-                                "leave `shape` out to move the item's own property, or name a drawing",
+                                "leave `shape` out to move the item's own property, or name a drawing's shape or a \
+                                 scene's node",
                             ),
                         ));
                     }
                     match shapes {
                         None => Ok(None),
                         Some(shapes) => match shapes.get(shape) {
-                            Some(group) => Ok(Some((On::Shape { group: *group }, None))),
+                            Some(group) => Ok(Some((On::Shape { group: *group }, None, None))),
                             None => Err((
                                 "shape",
                                 Failure::new(
@@ -661,7 +870,11 @@ fn find_target<'a>(
                         },
                     }
                 }
-                _ => Ok(Some((On::Item(kind), Some(live)))),
+                _ => Ok(Some((
+                    On::Item(kind),
+                    Some(live),
+                    scene.map(|scene| ScenePart::Camera(scene.camera)),
+                ))),
             },
         },
         Target::Node(node) => match layout.and_then(|layout| layout.with_id(node)) {
@@ -669,6 +882,7 @@ fn find_target<'a>(
                 On::Node {
                     pages: matches!(found.part, Part::Pages { .. }),
                 },
+                None,
                 None,
             ))),
             None => Err((
@@ -703,6 +917,12 @@ fn lacks(on: On<'_>, property: &str) -> Failure {
         On::Shape { group: false } => "a shape that is no group".to_owned(),
         On::Node { pages: true } => "a pages node".to_owned(),
         On::Node { pages: false } => "a node that is not a pages node".to_owned(),
+        On::SceneNode {
+            light: true,
+            aims: true,
+        } => "a light that aims, or a point light,".to_owned(),
+        On::SceneNode { light: true, .. } => "a light of a scene".to_owned(),
+        On::SceneNode { .. } => "a node of a scene that is no light".to_owned(),
     };
     Failure::new(
         Code::BadContent,
@@ -768,7 +988,7 @@ pub fn track_problems<'a>(
             if !clocks.has(&track.clock) {
                 problem(".clock", no_such_clock("the track", &track.clock));
             }
-            let (on, live) = match find_target(&target, &items, layout) {
+            let (on, live, part) = match find_target(&target, &items, layout) {
                 Err((place, failure)) => {
                     problem(&format!(".{place}"), failure);
                     continue;
@@ -793,6 +1013,21 @@ pub fn track_problems<'a>(
                 }
                 _ => false,
             };
+            if part.is_some_and(|part| part.names(&track.property)) {
+                problem(
+                    ".property",
+                    Failure::new(
+                        Code::BadDocument,
+                        format!(
+                            "the field `{}` names a value of the board's state, and a field a track moves names none",
+                            track.property
+                        ),
+                        "give the field numbers, where the track takes over from, or leave the track out and move \
+                         the value",
+                    ),
+                );
+                continue;
+            }
             if live_given {
                 problem(
                     ".property",
@@ -975,7 +1210,7 @@ fn transition_problems<'a>(
                 continue;
             }
             Ok(None) => None,
-            Ok(Some((on, _))) => Some(on),
+            Ok(Some((on, ..))) => Some(on),
         };
         let takes = match (on, transition.property.as_str()) {
             (_, "shown") | (Some(On::Node { pages: true }), "page") => true,
@@ -1077,6 +1312,9 @@ mod tests {
         titled: Live,
         shapes: HashMap<Id, bool>,
         layout: Node,
+        /// The nodes and the camera of a scene `view` (canvas #56).
+        nodes: Vec<SceneNode>,
+        camera: SceneCamera,
     }
 
     impl Board {
@@ -1091,6 +1329,15 @@ mod tests {
                     {"row": [{"item": "bars"}], "id": "plain"}
                 ]}))
                 .unwrap(),
+                nodes: serde_json::from_value(json!([
+                    {"box": [1, 1, 1], "id": "crate"},
+                    {"light": "sun", "id": "sun", "aim": [0, 0, 0], "move": [1, 2, 3]},
+                    {"light": "point", "id": "lamp", "strength": "glow"},
+                    {"light": "spot", "id": "spot"},
+                    {"group": [{"sphere": 0.5, "id": "ball"}], "id": "rig", "move": ["x", "y", "z"]}
+                ]))
+                .unwrap(),
+                camera: serde_json::from_value(json!({"yaw": "yaw", "target": [0, "high", 0]})).unwrap(),
             }
         }
 
@@ -1100,21 +1347,34 @@ mod tests {
                     kind: "draw",
                     live: &self.live,
                     shapes: Some(&self.shapes),
+                    scene: None,
                 },
                 "words" => Found::Item {
                     kind: "text",
                     live: &self.titled,
                     shapes: None,
+                    scene: None,
                 },
                 "go" => Found::Item {
                     kind: "button",
                     live: &self.live,
                     shapes: None,
+                    scene: None,
                 },
                 "notes" => Found::Item {
                     kind: "markdown",
                     live: &self.live,
                     shapes: None,
+                    scene: None,
+                },
+                "view" => Found::Item {
+                    kind: "scene",
+                    live: &self.live,
+                    shapes: None,
+                    scene: Some(SceneOf {
+                        nodes: &self.nodes,
+                        camera: Some(&self.camera),
+                    }),
                 },
                 "broken" => Found::Unread,
                 _ => Found::Missing,
@@ -1231,6 +1491,51 @@ mod tests {
         assert_eq!(Ease::InOut.apply(0.5), 0.5);
         assert_eq!(Ease::Step.apply(1.0), 1.0);
         assert_eq!(Ease::Linear.apply(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn a_track_moves_an_items_clip_edge_as_a_number_from_0_to_1_eased_from_key_to_key() {
+        for edge in Live::CLIP_EDGES {
+            for kind in ["image", "button", "scene", "draw"] {
+                assert_eq!(
+                    Takes::of(On::Item(kind), edge),
+                    Some(Takes::Number(0.0, 1.0)),
+                    "{edge} of a {kind}"
+                );
+            }
+            assert_eq!(Takes::of(On::Node { pages: false }, edge), None);
+        }
+        let board = Board::new();
+        let one = |wire: serde_json::Value| board.problems(&[track(wire)], &[]);
+        let wipe = json!({"clock": "song", "item": "go", "property": "clip_left", "keys": [[0, 1], [4, 0]], "ease": "in_out"});
+        assert_eq!(one(wipe.clone()), [], "a wipe from the right");
+        let wipe = track(wipe);
+        assert_eq!(
+            wipe.sample(2.0),
+            Some(Sample::Between(
+                &KeyValue::Number(1.0),
+                &KeyValue::Number(0.0),
+                0.5
+            ))
+        );
+        assert!(
+            matches!(wipe.sample(1.0), Some(Sample::Between(_, _, t)) if (t - 0.0625).abs() < 1e-9),
+            "eased in and out, not stepped"
+        );
+        assert_eq!(
+            one(
+                json!({"clock": "song", "item": "bars", "property": "clip_bottom", "keys": [[0, 1.5]]})
+            ),
+            [at("tracks[0].keys[0]", Code::BadDocument)],
+            "past 1"
+        );
+        assert_eq!(
+            one(
+                json!({"clock": "song", "item": "bars", "property": "clip_top", "keys": [[0, true]]})
+            ),
+            [at("tracks[0].keys[0]", Code::BadDocument)],
+            "no number"
+        );
     }
 
     #[test]
@@ -1377,6 +1682,123 @@ mod tests {
             board.problems(&[track(fine.clone()), track(fine)], &[]),
             [at("tracks[1]", Code::BadDocument)]
         );
+    }
+
+    #[test]
+    fn a_track_moves_a_scenes_nodes_and_its_camera_each_as_its_kind_takes_and_never_a_field_that_names_a_value()
+     {
+        let board = Board::new();
+        let one = |wire: serde_json::Value| board.problems(&[track(wire)], &[]);
+        let fine = json!([
+            {"clock": "song", "item": "view", "shape": "crate", "property": "move", "keys": [[0, [0, 0, 0]], [4, [1, 0, 2]]]},
+            {"clock": "song", "item": "view", "shape": "crate", "property": "turn", "keys": [[0, 0], [4, [0, 90, 45]]]},
+            {"clock": "song", "item": "view", "shape": "crate", "property": "scale", "keys": [[0, 1], [4, [1, 2, 1]]]},
+            {"clock": "song", "item": "view", "shape": "ball", "property": "move", "keys": [[0, [0, 1, 0]]]},
+            {"clock": "song", "item": "view", "shape": "rig", "property": "turn", "keys": [[0, 0], [8, 360]]},
+            {"clock": "song", "item": "view", "shape": "sun", "property": "strength", "keys": [[0, 0], [2, 3]]},
+            {"clock": "song", "item": "view", "shape": "sun", "property": "color", "keys": [[0, "red"], [2, "#ffffff"]]},
+            {"clock": "song", "item": "view", "shape": "spot", "property": "turn", "keys": [[0, [90, 0, 0]]]},
+            {"clock": "song", "item": "view", "property": "pitch", "keys": [[0, -30], [4, 60]]},
+            {"clock": "song", "item": "view", "property": "distance", "keys": [[0, 2], [4, 8]]},
+            {"clock": "song", "item": "view", "property": "shown", "keys": [[0, true]]}
+        ]);
+        let fine: Vec<Track> = serde_json::from_value(fine).unwrap();
+        assert_eq!(board.problems(&fine, &[]), []);
+        // A three numbers' key reads back as it was written, and eases component by component.
+        assert_eq!(
+            serde_json::to_value(&fine[0]).unwrap()["keys"][1],
+            json!([4, [1, 0, 2]])
+        );
+        match fine[0].sample(2.0).unwrap() {
+            Sample::Between(from, to, t) => {
+                assert_eq!(
+                    (from.triple(), to.triple(), t),
+                    (Some([0.0; 3]), Some([1.0, 0.0, 2.0]), 0.5)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            serde_json::from_value::<Track>(
+                json!({"clock": "song", "item": "view", "shape": "crate", "property": "move", "keys": [[0, [1, 2, 3, 4]]]})
+            )
+            .is_err(),
+            "four numbers"
+        );
+        // A node the scene lacks, as a shape a drawing lacks.
+        assert_eq!(
+            one(
+                json!({"clock": "song", "item": "view", "shape": "chair", "property": "move", "keys": [[0, [0, 0, 0]]]})
+            ),
+            [at("tracks[0].shape", Code::BadDocument)]
+        );
+        // A property the node's kind does not take: a solid's strength, an aiming sun's turn, a point light's turn,
+        // the camera's fov.
+        for (shape, property, key) in [
+            (Some("crate"), "strength", json!(1)),
+            (Some("crate"), "color", json!("red")),
+            (Some("sun"), "turn", json!(90)),
+            (Some("lamp"), "turn", json!(90)),
+            (Some("crate"), "opacity", json!(1)),
+            (None, "fov", json!(40)),
+        ] {
+            let mut wire =
+                json!({"clock": "song", "item": "view", "property": property, "keys": [[0, key]]});
+            if let Some(shape) = shape {
+                wire["shape"] = json!(shape);
+            }
+            assert_eq!(
+                one(wire),
+                [at("tracks[0].property", Code::BadContent)],
+                "{shape:?} {property}"
+            );
+        }
+        // A key of the wrong shape or out of range.
+        for (shape, property, key) in [
+            (Some("crate"), "move", json!([1, 2])),
+            (Some("crate"), "move", json!(1)),
+            (Some("crate"), "move", json!([0, 2e6, 0])),
+            (Some("crate"), "scale", json!([1, 0, 1])),
+            (Some("sun"), "strength", json!(-1)),
+            (Some("sun"), "color", json!("mauve-ish")),
+            (None, "pitch", json!(95)),
+            (None, "distance", json!(0)),
+        ] {
+            let mut wire = json!({"clock": "song", "item": "view", "property": property, "keys": [[0, key.clone()]]});
+            if let Some(shape) = shape {
+                wire["shape"] = json!(shape);
+            }
+            assert_eq!(
+                one(wire),
+                [at("tracks[0].keys[0]", Code::BadDocument)],
+                "{property} {key}"
+            );
+        }
+        // A field that names a value of the board's state is moved by no track: the rig's move, the lamp's
+        // strength, the camera's yaw and target.
+        for (shape, property, key) in [
+            (Some("rig"), "move", json!([0, 0, 0])),
+            (Some("lamp"), "strength", json!(1)),
+            (None, "yaw", json!(10)),
+            (None, "target", json!([0, 0, 0])),
+        ] {
+            let mut wire =
+                json!({"clock": "song", "item": "view", "property": property, "keys": [[0, key]]});
+            if let Some(shape) = shape {
+                wire["shape"] = json!(shape);
+            }
+            assert_eq!(
+                one(wire),
+                [at("tracks[0].property", Code::BadDocument)],
+                "{shape:?} {property}"
+            );
+        }
+        // A scene's node takes no transition: `shape` is no field a transition takes.
+        let transition: Transition = serde_json::from_value(
+            json!({"item": "view", "shape": "crate", "property": "shown", "secs": 1}),
+        )
+        .unwrap();
+        assert!(!board.problems(&[], &[transition]).is_empty());
     }
 
     #[test]

@@ -31,8 +31,8 @@ use crate::control::write_some_number;
 use crate::expression::{seek_failure, set_failure};
 use crate::sound::SoundTransport;
 use crate::{
-    Code, Expression, Failure, Id, Links, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_KEYS, MAX_LINKS,
-    MAX_WHENS, Problem, StateType, StateValue,
+    Code, Expression, Failure, Id, MAX_ACTION_NAMES, MAX_ACTIONS, MAX_KEYS, MAX_WHENS, Problem,
+    StateType, StateValue,
 };
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::ser::SerializeMap;
@@ -1263,8 +1263,8 @@ pub fn list_problems(
 /// which is a problem of its own already. Each problem is at its action's place and the name's place in it, such as
 /// `items[2].do[0].step`, `keys.ArrowRight[1].set.mode` or `when[0].changes`. Keys and whens past their caps, and lists
 /// past [`MAX_ACTIONS`], are problems of their own ([`doing_problems`]) and are not read for their names.
-pub fn action_problems<'a>(
-    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Action], &'a Links)>,
+pub fn action_problems<'a, L: Into<crate::Lists<'a>>>(
+    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Action], L)>,
     keys: &Keys,
     when: &[When],
     declared: impl Fn(&Id) -> Option<Option<StateType>>,
@@ -1273,23 +1273,22 @@ pub fn action_problems<'a>(
     let check = |problems: &mut Vec<Problem>, at: String, item: Option<&Id>, actions: &[Action]| {
         problems.extend(list_problems(&at, item, actions, &declared));
     };
-    for (index, id, actions, links) in items {
+    for (index, id, actions, lists) in items {
         check(
             &mut problems,
             format!("items[{index}].do"),
             Some(id),
             actions,
         );
-        // Links past their cap are a problem of their own, and are not read for their names.
-        if links.0.len() <= MAX_LINKS {
-            for (name, actions) in &links.0 {
-                check(
-                    &mut problems,
-                    format!("items[{index}].links.{name}"),
-                    Some(id),
-                    actions,
-                );
-            }
+        // Links past their cap are a problem of their own, and are not read for their names; a scene's nodes' lists
+        // are read as its links' are (canvas #56).
+        for (place, actions) in lists.into().each() {
+            check(
+                &mut problems,
+                format!("items[{index}].{place}"),
+                Some(id),
+                actions,
+            );
         }
     }
     if keys.0.len() <= MAX_KEYS {
@@ -1333,6 +1332,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::Links;
 
     fn id(name: &str) -> Id {
         Id::new(name).unwrap()
@@ -1882,7 +1882,12 @@ mod tests {
             .collect();
 
         let problems = doing_problems(&keys, &when);
-        let named = action_problems(std::iter::empty(), &keys, &when, |_| None);
+        let named = action_problems(
+            std::iter::empty::<(usize, &Id, &[Action], &Links)>(),
+            &keys,
+            &when,
+            |_| None,
+        );
 
         assert_eq!(
             told(&problems),

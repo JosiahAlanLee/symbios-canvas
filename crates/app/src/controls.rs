@@ -16,8 +16,9 @@
 //!
 //! An item's live properties (canvas #42) are read here as well, with the values as the pass has them: whether an
 //! item or a layout's node is drawn ([`Controls::shows`]), its title and caption, whether it is marked
-//! ([`Controls::marked`]), and a control's label and whether it is enabled. A `shown`, an `enabled` or a `mark` that
-//! gives no value holds as false does ([`Guard`]), and live words keep to the cap of an item's own
+//! ([`Controls::marked`]), a control's label and whether it is enabled, and the edges an item is drawn within
+//! ([`Controls::clip_of`], canvas #24). A `shown`, an `enabled` or a `mark` that gives no value holds as false does
+//! ([`Guard`]), and live words keep to the cap of an item's own
 //! ([`MAX_LABEL_BYTES`]). A control not enabled is drawn greyed and takes no input, and the
 //! items not drawn and the controls not enabled are noted, for the stand-in to say why a step cannot reach them
 //! ([`Drawn::hidden`], [`Drawn::disabled`], [`Drawn::no_value`]).
@@ -72,7 +73,7 @@ use symbios_canvas_protocol::sound::SoundTransport;
 use symbios_canvas_protocol::track::{KeyValue, Sample, Track, Transition};
 use symbios_canvas_protocol::{
     Action, CameraAt, CameraField, CameraValue, Control, Expression, HeldContent, HeldItem, Id,
-    Keys, Live, MAX_LABEL_BYTES, Node, Point, SceneCamera, State, StateValue,
+    Keys, Live, MAX_LABEL_BYTES, Node, Point, SceneCamera, SceneNode, State, StateValue,
 };
 
 use crate::actions::{Run, Trigger};
@@ -80,8 +81,10 @@ use crate::draw::{Motion, Moved, Moves, Placed};
 use crate::feeds::{Feed, Feeds};
 use crate::heard::{Heard, Mark, Owned};
 use crate::notes::{Note, Spot};
+use crate::picks::{Picked, View};
 use crate::shown::{SHOWN_LABEL_CHARS, cut};
 use crate::styled::Linked;
+use crate::views::{self, NodeMove};
 
 /// The room a slider leaves beside it for its value, in points.
 const VALUE_ROOM: f32 = 72.0;
@@ -146,6 +149,12 @@ pub struct Controls<'v> {
     images: HashMap<Id, (Place, bool)>,
     /// Where each 3D view was drawn in the pass, its own place within its item's, by its item's id.
     views: HashMap<Id, Place>,
+    /// The 3D views a click could pick a point of in the pass, as the pass drew them, by their items' ids.
+    picks: HashMap<Id, View>,
+    /// The 3D views that took the person's hand in the pass, by their items' ids, with the click each took, a click
+    /// that is not the second of a double-click: their own widget takes the click their `do` runs on
+    /// ([`Controls::clickable`]).
+    hands: HashMap<Id, ViewClick>,
     /// The board's session, which a feed's field names; none on a page drawn without feeds.
     session: Option<&'v Id>,
     /// The board's feeds, by their items' ids; none on a page drawn without them.
@@ -173,13 +182,15 @@ pub struct Controls<'v> {
     allowed: bool,
 }
 
-/// A board's tracks, by what they move: an item's property, a node's, and the shapes of each item's drawing, with
-/// the motion its drawing is made ready for ([`Motion`]).
+/// A board's tracks, by what they move: an item's property, a node's, the shapes of each item's drawing, with
+/// the motion its drawing is made ready for ([`Motion`]), and every track on a part of each item, a scene's nodes
+/// among them (canvas #56).
 #[derive(Default, Clone)]
 struct Tracked<'v> {
     items: HashMap<&'v Id, Vec<&'v Track>>,
     nodes: HashMap<&'v Id, Vec<&'v Track>>,
     shapes: HashMap<&'v Id, (Arc<Motion>, Vec<&'v Track>)>,
+    parts: HashMap<&'v Id, Vec<&'v Track>>,
 }
 
 /// A board's transitions, by the item's or the node's id and the property they ease.
@@ -227,6 +238,46 @@ impl Guard {
     }
 }
 
+/// The edges an item is drawn within in a pass (canvas #24), each a fraction of its box from 0 to 1: its left and right
+/// from the box's left, its top and bottom from the box's top ([`Controls::clip_of`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Clip {
+    /// The left edge.
+    pub left: f32,
+    /// The top edge.
+    pub top: f32,
+    /// The right edge.
+    pub right: f32,
+    /// The bottom edge.
+    pub bottom: f32,
+}
+
+impl Clip {
+    /// The part of `bounds`, the item's box, inside the edges, from which no edge at the box's own edge cuts anything
+    /// on its side: a frame drawn round a marked item, off its box, still shows there. A rect of no size at the box's
+    /// top left corner when the left edge is at or past the right one, or the top at or past the bottom, which draws
+    /// nothing and takes no pointer.
+    pub fn of(self, bounds: egui::Rect) -> egui::Rect {
+        if self.left >= self.right || self.top >= self.bottom {
+            return egui::Rect::from_min_max(bounds.min, bounds.min);
+        }
+        let at = |from: f32, to: f32, fraction: f32| from + (to - from) * fraction;
+        let edge = |range: egui::Rangef, fraction: f32, own: f32, beyond: f32| {
+            if fraction == own {
+                beyond
+            } else {
+                at(range.min, range.max, fraction)
+            }
+        };
+        egui::Rect::from_x_y_ranges(
+            edge(bounds.x_range(), self.left, 0.0, f32::NEG_INFINITY)
+                ..=edge(bounds.x_range(), self.right, 1.0, f32::INFINITY),
+            edge(bounds.y_range(), self.top, 0.0, f32::NEG_INFINITY)
+                ..=edge(bounds.y_range(), self.bottom, 1.0, f32::INFINITY),
+        )
+    }
+}
+
 /// Where a control, or an item, was drawn: its rect, and the part of it that shows, inside what the page shows of
 /// itself.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -260,7 +311,9 @@ impl Place {
 }
 
 /// What of an item a click falls on, for where it tells the click fell ([`Controls::clickable`]): an image's picture,
-/// at its place, and whether it was there to draw; or a drawing, as the pass drew it.
+/// at its place, and whether it was there to draw; a drawing, as the pass drew it; or a 3D view, as the pass drew it,
+/// with what its stage lets a click hit (canvas #23).
+#[derive(Clone, Copy)]
 pub enum Surface<'a> {
     /// An image's picture.
     Image {
@@ -271,6 +324,8 @@ pub enum Surface<'a> {
     },
     /// A drawing.
     Drawing(&'a Placed),
+    /// A 3D view.
+    Scene(&'a View),
 }
 
 /// A button pressed, as its event says it ([`crate::events::Happened::Press`]).
@@ -322,6 +377,10 @@ pub struct Drawn {
     /// Where each 3D view was drawn, its own place within its item's, by its item's id: where the stand-in's `scroll`
     /// turns the wheel over it (canvas #22).
     pub views: HashMap<Id, Place>,
+    /// The 3D views a click could pick a point of as the pass drew them, their stages ready with what a click hits,
+    /// by their items' ids: the stand-in clicks only these, and a `note` step at a spot of one is at the point there
+    /// (canvas #23).
+    pub picks: HashMap<Id, View>,
     /// The lines sent in the fields of feeds, in order, each with its feed's id: the person's in the window, or the
     /// stand-in's ([`Controls::say`]).
     pub said: Vec<(Id, String)>,
@@ -363,6 +422,8 @@ impl<'v> Controls<'v> {
             picked: None,
             images: HashMap::new(),
             views: HashMap::new(),
+            picks: HashMap::new(),
+            hands: HashMap::new(),
             session: None,
             feeds: None,
             said: Vec::new(),
@@ -462,6 +523,7 @@ impl<'v> Controls<'v> {
                 _ => {}
             }
         }
+        tracked.parts.clone_from(&shapes);
         tracked.shapes = shapes
             .into_iter()
             .filter_map(|(item, tracks)| {
@@ -562,6 +624,18 @@ impl<'v> Controls<'v> {
         }
     }
 
+    /// The number the track that moves `property` of the item `item` gives in the pass, a key's or the way between
+    /// two as its ease takes it; none without such a track.
+    fn item_number(&self, item: &Id, property: &str) -> Option<f64> {
+        match self.tracked(self.tracks.items.get(item), property)? {
+            Sample::At(KeyValue::Number(number)) => Some(*number),
+            Sample::Between(KeyValue::Number(from), KeyValue::Number(to), t) => {
+                Some(from + (to - from) * t)
+            }
+            _ => None,
+        }
+    }
+
     /// The motion the drawing of the item `item` is made ready for: what the board's tracks move of it; none when no
     /// track moves a shape of it.
     pub fn motion_of(&self, item: &Id) -> Option<Arc<Motion>> {
@@ -658,6 +732,7 @@ impl<'v> Controls<'v> {
             picked: self.picked,
             images: self.images,
             views: self.views,
+            picks: self.picks,
             said: self.said,
             moved: self.moved,
             allow: self.allow,
@@ -714,6 +789,7 @@ impl<'v> Controls<'v> {
                     point: None,
                     shape: None,
                     link: None,
+                    picked: None,
                 },
                 actions: vec![Action::Sound {
                     item: item.id.clone(),
@@ -792,6 +868,14 @@ impl<'v> Controls<'v> {
             &|clock| self.clocks.get(clock).map(|shown| shown.now),
             &|item| Some(self.sounding.contains(item)),
         )
+    }
+
+    /// The number `expression` gives, when there is one and it gives a number.
+    fn live_number(&self, expression: Option<&Expression>) -> Option<f64> {
+        match self.eval(expression?)?.as_ref() {
+            StateValue::Number(number) => Some(*number),
+            _ => None,
+        }
     }
 
     /// The text `expression` gives, when there is one and it gives text: borrowed where it can be, as a value of the
@@ -881,6 +965,44 @@ impl<'v> Controls<'v> {
             Some(mark) => self.guard(Some(mark)).holds(),
             None => item.mark,
         }
+    }
+
+    /// The edges `item` is drawn within in the pass (canvas #24), each as the track that moves it gives it, or its live
+    /// expression: a number outside 0 to 1 is the nearer end, and an edge with neither, or whose expression gives no
+    /// number, is the box's own, 0 for the left and the top and 1 for the right and the bottom. None for an item that
+    /// gives no edge and has no track on one, which is drawn whole, as before there were edges.
+    pub fn clip_of(&self, item: &HeldItem) -> Option<Clip> {
+        let live = &item.live;
+        let expressions = [
+            &live.clip_left,
+            &live.clip_top,
+            &live.clip_right,
+            &live.clip_bottom,
+        ];
+        let tracked = self.tracks.items.get(&item.id).is_some_and(|tracks| {
+            tracks
+                .iter()
+                .any(|track| Live::CLIP_EDGES.contains(&track.property.as_str()))
+        });
+        if !tracked && expressions.iter().all(|expression| expression.is_none()) {
+            return None;
+        }
+        let [left, top, right, bottom] = std::array::from_fn(|index| {
+            let property = Live::CLIP_EDGES[index];
+            let own = if index < 2 { 0.0 } else { 1.0 };
+            let value = self
+                .item_number(&item.id, property)
+                .or_else(|| self.live_number(expressions[index].as_ref()))
+                .filter(|value| !value.is_nan())
+                .unwrap_or(own);
+            value.clamp(0.0, 1.0) as f32
+        });
+        Some(Clip {
+            left,
+            top,
+            right,
+            bottom,
+        })
     }
 
     /// The words an item shows in place of `given`, its own title or caption, when `live` is its live property for
@@ -985,12 +1107,21 @@ impl<'v> Controls<'v> {
     /// field given as a number, or left out to frame the scene, is where the camera starts, turned by the person's
     /// hand in the window alone ([`Own`]). On a page whose controls are live, and unless the scene's `orbit` is
     /// false, the view takes the person's hand ([`turn`]), and is noted where it was drawn, as a control is,
-    /// so that the stand-in's `drag` and `scroll` reach it.
+    /// so that the stand-in's `drag` and `scroll` reach it. Its widget takes the click as well, which runs the item's
+    /// `do` ([`Controls::clickable`]): a click that is not the second of a double-click, which brings the camera home
+    /// instead, so that a double-click runs the `do` once, for its first click, and goes home. A second widget over
+    /// the view for the click would take every click from it, the double-click among them (canvas #23's critic).
+    ///
+    /// What the board moves comes with the hand (canvas #56): a track on the camera's `yaw`, `pitch`, `distance` or
+    /// `target` takes the place of the field, the person's turn of it included; and the nodes as the pass has them
+    /// ([`Controls::scene_moves`]). A primary drag, without Shift, that begins on a node marked `drag`, or on what it
+    /// holds, moves the node in place of turning the camera ([`Controls::drag_node`]).
     pub fn scene(&mut self, ui: &mut egui::Ui, item: &HeldItem, place: egui::Rect) -> Hand {
         let HeldContent::Scene {
             camera,
             bounds,
             orbit,
+            nodes,
             ..
         } = &item.content
         else {
@@ -1007,13 +1138,14 @@ impl<'v> Controls<'v> {
         } else {
             CameraAt::default()
         };
-        let at = self.camera_at(&given, &own);
+        let at = self.tracked_camera(&item.id, self.camera_at(&given, &own));
         self.views
             .insert(item.id.clone(), Place::of(place, ui.clip_rect()));
         if !self.live || *orbit == Some(false) {
             return Hand {
                 camera: at,
                 focused: false,
+                moves: self.scene_moves(&item.id, nodes),
             };
         }
         let response = ui
@@ -1024,12 +1156,22 @@ impl<'v> Controls<'v> {
         if reaches(&response) {
             self.pointed.insert(item.id.clone());
         }
+        let pressed = id.with("pressed");
+        keep_press(ui, &response, pressed);
+        let click = if response.clicked() && !response.double_clicked() {
+            ViewClick::At(press_of_click(ui, pressed).filter(|at| ui.clip_rect().contains(*at)))
+        } else {
+            ViewClick::None
+        };
+        self.hands.insert(item.id.clone(), click);
+        let dragging = self.drag_node(ui, &response, item, nodes);
         let aspect = f64::from(place.width()) / f64::from(place.height().max(1.0));
         let pose = scene::pose(&at, *bounds, aspect);
-        let Some(turn) = turn(ui, &response, pose, f64::from(place.height())) else {
+        let Some(turn) = turn(ui, &response, pose, f64::from(place.height()), dragging) else {
             return Hand {
                 camera: at,
                 focused: response.has_focus(),
+                moves: self.scene_moves(&item.id, nodes),
             };
         };
         let mut own = own;
@@ -1065,9 +1207,199 @@ impl<'v> Controls<'v> {
             );
         });
         Hand {
-            camera: self.camera_at(&given, &own),
+            camera: self.tracked_camera(&item.id, self.camera_at(&given, &own)),
             focused: response.has_focus(),
+            moves: self.scene_moves(&item.id, nodes),
         }
+    }
+
+    /// The camera's numbers `at` of the scene `item`, each field a track moves as the track gives it in the pass
+    /// (canvas #56): `yaw`, `pitch` and `distance` numbers, `target` a point of three.
+    fn tracked_camera(&self, item: &Id, mut at: CameraAt) -> CameraAt {
+        let Some(tracks) = self.tracks.items.get(item) else {
+            return at;
+        };
+        for (property, field) in [
+            ("yaw", CameraField::Yaw),
+            ("pitch", CameraField::Pitch),
+            ("distance", CameraField::Distance),
+        ] {
+            if let Some(number) = self.item_number(item, property) {
+                at.set(field, Some(number));
+            }
+        }
+        if let Some(target) = self
+            .tracked(Some(tracks), "target")
+            .and_then(|sample| triple_of(sample, |number| [number; 3]))
+        {
+            for (index, number) in target.into_iter().enumerate() {
+                at.set(CameraField::Target(index), Some(number));
+            }
+        }
+        at
+    }
+
+    /// What the board moves of the nodes `nodes` of the scene `item` in the pass (canvas #56): each node's fields
+    /// with the names of the board's state they give read as the pass has the values, a name that holds no number as
+    /// 0, or 1 for a scale or a strength; each property a track moves as the track gives it at its clock's position;
+    /// every number a name or a track gives held to the bounds a put holds the field to, a `move` and a `turn` within
+    /// [`scene::MAX_SCENE_NUMBER`] either side, a scale's size within [`scene::MIN_SCENE_SCALE`] to
+    /// [`scene::MAX_SCENE_SCALE`] and a strength at least 0; and the time of each model's animation, its clock's
+    /// position in beats, 0 on a page without the clock. None for a scene of which nothing moves: no field names a
+    /// value, no track moves a node and no model plays.
+    pub fn scene_moves(&self, item: &Id, nodes: &[SceneNode]) -> Option<views::Moves> {
+        let tracks = self.tracks.parts.get(item);
+        let number = |name: &Id| self.number_of(name);
+        let mut moves = Vec::new();
+        let mut any = false;
+        scene::walk_nodes(nodes, &mut |node| {
+            let mut moved = NodeMove {
+                at: node.place_with(&number),
+                turn: node.turn_with(&number),
+                scale: node.scale_with(&number),
+                strength: node.strength_with(&number),
+                color: None,
+                seconds: None,
+            };
+            any |= !node.follows().is_empty();
+            if let (Some(id), Some(tracks)) = (&node.id, tracks) {
+                for track in tracks
+                    .iter()
+                    .filter(|track| track.shape.as_ref() == Some(id))
+                {
+                    any = true;
+                    let Some(sample) = self.sampled(track) else {
+                        continue;
+                    };
+                    // A value between keys, as a scale eased from -1 to 1 through 0, is held as a value the state
+                    // names is ([`SceneNode::scale_with`] and the others), to what a put lets the field give.
+                    let held =
+                        |triple: [f64; 3]| triple.map(|number| scene::held_number(number, 0.0));
+                    match track.property.as_str() {
+                        "move" => {
+                            moved.at = triple_of(sample, |number| [number; 3])
+                                .map(held)
+                                .unwrap_or(moved.at)
+                        }
+                        "turn" => {
+                            moved.turn = triple_of(sample, |about_y| [0.0, about_y, 0.0])
+                                .map(held)
+                                .unwrap_or(moved.turn);
+                        }
+                        "scale" => {
+                            moved.scale = triple_of(sample, |number| [number; 3])
+                                .map(|scale| scale.map(scene::held_scale))
+                                .unwrap_or(moved.scale)
+                        }
+                        "strength" => {
+                            moved.strength = Moved::of(sample)
+                                .and_then(Moved::number)
+                                .map_or(moved.strength, scene::held_strength);
+                        }
+                        "color" => {
+                            moved.color = Moved::of(sample)
+                                .and_then(|moved| moved.colour(true))
+                                .map(|colour| [colour.r(), colour.g(), colour.b()]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(animation) = &node.animation {
+                any = true;
+                moved.seconds = Some(
+                    self.clocks
+                        .get(&animation.clock)
+                        .map_or(0.0, |clock| clock.now.position),
+                );
+            }
+            moves.push(moved);
+        });
+        any.then_some(views::Moves(moves))
+    }
+
+    /// Lets a primary drag without Shift that begins on a node marked `drag` of the scene `item`, or on what the node
+    /// holds, move the node in the horizontal plane through where the press fell, the view having answered `response`
+    /// (canvas #56): its `move`'s three names of the board's state take where it stands as the pointer goes, in the
+    /// view or past its edge, and once more as the button is let go, wherever it is let go, as the person's changes,
+    /// which the board takes as a slider's; where the pointer's ray meets the plane nowhere, past the camera's far
+    /// plane or past the scene's numbers, the node stays where it last stood ([`Dragging::values_at`]). The press is
+    /// found on the picking of the view as the last pass drew it ([`Controls::clickable`]); a drag that begins
+    /// anywhere else, or while the view has no picking, turns the camera. Whether a drag moves a node in this pass,
+    /// which then turns nothing.
+    fn drag_node(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        item: &HeldItem,
+        nodes: &[SceneNode],
+    ) -> bool {
+        let kept = response.id.with("dragging");
+        let mut dragging = ui.data(|data| data.get_temp::<Dragging>(kept));
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && !ui.input(|input| input.modifiers.shift)
+        {
+            dragging = self.drag_from(ui, response, item, nodes);
+        }
+        let Some(drag) = dragging else {
+            return false;
+        };
+        if (response.dragged() || response.drag_stopped())
+            && let Some(at) = ui.input(|input| input.pointer.latest_pos())
+            && let Some(values) = drag.values_at(at)
+        {
+            for (name, value) in drag.names.iter().zip(values) {
+                self.set(name, StateValue::Number(value));
+            }
+        }
+        if response.dragged() && !response.drag_stopped() {
+            ui.data_mut(|data| data.insert_temp(kept, drag));
+        } else {
+            ui.data_mut(|data| data.remove::<Dragging>(kept));
+        }
+        true
+    }
+
+    /// The drag of a node that the press of the drag `response` began finds, on the view as the last pass drew it:
+    /// the innermost node round the surface hit that is marked `drag` and names its `move`; none for a press that hits
+    /// none.
+    fn drag_from(
+        &self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        item: &HeldItem,
+        nodes: &[SceneNode],
+    ) -> Option<Dragging> {
+        let view = ui.data(|data| data.get_temp::<View>(self.view_id(&item.id)))?;
+        let press = ui.input(|input| input.pointer.press_origin())?;
+        if !response.rect.contains(press) {
+            return None;
+        }
+        let hit = view.hit_at(press)?;
+        let (picked, _) = hit.node.as_ref()?;
+        let node = scene::node_round(nodes, picked, |node| node.drag == Some(true))?;
+        let names = node.dragged_names()?.map(Clone::clone);
+        let moves = self.scene_moves(&item.id, nodes);
+        let parent = views::parent_frame(nodes, moves.as_ref(), node)?;
+        let inward = parent.matrix3.inverse();
+        if !inward.is_finite() {
+            return None;
+        }
+        Some(Dragging {
+            start: names
+                .each_ref()
+                .map(|name| self.number_of(name).unwrap_or(0.0)),
+            names,
+            from: hit.point,
+            inward,
+            view,
+        })
+    }
+
+    /// Where the view of the scene `item` is kept from pass to pass, as the pass drew it with its picking: what a drag
+    /// that begins on a node is found on (canvas #56).
+    fn view_id(&self, item: &Id) -> egui::Id {
+        self.salt.with(("scene-view", item.as_str()))
     }
 
     /// The numbers of the camera `given`, its names read with the values as the pass has them, and each field it does
@@ -1085,9 +1417,9 @@ impl<'v> Controls<'v> {
     }
 
     /// Whether `item`, an item that is no control, takes a click on this page ([`Controls::clickable`]): on a page
-    /// whose controls are live, when it has a `do`.
+    /// whose controls are live, when it has a `do`, or is a scene a node of which has one (canvas #56).
     pub fn takes_click(&self, item: &HeldItem) -> bool {
-        self.live && !item.actions.is_empty()
+        self.live && (!item.actions.is_empty() || node_does(item))
     }
 
     /// Lets the person click `item`, an item that is no control, drawn at `rect`, when it takes a click
@@ -1095,7 +1427,13 @@ impl<'v> Controls<'v> {
     /// person saw, and, for an image whose picture is drawn as `surface` says, the pixel of the stored image that the
     /// click's press fell on, while the picture is there to click; none when the press fell beside the image, or the
     /// image is still loading or failed to load ([`pixel_at`]). For a drawing, the spot the press fell on in the
-    /// drawing's units, and the id of the shape there ([`Placed::shape_at`]), while the drawing is there to click.
+    /// drawing's units, and the id of the shape there ([`Placed::shape_at`]), while the drawing is there to click. For
+    /// a 3D view, the point of the scene that the ray through the press hits, with its node, its normal and its mesh
+    /// ([`View::hit_at`]); none on the background, or while the view's stage has nothing to hit (canvas #23). A view
+    /// that takes the person's hand takes the click with its own widget, the one that turns its camera, and no second
+    /// widget is drawn over it, so that a drag past egui's threshold is no click, and a double-click runs the `do` once
+    /// and goes home ([`Controls::scene`]); there, a click beside the view, on the item's title, runs nothing. A view
+    /// whose `orbit` is false takes no hand, and a click anywhere on its item runs the `do`, on the view with its point.
     /// egui gives a click to the widget pressed, wherever near it the button is let go, so the spot is the press's.
     /// It is noted where it was drawn, as a control is, so that the stand-in clicks it as the person would: an image
     /// or a drawing at its own place, an image with its size in pixels, so that a spot the stand-in names is a pixel of
@@ -1107,7 +1445,36 @@ impl<'v> Controls<'v> {
         rect: egui::Rect,
         surface: Option<Surface<'_>>,
     ) {
+        if let Some(Surface::Scene(view)) = surface {
+            if view.picking.is_some() {
+                self.picks.insert(item.id.clone(), view.clone());
+                // Kept for the next pass, whose drag that begins on a node is found on it (canvas #56).
+                if self.live {
+                    ui.data_mut(|data| data.insert_temp(self.view_id(&item.id), view.clone()));
+                }
+            } else {
+                // While its stage is built anew, a press is found on no old picking, and turns the camera.
+                ui.data_mut(|data| data.remove::<View>(self.view_id(&item.id)));
+            }
+        }
         if !self.takes_click(item) {
+            return;
+        }
+        if let Some(Surface::Scene(view)) = surface
+            && let Some(click) = self.hands.get(&item.id).copied()
+        {
+            self.places
+                .insert(item.id.clone(), Place::of(view.place, ui.clip_rect()));
+            if let ViewClick::At(press) = click {
+                let (point, picked) = match press.and_then(|at| view.hit_at(at)) {
+                    Some(hit) => {
+                        let (point, picked) = hit.sent();
+                        (Some(point), Some(picked))
+                    }
+                    None => (None, None),
+                };
+                self.ran(item, self.title_of(item), (point, None), picked);
+            }
             return;
         }
         let response = ui
@@ -1129,6 +1496,7 @@ impl<'v> Controls<'v> {
                     ..Place::of(*place, ui.clip_rect())
                 },
                 Some(Surface::Drawing(drawn)) => Place::of(drawn.place, ui.clip_rect()),
+                Some(Surface::Scene(view)) => Place::of(view.place, ui.clip_rect()),
                 None => Place::of(rect, ui.clip_rect()),
             },
         );
@@ -1139,16 +1507,23 @@ impl<'v> Controls<'v> {
         keep_press(ui, &response, pressed);
         if response.clicked() {
             let press = press_of_click(ui, pressed).filter(|at| ui.clip_rect().contains(*at));
-            let (point, shape) = match (size, surface, press) {
+            let (point, shape, picked) = match (size, surface, press) {
                 (Some(size), Some(Surface::Image { place, ready: true }), Some(at)) => {
-                    (pixel_at(place, size, at).map(Point::Pixel), None)
+                    (pixel_at(place, size, at).map(Point::Pixel), None, None)
                 }
                 (_, Some(Surface::Drawing(drawn)), Some(at)) if drawn.ready.is_some() => {
-                    (drawn.units(at).map(Point::Units), drawn.shape_at(at))
+                    (drawn.units(at).map(Point::Units), drawn.shape_at(at), None)
                 }
-                _ => (None, None),
+                (_, Some(Surface::Scene(view)), Some(at)) => match view.hit_at(at) {
+                    Some(hit) => {
+                        let (point, picked) = hit.sent();
+                        (Some(point), None, Some(picked))
+                    }
+                    None => (None, None, None),
+                },
+                _ => (None, None, None),
             };
-            self.ran(item, self.title_of(item), point, shape);
+            self.ran(item, self.title_of(item), (point, shape), picked);
         }
     }
 
@@ -1224,6 +1599,7 @@ impl<'v> Controls<'v> {
                             point: None,
                             shape: None,
                             link: Some(name.clone()),
+                            picked: None,
                         },
                         actions: actions.clone(),
                     });
@@ -1235,14 +1611,15 @@ impl<'v> Controls<'v> {
     /// Lets the person pick `item`, drawn at `rect`, as the spot of a note, while the person is picking one in the
     /// window ([`Controls::picking`]): drawn over the item and all it holds, it takes the press and the drag, so that
     /// no control of the item and no `do` runs, and it shows a crosshair. A click picks the item, or, on an image drawn
-    /// at `image` while its picture is there, the pixel of the stored image that the click's press fell on, as a click
-    /// that runs a `do` tells it ([`pixel_at`]).
+    /// as `surface` says while its picture is there, the pixel of the stored image that the click's press fell on, as
+    /// a click that runs a `do` tells it ([`pixel_at`]); on a 3D view, the point the click's ray hits, in the space of
+    /// the innermost node with an id round it, or in the scene's own without one, as a note keeps it (canvas #23).
     pub fn pickable(
         &mut self,
         ui: &mut egui::Ui,
         item: &HeldItem,
         rect: egui::Rect,
-        image: Option<(egui::Rect, bool)>,
+        surface: Option<Surface<'_>>,
     ) {
         if !(self.live && self.picking) {
             return;
@@ -1257,19 +1634,24 @@ impl<'v> Controls<'v> {
         let pressed = self.salt.with(("pick", item.id.as_str(), "pressed"));
         keep_press(ui, &response, pressed);
         if response.clicked() {
-            let press = press_of_click(ui, pressed);
-            let point = match (&item.content, image, press) {
-                (HeldContent::Image { width, height, .. }, Some((place, true)), Some(at))
-                    if ui.clip_rect().contains(at) =>
-                {
-                    pixel_at(place, [*width, *height], at)
+            let press = press_of_click(ui, pressed).filter(|at| ui.clip_rect().contains(*at));
+            let mut spot = Spot::on(Some(item.id.clone()));
+            match (&item.content, surface, press) {
+                (
+                    HeldContent::Image { width, height, .. },
+                    Some(Surface::Image { place, ready: true }),
+                    Some(at),
+                ) => spot.point = pixel_at(place, [*width, *height], at),
+                (_, Some(Surface::Scene(view)), Some(at)) => {
+                    if let Some(hit) = view.hit_at(at) {
+                        let (at, node) = hit.noted();
+                        spot.at = Some(at);
+                        spot.node = node;
+                    }
                 }
-                _ => None,
-            };
-            self.picked = Some(Spot {
-                item: Some(item.id.clone()),
-                point,
-            });
+                _ => {}
+            }
+            self.picked = Some(spot);
         }
     }
 
@@ -1322,10 +1704,22 @@ impl<'v> Controls<'v> {
         &mut self,
         item: &HeldItem,
         label: Option<String>,
-        point: Option<Point>,
-        shape: Option<Id>,
+        (point, shape): (Option<Point>, Option<Id>),
+        picked: Option<Picked>,
     ) {
-        if self.live && !item.actions.is_empty() {
+        // On a scene, the `do` of the innermost node round the hit that gives one, in place of the item's (canvas #56).
+        let node_actions = match (
+            &item.content,
+            picked.as_ref().and_then(|picked| picked.node.as_ref()),
+        ) {
+            (HeldContent::Scene { nodes, .. }, Some(hit)) => {
+                scene::node_round(nodes, hit, |node| !node.actions.is_empty())
+                    .map(|node| &node.actions)
+            }
+            _ => None,
+        };
+        let actions = node_actions.unwrap_or(&item.actions);
+        if self.live && !actions.is_empty() {
             self.runs.push(Run {
                 trigger: Trigger::Item {
                     item: item.id.clone(),
@@ -1333,8 +1727,9 @@ impl<'v> Controls<'v> {
                     point,
                     shape,
                     link: None,
+                    picked,
                 },
-                actions: item.actions.clone(),
+                actions: actions.clone(),
             });
         }
     }
@@ -1382,7 +1777,7 @@ impl<'v> Controls<'v> {
                 self.set(value, StateValue::Number(count + 1.0));
             }
             if !item.actions.is_empty() {
-                self.ran(item, Some(label.to_owned()), None, None);
+                self.ran(item, Some(label.to_owned()), (None, None), None);
             } else if self.live {
                 self.pressed.push(Press {
                     item: item.id.clone(),
@@ -1681,7 +2076,7 @@ impl<'v> Controls<'v> {
                 response.lost_focus()
             };
         if sent {
-            self.ran(item, label.map(str::to_owned), None, None);
+            self.ran(item, label.map(str::to_owned), (None, None), None);
         }
         (response.rect, reaches(&response))
     }
@@ -1776,14 +2171,100 @@ const KEY_PAN: f64 = 0.1;
 /// How many times nearer a press of + brings a 3D view's camera, and - takes it farther.
 const KEY_ZOOM: f64 = 1.25;
 
-/// What the person's hand gave a 3D view in a pass ([`Controls::scene`]): its camera's numbers, and whether the view
-/// has the keyboard, which the page shows with a ring.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// The click a 3D view's own widget took in a pass ([`Controls::scene`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ViewClick {
+    /// None, or the second of a double-click, which brought the camera home.
+    None,
+    /// A click, with where its press fell; none for a click by the keyboard.
+    At(Option<egui::Pos2>),
+}
+
+/// What the person's hand gave a 3D view in a pass ([`Controls::scene`]): its camera's numbers, whether the view
+/// has the keyboard, which the page shows with a ring, and what the board moves of its nodes (canvas #56).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Hand {
     /// The camera's numbers as the pass leaves them.
     pub camera: CameraAt,
     /// Whether the view has the keyboard, reached with Tab.
     pub focused: bool,
+    /// The nodes as the pass leaves them; none for a scene of which nothing moves.
+    pub moves: Option<views::Moves>,
+}
+
+/// A drag of a scene's node under way (canvas #56), kept in the egui context from pass to pass: the three names its
+/// `move` gives and the numbers they held as it began, the point of the scene the press hit, through which the
+/// horizontal plane it moves in goes, what carries a move in the scene into the space of the node's parent, and the
+/// view as the press found it.
+#[derive(Debug, Clone)]
+struct Dragging {
+    names: [Id; 3],
+    start: [f64; 3],
+    from: bevy::math::Vec3,
+    inward: bevy::math::Mat3A,
+    view: View,
+}
+
+impl Dragging {
+    /// The numbers its names take with the pointer at `at`, in the view or past its edge, the ray cast toward it as
+    /// the camera would cast it there ([`View::ray_toward`]): where the ray meets the plane, the move from the press
+    /// there carried into the parent's space, from where the node began, to a millimetre. None, so that the node
+    /// stays where it last stood, where the ray meets the plane nowhere ahead, or past what the camera draws, its far
+    /// plane ([`crate::picks::far_plane`]), or where the point met, or a number it gives, is past
+    /// [`scene::MAX_SCENE_NUMBER`] in magnitude, as a put holds a node's `move`.
+    fn values_at(&self, at: egui::Pos2) -> Option<[f64; 3]> {
+        let ray = self.view.ray_toward(at)?;
+        let toward = *ray.direction;
+        let ahead = (self.from.y - ray.origin.y) / toward.y;
+        if !ahead.is_finite() || ahead <= 0.0 {
+            return None;
+        }
+        // How deep the point lies along the way the camera looks, which its far plane is reckoned along.
+        let looks = crate::picks::camera_transform(&self.view.pose).forward();
+        if ahead * toward.dot(*looks) > crate::picks::far_plane(&self.view.pose) {
+            return None;
+        }
+        let met = ray.origin + toward * ahead;
+        let moved = self.inward.mul_vec3(met - self.from);
+        let moved = [moved.x, moved.y, moved.z];
+        let values: [f64; 3] = std::array::from_fn(|axis| {
+            ((self.start[axis] + f64::from(moved[axis])) * 1000.0).round() / 1000.0
+        });
+        let within = |number: f64| number.is_finite() && number.abs() <= scene::MAX_SCENE_NUMBER;
+        (values.into_iter().all(within) && met.to_array().into_iter().all(|n| within(f64::from(n))))
+            .then_some(values)
+    }
+}
+
+/// Whether a node of the scene `item` gives a `do` (canvas #56); false for an item that is no scene.
+pub fn node_does(item: &HeldItem) -> bool {
+    let HeldContent::Scene { nodes, .. } = &item.content else {
+        return false;
+    };
+    let mut does = false;
+    scene::walk_nodes(nodes, &mut |node| does |= !node.actions.is_empty());
+    does
+}
+
+/// The three numbers `sample`, a track's value on a scene, gives (canvas #56): three numbers as they are, a number as
+/// `one` takes it, and the way between two keys component by component.
+fn triple_of(sample: Sample<'_>, one: impl Fn(f64) -> [f64; 3]) -> Option<[f64; 3]> {
+    let of = |value: &KeyValue| match value {
+        KeyValue::Number(number) => Some(one(*number)),
+        KeyValue::Triple(triple) => Some(*triple),
+        _ => None,
+    };
+    let triple = match sample {
+        Sample::At(value) => of(value)?,
+        Sample::Between(from, to, t) => {
+            let (from, to) = (of(from)?, of(to)?);
+            std::array::from_fn(|axis| from[axis] + (to[axis] - from[axis]) * t)
+        }
+    };
+    triple
+        .iter()
+        .all(|number| number.is_finite())
+        .then_some(triple)
 }
 
 /// The window's own turn of a 3D view's camera, of the fields the camera gives as numbers or leaves out: kept in the
@@ -1817,12 +2298,19 @@ const PANNED: [CameraField; 3] = [
 const ZOOMED: [CameraField; 1] = [CameraField::Distance];
 
 /// What the person's hand does in the pass to a 3D view, which answered `response`, its camera at `pose`, the view
-/// `height` points high; none when it does nothing. A primary drag orbits it, the scene following the hand; a
-/// secondary drag, or a primary one with Shift, pans it, what is under the pointer staying under it; Ctrl and the
-/// wheel, or a pinch, zoom it, and the plain wheel once the person pressed on the view, until the pointer leaves it,
-/// the wheel taken from the board's scrolling then. With the keyboard, reached with Tab, the arrows turn it as a drag
-/// that way does, Shift and the arrows pan it, + and - zoom it; and Home, or a double-click, brings it back.
-fn turn(ui: &egui::Ui, response: &egui::Response, pose: Pose, height: f64) -> Option<Turn> {
+/// `height` points high; none when it does nothing. A primary drag orbits it, the scene following the hand; a secondary
+/// drag, or a primary one with Shift, pans it, what is under the pointer staying under it; Ctrl and the wheel, or a
+/// pinch, zoom it, and the plain wheel once the person pressed on the view, until the pointer leaves it, the wheel
+/// taken from the board's scrolling then, unless the drag moves a node, `dragging`. With the keyboard, reached with
+/// Tab, the arrows turn it as a drag that way does, Shift and the arrows pan it, + and - zoom it; and Home, or a
+/// double-click, brings it back.
+fn turn(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    pose: Pose,
+    height: f64,
+    dragging: bool,
+) -> Option<Turn> {
     let degrees = ORBIT_DEGREES / height.max(1.0);
     let metres = pose.metres_per_point(height);
     let orbit = |pose: Pose, [dx, dy]: [f64; 2]| pose.orbited(-dx * degrees, dy * degrees);
@@ -1834,7 +2322,8 @@ fn turn(ui: &egui::Ui, response: &egui::Response, pose: Pose, height: f64) -> Op
         return Some(Turn::Home);
     }
     let shift = ui.input(|input| input.modifiers.shift);
-    if response.dragged() {
+    // A drag that moves a node turns nothing (canvas #56).
+    if response.dragged() && !dragging {
         let delta = response.drag_delta();
         let delta = [f64::from(delta.x), f64::from(delta.y)];
         if delta != [0.0, 0.0] {
@@ -2317,6 +2806,86 @@ mod tests {
         assert_eq!(bare.title_of(&item), Some("Own".into()));
     }
 
+    #[test]
+    fn an_items_clip_edges_are_its_tracks_or_its_expressions_held_to_0_to_1_and_the_boxs_own_without_a_value()
+     {
+        let item = |live: serde_json::Value| -> HeldItem {
+            serde_json::from_value(serde_json::json!({
+                "id": "after", "live": live,
+                "content": {"kind": "text", "hash": "00000000000000000000000000000000", "size": 1}
+            }))
+            .unwrap()
+        };
+        let clip = |left: f32, top: f32, right: f32, bottom: f32| Clip {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let values = State::from([
+            (Id::new("wipe").unwrap(), StateValue::Number(0.25)),
+            (Id::new("far").unwrap(), StateValue::Number(7.0)),
+            (Id::new("name").unwrap(), StateValue::Text("Ada".into())),
+        ]);
+        let still = Controls::still(&values);
+        assert_eq!(
+            still.clip_of(&item(serde_json::json!({}))),
+            None,
+            "no edge: drawn whole"
+        );
+        assert_eq!(
+            still.clip_of(&item(serde_json::json!({"clip_left": {"value": "wipe"}}))),
+            Some(clip(0.25, 0.0, 1.0, 1.0))
+        );
+        assert_eq!(
+            still.clip_of(&item(serde_json::json!({
+                "clip_top": {"sub": [0, {"value": "far"}]}, "clip_bottom": {"value": "far"}, "clip_right": 0.5
+            }))),
+            Some(clip(0.0, 0.0, 0.5, 1.0)),
+            "held to 0 to 1"
+        );
+        assert_eq!(
+            still.clip_of(&item(serde_json::json!({
+                "clip_left": {"value": "lost"}, "clip_right": {"value": "name"}
+            }))),
+            Some(clip(0.0, 0.0, 1.0, 1.0)),
+            "no number: the box's own edges"
+        );
+
+        // A track moves an edge as a number, eased between its keys, in place of the item's own.
+        let tracks: Vec<Track> = serde_json::from_value(serde_json::json!([
+            {"clock": "song", "item": "after", "property": "clip_right", "keys": [[0, 0], [4, 1]]}
+        ]))
+        .unwrap();
+        let at = |position: f64| {
+            Controls::still(&values)
+                .with_clocks(standing(position))
+                .with_tracks(&tracks)
+                .clip_of(&item(serde_json::json!({})))
+        };
+        assert_eq!(at(0.0), Some(clip(0.0, 0.0, 0.0, 1.0)), "nothing yet");
+        assert_eq!(at(1.0), Some(clip(0.0, 0.0, 0.25, 1.0)));
+        assert_eq!(at(9.0), Some(clip(0.0, 0.0, 1.0, 1.0)));
+
+        // The rect inside a box: an edge at the box's own cuts nothing on its side, and crossed edges leave nothing.
+        let bounds = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(200.0, 80.0));
+        let cut = clip(0.25, 0.0, 0.5, 1.0).of(bounds);
+        assert_eq!((cut.left(), cut.right()), (150.0, 200.0));
+        assert_eq!(cut.y_range(), egui::Rangef::EVERYTHING);
+        assert_eq!(
+            clip(0.0, 0.5, 1.0, 1.0).of(bounds),
+            egui::Rect::from_x_y_ranges(egui::Rangef::EVERYTHING, 90.0..=f32::INFINITY)
+        );
+        assert_eq!(clip(0.0, 0.0, 1.0, 1.0).of(bounds), egui::Rect::EVERYTHING);
+        for crossed in [
+            clip(1.0, 0.0, 1.0, 1.0),
+            clip(0.7, 0.0, 0.3, 1.0),
+            clip(0.0, 0.6, 1.0, 0.6),
+        ] {
+            assert!(!crossed.of(bounds).is_positive(), "{crossed:?}");
+        }
+    }
+
     /// A scene item `item` of one box of a metre, whose camera is `camera`, its `orbit` as `orbit` says.
     fn view(item: &str, camera: serde_json::Value, orbit: Option<bool>) -> HeldItem {
         let mut content = serde_json::json!({
@@ -2677,5 +3246,734 @@ mod tests {
             (hands[0].camera.yaw, hands[0].camera.distance),
             (Some(0.0), Some(6.0))
         );
+    }
+
+    /// One pass of a view of a box with a `do`, drawn as `Shown::draw_shown` draws it: the view's own widget first
+    /// (`Controls::scene`), then the click of the whole item (`Controls::clickable`). Gives back the hand, the runs and
+    /// the view's place. From the critic of canvas #23.
+    fn pass_of_a_view_with_a_do(
+        ctx: &egui::Context,
+        time: &mut f64,
+        item: &HeldItem,
+        values: &mut State,
+        starts: &State,
+        events: Vec<egui::Event>,
+    ) -> (Hand, Vec<crate::actions::Run>, egui::Rect) {
+        pass_of_a_view(
+            ctx,
+            (time, item),
+            (values, starts),
+            box_picking(None),
+            events,
+        )
+    }
+
+    /// What a click on a view of one box of a metre at the origin hits: the box, inside the picking's node `node`,
+    /// by its id, when one is given.
+    fn box_picking(node: Option<&str>) -> std::sync::Arc<crate::picks::Picking> {
+        use crate::picks::{PickMesh, Picking, Sides, Surface as PickSurface};
+        use bevy::prelude::{Cuboid, Mesh};
+        std::sync::Arc::new(Picking {
+            surfaces: vec![PickSurface {
+                mesh: std::sync::Arc::new(
+                    PickMesh::of(&Mesh::from(Cuboid::new(1.0, 1.0, 1.0))).unwrap(),
+                ),
+                to_scene: bevy::math::Affine3A::IDENTITY,
+                node: node.map(|_| 0),
+                mesh_name: None,
+                sides: Sides::Front,
+            }],
+            nodes: node
+                .map(|node| (Id::new(node).unwrap(), bevy::math::Affine3A::IDENTITY))
+                .into_iter()
+                .collect(),
+        })
+    }
+
+    /// One pass of the 3D view `item` whose stage's picking is `picking`, drawn as `Shown::draw_shown` draws it: the
+    /// view's own widget first, then the click of the whole item; `values` take what the pass changed.
+    fn pass_of_a_view(
+        ctx: &egui::Context,
+        (time, item): (&mut f64, &HeldItem),
+        (values, starts): (&mut State, &State),
+        picking: std::sync::Arc<crate::picks::Picking>,
+        events: Vec<egui::Event>,
+    ) -> (Hand, Vec<crate::actions::Run>, egui::Rect) {
+        use crate::picks::View;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 400.0),
+            )),
+            time: Some(*time),
+            events,
+            ..egui::RawInput::default()
+        };
+        *time += 1.0 / 60.0;
+        let (mut hand, mut runs, mut rect, mut changed) = (
+            Hand::default(),
+            Vec::new(),
+            egui::Rect::NOTHING,
+            State::new(),
+        );
+        ctx.run_ui(input, |ui| {
+            let mut controls = Controls::live(values, egui::Id::new("bench")).with_starts(starts);
+            egui::CentralPanel::default().show(ui, |ui| {
+                let (place, _) =
+                    ui.allocate_exact_size(egui::vec2(320.0, 200.0), egui::Sense::hover());
+                hand = controls.scene(ui, item, place);
+                let pixels = crate::views::pixels_of(place.size(), ui.ctx().pixels_per_point());
+                let view = View {
+                    place,
+                    pixels,
+                    pose: crate::views::pose_of(&item.content, &hand.camera, pixels).unwrap(),
+                    picking: Some(picking.clone()),
+                };
+                controls.clickable(ui, item, place, Some(Surface::Scene(&view)));
+                rect = place;
+            });
+            let drawn = controls.finish();
+            changed = drawn.changed;
+            runs = drawn.runs;
+        })
+        .drop_without_applying_deltas();
+        values.extend(changed);
+        (hand, runs, rect)
+    }
+
+    #[test]
+    fn a_view_with_a_do_runs_it_once_a_click_turns_on_a_drag_and_a_double_click_goes_home_running_it_once()
+     {
+        let mut item = view(
+            "v",
+            serde_json::json!({"yaw": "yaw", "pitch": 0, "distance": 5}),
+            None,
+        );
+        item.actions = serde_json::from_value(serde_json::json!([{"send": "spot"}])).unwrap();
+        let starts: State = serde_json::from_value(serde_json::json!({"yaw": 0})).unwrap();
+        let mut values = starts.clone();
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        macro_rules! pass {
+            ($events:expr, $values:expr) => {
+                pass_of_a_view_with_a_do(&ctx, &mut time, &item, $values, &starts, $events)
+            };
+        }
+        let (_, _, rect) = pass!(Vec::new(), &mut values);
+        pass!(Vec::new(), &mut values);
+        let at = rect.center();
+        let button = |pressed, button| egui::Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let primary = |pressed| button(pressed, egui::PointerButton::Primary);
+        let yaw = |values: &State| match values.get(&Id::new("yaw").unwrap()) {
+            Some(StateValue::Number(n)) => *n,
+            other => panic!("{other:?}"),
+        };
+
+        // 1. A single click: one run, with the point on the box's front face.
+        pass!(vec![egui::Event::PointerMoved(at)], &mut values);
+        let mut runs = Vec::new();
+        for pressed in [true, false] {
+            runs.extend(pass!(vec![primary(pressed)], &mut values).1);
+        }
+        match runs.as_slice() {
+            [run] => match &run.trigger {
+                crate::actions::Trigger::Item { point, .. } => {
+                    assert_eq!(
+                        *point,
+                        Some(Point::Scene([0.0, 0.0, 0.5])),
+                        "the box's front face"
+                    )
+                }
+                other => panic!("{other:?}"),
+            },
+            runs => panic!("a click runs the do once: {} runs", runs.len()),
+        }
+        // 1b. Once pressed on, the plain wheel zooms the view, the click widget over it or not.
+        let wheel = |delta, phase| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (before, ..) = pass!(Vec::new(), &mut values);
+        let (after, ..) = pass!(
+            vec![
+                wheel(egui::Vec2::ZERO, egui::TouchPhase::Start),
+                wheel(egui::vec2(0.0, 40.0), egui::TouchPhase::Move)
+            ],
+            &mut values
+        );
+        pass!(
+            vec![wheel(egui::Vec2::ZERO, egui::TouchPhase::End)],
+            &mut values
+        );
+        assert_ne!(
+            before.camera.distance, after.camera.distance,
+            "the wheel zooms after a press"
+        );
+
+        // 2. A drag orbits and runs nothing.
+        let mut runs = Vec::new();
+        runs.extend(pass!(vec![primary(true)], &mut values).1);
+        for step in [0.5_f32, 1.0] {
+            runs.extend(
+                pass!(
+                    vec![egui::Event::PointerMoved(
+                        at + egui::vec2(-60.0 * step, 0.0)
+                    )],
+                    &mut values
+                )
+                .1,
+            );
+        }
+        runs.extend(
+            pass!(
+                vec![egui::Event::PointerButton {
+                    pos: at + egui::vec2(-60.0, 0.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                &mut values
+            )
+            .1,
+        );
+        assert_eq!(runs.len(), 0, "a drag runs nothing");
+        assert_ne!(yaw(&values), 0.0, "a drag orbits");
+
+        // 3. A right drag pans: the hand's target moves (own field, not a value).
+        pass!(vec![egui::Event::PointerMoved(at)], &mut values);
+        let secondary = |pressed, pos| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        pass!(vec![secondary(true, at)], &mut values);
+        pass!(
+            vec![egui::Event::PointerMoved(at + egui::vec2(30.0, 0.0))],
+            &mut values
+        );
+        pass!(
+            vec![egui::Event::PointerMoved(at + egui::vec2(60.0, 0.0))],
+            &mut values
+        );
+        let (_, runs_r, _) = pass!(
+            vec![secondary(false, at + egui::vec2(60.0, 0.0))],
+            &mut values
+        );
+        let (hand, ..) = pass!(vec![egui::Event::PointerMoved(at)], &mut values);
+        assert!(runs_r.is_empty(), "a right drag runs nothing");
+        assert!(
+            hand.camera.target.iter().any(Option::is_some),
+            "a right drag pans"
+        );
+
+        // 4. A double-click goes home, and runs the `do` once, for its first click.
+        let yaw_before = yaw(&values);
+        // Let egui's double-click window pass since the last press.
+        time += 2.0;
+        pass!(vec![egui::Event::PointerMoved(at)], &mut values);
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            for pressed in [true, false] {
+                runs.extend(pass!(vec![primary(pressed)], &mut values).1);
+            }
+        }
+        let (hand, ..) = pass!(Vec::new(), &mut values);
+        let went_home = yaw(&values) == 0.0 && hand.camera.target.iter().all(Option::is_none);
+        assert!(
+            runs.len() == 1 && went_home,
+            "a double-click goes home and runs the do once: {} runs, yaw {yaw_before} -> {}, home: {went_home}",
+            runs.len(),
+            yaw(&values)
+        );
+    }
+
+    // What the board moves of a 3D view (canvas #56): its tracks, its named fields, its drags and its nodes' `do`.
+
+    /// A scene item `view` of `nodes`, whose camera is `camera`.
+    fn scene_item(nodes: serde_json::Value, camera: serde_json::Value) -> HeldItem {
+        serde_json::from_value(serde_json::json!({"id": "view", "content": {
+            "kind": "scene", "nodes": nodes, "camera": camera,
+            "models": {}, "bounds": [[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]]
+        }}))
+        .unwrap()
+    }
+
+    fn nodes_of(item: &HeldItem) -> &[SceneNode] {
+        match &item.content {
+            HeldContent::Scene { nodes, .. } => nodes,
+            _ => panic!("a scene"),
+        }
+    }
+
+    #[test]
+    fn a_scenes_tracks_move_its_nodes_and_camera_at_their_clocks_position_and_its_named_fields_read_the_state()
+     {
+        let walker = symbios_canvas_protocol::ContentHash::of(b"walker");
+        let item = scene_item(
+            serde_json::json!([
+                {"box": [1, 1, 1], "id": "crate"},
+                {"light": "point", "id": "lamp"},
+                {"box": [1, 1, 1], "move": ["x", 0, 0], "scale": ["big", 1, 1]},
+                {"model": walker.as_str(), "animation": {"name": "Walk", "clock": "song"}}
+            ]),
+            serde_json::json!({"distance": 5}),
+        );
+        let tracks: Vec<Track> = serde_json::from_value(serde_json::json!([
+            {"clock": "song", "item": "view", "shape": "crate", "property": "move", "keys": [[0, [0, 0, 0]], [4, [4, 0, -2]]]},
+            {"clock": "song", "item": "view", "shape": "crate", "property": "turn", "keys": [[0, 0], [4, 90]]},
+            {"clock": "song", "item": "view", "shape": "crate", "property": "scale", "keys": [[0, 1], [4, [3, 1, 1]]]},
+            {"clock": "song", "item": "view", "shape": "lamp", "property": "strength", "keys": [[0, 0], [4, 2]]},
+            {"clock": "song", "item": "view", "shape": "lamp", "property": "color", "keys": [[0, "#ff0000"], [4, "#ff0000"]]},
+            {"clock": "song", "item": "view", "property": "yaw", "keys": [[0, 0], [4, 360]]},
+            {"clock": "song", "item": "view", "property": "target", "keys": [[0, [0, 0, 0]], [4, [0, 2, 0]]]}
+        ]))
+        .unwrap();
+        let values = State::from([(Id::new("x").unwrap(), StateValue::Number(7.0))]);
+        let controls = Controls::still(&values)
+            .with_clocks(standing(2.0))
+            .with_tracks(&tracks);
+        let moves = controls
+            .scene_moves(&item.id, nodes_of(&item))
+            .expect("it moves");
+        assert_eq!(moves.0.len(), 4);
+        assert_eq!(moves.0[0].at, [2.0, 0.0, -1.0], "half way along its track");
+        assert_eq!(
+            moves.0[0].turn,
+            [0.0, 45.0, 0.0],
+            "a number turns it about y"
+        );
+        assert_eq!(
+            moves.0[0].scale,
+            [2.0, 1.0, 1.0],
+            "from a number to three, each way"
+        );
+        assert_eq!(
+            (moves.0[1].strength, moves.0[1].color),
+            (1.0, Some([255, 0, 0]))
+        );
+        assert_eq!(moves.0[2].at, [7.0, 0.0, 0.0], "a name reads the state");
+        assert_eq!(
+            moves.0[2].scale, [1.0; 3],
+            "a name that holds nothing counts as 1 for a scale"
+        );
+        assert_eq!(
+            moves.0[3].seconds,
+            Some(2.0),
+            "an animation's time is its clock's beats"
+        );
+        let camera = controls.tracked_camera(&item.id, CameraAt::default());
+        assert_eq!(camera.yaw, Some(180.0));
+        assert_eq!(camera.target, [Some(0.0), Some(1.0), Some(0.0)]);
+        // At another beat, another place; past the last key, the last.
+        let later = Controls::still(&values)
+            .with_clocks(standing(9.0))
+            .with_tracks(&tracks);
+        let moves = later.scene_moves(&item.id, nodes_of(&item)).unwrap();
+        assert_eq!(moves.0[0].at, [4.0, 0.0, -2.0]);
+        assert_eq!(
+            later.tracked_camera(&item.id, CameraAt::default()).yaw,
+            Some(360.0)
+        );
+        // A scene of which nothing moves gives nothing to move, and its camera stands as it was put.
+        let still = scene_item(
+            serde_json::json!([{"box": [1, 1, 1], "id": "crate"}]),
+            serde_json::json!({}),
+        );
+        let bare = Controls::still(&values).with_clocks(standing(2.0));
+        assert_eq!(bare.scene_moves(&still.id, nodes_of(&still)), None);
+        assert_eq!(
+            bare.tracked_camera(&still.id, CameraAt::default()),
+            CameraAt::default()
+        );
+    }
+
+    /// Presses at `at`, moves by `by` in two passes and lets go there, on the view `item` with `picking`: the runs.
+    fn drag_on(
+        ctx: &egui::Context,
+        (time, item): (&mut f64, &HeldItem),
+        (values, starts): (&mut State, &State),
+        picking: &std::sync::Arc<crate::picks::Picking>,
+        (at, by): (egui::Pos2, egui::Vec2),
+    ) -> Vec<Hand> {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut hands = Vec::new();
+        let mut events = vec![
+            vec![egui::Event::PointerMoved(at)],
+            vec![button(at, true)],
+            vec![egui::Event::PointerMoved(at + by * 0.5)],
+            vec![egui::Event::PointerMoved(at + by)],
+            vec![button(at + by, false)],
+        ];
+        for events in events.drain(..) {
+            let (hand, ..) = pass_of_a_view(
+                ctx,
+                (&mut *time, item),
+                (&mut *values, starts),
+                std::sync::Arc::clone(picking),
+                events,
+            );
+            hands.push(hand);
+        }
+        hands
+    }
+
+    #[test]
+    fn a_drag_on_a_node_marked_drag_writes_its_values_in_the_horizontal_plane_and_turns_nothing() {
+        let item = scene_item(
+            serde_json::json!([{"group": [{"box": [1, 1, 1], "id": "crate"}], "id": "cart",
+                                "move": ["x", "y", "z"], "drag": true}]),
+            serde_json::json!({"yaw": "yaw", "pitch": 30, "distance": 5}),
+        );
+        let starts: State =
+            serde_json::from_value(serde_json::json!({"x": 0, "y": 0, "z": 0, "yaw": 0})).unwrap();
+        let mut values = starts.clone();
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let picking = box_picking(Some("crate"));
+        let (_, _, rect) = pass_of_a_view(
+            &ctx,
+            (&mut time, &item),
+            (&mut values, &starts),
+            std::sync::Arc::clone(&picking),
+            Vec::new(),
+        );
+        let number = |values: &State, name: &str| match values.get(&Id::new(name).unwrap()) {
+            Some(StateValue::Number(number)) => *number,
+            other => panic!("`{name}` is {other:?}"),
+        };
+        // A drag to the right on the box moves its cart along the camera's right, level: x grows, y stays, and the
+        // camera does not turn.
+        let hands = drag_on(
+            &ctx,
+            (&mut time, &item),
+            (&mut values, &starts),
+            &picking,
+            (rect.center(), egui::vec2(40.0, 0.0)),
+        );
+        assert!(number(&values, "x") > 0.1, "{values:?}");
+        assert_eq!(number(&values, "y"), 0.0, "in the horizontal plane");
+        assert!(number(&values, "z").abs() < 1e-9, "{values:?}");
+        assert_eq!(number(&values, "yaw"), 0.0, "the camera turned not");
+        assert!(hands.iter().all(|hand| hand.camera.yaw == Some(0.0)));
+        assert_eq!(
+            hands.last().unwrap().moves.as_ref().unwrap().0[0].at,
+            [number(&values, "x"), 0.0, number(&values, "z")],
+            "the pass shows the node where it wrote it"
+        );
+        // To a millimetre.
+        let x = number(&values, "x");
+        assert_eq!((x * 1000.0).round() / 1000.0, x);
+        // A drag down, toward the camera, moves it nearer: z grows.
+        let before = number(&values, "z");
+        drag_on(
+            &ctx,
+            (&mut time, &item),
+            (&mut values, &starts),
+            &picking,
+            (rect.center(), egui::vec2(0.0, 30.0)),
+        );
+        assert!(number(&values, "z") > before, "{values:?}");
+        // A drag beside the box orbits, and moves nothing.
+        let moved = values.clone();
+        drag_on(
+            &ctx,
+            (&mut time, &item),
+            (&mut values, &starts),
+            &picking,
+            (
+                rect.left_top() + egui::vec2(10.0, 10.0),
+                egui::vec2(-40.0, 0.0),
+            ),
+        );
+        assert_ne!(number(&values, "yaw"), 0.0, "an orbit");
+        for name in ["x", "y", "z"] {
+            assert_eq!(number(&values, name), number(&moved, name), "{name}");
+        }
+        // A node not marked `drag` turns the camera as any drag does.
+        let fixed = scene_item(
+            serde_json::json!([{"group": [{"box": [1, 1, 1], "id": "crate"}], "id": "cart",
+                                "move": ["x", "y", "z"]}]),
+            serde_json::json!({"yaw": "yaw", "pitch": 30, "distance": 5}),
+        );
+        let yaw = number(&values, "yaw");
+        drag_on(
+            &ctx,
+            (&mut time, &fixed),
+            (&mut values, &starts),
+            &picking,
+            (rect.center(), egui::vec2(40.0, 0.0)),
+        );
+        assert_ne!(number(&values, "yaw"), yaw);
+        assert_eq!(number(&values, "x"), number(&moved, "x"));
+    }
+
+    #[test]
+    fn a_click_on_a_node_runs_the_innermost_do_round_it_and_elsewhere_the_items() {
+        let mut item = scene_item(
+            serde_json::json!([{"group": [{"box": [1, 1, 1], "id": "crate"}], "id": "cart",
+                                "do": [{"send": "cart"}]}]),
+            serde_json::json!({"yaw": 0, "pitch": 0, "distance": 5}),
+        );
+        let starts = State::new();
+        let mut values = State::new();
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let click = |ctx: &egui::Context,
+                     time: &mut f64,
+                     item: &HeldItem,
+                     values: &mut State,
+                     picking: &std::sync::Arc<crate::picks::Picking>| {
+            let (_, _, rect) = pass_of_a_view(
+                ctx,
+                (&mut *time, item),
+                (&mut *values, &starts),
+                std::sync::Arc::clone(picking),
+                Vec::new(),
+            );
+            let at = rect.center();
+            let mut runs = Vec::new();
+            for events in [
+                vec![egui::Event::PointerMoved(at)],
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                runs.extend(
+                    pass_of_a_view(
+                        ctx,
+                        (&mut *time, item),
+                        (&mut *values, &starts),
+                        std::sync::Arc::clone(picking),
+                        events,
+                    )
+                    .1,
+                );
+            }
+            *time += 2.0;
+            runs
+        };
+        let sent = |runs: &[crate::actions::Run]| -> Vec<(String, Option<Id>)> {
+            runs.iter()
+                .map(|run| {
+                    let node = match &run.trigger {
+                        crate::actions::Trigger::Item { picked, .. } => {
+                            picked.as_ref().and_then(|picked| picked.node.clone())
+                        }
+                        other => panic!("{other:?}"),
+                    };
+                    (
+                        serde_json::to_value(&run.actions).unwrap()[0]["send"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                        node,
+                    )
+                })
+                .collect()
+        };
+        // The item has no `do`: a node's makes the view take the click, and runs for the box its group holds.
+        assert!(Controls::live(&values, egui::Id::new("bench")).takes_click(&item));
+        let runs = click(
+            &ctx,
+            &mut time,
+            &item,
+            &mut values,
+            &box_picking(Some("crate")),
+        );
+        assert_eq!(
+            sent(&runs),
+            [("cart".to_owned(), Some(Id::new("crate").unwrap()))]
+        );
+        // A hit round which no node gives one runs the item's, and with none, nothing.
+        let runs = click(&ctx, &mut time, &item, &mut values, &box_picking(None));
+        assert!(runs.is_empty(), "{} runs", runs.len());
+        item.actions = serde_json::from_value(serde_json::json!([{"send": "view"}])).unwrap();
+        let runs = click(&ctx, &mut time, &item, &mut values, &box_picking(None));
+        assert_eq!(sent(&runs), [("view".to_owned(), None)]);
+        let runs = click(
+            &ctx,
+            &mut time,
+            &item,
+            &mut values,
+            &box_picking(Some("crate")),
+        );
+        assert_eq!(
+            sent(&runs),
+            [("cart".to_owned(), Some(Id::new("crate").unwrap()))]
+        );
+    }
+
+    /// A drag from the middle of a view 320 by 200 points at the origin, whose camera looks at the origin from
+    /// `distance` metres and `pitch` degrees above it: the node stood at the origin, as the plane through it does.
+    fn drag_in_view(pitch: f64, distance: f64) -> Dragging {
+        Dragging {
+            names: ["x", "y", "z"].map(|name| Id::new(name).unwrap()),
+            start: [0.0; 3],
+            from: bevy::math::Vec3::ZERO,
+            inward: bevy::math::Mat3A::IDENTITY,
+            view: crate::picks::View {
+                place: egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0)),
+                pixels: [320, 200],
+                pose: Pose {
+                    yaw: 0.0,
+                    pitch,
+                    distance,
+                    target: [0.0; 3],
+                    fov: 45.0,
+                },
+                picking: None,
+            },
+        }
+    }
+
+    /// The spot of a view of [`drag_in_view`] whose ray goes `below` degrees under the horizontal, its camera at
+    /// `pitch`, straight ahead.
+    fn spot_below(pitch: f64, below: f64) -> egui::Pos2 {
+        let up = (pitch - below).to_radians().tan() / 22.5_f64.to_radians().tan();
+        egui::pos2(160.0, (100.0 - up * 100.0) as f32)
+    }
+
+    #[test]
+    fn a_drag_whose_ray_meets_its_plane_past_what_the_camera_draws_or_past_the_scenes_numbers_writes_nothing()
+     {
+        let near = drag_in_view(1.0, 10.0);
+        let values = near
+            .values_at(spot_below(1.0, 0.5))
+            .expect("about 20 m ahead");
+        assert!((values[2] + 10.0).abs() < 1.0, "{values:?}");
+        // About 2,500 m ahead, past the far plane at 1,000 m.
+        assert_eq!(near.values_at(spot_below(1.0, 0.004)), None);
+        // Above the horizon, nowhere ahead.
+        assert_eq!(near.values_at(egui::pos2(160.0, 0.0)), None);
+        // A camera 100 km off draws to 10,000 km, but a scene's numbers go to 1,000 km.
+        let far = drag_in_view(1.0, 1e5);
+        assert!(far.values_at(spot_below(1.0, 0.5)).is_some());
+        assert_eq!(
+            far.values_at(spot_below(1.0, 0.05)),
+            None,
+            "some 2,000 km ahead"
+        );
+    }
+
+    #[test]
+    fn a_drag_past_the_views_edge_follows_the_pointer_and_writes_where_it_is_let_go() {
+        let item = scene_item(
+            serde_json::json!([{"box": [1, 1, 1], "id": "crate", "move": ["x", "y", "z"], "drag": true}]),
+            serde_json::json!({"yaw": 0, "pitch": 30, "distance": 5}),
+        );
+        let starts: State =
+            serde_json::from_value(serde_json::json!({"x": 0, "y": 0, "z": 0})).unwrap();
+        let mut values = starts.clone();
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let picking = box_picking(Some("crate"));
+        let (_, _, rect) = pass_of_a_view(
+            &ctx,
+            (&mut time, &item),
+            (&mut values, &starts),
+            std::sync::Arc::clone(&picking),
+            Vec::new(),
+        );
+        let x = |values: &State| match values.get(&Id::new("x").unwrap()) {
+            Some(StateValue::Number(number)) => *number,
+            other => panic!("`x` is {other:?}"),
+        };
+        // Within the view, and then twice as far, out past its right edge, let go there.
+        drag_on(
+            &ctx,
+            (&mut time, &item),
+            (&mut values, &starts),
+            &picking,
+            (rect.center(), egui::vec2(125.0, 0.0)),
+        );
+        let within = x(&values);
+        assert!(within > 0.1, "{values:?}");
+        assert!(rect.center().x + 250.0 > rect.right());
+        drag_on(
+            &ctx,
+            (&mut time, &item),
+            (&mut values, &starts),
+            &picking,
+            (rect.center(), egui::vec2(250.0, 0.0)),
+        );
+        let past = x(&values) - within;
+        assert!(past > within * 1.5, "past the edge {past}, within {within}");
+    }
+
+    #[test]
+    fn a_pass_whose_view_has_no_picking_forgets_the_view_a_drag_would_begin_on() {
+        let item = scene_item(
+            serde_json::json!([{"box": [1, 1, 1], "id": "crate", "move": ["x", "y", "z"], "drag": true}]),
+            serde_json::json!({"distance": 5}),
+        );
+        let ctx = egui::Context::default();
+        let values = State::new();
+        let kept = |picking: Option<std::sync::Arc<crate::picks::Picking>>| {
+            let mut kept = false;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut controls = Controls::live(&values, egui::Id::new("bench"));
+                let place = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 200.0));
+                let view = crate::picks::View {
+                    place,
+                    pixels: [320, 200],
+                    pose: crate::views::pose_of(&item.content, &CameraAt::default(), [320, 200])
+                        .unwrap(),
+                    picking: picking.clone(),
+                };
+                controls.clickable(ui, &item, place, Some(Surface::Scene(&view)));
+                kept = ui
+                    .data(|data| data.get_temp::<crate::picks::View>(controls.view_id(&item.id)))
+                    .is_some();
+            })
+            .drop_without_applying_deltas();
+            kept
+        };
+        assert!(kept(Some(box_picking(Some("crate")))));
+        assert!(
+            !kept(None),
+            "a press while its stage is rebuilt turns the camera"
+        );
+    }
+
+    #[test]
+    fn a_scale_a_track_eases_through_0_is_held_to_the_least_scale() {
+        let item = scene_item(
+            serde_json::json!([{"box": [1, 1, 1], "id": "crate"}]),
+            serde_json::json!({"distance": 5}),
+        );
+        let tracks: Vec<Track> = serde_json::from_value(serde_json::json!([
+            {"clock": "song", "item": "view", "shape": "crate", "property": "scale", "keys": [[0, -1], [4, 1]]}
+        ]))
+        .unwrap();
+        let values = State::new();
+        let controls = Controls::still(&values)
+            .with_clocks(standing(2.0))
+            .with_tracks(&tracks);
+        let moves = controls
+            .scene_moves(&item.id, nodes_of(&item))
+            .expect("it moves");
+        assert_eq!(moves.0[0].scale, [scene::MIN_SCENE_SCALE; 3]);
     }
 }

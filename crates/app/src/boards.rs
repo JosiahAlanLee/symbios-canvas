@@ -49,7 +49,7 @@ use symbios_canvas_protocol::clock::{
 };
 use symbios_canvas_protocol::control::Shows;
 use symbios_canvas_protocol::expression::{Holder, PastCap, live_failure, past_board_cap};
-use symbios_canvas_protocol::scene::MAX_BOARD_SCENES;
+use symbios_canvas_protocol::scene::{self, MAX_BOARD_SCENES};
 use symbios_canvas_protocol::sound::{
     SoundTransport, actions_sounds, item_sound_failure, item_sounds, layout_sounds,
     layout_sounds_without, no_such_sound,
@@ -59,10 +59,10 @@ use symbios_canvas_protocol::{
     Action, Board as BoardAnswer, BoardApplied, BoardCreated, BoardList, BoardPatched,
     BoardRemoved, BoardSummary, By, Change, ClockRead, Code, Failure, HeldContent, HeldItem, Id,
     ItemRemoved, ItemSet, ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_CLOCKS, MAX_KEYS,
-    MAX_NOTES, MAX_STATE_NAMES, MAX_WHENS, Node, NoteList, NoteRemoved, Problem, Span, State,
-    StateRead, StateType, StateValue, StateWritten, Track, Transition, When, board_costs_past,
-    board_scenes_failure, check_label, check_marks_kind, check_note, check_say, check_state_change,
-    check_state_len, past_board_marks,
+    MAX_NOTES, MAX_STATE_NAMES, MAX_WHENS, Node, NoteList, NotePlace, NoteRemoved, Problem, Span,
+    State, StateRead, StateType, StateValue, StateWritten, Track, Transition, When,
+    board_costs_past, board_scenes_failure, check_label, check_marks_kind, check_note, check_say,
+    check_state_change, check_state_len, past_board_marks,
 };
 
 use crate::clocks::{Due, LOOK_AHEAD, Run, cues_play_sound, plays_sound};
@@ -1477,7 +1477,8 @@ impl Boards {
     /// Writes a note by `by` on the session's board, with `text`, at `spot`, or answering the board's note `to`, whose
     /// place it takes (canvas #19). It is checked in this order: its own shape ([`check_note`]); the board; what it
     /// names, a `to` that names no note of the board ([`Code::NoSuchNote`]), an item the board lacks
-    /// ([`Code::NoSuchItem`]), and a point on an item that is no image or past its pixels ([`Code::BadContent`]); and
+    /// ([`Code::NoSuchItem`]), a point on an item that is no image or past its pixels, and an `at` on an item that is
+    /// no scene or of a node its scene lacks ([`Code::BadContent`]); and
     /// last the board's cap of [`MAX_NOTES`] notes ([`Code::TooLarge`]), and of the numbers a note takes, up to
     /// [`LAST_NOTE`], which no board reaches by use. It takes the board's next number, and is kept
     /// on disk, with every note of the board, before the board takes it: one the disk cannot keep changes nothing, and
@@ -1504,7 +1505,16 @@ impl Boards {
         (text, spot, to): (String, Spot, Option<u64>),
         event: Option<u64>,
     ) -> Result<Note, Failure> {
-        check_note(&text, spot.item.as_ref(), spot.point, to)?;
+        check_note(
+            &text,
+            NotePlace {
+                item: spot.item.as_ref(),
+                point: spot.point,
+                at: spot.at,
+                node: spot.node.as_ref(),
+            },
+            to,
+        )?;
         let index = self
             .position(session, board)
             .ok_or_else(|| no_such_board(board))?;
@@ -1526,6 +1536,9 @@ impl Boards {
                         .ok_or_else(|| no_such_item(board, item))?;
                     if let Some(point) = spot.point {
                         check_point(board, held, point)?;
+                    }
+                    if let Some(at) = spot.at {
+                        check_at(board, held, at, spot.node.as_ref())?;
                     }
                 }
                 spot
@@ -1555,6 +1568,8 @@ impl Boards {
             time: crate::events::now(),
             item: spot.item,
             point: spot.point,
+            at: spot.at,
+            node: spot.node,
             to,
             text,
             event,
@@ -2240,8 +2255,7 @@ impl<'b> Draft<'b> {
                 .map_err(|failure| (place, failure))?;
         }
         check_uses("do", &item.actions, declared).map_err(|failure| ("do".to_owned(), failure))?;
-        for (name, actions) in &item.links.0 {
-            let at = format!("links.{name}");
+        for (at, actions) in item.lists().each() {
             check_uses(&at, actions, declared).map_err(|failure| (at.clone(), failure))?;
         }
         let types = |name: &Id| declared(name).map(Some);
@@ -2249,6 +2263,19 @@ impl<'b> Draft<'b> {
             if let Some(failure) = live_failure(property, expression, &types) {
                 return Err((format!("live.{property}"), failure));
             }
+        }
+        if let Some(place) = self.tracked_named(item) {
+            return Err((
+                place.clone(),
+                Failure::new(
+                    Code::BadDocument,
+                    format!(
+                        "a track of the board's document moves the field `{place}`, which names a value of the \
+                         board's state, and a field a track moves names none"
+                    ),
+                    "give the field a number, or apply the board's document again without that track",
+                ),
+            ));
         }
         if let Some(property) = self.tracked_live(item) {
             return Err((
@@ -2268,7 +2295,7 @@ impl<'b> Draft<'b> {
             _ => None,
         };
         if let Some(failure) =
-            item_clock_failure(&item.actions, &item.links, &item.live, control, |clock| {
+            item_clock_failure(&item.actions, item.lists(), &item.live, control, |clock| {
                 self.clocks.has(clock)
             })
         {
@@ -2281,7 +2308,7 @@ impl<'b> Draft<'b> {
                 self.kind_of(id) == Some("sound")
             }
         };
-        if let Some(failure) = item_sound_failure(&item.actions, &item.links, &item.live, is_sound)
+        if let Some(failure) = item_sound_failure(&item.actions, item.lists(), &item.live, is_sound)
         {
             return Err(failure);
         }
@@ -2302,6 +2329,33 @@ impl<'b> Draft<'b> {
                         && matches!(track.target(), Some(Target::Item(id)) if id == item.id)
                 })
             })
+    }
+
+    /// The place in the scene `item` of the first field that names a value of the board's state, and that a track of
+    /// the draft's document moves, if any (canvas #56): a camera's field as `content.camera.yaw`, a node's as
+    /// `content.nodes[0].move`. A field a track moves names none, and a put that gives one is refused, as a document
+    /// that gives both is ([`symbios_canvas_protocol::track_problems`]).
+    fn tracked_named(&self, item: &HeldItem) -> Option<String> {
+        let scene = item.scene_of()?;
+        let places = scene::node_places(scene.nodes);
+        self.tracks.iter().find_map(|track| match track.target()? {
+            Target::Item(id) if id == item.id => {
+                let camera = scene.camera?;
+                camera
+                    .follows()
+                    .iter()
+                    .any(|(field, _)| {
+                        field.place().split('[').next() == Some(track.property.as_str())
+                    })
+                    .then(|| format!("content.camera.{}", track.property))
+            }
+            Target::Shape { item: id, shape } if id == item.id => places
+                .iter()
+                .find(|(_, node)| node.id.as_ref() == Some(&shape))
+                .filter(|(_, node)| node.names(&track.property))
+                .map(|(place, _)| format!("{place}.{}", track.property)),
+            _ => None,
+        })
     }
 
     /// A node of `layout` given a live `shown` whose `shown` a track of the draft's document moves, by its id, if
@@ -2372,6 +2426,19 @@ impl<'b> Draft<'b> {
                         held.id
                     ),
                     actions,
+                ));
+            }
+            for (place, node) in held
+                .scene_of()
+                .map(|scene| scene::node_places(scene.nodes))
+                .unwrap_or_default()
+            {
+                used.extend(of(
+                    format!(
+                        "the `do` of a node of the scene `{}`, at {place}.do",
+                        held.id
+                    ),
+                    &node.actions,
                 ));
             }
             for (property, expression) in held.live.given() {
@@ -2479,7 +2546,7 @@ impl<'b> Draft<'b> {
                 .map(|(at, _)| at)
         };
         for held in self.items.iter().filter(|held| held.id != *id) {
-            if let Some(at) = named(item_sounds(&held.actions, &held.links, &held.live)) {
+            if let Some(at) = named(item_sounds(&held.actions, held.lists(), &held.live)) {
                 return Some(format!("the item `{}`, at {at},", held.id));
             }
         }
@@ -2769,7 +2836,7 @@ impl Draft<'_> {
             .items
             .iter()
             .filter(|held| !items_brought.contains(&held.id))
-            .map(|held| Holder::Item(&held.actions, &held.links, &held.live))
+            .map(|held| Holder::Item(&held.actions, held.lists(), &held.live))
             .collect();
         if !layout_brought && let Some(layout) = layout {
             kept.push(Holder::Layout(layout));
@@ -2801,7 +2868,7 @@ impl Draft<'_> {
             match what {
                 Brought::Item(id) => {
                     if let Some(&held) = by_id.get(id) {
-                        holders.push(Holder::Item(&held.actions, &held.links, &held.live));
+                        holders.push(Holder::Item(&held.actions, held.lists(), &held.live));
                         whose.push((*index, Some(&held.id)));
                     }
                 }
@@ -2996,14 +3063,21 @@ fn named_by(what: &str, used: &Use<'_>, given: Option<StateType>) -> Failure {
     Failure::new(Code::BadDocument, message, hint)
 }
 
-/// The values of the board's state the camera of `content` names, when it is a scene, each with the place of the field
-/// that names it in its item, such as `content.camera.yaw` (canvas #22).
+/// The values of the board's state the camera and the nodes of `content` name, when it is a scene, each with the place
+/// of the field that names it in its item, such as `content.camera.yaw` (canvas #22) or `content.nodes[0].move[1]`
+/// (canvas #56).
 fn scene_shows(content: &HeldContent) -> Vec<(String, Shows<'_>)> {
     match content {
         HeldContent::Scene {
             camera: Some(camera),
+            nodes,
             ..
-        } => camera.shows(),
+        } => {
+            let mut shows = camera.shows();
+            shows.extend(scene::nodes_shows(nodes));
+            shows
+        }
+        HeldContent::Scene { nodes, .. } => scene::nodes_shows(nodes),
         _ => Vec::new(),
     }
 }
@@ -3019,6 +3093,8 @@ fn shown_by(item: &Id, shows: Shows<'_>, given: Option<StateType>) -> Failure {
             "follows",
             "scene",
         )
+    } else if kind == "node" {
+        (format!("a node of the scene `{item}`"), "follows", "scene")
     } else {
         (format!("the {kind} control `{item}`"), "shows", "control")
     };
@@ -3142,6 +3218,62 @@ fn check_point(board: &Id, held: &HeldItem, [x, y]: [u32; 2]) -> Result<(), Fail
             "leave `--point` out for a note on the whole item",
         )),
     }
+}
+
+/// Checks a note's `at` on `held` (canvas #23): it is a point of a scene, each of its numbers at most
+/// [`scene::MAX_SCENE_NUMBER`] in magnitude, as a node's `move` is held, and the node it names, if any, is one of that
+/// scene's nodes, so that the note's pin has a space to stand in when it is written. A point past those numbers would
+/// stand nowhere the view can show: one past 32-bit floats' range gives the GPU no number, and its pin would never
+/// show. A node taken away later leaves the note on the item ([`crate::shown`]), as an image's note past its pixels
+/// is.
+fn check_at(board: &Id, held: &HeldItem, at: [f64; 3], node: Option<&Id>) -> Result<(), Failure> {
+    let item = &held.id;
+    if let Some(number) = at
+        .iter()
+        .find(|number| !number.is_finite() || number.abs() > scene::MAX_SCENE_NUMBER)
+    {
+        return Err(Failure::new(
+            Code::BadContent,
+            format!(
+                "a note's `at` holds {number}, and a point of a scene is at most 1,000,000 in magnitude on each axis"
+            ),
+            "give the point in metres, in the space of `node` or of the scene, as a `send` event's `at` or `point` \
+             gives one",
+        ));
+    }
+    let HeldContent::Scene { nodes, .. } = &held.content else {
+        let kind = held.content.kind();
+        let article = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            "an"
+        } else {
+            "a"
+        };
+        return Err(Failure::new(
+            Code::BadContent,
+            format!(
+                "item `{item}` of board `{board}` is {article} {kind}, and a note's `at` is a point of a scene"
+            ),
+            "leave `--at` and `--node` out for a note on the whole item, or give `--point` for a pixel of an image",
+        ));
+    };
+    let Some(node) = node else {
+        return Ok(());
+    };
+    let mut found = false;
+    scene::walk_nodes(nodes, &mut |seen| found |= seen.id.as_ref() == Some(node));
+    if found {
+        return Ok(());
+    }
+    Err(Failure::new(
+        Code::BadContent,
+        format!(
+            "scene `{item}` of board `{board}` has no node `{node}`, the node a note's `at` is in"
+        ),
+        format!(
+            "name a node the scene has, as `canvas board get {board}` shows it, or leave `--node` out for a point in \
+             the scene's own space"
+        ),
+    ))
 }
 
 /// Gives each feed among `items`, as a board's answer holds them, the count of entries its feed holds now in `feeds`.
@@ -3723,6 +3855,7 @@ mod tests {
             pixels: 0,
             decoded: 1,
             animations: 0,
+            animation_names: Vec::new(),
             suns: 0,
             point_lights: 0,
             spot_lights: 0,
@@ -5767,6 +5900,118 @@ mod tests {
         );
     }
 
+    /// A scene item `item` of `nodes`, with no camera, as a put holds it.
+    fn scene_of_nodes(item: &str, nodes: serde_json::Value) -> HeldItem {
+        let HeldContent::Scene { bounds, models, .. } = held_scene(item).content else {
+            panic!("a scene");
+        };
+        HeldItem {
+            content: HeldContent::Scene {
+                nodes: serde_json::from_value(nodes).unwrap(),
+                camera: None,
+                orbit: None,
+                size: None,
+                background: None,
+                ground: None,
+                ambient: None,
+                tonemapping: None,
+                models,
+                bounds,
+            },
+            ..held(item, "a")
+        }
+    }
+
+    #[test]
+    fn a_scenes_nodes_name_numbers_and_clocks_its_board_declares_and_a_track_moves_no_field_that_names_one()
+     {
+        let mut boards = Boards::default();
+        let (s1, song) = (id("s1"), id("song"));
+        boards
+            .apply(
+                &s1,
+                &song,
+                Document {
+                    tracks: serde_json::from_value(json!([
+                        {"clock": "song", "item": "view", "shape": "crate", "property": "move", "keys": [[0, [0, 0, 0]]]},
+                        {"clock": "song", "item": "view", "property": "yaw", "keys": [[0, 0], [4, 90]]}
+                    ]))
+                    .unwrap(),
+                    ..clocked(
+                        state_of([("x", number(1.0)), ("mood", text("calm"))]),
+                        json!({"song": {"tempo": 60}}),
+                    )
+                },
+                false,
+            )
+            .unwrap();
+        let put_nodes = |boards: &mut Boards, nodes: serde_json::Value| {
+            boards.put_item(&s1, &song, scene_of_nodes("view", nodes))
+        };
+
+        let undeclared = put_nodes(
+            &mut boards,
+            json!([{"box": [1, 1, 1], "move": [0, "lost", 0]}]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            places(&undeclared),
+            [("item.content.nodes[0].move[1]", Code::NoSuchState)]
+        );
+        let retyped =
+            put_nodes(&mut boards, json!([{"light": "point", "strength": "mood"}])).unwrap_err();
+        assert_eq!(
+            places(&retyped),
+            [("item.content.nodes[0].strength", Code::BadDocument)]
+        );
+        let tracked = put_nodes(
+            &mut boards,
+            json!([{"box": [1, 1, 1], "id": "crate", "move": ["x", 0, 0]}]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            places(&tracked),
+            [("item.content.nodes[0].move", Code::BadDocument)]
+        );
+        assert!(
+            tracked.problems[0]
+                .message
+                .contains("a field a track moves names none"),
+            "{}",
+            tracked.problems[0].message
+        );
+        let no_clock = put_nodes(
+            &mut boards,
+            json!([{"model": symbios_canvas_protocol::ContentHash::of(b"m").as_str(),
+                    "animation": {"name": "Walk", "clock": "drums"}}]),
+        );
+        assert!(no_clock.is_err(), "a clock the board lacks");
+        let undoing = put_nodes(
+            &mut boards,
+            json!([{"box": [1, 1, 1], "id": "lid", "do": [{"set": {"open": true}}]}]),
+        )
+        .unwrap_err();
+        assert_eq!(places(&undoing)[0].1, Code::NoSuchState, "{undoing:?}");
+        // A node not moved by a track may name the value; then no change takes it away.
+        put_nodes(
+            &mut boards,
+            json!([{"box": [1, 1, 1], "id": "lid", "move": ["x", 0, 0]}]),
+        )
+        .unwrap();
+        let taken_away = boards
+            .patch(
+                &s1,
+                &song,
+                &[Change::State(BTreeMap::from([(id("x"), None)]))],
+                vec![Ok(None)],
+            )
+            .unwrap_err();
+        assert_eq!(
+            taken_away.problems[0].message,
+            "the change declares `x` no more, and a node of the scene `view` follows it"
+        );
+    }
+
     #[test]
     fn a_patch_may_declare_a_name_and_put_a_control_on_it_and_no_change_takes_away_a_name_a_control_shows()
      {
@@ -6365,6 +6610,7 @@ mod tests {
             Spot {
                 item: item.map(id),
                 point,
+                ..Spot::default()
             },
             to,
         )
@@ -6474,6 +6720,7 @@ mod tests {
                     Spot {
                         item: spot.0.map(id),
                         point: spot.1,
+                        ..Spot::default()
                     },
                     to,
                 )
@@ -6569,6 +6816,96 @@ mod tests {
         );
         assert_eq!(full_answer.code, Code::TooLarge);
         assert_eq!(noted(&boards).len(), MAX_NOTES);
+    }
+
+    #[test]
+    fn a_note_at_a_point_of_a_scene_names_a_node_the_scene_has_and_one_on_any_other_item_is_refused()
+     {
+        let mut boards = Boards::default();
+        review(&mut boards);
+        boards
+            .put_item(
+                &id("s1"),
+                &id("review"),
+                held_scene_of(
+                    "stage",
+                    serde_json::json!([{"id": "shelf", "group": [{"id": "lamp", "box": [1, 1, 1]}]}]),
+                    BTreeMap::new(),
+                ),
+            )
+            .unwrap();
+        let at = |boards: &mut Boards, item: &str, node: Option<&str>| {
+            boards.add_note(
+                &id("s1"),
+                &id("review"),
+                Source::Agent,
+                "Brighter here.".into(),
+                Spot {
+                    item: Some(id(item)),
+                    at: Some([0.5, 0.25, -0.5]),
+                    node: node.map(id),
+                    ..Spot::default()
+                },
+                None,
+            )
+        };
+
+        let inner = at(&mut boards, "stage", Some("lamp")).unwrap();
+        let free = at(&mut boards, "stage", None).unwrap();
+        let no_node = at(&mut boards, "stage", Some("chair")).unwrap_err();
+        let not_scene = at(&mut boards, "photo", None).unwrap_err();
+        // A point past a scene's numbers, which no pin could show: past 32-bit floats, or past what a `move` may be.
+        let past = |boards: &mut Boards, point: [f64; 3]| {
+            boards
+                .add_note(
+                    &id("s1"),
+                    &id("review"),
+                    Source::Agent,
+                    "Far away.".into(),
+                    Spot {
+                        item: Some(id("stage")),
+                        at: Some(point),
+                        node: Some(id("lamp")),
+                        ..Spot::default()
+                    },
+                    None,
+                )
+                .unwrap_err()
+        };
+        let beyond = past(&mut boards, [0.0, 1e39, 0.0]);
+        assert_eq!(
+            (beyond.code, beyond.message.as_str()),
+            (
+                Code::BadContent,
+                "a note's `at` holds 1000000000000000000000000000000000000000, and a point of a scene is at most \
+                 1,000,000 in magnitude on each axis"
+            )
+        );
+        assert_eq!(
+            past(&mut boards, [0.0, 0.0, -1_000_000.5]).code,
+            Code::BadContent
+        );
+
+        assert_eq!(
+            (inner.at, inner.node.as_ref().map(Id::as_str)),
+            (Some([0.5, 0.25, -0.5]), Some("lamp")),
+            "a node inside a group is the scene's too"
+        );
+        assert_eq!((free.at, free.node), (Some([0.5, 0.25, -0.5]), None));
+        assert_eq!(inner.spot().at, Some([0.5, 0.25, -0.5]));
+        assert_eq!(
+            (no_node.code, no_node.message.as_str()),
+            (
+                Code::BadContent,
+                "scene `stage` of board `review` has no node `chair`, the node a note's `at` is in"
+            )
+        );
+        assert_eq!(not_scene.code, Code::BadContent);
+        assert_eq!(
+            not_scene.message,
+            "item `photo` of board `review` is an image, and a note's `at` is a point of a scene"
+        );
+        assert_eq!(noted(&boards).len(), 2);
     }
 
     #[test]

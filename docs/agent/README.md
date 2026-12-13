@@ -43,7 +43,9 @@ columns as one. `canvas slides` makes a deck of a Markdown file, with pages that
 that fade in, and F5 shows a deck's page alone, filling the window. A board keeps time by itself: a clock with a tempo
 runs actions on its beats and moves properties along tracks, and `canvas snapshot --at` draws the board as it would
 stand at a moment. `canvas guitar` writes boards for practising guitar: chord boxes, a scale on a fretboard, the circle
-of fifths, a song's chords that play at a tempo the person sets, and a metronome. `canvas guitar quiz` runs a chord quiz
+of fifths, a song's chords that play at a tempo the person sets, and a metronome. `canvas compare` puts a before and an
+after in one place, cut at a line the person moves, or as two 3D views that turn together. `canvas guitar quiz` runs a
+chord quiz
 on a helper,
 a process of yours that answers a board's events in milliseconds, for logic a board cannot hold, so that no turn of
 yours comes between its questions. `canvas` refuses the commands still to come as `unknown_command`. This page grows
@@ -186,6 +188,8 @@ with every milestone and says what works.
    `canvas item remove plan intro` takes one off. A large file you show on several boards travels once:
    `canvas content put --kind image --file fig.png` prints its `hash`, which an item names in place of its file,
    with `item put <board> <item> --kind image --hash <hash>` or `{"kind": "image", "hash": ...}` in a document.
+   A picture, a sound, a model and each file beside a model may be up to 256 MiB: the command line sends one past
+   16 MiB in parts, and a canvas from before parts is named as too old for it. Every other kind holds at most 16 MiB.
 3. The layout is a tree of rows and columns whose leaves name items, such as
    `{"row": [{"item": "before"}, {"item": "after"}]}` for a two-up ([../protocol.md](../protocol.md), "Layouts"). A
    row's nodes share its width by `weight`; a column's take the height their content needs. Items the layout does
@@ -193,6 +197,19 @@ with every milestone and says what works.
    An item's `title` shows above it and its `caption` below it, in a quieter colour. An image shows at its own size,
    made smaller to fit its place but never larger, so two pictures side by side show at one size only when they
    have one: make them so before you show them.
+
+   To compare a before and an after, `canvas compare hair before.png after.png --before 0.26.1 --after 0.26.2 --show`
+   puts the after over the before in one place, cut at a line: the before shows left of it and the after right of
+   it. Both show at one size, the narrower picture's, each with its label at an upper corner, and the person moves
+   the line with a slider under them or the arrow keys. The line is the board's value `wipe`, from 0, the left edge,
+   to 1, the right one: `canvas state get hair` reads where the person left it, `canvas state set hair wipe=0.3`
+   moves it, and `canvas snapshot hair --state wipe=0.3 --out wipe.png` draws it there and moves nothing. A picture
+   named by its hash needs `--size <w>x<h>`, as the command line cannot read its size, and both pictures must be at
+   least that wide, as the canvas never enlarges one. In a window narrower than the pictures, the canvas narrows
+   them, labels and all, so the whole pair, the line and the slider stay in sight. The cut is a live property
+   any item has: `clip_left`, `clip_top`, `clip_right` and `clip_bottom`, fractions of the item's box, each a number
+   or an expression over the board's values, which a track moves too, so that a deck can wipe a picture in
+   ([../protocol.md](../protocol.md), "Live properties"). More than two pictures go in a row, or on pages.
 4. Look at what you made before the person does: `canvas snapshot plan --out plan.png`, then read the picture. A
    table cut off or an image shrunk to a stamp is found here. The picture is the window's size and shows the board
    from the top, as the person first sees it; `--item <item>` draws one item alone, and `--size 1280x800` another
@@ -420,14 +437,36 @@ pans with a right or Shift drag and zooms with Ctrl and the wheel, or a pinch; t
 they press on the view. Once Tab reaches it, the arrows, Shift and the arrows, `+` and `-` do the same, and Home, or a
 double-click, brings the camera back. Name values when you want to know where the person looked: `canvas state get
 plan` reads them, and `canvas state set plan yaw=90` turns the view; a camera of plain numbers is the window's own and
-never read back. Two views that name the same values turn together, such as a before and an after side by side.
+never read back. Two views that name the same values turn together, such as a before and an after side by side:
+`canvas compare chairs old.glb new.glb --scenes` puts two models so, each alone in its view, titled "Before" and
+"After" unless `--before` and `--after` give the words, their cameras naming `yaw` and `pitch`, which
+`canvas state get chairs` reads.
 `canvas snapshot plan --state yaw=180 --out back.png` draws the board from behind and moves no view of the person's,
 and `"orbit": false` keeps the person's hand off the camera. Declare the values in the board's state first: a name it
 lacks is refused, and so is a change that would take away a name a scene follows.
 
+A click on a view picks a point of the scene; a drag still turns the camera, and a double-click brings it home and runs
+the `do` once. Give the scene's item a `do`, such as
+`[{"send": "spot"}]`, and a click runs it with the point in its `send`: `point`, `[x, y, z]` in metres where the click
+fell; `node`, the id of the innermost node with an `id` round what it hit, with `at`, the point in that node's own
+space; `normal`, the surface's direction there; and `mesh`, a model's glTF mesh name when it has one. Give the nodes
+you want to hear about an `id`, or a `group` round them one. A click on the ground gives `point` and `normal` without
+a node, so you can place something where the person clicked; one on the background gives no point. To point at a spot
+yourself, write a note there with the point and node the `send` gave: `canvas note add plan --item stand --at
+0.12,0.275,0 --node ball --file note.txt`. Its pin shows over the view where the point does, moves with the node, and
+hides while something stands in front of it or it is off the view; a snapshot draws it from its own camera. The person
+picks points for notes the same way, and their `note` event carries `at` and `node`. A note whose node you later take
+away shows in the item's badge. A model is picked from the sides it shows: a single-sided glTF material, the default,
+from the front only, so a camera inside a closed model picks nothing of it. A large model's pins wait, hidden, until the
+canvas has built its picking for it, a fraction of a second after it loads, and a snapshot waits for them. In tests, the
+stand-in's `click` on a scene picks as well, on a canvas started with `CANVAS_HEADLESS=render`, and its `note` step with
+`on` a scene and `at` a spot of the view writes the person's note at the point there: a step before the view is built
+is refused, so run it again in a moment.
+
 A model is a GLB, or a glTF whose buffers and images are inside it or in files beside it, in its folder or a
-subfolder, which the command line sends with it. It is checked as it is put, and one too large, or holding what the
-canvas does not read, is refused with what to do. The protocol page's "3D views" has every field, the
+subfolder, which the command line sends with it. A model's file, and each file beside it, is at most 256 MiB, and
+its JSON at most 16 MiB. It is checked as it is put, and one too large, or holding what the canvas does not read, is
+refused with what to do. The protocol page's "3D views" has every field, the
 limits (at most 1,000 nodes, 10 suns and 64 point and spot lights a scene, 16 scenes a board, and more), and two whole
 requests.
 
@@ -441,7 +480,7 @@ paused. The person plays it with a `transport` item, `{"kind": "transport", "clo
 and a slider that seeks. Or a key you bind does, `"keys": {"Space": [{"clock": "song", "transport": "toggle"}]}`, and so
 does any action list, with `seek` as well. You move it with `canvas clock song song play`, `pause`, `toggle` or `seek
 16`, and `canvas state get` shows where each clock stands. A cue's `send` reaches you as an event `by` `clock`, with the
-clock and the cue's beat in `at`, and marks nothing unread. A clock keeps to the system's clock, not to frames: it keeps
+clock and the cue's beat in `beat`, and marks nothing unread. A clock keeps to the system's clock, not to frames: it keeps
 time while the window is covered or minimized, though a cue then runs later after its beat, and the event's `time` says
 when.
 
@@ -460,6 +499,27 @@ You cannot watch a board move, so read it from pictures. `canvas snapshot song -
 without moving the board the person sees; a bare `--at 8` names the board's one clock, and `--state part=1` puts a value
 in place in every moment. No cue runs in a moment. The answer's `frames` say where each frame is in the picture. The
 protocol page's "Clocks", "Tracks and transitions" and "snapshot" have every field and limit.
+
+A 3D view moves with time too. A track by `item` moves a scene's camera, `yaw`, `pitch`, `distance` and `target`, and
+one by `item` and `shape`, a node's `id`, moves the node's `move`, `turn` and `scale`, and a light's `strength` and
+`color`. A node's numbers, as the camera's, may name values of the board's state instead, which then move it; a field
+that names a value takes no track. A model node plays its own animation on a clock, `"animation": {"name": "Walk",
+"clock": "walk"}`, posed at the clock's position, its beats taken as seconds, round the animation's length: the names a
+model has are its `animation_names` in `canvas board get`. A node with a `do` of its own runs it in place of the item's
+when the person clicks the node, and `"drag": true` with `"move": ["x", "y", "z"]`, three values of the state, lets the
+person drag the node across the floor, writing the values as it goes. A flight round a model, on a clock of 60 beats a
+minute that loops every 8:
+
+```json
+{"clocks": {"flight": {"tempo": 60, "loop": [0, 8]}}, "tracks": [
+  {"clock": "flight", "item": "stand", "property": "yaw", "keys": [[0, -180], [8, 180]]},
+  {"clock": "flight", "item": "stand", "property": "pitch", "keys": [[0, 15], [4, 45], [8, 15]], "ease": "in_out"}
+]}
+```
+
+`canvas snapshot plan --at flight=0 --at flight=2 --at flight=4 --at flight=6 --out flight.png` then shows four places
+on the path, side by side, and each animated model posed at its moment. A model is picked as it stands at rest, so a
+click on a part its animation has carried away picks where the part stood.
 
 ## Sound
 
@@ -486,10 +546,11 @@ theirs, and you never write or change it.
 
 The canvas opens the sound device when a sound first plays, which takes up to a tenth of a second, and closes it after a
 quiet minute, so an idle canvas holds no stream. A canvas started for tests opens none: its sounds keep their time in
-silence. A sound is at most a day long. A clock's cue that plays a sound is placed on the device a quarter second ahead,
-at its beat's own sample, so that it sounds on the beat whatever the frames do, with the window minimized too; a pause,
-a seek or a new tempo takes back what was placed past it. Any other play, a press's, a key's, a `when`'s or yours,
-starts in the frame it runs. The protocol page's "Sound" has every field and limit.
+silence. A sound is at most a day long, and its file at most 256 MiB. A sound that plays holds its whole file in memory,
+so prefer an OGG to a long WAV. A clock's cue that plays a sound is placed on the device a quarter second ahead, at its
+beat's own sample, so that it sounds on the beat whatever the frames do, with the window minimized too; a pause, a seek
+or a new tempo takes back what was placed past it. Any other play, a press's, a key's, a `when`'s or yours, starts in
+the frame it runs. The protocol page's "Sound" has every field and limit.
 
 **Chimes.** The person can have the canvas chime when you make a board (two notes), bring one to them, with `board show`
 or a `--show` (three), or say a line in a chat (one). Each kind is off until they turn it on in the window's Chimes

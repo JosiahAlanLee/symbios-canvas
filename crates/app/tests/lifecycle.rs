@@ -3048,6 +3048,355 @@ fn snapshots_of_3d_views_a_lit_model_on_its_ground_and_two_linked_views_hold_the
     assert!(drifted.is_empty(), "{}", drifted.join("\n"));
 }
 
+/// A click on a scene, and a note at a point of one (canvas #23): the stand-in's click at the middle of a view of a box
+/// runs the item's `do`, whose `send` carries the point hit, its node, the point in the node's space and the normal;
+/// and the note the agent writes there is a pin over the box in a snapshot, and none in a snapshot from behind the box.
+#[test]
+fn a_click_on_a_scene_sends_the_point_it_picked_and_a_note_there_is_a_pin_unless_the_box_stands_in_front()
+ {
+    let place = Place::rendering("scene-picks");
+    place.watch(pid(result(&place.run(&["start"]))));
+    const RED: [u8; 3] = [0xc0, 0x30, 0x30];
+    let document = json!({
+        "title": "Picks",
+        "state": {"yaw": 0},
+        "items": [{"id": "stage", "do": [{"send": "spot"}], "content": {"kind": "scene", "size": [320, 200],
+            "background": "#203040", "ground": false, "tonemapping": false,
+            "camera": {"yaw": "yaw", "pitch": 0, "distance": 6, "target": [0, 0, 0]},
+            "nodes": [{"id": "crate", "box": [1, 1, 1], "color": "#c03030", "unlit": true}]}}]
+    });
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    fs::write(file("picks.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "picks",
+        "--file",
+        &path("picks.json"),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+
+    // The stand-in's page draws the scene on a stage of its own: until the stage has built it, a click is refused,
+    // and runs nothing.
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut refused = 0;
+    loop {
+        let call = Call::new(
+            Some(Id::new("s1").unwrap()),
+            Request::StandIn {
+                board: Id::new("picks").unwrap(),
+                input: serde_json::from_value(json!([{"click": "stage"}])).unwrap(),
+                size: None,
+            },
+        );
+        match client::call(&place.socket(), &call).unwrap().answer {
+            Answer::Done(_) => break,
+            Answer::Failed(failure) => {
+                assert!(
+                    failure.code == Code::BadRequest
+                        && failure.message.contains("not ready to pick yet"),
+                    "{failure:?}"
+                );
+                assert!(Instant::now() < until, "the stand-in's stage is built");
+                refused += 1;
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    eprintln!("the click was refused {refused} times while the stage built");
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+    let sends: Vec<&Value> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "send")
+        .collect();
+    assert_eq!(sends.len(), 1, "one click, one send: {events}");
+    assert_eq!(sends[0]["by"], "stand_in", "{events}");
+    let send = &sends[0]["payload"];
+    assert_eq!(
+        (&send["what"], &send["item"]),
+        (&json!("spot"), &json!("stage")),
+        "{send}"
+    );
+    assert_eq!(
+        send["point"],
+        json!([0.0, 0.0, 0.5]),
+        "the box's front face: {send}"
+    );
+    assert_eq!(send["node"], "crate", "{send}");
+    assert_eq!(send["at"], json!([0.0, 0.0, 0.5]), "{send}");
+    assert_eq!(send["normal"], json!([0.0, 0.0, 1.0]), "{send}");
+    assert!(
+        send.get("mesh").is_none(),
+        "a solid is no model's mesh: {send}"
+    );
+
+    // The agent's note at the middle of the box's front face, in the box's space.
+    fs::write(file("note.txt"), "This face.").unwrap();
+    let noted = place.run(&[
+        "note",
+        "add",
+        "picks",
+        "--item",
+        "stage",
+        "--at",
+        "0,0,0.5",
+        "--node",
+        "crate",
+        "--file",
+        &path("note.txt"),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&noted)["note"], 1, "{:?}", noted.answer());
+    let listed = result(&place.run(&["note", "list", "picks", "--session", "s1"]))["notes"].clone();
+    assert_eq!(listed[0]["at"], json!([0.0, 0.0, 0.5]), "{listed}");
+    assert_eq!(listed[0]["node"], "crate", "{listed}");
+    let shot = |name: &str, yaw: &str| {
+        let taken = place.run(&[
+            "snapshot",
+            "picks",
+            "--item",
+            "stage",
+            "--out",
+            &path(name),
+            "--size",
+            "320x200",
+            "--state",
+            &format!("yaw={yaw}"),
+            "--session",
+            "s1",
+        ]);
+        assert!(taken.is_ok(), "{:?}", taken.answer());
+        picture(&file(name), 320, 200)
+    };
+    // From the front, the pin over the middle of the box; from behind, where the box stands in front of the point,
+    // none.
+    let front = shot("front.png", "0");
+    let behind = shot("behind.png", "180");
+    let (x, y, _) = centre_of_colour(&front, RED).expect("the box shows from the front");
+    let (from_front, from_behind) = (
+        accent_near(&front, (x, y), 7),
+        accent_near(&behind, (x, y), 7),
+    );
+    eprintln!(
+        "accent pixels round the box's middle: {from_front} from the front, {from_behind} from behind"
+    );
+    assert!(
+        from_front > 40,
+        "{from_front} accent pixels round the pin from the front"
+    );
+    assert!(
+        centre_of_colour(&behind, RED).is_some(),
+        "the box shows from behind"
+    );
+    assert!(
+        from_behind < 10,
+        "{from_behind} accent pixels where the hidden pin would be"
+    );
+}
+
+/// Runs the stand-in's `input` on `board` of session s1 until the page's views are ready to pick (canvas #23): a step
+/// on a scene before then is refused, and runs nothing.
+fn stand_in_once_ready(place: &Place, board: &str, input: Value) {
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        let call = Call::new(
+            Some(Id::new("s1").unwrap()),
+            Request::StandIn {
+                board: Id::new(board).unwrap(),
+                input: serde_json::from_value(input.clone()).unwrap(),
+                size: None,
+            },
+        );
+        match client::call(&place.socket(), &call).unwrap().answer {
+            Answer::Done(_) => return,
+            Answer::Failed(failure) => {
+                assert!(
+                    failure.code == Code::BadRequest
+                        && failure.message.contains("not ready to pick yet"),
+                    "{failure:?}"
+                );
+                assert!(Instant::now() < until, "the stand-in's stage is built");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// A click from inside a model (canvas #23's critic): a single-sided material, glTF's default, has its back faces
+/// culled, so the view from inside shows none of the model and a click there picks nothing of it; a double-sided one
+/// shows its far face, and a click picks it.
+#[test]
+fn a_click_from_inside_a_single_sided_model_picks_nothing_as_the_view_shows_nothing_and_inside_a_double_sided_one_its_face()
+ {
+    let place = Place::rendering("scene-inside");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let grey = ((128.0_f64 / 255.0 + 0.055) / 1.055).powf(2.4);
+    let model = |double_sided: bool| {
+        put_content(
+            &place,
+            cube_glb(
+                &json!({"pbrMetallicRoughness": {"baseColorFactor": [grey, grey, grey, 1.0]},
+                        "doubleSided": double_sided, "extensions": {"KHR_materials_unlit": {}}}),
+                &["KHR_materials_unlit"],
+            ),
+        )
+    };
+    let (single, double) = (model(false), model(true));
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    let scene = |id: &str, model: &str| {
+        json!({"id": id, "do": [{"send": id}], "content": {"kind": "scene", "size": [320, 200],
+            "background": "#203040", "ground": false, "tonemapping": false,
+            "camera": {"yaw": 0, "pitch": 0, "distance": 0.3, "target": [0, 0, 0]},
+            "nodes": [{"id": "m", "model": model}]}})
+    };
+    let document = json!({"title": "Inside", "layout": {"column": [{"item": "single"}, {"item": "double"}]},
+        "items": [scene("single", &single), scene("double", &double)]});
+    fs::write(file("inside.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "inside",
+        "--file",
+        &path("inside.json"),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    stand_in_once_ready(&place, "inside", json!([{"click": "single"}]));
+    stand_in_once_ready(&place, "inside", json!([{"click": "double"}]));
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+    let sent = |what: &str| {
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["kind"] == "send" && event["payload"]["what"] == what)
+            .unwrap_or_else(|| panic!("a send of {what}: {events}"))["payload"]
+            .clone()
+    };
+    let (from_single, from_double) = (sent("single"), sent("double"));
+    let shot = |item: &str| {
+        let out = format!("{item}.png");
+        let taken = place.run(&[
+            "snapshot",
+            "inside",
+            "--item",
+            item,
+            "--out",
+            &path(&out),
+            "--size",
+            "320x200",
+            "--session",
+            "s1",
+        ]);
+        assert!(taken.is_ok(), "{:?}", taken.answer());
+        let picture = picture(&file(&out), 320, 200);
+        picture
+            .pixels()
+            .filter(|pixel| pixel.0.iter().all(|channel| channel.abs_diff(128) <= 1))
+            .count()
+    };
+    let (grey_single, grey_double) = (shot("single"), shot("double"));
+    eprintln!(
+        "from inside: single-sided {grey_single} grey pixels, {from_single}; double-sided {grey_double}, {from_double}"
+    );
+    assert_eq!(
+        grey_single, 0,
+        "the view shows none of a single-sided model from inside"
+    );
+    assert!(
+        from_single.get("point").is_none() && from_single.get("node").is_none(),
+        "and a click there picks none of it: {from_single}"
+    );
+    assert!(
+        grey_double > 1000,
+        "the view shows the far face of a double-sided one: {grey_double}"
+    );
+    assert_eq!(
+        from_double["point"],
+        json!([0.0, 0.0, -0.5]),
+        "{from_double}"
+    );
+    assert_eq!(from_double["node"], "m", "{from_double}");
+}
+
+/// The stand-in's `note` step at a spot of a 3D view (canvas #23): the person's note, by the stand-in, at the point of
+/// the scene the ray through the spot hits, in the space of the node round it, as the panel of notes puts it; at a spot
+/// of the background, the note is on the view as a whole.
+#[test]
+fn the_stand_ins_note_at_a_spot_of_a_view_is_at_the_point_there_in_its_nodes_space_and_on_the_view_beside_it()
+ {
+    let place = Place::rendering("scene-stand-in-note");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let document = json!({"title": "Notes", "items": [{"id": "stage", "content": {"kind": "scene",
+        "size": [320, 200], "background": "#203040", "ground": false,
+        "camera": {"yaw": 0, "pitch": 0, "distance": 6, "target": [0, 0, 0]},
+        "nodes": [{"id": "holder", "move": [0, 0, 0], "group": [{"id": "crate", "box": [1, 1, 1], "scale": 2}]}]}}]});
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    fs::write(file("notes.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "notes",
+        "--file",
+        &path("notes.json"),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    stand_in_once_ready(
+        &place,
+        "notes",
+        json!([
+            {"note": "This face.", "on": "stage", "at": [0.5, 0.5]},
+            {"note": "The sky.", "on": "stage", "at": [0.02, 0.02]}
+        ]),
+    );
+    let listed = result(&place.run(&["note", "list", "notes", "--session", "s1"]))["notes"].clone();
+    eprintln!("{listed}");
+    let notes = listed.as_array().unwrap();
+    assert_eq!(notes.len(), 2, "{listed}");
+    assert_eq!(notes[0]["by"], "stand_in", "{listed}");
+    assert_eq!(notes[0]["item"], "stage", "{listed}");
+    assert_eq!(
+        (&notes[0]["at"], &notes[0]["node"]),
+        (&json!([0.0, 0.0, 0.5]), &json!("crate")),
+        "the box's front face, in its own space, its scale undone: {listed}"
+    );
+    assert!(
+        notes[1].get("at").is_none()
+            && notes[1].get("node").is_none()
+            && notes[1]["item"] == "stage",
+        "on the view as a whole: {listed}"
+    );
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+    let noted: Vec<&Value> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "note")
+        .collect();
+    assert_eq!(noted.len(), 2, "{events}");
+    assert_eq!(noted[0]["by"], "stand_in", "{events}");
+    assert_eq!(
+        noted[0]["payload"]["at"],
+        json!([0.0, 0.0, 0.5]),
+        "{events}"
+    );
+    assert_eq!(noted[0]["payload"]["node"], "crate", "{events}");
+}
+
 #[test]
 fn a_scenes_solids_lights_ground_and_groups_draw_as_it_says_and_its_lights_reach_no_other_scene() {
     let place = Place::rendering("scene-lit");
@@ -3480,6 +3829,101 @@ fn a_scene_without_a_renderer_is_held_with_its_models_facts_and_the_rest_of_its_
     );
 }
 
+#[test]
+fn a_scene_shows_a_model_past_one_calls_cap_that_the_command_line_put_in_parts() {
+    let place = Place::rendering("scene-parts");
+    place.watch(pid(result(&place.run(&["start"]))));
+    // A cube whose buffer carries 18 MiB, most of it no view's: past what one call carries (canvas #60).
+    let (mut json, mut bin) = cube_parts(
+        &json!({"pbrMetallicRoughness": {"baseColorFactor": [0.2, 0.6, 0.9, 1.0]}}),
+        &[],
+        None,
+    );
+    bin.resize(18 * 1024 * 1024, 0);
+    json["buffers"][0]["byteLength"] = json!(bin.len());
+    let file = place.dir.join("wide.glb");
+    let model = glb_of(&json, bin);
+    fs::write(&file, &model).unwrap();
+
+    let put = place.run(&[
+        "content",
+        "put",
+        "--kind",
+        "model",
+        "--file",
+        file.to_str().unwrap(),
+    ]);
+    let kept = result(&put).clone();
+    assert_eq!(kept["size"], model.len(), "{kept}");
+    let hash = kept["hash"].as_str().unwrap().to_owned();
+    let background = format!(
+        "#{:02x}{:02x}{:02x}",
+        SCENE_GROUND[0], SCENE_GROUND[1], SCENE_GROUND[2]
+    );
+    let document = json!({
+        "title": "A wide model",
+        "items": [{"id": "view", "content": {"kind": "scene", "size": [320, 200], "background": background,
+            "nodes": [{"id": "cube", "model": hash}]}}]
+    });
+    fs::write(place.dir.join("wide.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "wide",
+        "--file",
+        place.dir.join("wide.json").to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+    let got = result(&place.run(&["board", "get", "wide", "--session", "s1"])).clone();
+    let held = &got["items"][0]["content"];
+    assert_eq!(held["models"][&hash]["triangles"], 12, "{held}");
+    assert_eq!(
+        held["bounds"],
+        json!([[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]]),
+        "{held}"
+    );
+    // The view loads the model from the store, all 18 MiB of it, and shows the blue cube.
+    let shot_file = place.dir.join("wide.png");
+    let alone = place.run(&[
+        "snapshot",
+        "wide",
+        "--item",
+        "view",
+        "--out",
+        shot_file.to_str().unwrap(),
+        "--size",
+        "400x260",
+        "--session",
+        "s1",
+    ]);
+    assert!(alone.is_ok(), "{:?}", alone.answer());
+    let shot = picture(&shot_file, 400, 260);
+    let [x, y, width, height] = box_of(&shot, SCENE_GROUND).expect("the scene's background shows");
+    let panel = image::imageops::crop_imm(&shot, x, y, width, height).to_image();
+    let blue = panel
+        .pixels()
+        .filter(|pixel| !near(pixel.0, SCENE_GROUND) && bluish(pixel.0))
+        .count();
+    assert!(
+        blue > 4_000,
+        "{blue} of the panel's pixels are the cube's blue"
+    );
+    // The same file put again is answered with the same name: the store holds it whole.
+    assert_eq!(
+        result(&place.run(&[
+            "content",
+            "put",
+            "--kind",
+            "model",
+            "--file",
+            file.to_str().unwrap(),
+        ]))["hash"],
+        hash.as_str()
+    );
+}
+
 /// The GLB `file` with its JSON chunk changed by `change`, its binary chunk as it was.
 fn repack(file: &[u8], change: impl FnOnce(&mut Value)) -> Vec<u8> {
     let json_length =
@@ -3651,7 +4095,7 @@ fn a_scenes_camera_follows_the_values_it_names_which_the_stand_in_turns_and_a_do
     let events =
         result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
     assert_eq!(events, json!([]), "a turn of the camera is no event");
-    // A click picks nothing on a scene yet.
+    // A scene without a `do` takes no click.
     let clicked = stand_in_fails(&place, "views", json!([{"click": "a"}]));
     assert_eq!(clicked.code, Code::BadRequest, "{clicked:?}");
 }
@@ -4141,17 +4585,49 @@ fn a_gltf_whose_png_beside_it_does_not_decode_shows_its_view_failed_and_a_snapsh
     assert!(taken.is_ok(), "after {took:?}: {:?}", taken.answer());
     assert!(took < Duration::from_secs(15), "{took:?}");
     // What it shows is why, in the theme's colour of errors, a pure red, and no face of the model: none of its blue.
+    // The words are on the view's patch, from its top left, where the model would show, not under the patch.
     let shot = picture(&out, 700, 480);
-    let said = shot
-        .pixels()
-        .filter(|pixel| pixel.0[0] >= 230 && pixel.0[1] <= 40 && pixel.0[2] <= 40)
-        .count();
+    let rows: Vec<u32> = shot
+        .enumerate_pixels()
+        .filter(|(_, _, pixel)| pixel.0[0] >= 230 && pixel.0[1] <= 40 && pixel.0[2] <= 40)
+        .map(|(_, row, _)| row)
+        .collect();
+    let said = rows.len();
+    let lowest = rows.iter().copied().max().unwrap_or_default();
     let blue = mostly(&shot, 2);
-    eprintln!("bad png: after {took:?}, {said} pixels of the error's red, {blue} mostly blue");
+    eprintln!(
+        "bad png: after {took:?}, {said} pixels of the error's red, down to row {lowest}, {blue} mostly blue"
+    );
     assert!(said > 500, "{said} pixels of the error's red");
+    assert!(
+        lowest < 240,
+        "the words at the top of the view's patch, not under it: red down to row {lowest} of 480"
+    );
     assert!(
         blue < 1_000,
         "{blue} pixels mostly blue, as a face of the model shows thousands"
+    );
+    // The view says in the canvas's words which of the model's files failed; the log has those words with the board
+    // and the item, and Bevy's whole error after them. The log is written off the frame: its line is let come.
+    let words =
+        "item cube: one of the model's images, a PNG, does not decode: Failed to load asset";
+    let lines = || -> Vec<String> {
+        fs::read_to_string(place.state().join("canvas.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(words))
+            .map(str::to_owned)
+            .collect()
+    };
+    let waited = Instant::now();
+    while lines().is_empty() && waited.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let logged = lines();
+    eprintln!("bad png: logged {logged:?}");
+    assert!(
+        !logged.is_empty() && logged.iter().all(|line| line.contains("board s1/show")),
+        "{logged:?}"
     );
 }
 
@@ -4223,6 +4699,308 @@ fn a_model_with_an_animation_and_a_morph_target_spawns_and_renders_in_its_scene(
     let red = mostly(&shot, 0);
     eprintln!("animated: {red} pixels mostly red");
     assert!(red > 2_000, "{red}");
+}
+
+/// The frames of the strip of moments `moments` of the item `item` of session `s1`'s board `board`, each `width` by
+/// `height`, taken through the protocol (#51).
+fn strip_frames(
+    place: &Place,
+    (board, item): (&str, &str),
+    (width, height): (u32, u32),
+    moments: Value,
+) -> Vec<image::RgbImage> {
+    let call = Call::new(
+        Some(Id::new("s1").unwrap()),
+        serde_json::from_value(json!({"command": "snapshot", "board": board, "item": item,
+            "size": {"width": width, "height": height}, "moments": moments}))
+        .unwrap(),
+    );
+    let strip = match client::call(&place.socket(), &call).unwrap().answer {
+        Answer::Done(result) => result,
+        Answer::Failed(failure) => panic!("failed: {failure:?}"),
+    };
+    let png: symbios_canvas_protocol::Bytes = serde_json::from_value(strip["png"].clone()).unwrap();
+    let whole = image::load_from_memory(&png.0).unwrap().to_rgb8();
+    if let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(PathBuf::from) {
+        fs::create_dir_all(&dir).unwrap();
+        whole.save(dir.join(format!("{board}-strip.png"))).unwrap();
+    }
+    strip["frames"]
+        .as_array()
+        .expect("a strip's frames")
+        .iter()
+        .map(|frame| {
+            let at = |key: &str| u32::try_from(frame[key].as_u64().unwrap()).unwrap();
+            image::imageops::crop_imm(&whole, at("x"), at("y"), at("width"), at("height"))
+                .to_image()
+        })
+        .collect()
+}
+
+/// The issue's "done when" (canvas #56): a camera flies a path round a model in time with a clock, on tracks of its
+/// yaw and its pitch, and a strip snapshot of five moments shows five places on it, the board's clock standing where
+/// it stood. A click of the stand-in on the model runs its node's `do`, which the item lacks, with the point it hit.
+#[test]
+fn a_camera_flies_round_a_model_on_a_clock_and_a_strip_of_five_moments_shows_five_places_on_its_path()
+ {
+    let place = Place::rendering("scene-flight");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let unlit = json!({"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.1, 0.1, 1.0]},
+                       "extensions": {"KHR_materials_unlit": {}}});
+    let (json, bin) = cube_parts(&unlit, &["KHR_materials_unlit"], None);
+    let model = put_content(&place, glb_of(&json, bin));
+    const BLUE: [u8; 3] = [0x30, 0x50, 0xc0];
+    // The model at the middle, a blue box to +x and a green one to -z: from each place round them they stand
+    // otherwise.
+    let document = json!({
+        "title": "Flight",
+        "clocks": {"c": {"tempo": 60}},
+        "tracks": [
+            {"clock": "c", "item": "view", "property": "yaw", "keys": [[0, 0], [20, 360]]},
+            {"clock": "c", "item": "view", "property": "pitch", "keys": [[0, 5], [8, 35], [16, 5]], "ease": "in_out"}
+        ],
+        "items": [{"id": "view", "content": {"kind": "scene", "size": [320, 200], "background": "#203040",
+            "ground": false, "tonemapping": false, "camera": {"distance": 7, "target": [0, 0, 0]},
+            "nodes": [
+                {"model": model, "id": "model", "do": [{"send": "model"}]},
+                {"box": [0.6, 0.6, 0.6], "move": [2, 0, 0], "color": "#3050c0", "unlit": true},
+                {"box": [0.6, 0.6, 0.6], "move": [0, 0, -2], "color": "#30c050", "unlit": true}
+            ]}}]
+    });
+    let file = place.dir.join("flight.json");
+    fs::write(&file, document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "flight",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+
+    let frames = strip_frames(
+        &place,
+        ("flight", "view"),
+        (320, 200),
+        json!([{"clocks": {"c": 0}}, {"clocks": {"c": 4}}, {"clocks": {"c": 8}}, {"clocks": {"c": 12}},
+               {"clocks": {"c": 16}}]),
+    );
+    assert_eq!(frames.len(), 5);
+    for one in 0..5 {
+        for other in one + 1..5 {
+            let apart = differ(&frames[one], &frames[other]);
+            eprintln!("frames {one} and {other}: {apart} pixels apart");
+            assert!(
+                apart > 1_000,
+                "frames {one} and {other} differ in {apart} pixels"
+            );
+        }
+    }
+    // At beat 0, yaw 0, from +z: the blue box to +x stands right of the middle; at beat 8, yaw 144, left of it.
+    let (blue_x, _, _) = centre_of_colour(&frames[0], BLUE).expect("the blue box shows");
+    assert!(blue_x > frames[0].width() / 2, "{blue_x}");
+    let (blue_x, _, _) = centre_of_colour(&frames[2], BLUE).expect("the blue box shows");
+    assert!(blue_x < frames[2].width() / 2, "{blue_x}");
+    let clock =
+        result(&place.run(&["state", "get", "flight", "--session", "s1"]))["clocks"]["c"].clone();
+    assert_eq!(
+        clock["position"], 0,
+        "the board's clock stands where it stood: {clock}"
+    );
+
+    // The stand-in's click on the model, at beat 0 straight ahead, runs the model node's `do`.
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let call = Call::new(
+            Some(Id::new("s1").unwrap()),
+            Request::StandIn {
+                board: Id::new("flight").unwrap(),
+                input: serde_json::from_value(json!([{"click": "view"}])).unwrap(),
+                size: None,
+            },
+        );
+        match client::call(&place.socket(), &call).unwrap().answer {
+            Answer::Done(_) => break,
+            Answer::Failed(failure) => {
+                assert!(
+                    failure.message.contains("not ready to pick yet"),
+                    "{failure:?}"
+                );
+                assert!(Instant::now() < until, "the stand-in's stage is built");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let events =
+        result(&place.run(&["events", "--since", "0", "--session", "s1"]))["events"].clone();
+    let sends: Vec<&Value> = events
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "send")
+        .collect();
+    assert_eq!(sends.len(), 1, "one click, one send: {events}");
+    let send = &sends[0]["payload"];
+    assert_eq!(
+        (&send["what"], &send["item"], &send["node"]),
+        (&json!("model"), &json!("view"), &json!("model")),
+        "{send}"
+    );
+    assert!(send["point"].is_array(), "{send}");
+}
+
+/// A model's own animation plays by its name on a board's clock (canvas #56): a moment's snapshot poses it at the
+/// clock's beat, a beat a second at tempo 60, round its length; and a name the model lacks is refused.
+#[test]
+fn an_animated_models_snapshot_poses_it_at_its_clocks_beat_in_each_moment_and_a_name_it_lacks_is_refused()
+ {
+    let place = Place::rendering("scene-animation");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let model = put_sliding_cube(&place);
+    let refused = apply_slide(&place, &model, "Walk");
+    assert!(!refused.is_ok());
+    let said = format!("{:?}", refused.answer());
+    assert!(
+        said.contains("has no animation of that name: it names Slide"),
+        "{said}"
+    );
+    let applied = apply_slide(&place, &model, "Slide");
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let models = result(&place.run(&["board", "get", "slide", "--session", "s1"]))["items"][0]["content"]
+        ["models"]
+        .clone();
+    assert!(
+        models
+            .to_string()
+            .contains(r#""animation_names":["Slide"]"#),
+        "{models}"
+    );
+
+    let frames = strip_frames(
+        &place,
+        ("slide", "cube"),
+        (320, 200),
+        json!([{"clocks": {"c": 0}}, {"clocks": {"c": 0.5}}, {"clocks": {"c": 0.9}}, {"clocks": {"c": 2.5}}]),
+    );
+    let at: Vec<f64> = frames.iter().map(red_middle).collect();
+    eprintln!("the cube's middle in each frame: {at:?}");
+    assert!(
+        at[0] + 20.0 < at[1] && at[1] + 20.0 < at[2],
+        "it slides to +x as the beats go: {at:?}"
+    );
+    assert!(
+        (at[3] - at[1]).abs() < 3.0,
+        "round its length of a second: {at:?}"
+    );
+}
+
+/// A strip whose first moment is past an animation's length poses it round the length from that first moment on, as
+/// its clip comes with the model's one load (canvas #56's critic): the model's file is read once, for its scene and
+/// its animation alike.
+#[test]
+fn a_strips_first_moment_past_an_animations_length_poses_it_round_the_length_from_one_read_of_its_file()
+ {
+    let place = Place::rendering("scene-animation-first");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let model = put_sliding_cube(&place);
+    let applied = apply_slide(&place, &model, "Slide");
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let frames = strip_frames(
+        &place,
+        ("slide", "cube"),
+        (320, 200),
+        json!([{"clocks": {"c": 2.5}}, {"clocks": {"c": 0.5}}, {"clocks": {"c": 3.9}}, {"clocks": {"c": 0.9}}]),
+    );
+    let at: Vec<f64> = frames.iter().map(red_middle).collect();
+    eprintln!("the cube's middle in each frame: {at:?}");
+    assert!(
+        (at[0] - at[1]).abs() < 3.0 && (at[2] - at[3]).abs() < 3.0,
+        "2.5 as 0.5 and 3.9 as 0.9: {at:?}"
+    );
+    // The log is written off the frame: the reads are long done, and their lines are let come.
+    let read = format!("{model}.glb");
+    let reads = || {
+        fs::read_to_string(place.state().join("canvas.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains("the store serves") && line.contains(&read))
+            .count()
+    };
+    let waited = Instant::now();
+    while reads() == 0 && waited.elapsed() < Duration::from_secs(3) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(reads(), 1, "the model's file is read once");
+}
+
+/// Puts a red unlit cube whose animation `Slide` carries it from x 0 to x 2 in a second, its node named `cube`, into
+/// the store of the canvas of `place`: its hash.
+fn put_sliding_cube(place: &Place) -> String {
+    let unlit = json!({"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.1, 0.1, 1.0]},
+                       "extensions": {"KHR_materials_unlit": {}}});
+    let (mut json, mut bin) = cube_parts(&unlit, &["KHR_materials_unlit"], None);
+    // Times 0 and 1, the cube's node at x 0 and then at x 2.
+    let start = bin.len();
+    for time in [0.0_f32, 1.0] {
+        bin.extend_from_slice(&time.to_le_bytes());
+    }
+    for value in [0.0_f32, 0.0, 0.0, 2.0, 0.0, 0.0] {
+        bin.extend_from_slice(&value.to_le_bytes());
+    }
+    let views = json["bufferViews"].as_array_mut().unwrap();
+    views.push(json!({"buffer": 0, "byteOffset": start, "byteLength": 8}));
+    views.push(json!({"buffer": 0, "byteOffset": start + 8, "byteLength": 24}));
+    let accessors = json["accessors"].as_array_mut().unwrap();
+    accessors.push(
+        json!({"bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]}),
+    );
+    accessors.push(json!({"bufferView": 4, "componentType": 5126, "count": 2, "type": "VEC3"}));
+    json["buffers"][0]["byteLength"] = json!(bin.len());
+    json["nodes"][0]["name"] = json!("cube");
+    json["animations"] = json!([{
+        "name": "Slide",
+        "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}],
+        "samplers": [{"input": 3, "output": 4}]
+    }]);
+    put_content(place, glb_of(&json, bin))
+}
+
+/// Applies the board `slide` of session `s1` on the canvas of `place`: a view of the cube `model` of
+/// [`put_sliding_cube`] playing its animation `name` on the clock `c`, at tempo 60, seen from in front.
+fn apply_slide(place: &Place, model: &str, name: &str) -> Output {
+    let document = json!({"title": "Slide", "clocks": {"c": {"tempo": 60}},
+        "items": [{"id": "cube", "content": {"kind": "scene", "size": [320, 200], "background": "#203040",
+            "ground": false, "tonemapping": false,
+            "camera": {"yaw": 0, "pitch": 0, "distance": 6, "target": [1, 0, 0]},
+            "nodes": [{"model": model, "animation": {"name": name, "clock": "c"}}]}}]});
+    let file = place.dir.join("slide.json");
+    fs::write(&file, document.to_string()).unwrap();
+    place.run(&[
+        "board",
+        "apply",
+        "slide",
+        "--file",
+        file.to_str().unwrap(),
+        "--session",
+        "s1",
+    ])
+}
+
+/// Where the red cube's pixels stand across `frame`, on average, from its left.
+fn red_middle(frame: &image::RgbImage) -> f64 {
+    let xs: Vec<u32> = frame
+        .enumerate_pixels()
+        .filter(|(_, _, pixel)| {
+            pixel.0[0] >= pixel.0[1].saturating_add(60)
+                && pixel.0[0] >= pixel.0[2].saturating_add(60)
+        })
+        .map(|(x, _, _)| x)
+        .collect();
+    assert!(xs.len() > 500, "the cube shows: {} pixels", xs.len());
+    xs.iter().map(|x| f64::from(*x)).sum::<f64>() / xs.len() as f64
 }
 
 /// How many pixels of `one` and `other`, of one size, differ by more than [`STEPS`] in a channel.
@@ -5140,6 +5918,184 @@ fn a_click_on_an_image_tells_the_agent_which_pixel_was_picked_and_marks_show_the
         1,
         "the faulty board was not made: {boards}"
     );
+}
+
+#[test]
+fn a_compare_boards_snapshot_shows_the_after_picture_right_of_the_wipe_wherever_the_state_puts_it()
+{
+    let place = Place::rendering("compare");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    let (width, height) = (160, 100);
+    let before = noise(width, height, 41);
+    let after = noise(width, height, 42);
+    fs::write(file("before.png"), png_of(&before)).unwrap();
+    fs::write(file("after.png"), png_of(&after)).unwrap();
+
+    let put = place.run(&[
+        "compare",
+        "cmp",
+        &path("before.png"),
+        &path("after.png"),
+        "--session",
+        "s1",
+    ]);
+    let compare = &result(&put)["compare"];
+    assert_eq!(compare["value"], "wipe", "{compare}");
+    assert_eq!(compare["size"], json!([160.0, 100.0]));
+    let shot = |name: &str, wipe: Option<&str>| {
+        let out = path(name);
+        let mut line = vec!["snapshot", "cmp", "--out", &out, "--session", "s1"];
+        if let Some(wipe) = wipe {
+            line.extend(["--state", wipe]);
+        }
+        let taken = place.run(&line);
+        assert!(taken.is_ok(), "{:?}", taken.answer());
+        picture(&file(name), 1280, 800)
+    };
+    let shots = [
+        (0.25, shot("quarter.png", Some("wipe=0.25"))),
+        (0.5, shot("half.png", None)),
+        (0.75, shot("three-quarters.png", Some("wipe=0.75"))),
+    ];
+    // A snapshot draws the board at the value it is given and moves nothing: the value stands at its start.
+    assert_eq!(
+        result(&place.run(&["state", "get", "cmp", "--session", "s1"]))["state"],
+        json!({"wipe": 0.5})
+    );
+
+    // The pictures' top left corner: where the before's left edge shows, below the labels, on the first shot.
+    let edge = image::imageops::crop_imm(&before, 0, 50, 30, 50).to_image();
+    let found = find(&shots[0].1, &edge);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let (left, top) = (found[0].0, found[0].1 - 50);
+    for (wipe, shot) in &shots {
+        // Each column of the pictures' lower half, below the labels: the before's left of the line, the after's
+        // right of it, a pixel at the line itself either.
+        let line = wipe * f64::from(width);
+        for x in 0..width {
+            let column = |picture: &image::RgbImage| {
+                (50..height).all(|y| {
+                    let (ours, theirs) =
+                        (shot.get_pixel(left + x, top + y), picture.get_pixel(x, y));
+                    ours.0
+                        .iter()
+                        .zip(theirs.0)
+                        .all(|(a, b)| a.abs_diff(b) <= STEPS)
+                })
+            };
+            let at = f64::from(x);
+            if at + 1.0 < line {
+                assert!(column(&before), "at {wipe}, column {x} is the before's");
+            } else if at > line + 1.0 {
+                assert!(column(&after), "at {wipe}, column {x} is the after's");
+            } else {
+                assert!(column(&before) || column(&after), "at {wipe}, column {x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_compare_of_two_full_hd_renders_on_a_narrower_canvas_narrows_them_whole_line_labels_and_slider_with_them()
+ {
+    let place = Place::rendering("compare-hd");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    const RED: [u8; 3] = [220, 30, 30];
+    const BLUE: [u8; 3] = [30, 30, 220];
+    for (name, colour) in [("red.png", RED), ("blue.png", BLUE)] {
+        let solid = image::RgbImage::from_pixel(1920, 1080, image::Rgb(colour));
+        fs::write(file(name), png_of(&solid)).unwrap();
+    }
+
+    // Two renders of 1,920 points on a canvas of 1,280: the layers reach past their room.
+    let put = place.run(&[
+        "compare",
+        "hd",
+        &path("red.png"),
+        &path("blue.png"),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&put)["compare"]["size"], json!([1920.0, 1080.0]));
+    let out = path("hd.png");
+    let taken = place.run(&["snapshot", "hd", "--out", &out, "--session", "s1"]);
+    assert!(taken.is_ok(), "{:?}", taken.answer());
+    let shot = picture(&file("hd.png"), 1280, 800);
+
+    let near = |pixel: &image::Rgb<u8>, colour: [u8; 3]| {
+        pixel.0.iter().zip(colour).all(|(a, b)| a.abs_diff(b) <= 6)
+    };
+    let rows: Vec<u32> = (0..shot.height())
+        .filter(|&y| {
+            (0..shot.width())
+                .any(|x| near(shot.get_pixel(x, y), RED) || near(shot.get_pixel(x, y), BLUE))
+        })
+        .collect();
+    let (top, bottom) = (rows[0], *rows.last().unwrap());
+    // A row in the pictures' lower half, below the labels: the before's columns, then the after's.
+    let y = (top + bottom) / 2 + 20;
+    let of = |colour| -> Vec<u32> {
+        (0..shot.width())
+            .filter(|&x| near(shot.get_pixel(x, y), colour))
+            .collect()
+    };
+    let (red, blue) = (of(RED), of(BLUE));
+    let (left, right) = (red[0], *blue.last().unwrap());
+    assert!(
+        *red.last().unwrap() + 3 >= blue[0] && *red.last().unwrap() < blue[0],
+        "the after follows the before at the line: {:?} {:?}",
+        (red[0], red.last()),
+        (blue[0], blue.last())
+    );
+    assert!(
+        red.len().abs_diff(blue.len()) <= 3,
+        "at 0.5 the line stands at the middle of what shows: {} and {}",
+        red.len(),
+        blue.len()
+    );
+    assert!(
+        right + 1 + left >= shot.width() - 2 && right < shot.width(),
+        "the after reaches the board's right margin, as the before its left: {left} to {right}"
+    );
+    // Whole, keeping its shape: as tall as 1,080 of 1,920 of its width.
+    let wide = f64::from(right - left + 1);
+    let tall = f64::from(bottom - top + 1);
+    assert!(
+        (tall - wide * 1080.0 / 1920.0).abs() <= 3.0,
+        "{wide} by {tall}"
+    );
+
+    // Both labels' white words over their patches, near the pictures' upper corners.
+    let bright = |x: u32, y: u32| shot.get_pixel(x, y).0.iter().all(|channel| *channel > 170);
+    let words_in = |from: u32, to: u32| {
+        (top..top + 48)
+            .flat_map(|y| (from..to).map(move |x| (x, y)))
+            .filter(|&(x, y)| bright(x, y))
+            .count()
+    };
+    let quarter = (right - left) / 4;
+    assert!(words_in(left, left + quarter) > 20, "the before's label");
+    assert!(words_in(right - quarter, right) > 20, "the after's label");
+
+    // The slider is within the board's width, under the pictures as they are narrowed: on a page of 1,280 by 900, as
+    // tall as the narrowed pictures, the board's heading and the slider take, the stand-in, which refuses a control
+    // out of sight, moves it to its end. Before the layers were narrowed, it stood below 1,100 points.
+    let call = Call::new(
+        Some(Id::new("s1").unwrap()),
+        Request::StandIn {
+            board: Id::new("hd").unwrap(),
+            input: serde_json::from_value(json!([{"click": "slider", "at": [1.0, 0.5]}])).unwrap(),
+            size: Some("1280x900".parse().unwrap()),
+        },
+    );
+    match client::call(&place.socket(), &call).unwrap().answer {
+        Answer::Done(done) => assert_eq!(done["state"]["wipe"], json!(1), "{done}"),
+        Answer::Failed(failure) => panic!("failed: {failure:?}"),
+    }
 }
 
 /// How many pixels of `picture` within `reach` of `centre`, across and down, show the accent colour.
@@ -7900,7 +8856,7 @@ fn a_clock_keeps_to_the_system_clock_its_cues_come_on_the_beat_and_it_stands_sti
         let beat = index as f64;
         assert_eq!(
             event["payload"],
-            json!({"what": "beat", "values": {}, "clock": "song", "at": index})
+            json!({"what": "beat", "values": {}, "clock": "song", "beat": index})
         );
         let due = started + beat * beat_secs;
         worst_recorded = worst_recorded.max((event["time"].as_f64().unwrap() - due).abs());

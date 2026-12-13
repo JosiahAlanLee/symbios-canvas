@@ -16,8 +16,9 @@ use serde_json::{Map, Value, json};
 use symbios_canvas_protocol::draw::MAX_GROUP_DEPTH;
 use symbios_canvas_protocol::{
     Bytes, Cell, Code, Content, ContentHash, Control, Failure, ImageFormat, Kind,
-    MAX_CONTENT_BYTES, MAX_SMALL_LINE_BYTES, ModelFile, Node, Scene, Sound, SoundSource,
-    StoredTable, describe, no_files, read_code, read_draw, read_model, read_sound, read_styled,
+    MAX_CONTENT_BYTES, MAX_PARTED_BYTES, MAX_SMALL_LINE_BYTES, ModelFile, Node, Scene, Sound,
+    SoundSource, StoredTable, check_model_size, describe, no_files, read_code, read_draw,
+    read_model, read_sound, read_styled,
 };
 
 use crate::Env;
@@ -246,18 +247,46 @@ pub(crate) fn read_up_to(
 }
 
 /// The bytes of a content: the file at `path`, or stdin when there is none. Reading stops past
-/// [`MAX_CONTENT_BYTES`], which a content of any kind keeps to, so that a file too large is refused without
-/// reading it all.
+/// [`MAX_CONTENT_BYTES`], which a text, a Markdown source, a table, a styled text, a code view and a drawing keep to,
+/// and so does an image carried in its item, so that a file too large is refused without reading it all.
 pub fn read(path: Option<&str>, env: &Env) -> Result<Vec<u8>, Failure> {
-    let (bytes, from) = read_up_to(path, MAX_CONTENT_BYTES, env)?;
-    if bytes.len() > MAX_CONTENT_BYTES {
+    read_within(
+        path,
+        u64::try_from(MAX_CONTENT_BYTES).unwrap_or(u64::MAX),
+        env,
+    )
+}
+
+/// The bytes of a content of up to `most` bytes, the most its kind may hold ([`most_bytes`]): the file at `path`, or
+/// stdin when there is none. Reading stops past `most`, so that a file too large is refused without reading it all.
+pub fn read_within(path: Option<&str>, most: u64, env: &Env) -> Result<Vec<u8>, Failure> {
+    let (bytes, from) = read_up_to(path, usize::try_from(most).unwrap_or(usize::MAX), env)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > most {
+        let hint = if most > u64::try_from(MAX_CONTENT_BYTES).unwrap_or(u64::MAX) {
+            "show less at once: scale an image down, shorten a sound, or decimate a model"
+        } else {
+            "show less at once: split a text or a table over several items, or scale an image down"
+        };
         return Err(Failure::new(
             Code::TooLarge,
-            format!("{from} holds more than the {MAX_CONTENT_BYTES} bytes one content may hold"),
-            "show less at once: scale an image down, or split a text or a table over several items",
+            format!("{from} holds more than the {most} bytes a content of its kind may hold"),
+            hint,
         ));
     }
     Ok(bytes)
+}
+
+/// The most bytes the canvas's store keeps of a content the command line reads as `kind` (canvas #60): a picture's
+/// file, a sound's, a model's ([`MODEL`]) and a file beside a glTF ([`BESIDE`]) up to [`MAX_PARTED_BYTES`], which the
+/// command line puts in parts; any other kind up to [`MAX_CONTENT_BYTES`] ([`Kind::most_bytes`]).
+pub fn most_bytes(kind: &str) -> u64 {
+    match kind {
+        MODEL | BESIDE => MAX_PARTED_BYTES,
+        _ => Kind::named(kind).map_or(
+            u64::try_from(MAX_CONTENT_BYTES).unwrap_or(u64::MAX),
+            Kind::most_bytes,
+        ),
+    }
 }
 
 /// A board's layout, read from the file at `path` or from stdin: the JSON of its outermost node, or `null` for the
@@ -304,10 +333,12 @@ pub fn load(
 
 /// The bytes of the content of `kind`, read from the file at `path` or from stdin, as the canvas's store keeps them,
 /// checked as the canvas will check them first, so that a content it would refuse is not sent: for a sound (canvas
-/// #30), the file's own bytes, whose header is read as the canvas reads it ([`read_sound`]); for a scene's model,
+/// #30), the file's own bytes, whose header is read as the canvas reads it ([`read_sound`]); for an image, the file's
+/// own bytes, a PNG or a JPEG by its first bytes, as an image carried in its item is checked; for a scene's model,
 /// [`MODEL`] (canvas #22), its bytes as [`load_model`] reads them, a glTF's with the store names of the files beside
 /// it, which this does not put; for any other kind, its content's bytes as the store keeps them
-/// ([`Content::stored`]).
+/// ([`Content::stored`]). A sound, an image and a model are read up to [`MAX_PARTED_BYTES`], as the command line puts
+/// them in parts past [`MAX_CONTENT_BYTES`] (canvas #60); any other kind up to [`MAX_CONTENT_BYTES`].
 pub fn load_stored(
     kind: &str,
     path: Option<&str>,
@@ -326,8 +357,20 @@ pub fn load_stored(
     }
     if kind == "sound" {
         check_kind(kind, alt)?;
-        let bytes = read(path, env)?;
+        let bytes = read_within(path, most_bytes(kind), env)?;
         read_sound(&bytes)?;
+        return Ok(bytes);
+    }
+    if kind == "image" {
+        check_kind(kind, alt)?;
+        let bytes = read_within(path, most_bytes(kind), env)?;
+        if ImageFormat::sniff(&bytes).is_none() {
+            return Err(Failure::new(
+                Code::BadContent,
+                "the image is neither a PNG nor a JPEG",
+                "convert it to PNG or JPEG first",
+            ));
+        }
         return Ok(bytes);
     }
     Ok(load(kind, path, alt, env)?.stored()?.into_owned())
@@ -360,12 +403,14 @@ pub struct Beside {
 /// `..` segment or a backslash, or is empty, as the command line follows paths inside the glTF's folder and its
 /// subfolders alone, and refused too when a link, the file's or a folder's on its path, leads its real path out of
 /// the folder's real path, as a model folder from elsewhere may hold one; then the file is read from that folder, up
-/// to the content cap, and named by its store name, `<hash>.bin` for a buffer and `<hash>.png` or `<hash>.jpg` for an
+/// to the cap of a content put in parts, and named by its store name, `<hash>.bin` for a buffer and `<hash>.png` or `<hash>.jpg` for an
 /// image by its first bytes ([`ModelFile`]), in place of the URI. A file named twice is read once. The model's check
 /// then reads the files again, one at a time, each as its hash says. A glTF from stdin has no folder, and one that
-/// names files beside it is refused.
+/// names files beside it is refused. The model's file and each file beside it are read up to [`MAX_PARTED_BYTES`],
+/// and its JSON is checked to keep to [`MAX_CONTENT_BYTES`] before it is read ([`check_model_size`], canvas #60).
 pub fn load_model(path: Option<&str>, env: &Env) -> Result<ModelRead, Failure> {
-    let bytes = read(path, env)?;
+    let bytes = read_within(path, MAX_PARTED_BYTES, env)?;
+    check_model_size(&bytes)?;
     // A GLB, or JSON that does not read as a glTF's lists, is checked as it is: the check says what is wrong with it.
     let named = (!bytes.starts_with(b"glTF"))
         .then(|| serde_json::from_slice::<UriLists>(&bytes).ok())
@@ -506,7 +551,8 @@ const PACK_HINT: &str = "pack it into one GLB: Blender's glTF Binary (.glb) expo
                          model.glb`";
 
 /// The bytes of the file beside a glTF at `path`, which the model's `place` names (none when it is read again for the
-/// check), as a content: a file on disk, as a pipe could keep the command waiting, of at most [`MAX_CONTENT_BYTES`].
+/// check), as a content: a file on disk, as a pipe could keep the command waiting, of at most [`MAX_PARTED_BYTES`],
+/// which the command line puts in parts past [`MAX_CONTENT_BYTES`] (canvas #60).
 fn read_beside(path: &str, place: &str) -> Result<Vec<u8>, Failure> {
     let named = if place.is_empty() {
         String::new()
@@ -530,7 +576,7 @@ fn read_beside(path: &str, place: &str) -> Result<Vec<u8>, Failure> {
             ));
         }
     }
-    read(Some(path), &Env::default())
+    read_within(Some(path), MAX_PARTED_BYTES, &Env::default())
 }
 
 /// The path a `uri` of a glTF that is not `data:` gives, percent-decoded, relative to the glTF's folder; or why the

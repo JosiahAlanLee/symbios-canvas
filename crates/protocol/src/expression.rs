@@ -11,8 +11,9 @@
 //! ```
 //!
 //! An item's `live` gives some of its properties as expressions ([`Live`]): `shown`, `title`, `caption` and `mark` on
-//! any item, `enabled` and `label` on a control, `text` on a text and `markdown` on a Markdown. A layout's node gives
-//! `shown` alone. An expression is checked where the document or the patch is: its own rules first, whatever the board
+//! any item, `enabled` and `label` on a control, `text` on a text and `markdown` on a Markdown, and the four edges it is
+//! drawn within on any item, `clip_left`, `clip_top`, `clip_right` and `clip_bottom` (canvas #24). A layout's node
+//! gives `shown` alone. An expression is checked where the document or the patch is: its own rules first, whatever the board
 //! declares ([`Expression::check`], [`Live::check`]), then the values it names, which the board's state must declare,
 //! of the types its operators take, and the type it gives, which must be its property's or its name's
 //! ([`Expression::type_in`], [`live_problems`]). It is evaluated with the board's values as the board is drawn, and
@@ -30,8 +31,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::clock::{Clock, ClockNow, Clocks};
 use crate::control::shown;
 use crate::{
-    Action, Code, Failure, Id, Keys, Links, MAX_ACTIONS, MAX_BOARD_EXPRESSION_NODES, MAX_CLOCKS,
-    MAX_CUES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_KEYS, MAX_LAYOUT_NODES, MAX_LINKS,
+    Action, Code, Failure, Id, Keys, Lists, MAX_ACTIONS, MAX_BOARD_EXPRESSION_NODES, MAX_CLOCKS,
+    MAX_CUES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_KEYS, MAX_LAYOUT_NODES,
     MAX_STATE_TEXT_BYTES, MAX_WHENS, Node, Problem, StateType, StateValue, When,
 };
 
@@ -939,11 +940,20 @@ impl<'de> Visitor<'de> for ExpressionVisitor {
 
 /// An item's or a layout node's live properties, `live` on the wire: each property it gives as an expression, which
 /// the board's values decide as the board is drawn, in place of what the item says without it. Every item may give
-/// `shown`, `title`, `caption` and `mark`; a control `enabled` and `label` as well; a text `text`, and a Markdown
-/// `markdown` ([`Live::of_kind`]). A layout's node gives `shown` alone.
+/// `shown`, `title`, `caption` and `mark`, and its clip edges; a control `enabled` and `label` as well; a text `text`,
+/// and a Markdown `markdown` ([`Live::of_kind`]). A layout's node gives `shown` alone.
+///
+/// The clip edges (canvas #24) are the first numbers among them: each a fraction of the item's own box, the box a mark
+/// frames, from its left or its top, from 0 to 1. The item is drawn only inside them, its title and caption with it,
+/// and nothing of it outside them takes the pointer. A value outside 0 to 1 counts as the nearer end, and no value as
+/// the edge of the box itself, 0 for `clip_left` and `clip_top` and 1 for `clip_right` and `clip_bottom`, which cuts
+/// nothing on its side, so that a marked item's frame round its box still shows there; a left edge at or past the
+/// right one, or a top at or past the bottom, leaves nothing drawn. So an image over another, its
+/// `clip_left` following a value, wipes from the one to the other.
 ///
 /// ```json
 /// {"shown": {"value": "advanced"}, "caption": {"format": ["{} of {}", {"value": "done"}, 10]}}
+/// {"clip_left": {"value": "wipe"}}
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -973,13 +983,41 @@ pub struct Live {
     /// What a Markdown item renders: text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markdown: Option<Expression>,
+    /// The left edge the item is drawn within: a number, a fraction of its box from its left, 0 when it gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_left: Option<Expression>,
+    /// The top edge the item is drawn within: a number, a fraction of its box from its top, 0 when it gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_top: Option<Expression>,
+    /// The right edge the item is drawn within: a number, a fraction of its box from its left, 1 when it gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_right: Option<Expression>,
+    /// The bottom edge the item is drawn within: a number, a fraction of its box from its top, 1 when it gives none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_bottom: Option<Expression>,
 }
 
 impl Live {
     /// Every live property, in the order `describe` lists them.
-    pub const PROPERTIES: [&'static str; 8] = [
-        "shown", "enabled", "title", "caption", "mark", "label", "text", "markdown",
+    pub const PROPERTIES: [&'static str; 12] = [
+        "shown",
+        "enabled",
+        "title",
+        "caption",
+        "mark",
+        "label",
+        "text",
+        "markdown",
+        "clip_left",
+        "clip_top",
+        "clip_right",
+        "clip_bottom",
     ];
+
+    /// The clip edges every item may give (canvas #24), in their order among [`Live::PROPERTIES`]: the numbers among
+    /// its properties.
+    pub const CLIP_EDGES: [&'static str; 4] =
+        ["clip_left", "clip_top", "clip_right", "clip_bottom"];
 
     /// Whether it gives no property.
     pub fn is_empty(&self) -> bool {
@@ -997,24 +1035,31 @@ impl Live {
             ("label", &self.label),
             ("text", &self.text),
             ("markdown", &self.markdown),
+            ("clip_left", &self.clip_left),
+            ("clip_top", &self.clip_top),
+            ("clip_right", &self.clip_right),
+            ("clip_bottom", &self.clip_bottom),
         ]
         .into_iter()
         .filter_map(|(property, given)| Some((property, given.as_ref()?)))
         .collect()
     }
 
-    /// The type of the property `property`: true or false for `shown`, `enabled` and `mark`, text for the rest.
+    /// The type of the property `property`: true or false for `shown`, `enabled` and `mark`, a number for the clip
+    /// edges, text for the rest.
     pub fn type_of(property: &str) -> StateType {
         match property {
             "shown" | "enabled" | "mark" => StateType::Bool,
+            "clip_left" | "clip_top" | "clip_right" | "clip_bottom" => StateType::Number,
             _ => StateType::Text,
         }
     }
 
-    /// The live properties an item of the kind `kind` has: `shown`, `title`, `caption` and `mark`, with `enabled`
-    /// and `label` for a control, `text` for a text and `markdown` for a Markdown.
+    /// The live properties an item of the kind `kind` has: `shown`, `title`, `caption` and `mark`, and the clip edges,
+    /// with `enabled` and `label` for a control, `text` for a text and `markdown` for a Markdown.
     pub fn of_kind(kind: &str) -> Vec<&'static str> {
         let mut own = vec!["shown", "title", "caption", "mark"];
+        own.extend(Self::CLIP_EDGES);
         match kind {
             "text" => own.push("text"),
             "markdown" => own.push("markdown"),
@@ -1188,8 +1233,8 @@ pub(crate) fn node_failure(place: &str, failure: Failure) -> Failure {
 /// or of a `when`.
 #[derive(Debug, Clone, Copy)]
 pub enum Holder<'a> {
-    /// An item's `do`, its `links` and its `live`.
-    Item(&'a [Action], &'a Links, &'a Live),
+    /// An item's `do`, its other lists of actions, its links' and a scene's nodes' ([`Lists`]), and its `live`.
+    Item(&'a [Action], Lists<'a>, &'a Live),
     /// A board's layout.
     Layout(&'a Node),
     /// The actions of a key or of a `when`.
@@ -1224,12 +1269,10 @@ impl<'a> Holder<'a> {
             }
         }
         match self {
-            Self::Item(actions, links, live) => {
+            Self::Item(actions, lists, live) => {
                 sets("do", actions, found);
-                if links.0.len() <= MAX_LINKS {
-                    for (name, actions) in &links.0 {
-                        sets(&format!("links.{name}"), actions, found);
-                    }
+                for (place, actions) in lists.each() {
+                    sets(&place, actions, found);
                 }
                 for (property, expression) in live.given() {
                     if expression.check().is_ok() {
@@ -1343,8 +1386,8 @@ pub fn past_board_cap(before: usize, holders: &[Holder<'_>]) -> Option<PastCap> 
 /// its id, its `do`, its `links` and its `live`; keys and whens past their caps are problems of their own
 /// ([`doing_problems`](crate::doing_problems)), and are not counted. The canvas and the command line check a document
 /// with it last, after [`live_problems`], so that both tell the same problems in the same order.
-pub fn board_expression_problem<'a>(
-    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Action], &'a Links, &'a Live)>,
+pub fn board_expression_problem<'a, L: Into<Lists<'a>>>(
+    items: impl IntoIterator<Item = (usize, &'a Id, &'a [Action], L, &'a Live)>,
     layout: Option<&'a Node>,
     keys: &'a Keys,
     when: &'a [When],
@@ -1360,8 +1403,8 @@ pub fn board_expression_problem<'a>(
     }
     let mut holders = Vec::new();
     let mut whose = Vec::new();
-    for (index, id, actions, links, live) in items {
-        holders.push(Holder::Item(actions, links, live));
+    for (index, id, actions, lists, live) in items {
+        holders.push(Holder::Item(actions, lists.into(), live));
         whose.push(Whose::Item(index, id));
     }
     if let Some(layout) = layout {
@@ -1405,6 +1448,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::Links;
     use crate::State;
 
     fn read(wire: serde_json::Value) -> Result<Expression, String> {
@@ -2067,19 +2111,29 @@ mod tests {
         assert_eq!(failure.code, Code::BadContent);
         assert_eq!(
             failure.message,
-            "a text item has no live property `label`; its live properties are shown, title, caption, mark, text"
+            "a text item has no live property `label`; its live properties are shown, title, caption, mark, text, \
+             clip_left, clip_top, clip_right, clip_bottom"
         );
+        let clips = Live::CLIP_EDGES;
         assert_eq!(
             Live::of_kind("markdown"),
-            ["shown", "title", "caption", "mark", "markdown"]
+            [
+                &["shown", "title", "caption", "mark", "markdown"][..],
+                &clips
+            ]
+            .concat()
         );
         assert_eq!(
             Live::of_kind("image"),
-            ["shown", "title", "caption", "mark"]
+            [&["shown", "title", "caption", "mark"][..], &clips].concat()
         );
         assert_eq!(
             Live::of_kind("field"),
-            ["shown", "enabled", "title", "caption", "mark", "label"]
+            [
+                &["shown", "enabled", "title", "caption", "mark", "label"][..],
+                &clips
+            ]
+            .concat()
         );
         let broken: Live = serde_json::from_value(json!({"text": {"format": ["{}"]}})).unwrap();
         let failure = broken.check("text").unwrap_err();
@@ -2096,6 +2150,96 @@ mod tests {
             "{unknown}"
         );
         assert!(Live::default().is_empty());
+    }
+
+    #[test]
+    fn the_four_clip_edges_are_numbers_every_kind_gives_checked_as_the_other_live_properties_are_and_no_nodes()
+     {
+        let wire = json!({
+            "clip_left": {"value": "half"},
+            "clip_top": 0.25,
+            "clip_right": {"sub": [1, {"value": "half"}]},
+            "clip_bottom": {"choose": [{"value": "on"}, 1, 0]}
+        });
+        let live: Live = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&live).unwrap(), wire);
+        let given: Vec<&str> = live.given().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(given, Live::CLIP_EDGES, "listed in their order");
+        assert_eq!(&Live::PROPERTIES[8..], Live::CLIP_EDGES);
+        for edge in Live::CLIP_EDGES {
+            assert_eq!(Live::type_of(edge), StateType::Number, "{edge}");
+        }
+        for kind in crate::Content::KINDS {
+            assert_eq!(live.check(kind), Ok(()), "a {kind}");
+        }
+        assert_eq!(live.names(), [&id("half"), &id("half"), &id("on")]);
+
+        // An edge keeps an expression's own rules, as every live property does.
+        let broken: Live =
+            serde_json::from_value(json!({"clip_right": {"format": ["{} {}", 1]}})).unwrap();
+        let failure = broken.check("image").unwrap_err();
+        assert_eq!(failure.code, Code::BadDocument);
+        assert!(
+            failure.message.starts_with("live.clip_right: the template"),
+            "{}",
+            failure.message
+        );
+
+        // It gives a number: an expression of text or of true or false is refused at its place, as a `shown` that
+        // gives text is, and so is a name the state lacks.
+        let state = state();
+        let declared = |name: &Id| state.get(name).map(|value| Some(value.type_of()));
+        let wrong: Vec<Live> = serde_json::from_value(json!([
+            {"clip_left": {"value": "name"}},
+            {"clip_bottom": {"value": "on"}},
+            {"clip_top": {"value": "gone"}},
+            {"clip_right": "words"}
+        ]))
+        .unwrap();
+        let ids = [id("a"), id("b"), id("c"), id("d"), id("e")];
+        let mut lives: Vec<(usize, &Id, &Live)> = wrong
+            .iter()
+            .enumerate()
+            .map(|(index, live)| (index, &ids[index], live))
+            .collect();
+        lives.push((4, &ids[4], &live));
+        let problems = live_problems(lives, None, declared);
+        let told: Vec<(&str, Code)> = problems
+            .iter()
+            .map(|problem| (problem.at.as_str(), problem.code))
+            .collect();
+        assert_eq!(
+            told,
+            [
+                ("items[0].live.clip_left", Code::BadDocument),
+                ("items[1].live.clip_bottom", Code::BadDocument),
+                ("items[2].live.clip_top", Code::NoSuchState),
+                ("items[3].live.clip_right", Code::BadDocument),
+            ],
+            "the good one has none"
+        );
+        assert_eq!(
+            problems[0].message,
+            "`clip_left` is a number, and its expression gives text"
+        );
+        assert_eq!(
+            problems[1].message,
+            "`clip_bottom` is a number, and its expression gives true or false"
+        );
+
+        // A layout's node gives `shown` alone.
+        let node: Node =
+            serde_json::from_value(json!({"row": [{"item": "a"}], "live": {"clip_left": 0.5}}))
+                .unwrap();
+        let failure = node.check().unwrap_err();
+        assert_eq!(failure.code, Code::BadLayout);
+        assert!(
+            failure
+                .message
+                .contains("gives the live property `clip_left`, and a node has `shown` alone"),
+            "{}",
+            failure.message
+        );
     }
 
     #[test]

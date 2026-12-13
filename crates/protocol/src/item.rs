@@ -20,7 +20,8 @@ use crate::span::{
 };
 use crate::{
     Action, Bytes, Code, ContentHash, Failure, Feed, Id, Live, MAX_BOARD_MARKS, MAX_CONTENT_BYTES,
-    MAX_LABEL_BYTES, MAX_LINKS, MAX_MARKS, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, Problem,
+    MAX_LABEL_BYTES, MAX_LINKS, MAX_MARKS, MAX_PARTED_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS,
+    Problem,
 };
 
 /// An item as an agent puts it on a board: `item_put`. A put on an id the board already has replaces that item in
@@ -49,8 +50,8 @@ pub struct Item {
     pub content: Content,
     /// What the item does by itself, `do` on the wire: the actions a press of a button runs in place of its `press`
     /// event, those a field runs as the person presses the key that sends (Enter in a field of one line, Ctrl+Enter in
-    /// one of several), and those a text, a Markdown, an image, a table, a styled text, a code view or a drawing runs
-    /// as the person clicks it. None when not given; a toggle, a choice, a slider and a number take none
+    /// one of several), and those a text, a Markdown, an image, a table, a styled text, a code view, a drawing or a 3D
+    /// view runs as the person clicks it. None when not given; a toggle, a choice, a slider and a number take none
     /// ([`Item::check_do`]).
     #[serde(rename = "do", default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Action>,
@@ -66,6 +67,28 @@ pub struct Item {
 }
 
 impl Item {
+    /// For a scene, its nodes and its camera, which tracks move (canvas #56); none for any other item.
+    pub fn scene_of(&self) -> Option<crate::SceneOf<'_>> {
+        match &self.content {
+            Content::Scene(scene) => Some(crate::SceneOf {
+                nodes: &scene.nodes,
+                camera: scene.camera.as_ref(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The lists of actions it holds beside its `do`: its links, and a scene's nodes' ([`Lists`]).
+    pub fn lists(&self) -> Lists<'_> {
+        Lists {
+            links: &self.links,
+            nodes: match &self.content {
+                Content::Scene(scene) => &scene.nodes,
+                _ => &[],
+            },
+        }
+    }
+
     /// Whether its `live` keeps its own rules, whatever the board declares: each property one its kind has, and each
     /// expression within its caps ([`Live::check`]). Whether the board declares the values they name, of the types
     /// they need, the board checks ([`live_problems`](crate::live_problems)).
@@ -74,7 +97,8 @@ impl Item {
     }
 
     /// Whether its `do` keeps its rules, whatever the board declares: only a kind that takes one has it, a button,
-    /// a field, a text, a Markdown, an image, a table, a styled text or a code view ([`KINDS_WITH_DO`]); a button has
+    /// a field, a text, a Markdown, an image, a table, a styled text, a code view, a drawing or a 3D view
+    /// ([`KINDS_WITH_DO`]); a button has
     /// `value`, `do` or both; and the list holds at
     /// most [`MAX_ACTIONS`](crate::MAX_ACTIONS) actions, each as [`Action::check`] checks it. Whether the board
     /// declares the values its actions name, the board checks ([`action_problems`](crate::action_problems)).
@@ -131,10 +155,11 @@ impl Item {
     }
 }
 
-/// The kinds whose item takes a `do`: those the person presses, clicks or sends from. A toggle, a choice, a slider
-/// and a number change a value, which a `when` follows in their place.
-pub const KINDS_WITH_DO: [&str; 9] = [
-    "button", "field", "text", "markdown", "image", "table", "styled", "code", "draw",
+/// The kinds whose item takes a `do`: those the person presses, clicks or sends from; a 3D view since canvas #23, whose
+/// click picks a point of its scene. A toggle, a choice, a slider and a number change a value, which a `when` follows
+/// in their place.
+pub const KINDS_WITH_DO: [&str; 10] = [
+    "button", "field", "text", "markdown", "image", "table", "styled", "code", "draw", "scene",
 ];
 
 /// Whether an item of `kind`, showing `content`, can have `actions` as its `do` ([`Item::check_do`]).
@@ -252,6 +277,59 @@ impl Links {
             check_actions(&format!("links.{name}"), actions)?;
         }
         Ok(())
+    }
+}
+
+/// The lists of actions an item holds beside its `do`, each with its place in the item, as the board's checks read
+/// them: a styled text's links, at `links.<name>`, up to [`MAX_LINKS`], past which they are a problem of their own and
+/// are not read; and since canvas #56 each `do` of a scene's nodes, at `content.nodes[3].do`, and the clock each of its
+/// model nodes' animations plays on, at `content.nodes[3].animation.clock` ([`Item::lists`], [`HeldItem::lists`]).
+/// Read from a link's list alone, it has no nodes.
+#[derive(Debug, Clone, Copy)]
+pub struct Lists<'a> {
+    /// The item's links.
+    pub links: &'a Links,
+    /// A scene's nodes; none for any other item.
+    pub nodes: &'a [SceneNode],
+}
+
+impl<'a> From<&'a Links> for Lists<'a> {
+    fn from(links: &'a Links) -> Self {
+        Self { links, nodes: &[] }
+    }
+}
+
+impl<'a> Lists<'a> {
+    /// Each list, with its place in the item: the links' first, then the nodes', in the order
+    /// [`crate::scene::node_places`] gives them.
+    pub fn each(&self) -> Vec<(String, &'a [Action])> {
+        let mut found: Vec<(String, &'a [Action])> = Vec::new();
+        if self.links.0.len() <= MAX_LINKS {
+            found.extend(
+                self.links
+                    .0
+                    .iter()
+                    .map(|(name, actions)| (format!("links.{name}"), actions.as_slice())),
+            );
+        }
+        found.extend(
+            crate::scene::node_places(self.nodes)
+                .into_iter()
+                .filter(|(_, node)| !node.actions.is_empty())
+                .map(|(place, node)| (format!("{place}.do"), node.actions.as_slice())),
+        );
+        found
+    }
+
+    /// The clocks a scene's model nodes play their animations on, each with the place of its field in the item.
+    pub fn clocks(&self) -> Vec<(String, &'a Id)> {
+        crate::scene::node_places(self.nodes)
+            .into_iter()
+            .filter_map(|(place, node)| {
+                let animation = node.animation.as_ref()?;
+                Some((format!("{place}.animation.clock"), &animation.clock))
+            })
+            .collect()
     }
 }
 
@@ -749,6 +827,17 @@ impl Kind {
     /// ([`Control::KINDS`]).
     pub fn is_control(self) -> bool {
         Control::KINDS.contains(&self.name())
+    }
+
+    /// The most bytes the store may hold of a content of this kind (canvas #60): [`MAX_PARTED_BYTES`] for an image's
+    /// file and a sound's, which a client puts in parts past [`MAX_CONTENT_BYTES`], and [`MAX_CONTENT_BYTES`] for any
+    /// other, whose own caps of cells, spans, lines and points bind well before it, and whose JSON costs many times its
+    /// size as it is read. A kind that holds no content in the store has the smaller cap too.
+    pub fn most_bytes(self) -> u64 {
+        match self {
+            Self::Image | Self::Sound => MAX_PARTED_BYTES,
+            _ => MAX_CONTENT_BYTES as u64,
+        }
     }
 }
 
@@ -1868,6 +1957,30 @@ pub enum HeldContent {
     Control(Control),
 }
 
+impl HeldItem {
+    /// For a scene, its nodes and its camera as they were put, which tracks move (canvas #56); none for any other item.
+    pub fn scene_of(&self) -> Option<crate::SceneOf<'_>> {
+        match &self.content {
+            HeldContent::Scene { nodes, camera, .. } => Some(crate::SceneOf {
+                nodes,
+                camera: camera.as_deref(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// The lists of actions it holds beside its `do`: its links, and a scene's nodes' ([`Lists`]).
+    pub fn lists(&self) -> Lists<'_> {
+        Lists {
+            links: &self.links,
+            nodes: match &self.content {
+                HeldContent::Scene { nodes, .. } => nodes,
+                _ => &[],
+            },
+        }
+    }
+}
+
 impl HeldContent {
     /// The kind's name, as `kind` carries it.
     pub fn kind(&self) -> &'static str {
@@ -1891,6 +2004,76 @@ impl HeldContent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_scenes_nodes_do_and_animations_clock_are_checked_as_an_items_lists_at_their_places() {
+        let item: Item = serde_json::from_value(json!({
+            "id": "view",
+            "content": {"kind": "scene", "nodes": [
+                {"box": [1, 1, 1], "id": "crate", "do": [{"set": {"picked": 1}}]},
+                {"group": [{"box": [1, 1, 1], "id": "ball", "do": [{"clock": "drums", "transport": "play"}]}]},
+                {"model": crate::ContentHash::of(b"walker").as_str(), "animation": {"name": "Walk", "clock": "beat"}}
+            ]}
+        }))
+        .unwrap();
+        let places: Vec<String> = item
+            .lists()
+            .each()
+            .into_iter()
+            .map(|(place, _)| place)
+            .collect();
+        assert_eq!(
+            places,
+            ["content.nodes[0].do", "content.nodes[1].group[0].do"]
+        );
+        let told = |problems: Vec<Problem>| -> Vec<(String, Code)> {
+            problems
+                .into_iter()
+                .map(|problem| (problem.at, problem.code))
+                .collect()
+        };
+        let none = |_: &Id| None;
+        assert_eq!(
+            told(crate::action_problems(
+                [(0, &item.id, item.actions.as_slice(), item.lists())],
+                &crate::Keys::default(),
+                &[],
+                none,
+            )),
+            [(
+                "items[0].content.nodes[0].do[0].set.picked".to_owned(),
+                Code::NoSuchState
+            )]
+        );
+        let clocks: crate::Clocks =
+            serde_json::from_value(json!({"song": {"tempo": 120}})).unwrap();
+        assert_eq!(
+            told(crate::clock_use_problems(
+                [(
+                    0,
+                    &item.id,
+                    item.actions.as_slice(),
+                    item.lists(),
+                    &item.live,
+                    None
+                )],
+                None,
+                &crate::Keys::default(),
+                &[],
+                &clocks,
+            )),
+            [
+                (
+                    "items[0].content.nodes[1].group[0].do[0].clock".to_owned(),
+                    Code::NoSuchClock
+                ),
+                (
+                    "items[0].content.nodes[2].animation.clock".to_owned(),
+                    Code::NoSuchClock
+                )
+            ]
+        );
+    }
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
@@ -2062,6 +2245,11 @@ mod tests {
             "{}",
             broken.message
         );
+        // A 3D view takes one since canvas #23: its click picks a point of its scene, which the `send` carries.
+        let scene = check(
+            json!({"id": "v", "content": {"kind": "scene", "nodes": [{"box": [1, 1, 1]}]}, "do": [{"send": "spot"}]}),
+        );
+        assert_eq!(scene, Ok(()));
         let stored = check(
             json!({"id": "p", "content": {"kind": "image", "hash": "4a7d1ed414474e40c3b2a19f0e5d6c7b"}, "do": [{"toggle": "x"}]}),
         );
@@ -2242,6 +2430,18 @@ mod tests {
             assert_eq!(serde_json::to_value(kind).unwrap(), kind.name());
         }
         assert_eq!(Kind::named("video"), None);
+    }
+
+    #[test]
+    fn a_picture_and_a_sound_may_be_put_in_parts_and_every_other_kind_keeps_to_one_contents_cap() {
+        let parted: Vec<Kind> = Kind::ALL
+            .into_iter()
+            .filter(|kind| kind.most_bytes() == crate::MAX_PARTED_BYTES)
+            .collect();
+        assert_eq!(parted, [Kind::Image, Kind::Sound]);
+        for kind in Kind::ALL.into_iter().filter(|kind| !parted.contains(kind)) {
+            assert_eq!(kind.most_bytes(), MAX_CONTENT_BYTES as u64, "{kind:?}");
+        }
     }
 
     #[test]

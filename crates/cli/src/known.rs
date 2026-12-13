@@ -825,7 +825,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_content_named_by_its_hash_or_put_to_a_canvas_from_before_them_is_named_as_lacking() {
-        // A canvas from before content by hash: no `hash` in any kind, no `content_put` nor `content_has`.
+        // A canvas from before content by hash: no `hash` in any kind, and no request of the store.
         let mut before = describe::description();
         before.build = "0.0.9".into();
         before
@@ -849,6 +849,15 @@ pub(crate) mod tests {
                 bytes: vec![1, 2, 3].into(),
             },
         );
+        let content_part = Call::new(
+            None,
+            Request::ContentPart {
+                hash: hash.clone(),
+                size: 3,
+                offset: 0,
+                bytes: vec![1, 2, 3].into(),
+            },
+        );
         let content_has = Call::new(None, Request::ContentHas { hashes: vec![hash] });
 
         assert_eq!(
@@ -860,17 +869,22 @@ pub(crate) mod tests {
             ["the request `content_put`"]
         );
         assert_eq!(
+            missing(&content_part, &before),
+            ["the request `content_part`"]
+        );
+        assert_eq!(
             missing(&content_has, &before),
             ["the request `content_has`"]
         );
         let own = describe::description();
-        for call in [&named, &content_put, &content_has] {
+        for call in [&named, &content_put, &content_part, &content_has] {
             assert!(missing(call, &own).is_empty(), "{call:?}");
         }
         assert_eq!(
             known_only_here(&before),
             [
                 "the request `content_put`",
+                "the request `content_part`",
                 "the request `content_has`",
                 "the field `hash` of the kind `text`",
                 "the field `hash` of the kind `markdown`",

@@ -87,9 +87,10 @@ impl Named {
         if let Some(held) = &self.held {
             return Ok(held.clone());
         }
-        // A file beside a glTF is its own bytes, which the model's check read as they are (canvas #22).
+        // A file beside a glTF is its own bytes, which the model's check read as they are (canvas #22), up to the cap of
+        // a content put in parts (canvas #60).
         let read = if self.kind == content::BESIDE {
-            content::read(Some(&self.path), env)
+            content::read_within(Some(&self.path), content::most_bytes(content::BESIDE), env)
         } else {
             content::load_stored(&self.kind, Some(&self.path), None, env)
         };
@@ -484,7 +485,7 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
             read_at
                 .iter()
                 .zip(&items)
-                .map(|(index, item)| (*index, &item.id, item.actions.as_slice(), &item.links)),
+                .map(|(index, item)| (*index, &item.id, item.actions.as_slice(), item.lists())),
             &doing.0,
             &doing.1,
             declared,
@@ -511,7 +512,7 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
                 *index,
                 &item.id,
                 item.actions.as_slice(),
-                &item.links,
+                item.lists(),
                 &item.live,
                 control,
             )
@@ -537,7 +538,7 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
                 *index,
                 &item.id,
                 item.actions.as_slice(),
-                &item.links,
+                item.lists(),
                 &item.live,
             )
         }),
@@ -583,6 +584,7 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
                 kind: item.content.kind(),
                 live: &item.live,
                 shapes: shapes.get(id),
+                scene: item.scene_of(),
             },
             None if glanced_ids.contains(id) => Found::Unread,
             None => Found::Missing,
@@ -606,7 +608,7 @@ pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
                 *index,
                 &item.id,
                 item.actions.as_slice(),
-                &item.links,
+                item.lists(),
                 &item.live,
             )
         }),
@@ -1324,8 +1326,10 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
             failure
         }
     };
-    // A sound's file is named by its hash as the item's own field, beside the sound's other fields (canvas #30).
-    let (loaded, hash) = if kind == "sound" {
+    // A sound's file is named by its hash as the item's own field, beside the sound's other fields (canvas #30); and an
+    // image's file is read as its own bytes, up to the cap of a content put in parts, as the command line puts one past
+    // what a call carries in parts (canvas #60).
+    let (loaded, hash) = if kind == "sound" || kind == "image" {
         let bytes =
             content::load_stored(&kind, Some(&file), alt.as_deref(), env).map_err(failed)?;
         (None, ContentHash::of(&bytes))

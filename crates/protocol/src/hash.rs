@@ -30,9 +30,9 @@ impl ContentHash {
 
     /// The hash of everything `reader` gives, read a piece at a time, so that a large file is never held whole.
     pub fn of_reader(mut reader: impl Read) -> io::Result<Self> {
-        let mut hasher = blake3::Hasher::new();
-        io::copy(&mut reader, &mut hasher)?;
-        Ok(Self::from_blake3(&hasher.finalize()))
+        let mut hasher = ContentHasher::new();
+        io::copy(&mut reader, &mut hasher.0)?;
+        Ok(hasher.finish())
     }
 
     fn from_blake3(hash: &blake3::Hash) -> Self {
@@ -98,6 +98,29 @@ impl Borrow<str> for ContentHash {
     }
 }
 
+/// A content's hash taken a piece at a time, as its pieces come: the same name [`ContentHash::of`] gives the pieces put
+/// together. The canvas hashes a content put in parts so, part by part as each comes (canvas #60), so that checking the
+/// whole against its name at the end costs nothing more.
+#[derive(Debug, Clone, Default)]
+pub struct ContentHasher(blake3::Hasher);
+
+impl ContentHasher {
+    /// A hasher that has taken nothing yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Takes the next piece, `bytes`.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    /// The hash of every piece taken, in their order.
+    pub fn finish(&self) -> ContentHash {
+        ContentHash::from_blake3(&self.0.finalize())
+    }
+}
+
 /// Why a name is not a [`ContentHash`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HashError {
@@ -152,6 +175,13 @@ mod tests {
             ContentHash::of_reader(large.as_slice()).unwrap(),
             ContentHash::of(&large)
         );
+        // In pieces as a put in parts brings them, cut anywhere.
+        let mut pieces = ContentHasher::new();
+        for piece in [&large[..5], &large[5..65_537], &large[65_537..]] {
+            pieces.update(piece);
+        }
+        assert_eq!(pieces.finish(), ContentHash::of(&large));
+        assert_eq!(ContentHasher::new().finish(), ContentHash::of(b""));
     }
 
     #[test]

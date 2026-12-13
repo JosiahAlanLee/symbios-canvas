@@ -1,6 +1,6 @@
 //! The socket's threads: one accepts connections, and each connection gets a thread of its own, which reads its
 //! call, hands it to the app, and writes the answer back. A slow client never holds up another, and none holds up a
-//! frame. A call about the store alone, `content_put` and `content_has`, the thread answers itself, and so it
+//! frame. A call about the store alone, `content_put`, `content_part` and `content_has`, the thread answers itself, and so it
 //! answers an `events` call that waited for an event in vain, with the empty page the app left it, at the call's
 //! deadline: the app keeps no timer of its own for it. While such a call waits, a second thread blocks on reading the
 //! socket, to notice the client's end closing, mark the call, and wake the app, which drops it in that frame
@@ -26,8 +26,9 @@ use std::{process, thread};
 
 use bevy::log::warn;
 use symbios_canvas_protocol::{
-    Answer, Call, Code, ContentKept, ContentLacking, Failure, Id, MAX_CONTENT_BYTES,
-    MAX_LINE_BYTES, MAX_WAIT_SECS, MAX_WATCH_QUEUE, Request, read_call, read_line,
+    Answer, Call, Code, ContentKept, ContentLacking, ContentPartKept, Failure, Id,
+    MAX_CONTENT_BYTES, MAX_LINE_BYTES, MAX_WAIT_SECS, MAX_WATCH_QUEUE, Request, read_call,
+    read_line,
 };
 
 use super::{
@@ -344,6 +345,21 @@ fn answer_here(call: &Call, store: &Store) -> Option<Answer> {
             Ok(kept) => Answer::done(kept),
             Err(failure) => failure.into(),
         }),
+        Request::ContentPart {
+            hash,
+            size,
+            offset,
+            bytes,
+        } => Some(
+            match store.put_part(hash, *size, *offset, bytes.as_slice()) {
+                Ok(received) => Answer::done(ContentPartKept {
+                    hash: hash.clone(),
+                    size: *size,
+                    received,
+                }),
+                Err(failure) => failure.into(),
+            },
+        ),
         Request::ContentHas { hashes } => Some(Answer::done(ContentLacking {
             lacking: store.lacking(hashes),
         })),
@@ -1013,6 +1029,62 @@ mod tests {
             inbox.try_recv().is_err(),
             "the content calls and the refused put never reached the app"
         );
+    }
+
+    #[test]
+    fn a_content_past_one_calls_cap_is_put_in_two_parts_without_the_app_and_then_found() {
+        let dir = TestDir::new("conn-parts");
+        let (path, inbox) = listening(&dir);
+        let line = |request: Request| {
+            format!(
+                "{}\n",
+                serde_json::to_string(&Call::new(None, request)).unwrap()
+            )
+        };
+        // 20 MiB, past what one call carries: a part of 16 MiB and one of 4.
+        let whole: Vec<u8> = (0..20 * 1024 * 1024_u32)
+            .map(|at| u8::try_from(at % 251).unwrap())
+            .collect();
+        let hash = symbios_canvas_protocol::ContentHash::of(&whole);
+        let size = whole.len() as u64;
+        let part = |offset: usize, end: usize| Request::ContentPart {
+            hash: hash.clone(),
+            size,
+            offset: offset as u64,
+            bytes: symbios_canvas_protocol::Bytes(whole[offset..end].to_vec()),
+        };
+        let has = || {
+            call(
+                &path,
+                &line(Request::ContentHas {
+                    hashes: vec![hash.clone()],
+                }),
+            )
+        };
+
+        let first = call(&path, &line(part(0, MAX_CONTENT_BYTES)));
+        let between = has();
+        let last = call(&path, &line(part(MAX_CONTENT_BYTES, whole.len())));
+        let after = has();
+
+        let kept = |received: u64| {
+            Answer::done(ContentPartKept {
+                hash: hash.clone(),
+                size,
+                received,
+            })
+        };
+        assert_eq!(first, kept(MAX_CONTENT_BYTES as u64));
+        assert_eq!(
+            between,
+            Answer::done(ContentLacking {
+                lacking: vec![hash.clone()]
+            }),
+            "not in the store until its last part"
+        );
+        assert_eq!(last, kept(size));
+        assert_eq!(after, Answer::done(ContentLacking { lacking: vec![] }));
+        assert!(inbox.try_recv().is_err(), "the parts never reached the app");
     }
 
     fn call(path: &std::path::Path, line: &str) -> Answer {

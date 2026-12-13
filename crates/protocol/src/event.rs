@@ -65,11 +65,12 @@ impl By {
     }
 }
 
-/// Where a click that ran a `send` fell on what it clicked, as the event's `point` says it: a pixel of an image, or a
-/// spot of a drawing in its own units.
+/// Where a click that ran a `send` fell on what it clicked, as the event's `point` says it: a pixel of an image, a
+/// spot of a drawing in its own units, or a point of a 3D view's scene in its metres.
 ///
 /// It reads back as well as it writes, as the canvas keeps its events in a log of its own: a pixel is two whole
-/// numbers, and a drawing's spot two numbers written with a point, so that each reads back as what it was.
+/// numbers, a drawing's spot two numbers written with a point, and a scene's point three numbers, so that each reads
+/// back as what it was.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Point {
@@ -79,6 +80,9 @@ pub enum Point {
     /// `[x, y]`, the spot of a drawing a click on a drawing item fell on, in the drawing's own units, each rounded to
     /// 0.001 (canvas #48).
     Units([f64; 2]),
+    /// `[x, y, z]`, where a click on a scene item fell on the surface it hit, in the scene's metres, each rounded to
+    /// 0.001 (canvas #23).
+    Scene([f64; 3]),
 }
 
 impl From<[u32; 2]> for Point {
@@ -105,6 +109,13 @@ pub enum EventKind {
         /// `send`'s `point` gives one, however the image is drawn.
         #[serde(skip_serializing_if = "Option::is_none")]
         point: Option<[u32; 2]>,
+        /// Since 0.1.0 (canvas #23): with `item`, a scene, the point it is at, `[x, y, z]`, in the space of `node`, or
+        /// in the scene's own space without one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        at: Option<[f64; 3]>,
+        /// Since 0.1.0 (canvas #23): with `at`, the node of the scene whose space `at` is in, by its id.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        node: Option<Id>,
         /// What the person wrote.
         text: String,
     },
@@ -154,11 +165,12 @@ pub enum EventKind {
         /// [`MAX_LABEL_BYTES`](crate::MAX_LABEL_BYTES); none when it shows none.
         #[serde(skip_serializing_if = "Option::is_none")]
         label: Option<String>,
-        /// Where the click on an image or a drawing that ran it fell ([`Point`]): on an image, `[x, y]` in the stored
-        /// image's own pixels from its top left, each a whole number from 0 to the image's width or height less 1,
-        /// however the image is drawn scaled; on a drawing, `[x, y]` in the drawing's own units, rounded to 0.001.
-        /// None for a click on the item beside the image or the drawing, such as on its title or its caption, and for
-        /// anything but a click on an image or a drawing.
+        /// Where the click on an image, a drawing or a scene that ran it fell ([`Point`]): on an image, `[x, y]` in the
+        /// stored image's own pixels from its top left, each a whole number from 0 to the image's width or height less
+        /// 1, however the image is drawn scaled; on a drawing, `[x, y]` in the drawing's own units, rounded to 0.001;
+        /// on a scene, since 0.1.0, `[x, y, z]` on the surface the click hit, in the scene's metres, rounded to 0.001.
+        /// None for a click on the item beside the image, the drawing or the scene, such as on its title or its
+        /// caption, for a click on a scene that hit nothing, and for anything but such a click.
         #[serde(skip_serializing_if = "Option::is_none")]
         point: Option<Point>,
         /// Since 0.1.0: the id of the shape a click on a drawing fell on, the topmost shape with an id under the
@@ -166,6 +178,24 @@ pub enum EventKind {
         /// one. None for a click on a drawing beside every such shape, and for anything but a click on a drawing.
         #[serde(skip_serializing_if = "Option::is_none")]
         shape: Option<Id>,
+        /// Since 0.1.0 (canvas #23): the id of the node a click on a scene hit, the innermost node with an id round the
+        /// surface hit, a solid or a model itself or a group round it, with `at`. None for a click on the ground, on
+        /// a surface no node with an id holds, or on nothing, and for anything but a click on a scene.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        node: Option<Id>,
+        /// Since 0.1.0 (canvas #23): with `node`, `[x, y, z]`, the point the click hit in the node's own space, its
+        /// `move`, `turn` and `scale` undone, each rounded to 0.001, as a note's `at` takes it; boxed, as an event is
+        /// kept small. Only ever a point: a clock's beat is `beat`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        at: Option<Box<[f64; 3]>>,
+        /// Since 0.1.0 (canvas #23): with `point`, a scene's, the normal of the surface the click hit, facing the
+        /// camera, in the scene's space, of length 1, each rounded to 0.001; boxed, as an event is kept small.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        normal: Option<Box<[f64; 3]>>,
+        /// Since 0.1.0 (canvas #23): with `point`, a scene's, the name of the glTF mesh the click hit, when a model's
+        /// mesh was hit and its file names it; a boxed string, as an event is kept small.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mesh: Option<Box<str>>,
         /// The link of a styled text whose actions ran it, as the person clicked a span that names it, in place of the
         /// item's `do`: the link's name, with `item`, and the span's words as `label`. None for anything but a click on
         /// a link.
@@ -177,16 +207,16 @@ pub enum EventKind {
         /// The value whose change a `when` follows, whose actions ran it.
         #[serde(skip_serializing_if = "Option::is_none")]
         when: Option<Id>,
-        /// Since 0.1.0 (canvas #49): the clock whose cue ran it, with `at`; the event says `by` `clock`.
+        /// Since 0.1.0 (canvas #49): the clock whose cue ran it, with `beat`; the event says `by` `clock`.
         #[serde(skip_serializing_if = "Option::is_none")]
         clock: Option<Id>,
-        /// Since 0.1.0 (canvas #49): with `clock`, the beat of the cue that ran it: its `at`, or the position of an
-        /// `every` it passed.
+        /// Since 0.1.0 (canvas #49): with `clock`, the beat of the cue that ran it, the cue's `at` or the position of
+        /// an `every` it passed, written as a whole number when it is one.
         #[serde(
             skip_serializing_if = "Option::is_none",
             serialize_with = "crate::control::write_some_number"
         )]
-        at: Option<f64>,
+        beat: Option<f64>,
     },
 }
 
@@ -220,6 +250,8 @@ mod tests {
                     note: 1,
                     item: None,
                     point: None,
+                    at: None,
+                    node: None,
                     text: "Less shine, please.".into(),
                 },
                 "note",
@@ -231,6 +263,8 @@ mod tests {
                     note: 2,
                     item: Some(item("photo")),
                     point: None,
+                    at: None,
+                    node: None,
                     text: "Less shine, please.".into(),
                 },
                 "note",
@@ -242,6 +276,8 @@ mod tests {
                     note: 7,
                     item: Some(item("photo")),
                     point: Some([240, 160]),
+                    at: None,
+                    node: None,
                     text: "Here.".into(),
                 },
                 "note",
@@ -293,10 +329,14 @@ mod tests {
                     label: Some("Note".into()),
                     point: None,
                     shape: None,
+                    node: None,
+                    normal: None,
+                    mesh: None,
                     link: None,
                     key: None,
                     when: None,
                     clock: None,
+                    beat: None,
                     at: None,
                 },
                 "send",
@@ -311,10 +351,14 @@ mod tests {
                     label: None,
                     point: None,
                     shape: None,
+                    node: None,
+                    normal: None,
+                    mesh: None,
                     link: None,
                     key: Some("Ctrl+N".into()),
                     when: None,
                     clock: None,
+                    beat: None,
                     at: None,
                 },
                 "send",
@@ -329,10 +373,14 @@ mod tests {
                     label: Some("Bridge".into()),
                     point: Some(Point::Pixel([412, 96])),
                     shape: None,
+                    node: None,
+                    normal: None,
+                    mesh: None,
                     link: None,
                     key: None,
                     when: None,
                     clock: None,
+                    beat: None,
                     at: None,
                 },
                 "send",
@@ -353,10 +401,14 @@ mod tests {
                     label: Some("the plan".into()),
                     point: None,
                     shape: None,
+                    node: None,
+                    normal: None,
+                    mesh: None,
                     link: Some(item("open-plan")),
                     key: None,
                     when: None,
                     clock: None,
+                    beat: None,
                     at: None,
                 },
                 "send",
@@ -377,10 +429,14 @@ mod tests {
                     label: None,
                     point: Some(Point::Units([12.5, 40.0])),
                     shape: Some(item("root")),
+                    node: None,
+                    normal: None,
+                    mesh: None,
                     link: None,
                     key: None,
                     when: None,
                     clock: None,
+                    beat: None,
                     at: None,
                 },
                 "send",
@@ -395,14 +451,85 @@ mod tests {
                     label: None,
                     point: None,
                     shape: None,
+                    node: None,
+                    normal: None,
+                    mesh: None,
                     link: None,
                     key: None,
                     when: None,
                     clock: Some(item("song")),
-                    at: Some(4.0),
+                    beat: Some(4.0),
+                    at: None,
                 },
                 "send",
-                json!({"what": "beat", "values": {}, "clock": "song", "at": 4}),
+                json!({"what": "beat", "values": {}, "clock": "song", "beat": 4}),
+            ),
+            (
+                12,
+                EventKind::Send {
+                    what: item("spot"),
+                    values: State::new(),
+                    item: Some(item("chair")),
+                    label: Some("The chair".into()),
+                    point: Some(Point::Scene([0.25, 1.0, -0.5])),
+                    shape: None,
+                    node: Some(item("seat")),
+                    normal: Some(Box::new([0.0, 1.0, 0.0])),
+                    mesh: Some("Seat cushion".into()),
+                    link: None,
+                    key: None,
+                    when: None,
+                    clock: None,
+                    beat: None,
+                    at: Some(Box::new([0.25, 0.2, 0.0])),
+                },
+                "send",
+                json!({
+                    "what": "spot",
+                    "values": {},
+                    "item": "chair",
+                    "label": "The chair",
+                    "point": [0.25, 1.0, -0.5],
+                    "node": "seat",
+                    "normal": [0.0, 1.0, 0.0],
+                    "mesh": "Seat cushion",
+                    "at": [0.25, 0.2, 0.0]
+                }),
+            ),
+            (
+                13,
+                EventKind::Send {
+                    what: item("spot"),
+                    values: State::new(),
+                    item: Some(item("chair")),
+                    label: None,
+                    point: Some(Point::Scene([1.5, 0.0, 2.0])),
+                    shape: None,
+                    node: None,
+                    normal: Some(Box::new([0.0, 1.0, 0.0])),
+                    mesh: None,
+                    link: None,
+                    key: None,
+                    when: None,
+                    clock: None,
+                    beat: None,
+                    at: None,
+                },
+                "send",
+                json!({"what": "spot", "values": {}, "item": "chair", "point": [1.5, 0.0, 2.0], "normal": [0.0, 1.0, 0.0]}),
+            ),
+            (
+                14,
+                EventKind::Note {
+                    note: 8,
+                    item: Some(item("chair")),
+                    point: None,
+                    at: Some([0.25, 0.2, 0.0]),
+                    node: Some(item("seat")),
+                    text: "A tear here.".into(),
+                },
+                "note",
+                json!({"note": 8, "item": "chair", "at": [0.25, 0.2, 0.0], "node": "seat", "text": "A tear here."}),
             ),
         ] {
             let mut wire = head(seq);
@@ -413,11 +540,13 @@ mod tests {
     }
 
     #[test]
-    fn a_point_reads_back_as_the_pixel_or_the_spot_of_a_drawing_it_was() {
+    fn a_point_reads_back_as_the_pixel_the_spot_of_a_drawing_or_the_point_of_a_scene_it_was() {
         for point in [
             Point::Pixel([412, 96]),
             Point::Units([12.0, 40.5]),
             Point::Units([0.001, -3.0]),
+            Point::Scene([0.25, -1.0, 3.5]),
+            Point::Scene([1.0, 2.0, 3.0]),
         ] {
             let written = serde_json::to_string(&point).unwrap();
             assert_eq!(
@@ -430,6 +559,46 @@ mod tests {
             serde_json::to_string(&Point::Units([12.0, 3.0])).unwrap(),
             "[12.0,3.0]"
         );
+        assert_eq!(
+            serde_json::to_string(&Point::Scene([1.0, 2.0, 3.0])).unwrap(),
+            "[1.0,2.0,3.0]"
+        );
+        // Three whole numbers, as an older log or another writer may give them, are still a scene's point.
+        assert_eq!(
+            serde_json::from_str::<Point>("[1, 2, 3]").unwrap(),
+            Point::Scene([1.0, 2.0, 3.0])
+        );
+    }
+
+    #[test]
+    fn a_send_names_a_clocks_beat_beat_and_a_points_place_in_a_node_at_each_with_one_type() {
+        let send = |beat: Option<f64>, at: Option<[f64; 3]>| EventKind::Send {
+            what: item("x"),
+            values: State::new(),
+            item: None,
+            label: None,
+            point: None,
+            shape: None,
+            node: at.map(|_| item("seat")),
+            normal: None,
+            mesh: None,
+            link: None,
+            key: None,
+            when: None,
+            clock: beat.map(|_| item("song")),
+            beat,
+            at: at.map(Box::new),
+        };
+        // A whole beat is written as a whole number, as a value of the board's state is, and never under `at`.
+        let beat = serde_json::to_value(send(Some(4.0), None)).unwrap();
+        assert_eq!(beat["payload"]["beat"], json!(4));
+        assert!(beat["payload"].get("at").is_none(), "{beat}");
+        let half = serde_json::to_value(send(Some(2.5), None)).unwrap();
+        assert_eq!(half["payload"]["beat"], json!(2.5));
+        // A point in a node's space is three numbers under `at`, and never a beat.
+        let point = serde_json::to_value(send(None, Some([1.0, 0.0, 0.5]))).unwrap();
+        assert_eq!(point["payload"]["at"], json!([1.0, 0.0, 0.5]));
+        assert!(point["payload"].get("beat").is_none(), "{point}");
     }
 
     #[test]

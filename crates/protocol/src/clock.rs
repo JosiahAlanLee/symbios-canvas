@@ -30,8 +30,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::action::{check_actions, list_problems};
 use crate::control::{Control, write_some_number};
 use crate::{
-    Action, Code, Expression, Failure, Id, Keys, Links, Live, MAX_CLOCKS, MAX_CUES, MAX_KEYS,
-    MAX_LAYOUT_NODES, MAX_LINKS, MAX_WHENS, Node, Problem, StateType, StateValue, When,
+    Action, Code, Expression, Failure, Id, Keys, Lists, Live, MAX_CLOCKS, MAX_CUES, MAX_KEYS,
+    MAX_LAYOUT_NODES, MAX_WHENS, Node, Problem, StateType, StateValue, When,
 };
 
 /// The farthest a position goes either side of 0, in beats: a seek, a cue's `at` and `from`, a loop's ends and a
@@ -647,23 +647,23 @@ pub fn actions_clocks(actions: &[Action]) -> Vec<(String, &Id)> {
 /// `content.clock`.
 pub fn item_clocks<'a>(
     actions: &'a [Action],
-    links: &'a Links,
+    lists: impl Into<Lists<'a>>,
     live: &'a Live,
     control: Option<&'a Control>,
 ) -> Vec<(String, &'a Id)> {
+    let lists = lists.into();
     let mut found: Vec<(String, &Id)> = actions_clocks(actions)
         .into_iter()
         .map(|(at, clock)| (format!("do{at}"), clock))
         .collect();
-    if links.0.len() <= MAX_LINKS {
-        for (name, actions) in &links.0 {
-            found.extend(
-                actions_clocks(actions)
-                    .into_iter()
-                    .map(|(at, clock)| (format!("links.{name}{at}"), clock)),
-            );
-        }
+    for (place, actions) in lists.each() {
+        found.extend(
+            actions_clocks(actions)
+                .into_iter()
+                .map(|(at, clock)| (format!("{place}{at}"), clock)),
+        );
     }
+    found.extend(lists.clocks());
     for (property, expression) in live.given() {
         found.extend(
             expression
@@ -680,14 +680,14 @@ pub fn item_clocks<'a>(
 
 /// The first clock an item names that the board's clocks, as `has` tells them, do not have, with its place in the
 /// item ([`item_clocks`]).
-pub fn item_clock_failure(
-    actions: &[Action],
-    links: &Links,
-    live: &Live,
-    control: Option<&Control>,
+pub fn item_clock_failure<'a>(
+    actions: &'a [Action],
+    lists: impl Into<Lists<'a>>,
+    live: &'a Live,
+    control: Option<&'a Control>,
     has: impl Fn(&Id) -> bool,
 ) -> Option<(String, Failure)> {
-    item_clocks(actions, links, live, control)
+    item_clocks(actions, lists, live, control)
         .into_iter()
         .find(|(_, clock)| !has(clock))
         .map(|(at, clock)| (at, no_such_clock("the item", clock)))
@@ -701,13 +701,13 @@ pub fn item_clock_failure(
 /// place among the document's items, its id, its `do`, its `links`, its `live` and its control when it is one. Lists
 /// past their caps are problems of their own, and are not read. The canvas and the command line check a document with
 /// it after [`clock_problems`].
-pub fn clock_use_problems<'a>(
+pub fn clock_use_problems<'a, L: Into<Lists<'a>>>(
     items: impl IntoIterator<
         Item = (
             usize,
             &'a Id,
             &'a [Action],
-            &'a Links,
+            L,
             &'a Live,
             Option<&'a Control>,
         ),
@@ -784,6 +784,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::Links;
     use crate::State;
 
     fn id(name: &str) -> Id {

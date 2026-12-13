@@ -35,7 +35,7 @@ canvas on the socket, and once the lock is free, it can tell that the canvas has
 | Field | What |
 | --- | --- |
 | `protocol` | The version the client speaks: 1. |
-| `session` | The agent session the call comes from. Every call names one but `status`, `stop`, `describe`, `board_list` with `all`, `content_put` and `content_has`. |
+| `session` | The agent session the call comes from. Every call names one but `status`, `stop`, `describe`, `board_list` with `all`, `content_put`, `content_part` and `content_has`. |
 | `request` | What the client asks: an object whose `command` names the request, with that request's fields. |
 
 A field the call or its request does not have is refused (`bad_request`), so a misspelt field never passes
@@ -73,7 +73,7 @@ its own, such as `canvas start`, which `canvas help` describes. Each request's r
 | `no_such_state` | The board's document declares no such name in its [state](#state). |
 | `no_such_clock` | Since 0.1.0: the board's document declares no such clock in its `clocks`, which a [clock](#clock) request, an action, an expression, a transport or a track names ([Clocks](#clocks), [Tracks and transitions](#tracks-and-transitions)). |
 | `no_such_content` | The canvas's store has no content of that hash, or only a copy the disk spoiled: put it with [content_put](#content_put), which mends a spoiled copy too. |
-| `bad_content` | Content the canvas cannot show: an image that is neither PNG nor JPEG, or that does not decode, a table whose rows and columns disagree, a snapshot size out of range; or a note whose text is blank, or whose `point` is on an item that is no image, or past its pixels ([Notes](#notes)). |
+| `bad_content` | Content the canvas cannot show: an image that is neither PNG nor JPEG, or that does not decode, a table whose rows and columns disagree, a snapshot size out of range; or a note whose text is blank, or whose `point` is on an item that is no image, or past its pixels, or, since 0.1.0, whose `at` is on an item that is no scene, or names a `node` the scene does not have ([Notes](#notes)). |
 | `bad_layout` | A layout the board cannot take: an empty row or column, a weight that is not a positive number, weights in one row or column that add up past what a number can hold, an item named twice or not on the board, rows and columns nested past the cap; or, since 0.1.0, a live `shown` on a node whose `shown` a track moves ([Tracks and transitions](#tracks-and-transitions)). |
 | `too_large` | Content, a table, a title, a board's items, a layout, a patch's changes, a board's state or a text value of it, a board's tracks, a track's keys or a board's transitions, a note's text, or a call line past its cap; a note on a board that holds 200 notes already; or a [watch](#watch) past the watches open at once ([Content and limits](#content-and-limits)). |
 | `bad_document` | A whole board, a patch or a state's values, as [board_apply](#board_apply), [board_patch](#board_patch) or [state_set](#state_set) gives them, or the file of `canvas board apply`, `canvas board patch` or `canvas state set`, has problems, each listed in the error's `problems`; nothing was changed. |
@@ -101,8 +101,8 @@ The protocol has one number, 1, which every call carries.
   of the other build would misread does. So the command line is often newer than the canvas that runs, as the kit
   grows while the canvas stays up, and a canvas refuses a call that uses what it lacks as a call it cannot read
   (`bad_request`), or a request it does not answer yet (`internal`). A canvas reads a call past the small line cap
-  only for a request it knows to carry content or long values, so a canvas from before `content_put`, `board_apply`,
-  `board_patch` or `state_set` refuses a long one, unread, as too large (`too_large`).
+  only for a request it knows to carry content or long values, so a canvas from before `content_put`, `content_part`,
+  `board_apply`, `board_patch` or `state_set` refuses a long one, unread, as too large (`too_large`).
 - [describe](#describe) says what a canvas has. When the canvas refuses a call so, the command line asks it, and
   answers `older_canvas` in place of the refusal, with the canvas's own words, when the canvas lacks something the
   call uses, which it names. A canvas of an older build that could not read the call may lack what its description
@@ -158,9 +158,20 @@ text as the JSON object of its `spans`, a code view as the JSON object of its fi
 left out, and a drawing as the JSON object of its `view`, its `size` when it gives one, and its `shapes`, which is what
 the crate's `Content::stored` writes.
 
+One call carries at most 16 MiB of content. Since 0.1.0 (canvas #60), a picture, a sound and a model may be larger in
+the store, up to 256 MiB, each checked as its kind is: [content_part](#content_part) puts such a content in parts of at
+most 16 MiB, and an item names it by its hash. A picture past 16 MiB cannot travel in its item, so it is named by its
+hash too. A text, a Markdown source, a table, a styled text, a code view and a drawing keep to 16 MiB, as their own caps
+bind well before it and their JSON costs many times its size as it is read; so does a model's JSON, a `.gltf` or a GLB's
+JSON chunk. The command line puts a content of up to 16 MiB with `content_put` and a larger one in parts, so a canvas
+from before `content_part` still takes every content it took before.
+
 | Limit | Value | Past it |
 | --- | --- | --- |
-| One piece of content: an image's file, a text, a table, a styled text, a code view or a drawing as JSON | 16 MiB | `too_large` |
+| One piece of content in one call: a `content_put`'s, a part of a `content_part`, or an item's content carried in the call; and in the store, a text, a table, a styled text, a code view or a drawing as JSON, or a model's JSON, a `.gltf` or a GLB's JSON chunk | 16 MiB | `too_large` |
+| A content put in parts ([content_part](#content_part)), as the store holds it: an image's file, a sound's, a model's file (a GLB or a `.gltf`) or a file beside a glTF | 256 MiB | `too_large` |
+| Puts in parts under way at once, each reserving its whole size in the store until it ends | 4 | `too_large` for a new put |
+| How long a put in parts waits for its next part | 600 seconds | the put is dropped, its bytes and its room with it, at the next put of any kind |
 | A table's columns | 1,000 | `too_large` |
 | A table's cells, each row counting as one cell more; and the cells of all the tables one `board_apply` or `board_patch` carries in the call | 250,000 | `too_large` |
 | A styled text's spans, and a code view's, a line given as a string or as no spans counting as one; and the spans of all the styled texts and code views one `board_apply` or `board_patch` carries in the call | 250,000 | `too_large` |
@@ -179,9 +190,9 @@ the crate's `Content::stored` writes.
 | A scene's node's scale, its own times its groups' along each axis | 0.000001 to 1,000,000 in magnitude, a negative one too | `bad_content` |
 | A scene's triangles drawn, each model's for each node that shows it; and a board's, all its scenes together | 10,000,000 a scene, and 20,000,000 a board | `too_large`, at the scene that passes them |
 | A scene's point and spot lights that cast shadows, its models' among them; and a board's, all its scenes together | 4 a scene, and 8 a board | `too_large`, at the light or the scene that passes them |
-| A model's accessors, the bytes they take as the canvas reads them, with the bytes of the files of the store it names, its morph targets', its animations' keyframes' and its nodes' paths of names | 256 MiB | `too_large` |
+| A model's accessors, the bytes they take as the canvas reads them, with the bytes of a GLB's binary chunk, of the files of the store it names, its morph targets', its animations' keyframes' and its nodes' paths of names | 1 GiB | `too_large` |
 | A model's morph targets: a primitive's, the vertices of one, and all of the model's, 48 bytes a vertex a target | 256 a primitive, 466,033 vertices, and 128 MiB | `too_large` |
-| A board's models, each distinct model once: the bytes their accessors take as the canvas reads them with their files' bytes, and their images' pixels | 512 MiB, and 100,000,000 pixels | `too_large`, at the scene that passes them |
+| A board's models, each distinct model once: the bytes their accessors take as the canvas reads them with their binary chunks' and files' bytes, and their images' pixels | 2 GiB, and 100,000,000 pixels | `too_large`, at the scene that passes them |
 | An image, as it unpacks | 16,384 pixels a side, 50,000,000 pixels in all | `too_large` |
 | A title, a caption, an image's words (`alt`), a mark's words (`label`), a control's words (`label`, `placeholder`, an option's `label`), or a board's title | 4,096 bytes | `too_large` |
 | An image's marks: the regions its item's `marks` give ([Items](#items)); and a code view's marks of lines | 100 | `too_large` |
@@ -215,13 +226,13 @@ the crate's `Content::stored` writes.
 | Sounds at once in the canvas, its boards together ([Sound](#sound)) | 32 | the sound that started first stops |
 | A sound's file: how long it plays once, as its header says ([Sound](#sound)) | 86,400 seconds | `bad_content` |
 | A tone: its pitch and its length | 20 to 20,000 Hz, 0.01 to 60 seconds | `bad_content` |
-| An `item_put`, `content_put`, `board_apply`, `board_patch` or `state_set` line: an image at the cap in base64, and a mebibyte | 23,418,200 bytes | `too_large` |
+| An `item_put`, `content_put`, `content_part`, `board_apply`, `board_patch` or `state_set` line: an image or a part at the cap in base64, and a mebibyte | 23,418,200 bytes | `too_large` |
 | The line of any other call; the layout a `board_apply` carries, and the layouts of a `board_patch` together, as JSON | 1,048,576 bytes | `too_large` |
 | An id | 64 bytes | `bad_id` |
 | A snapshot's side, and the side of the page a [stand_in](#stand_in) meets | 16 to 4,096 pixels | `bad_content` |
 | A snapshot's PNG | 16 MiB | `too_large` |
 | A snapshot's moments ([snapshot](#snapshot)); and a strip of them, its frames and their bands together | 16, and 4,096 pixels a side | `too_large` |
-| Everything the canvas's store keeps: each content its boards show or a client put, once | 2 GiB | `store_full` |
+| Everything the canvas's store keeps: each content its boards show or a client put, once, and the whole size of each put in parts under way | 16 GiB | `store_full` |
 | How long `events` waits | 110 seconds | waits 110 seconds |
 | How long the canvas takes to answer a call, after the wait of an `events` call | 30 seconds | `internal` |
 | The events the canvas keeps of a session: its newest, by count and by the bytes of its log's lines | 10,000, and 8 MiB | the oldest go, counted in a page's `dropped` |
@@ -304,7 +315,7 @@ view and a drawing must read and keep to their rules and caps. A hash the store 
 | `code` | `lines`: 1 to 20,000 lines, each a string, an array of spans, or an object of `text` or `spans` with, in a diff, `change`, `old` and `new` ([Styled text and code](#styled-text-and-code)). `first`, optional: the first line's number, 1 when not given. `diff`, optional: `true` for a diff, whose lines have the old file's number and the new one's. `marks`, optional: at most 100 marked lines, each `{"line": n}` or `{"lines": [from, to]}`, with an optional `label`. `hash`, optional: in place of `lines`, `first`, `diff` and `marks`, a code view the store holds. |
 | `draw` | `view`: the drawing's own units, as an SVG viewBox: `[x, y, w, h]`, its top left corner, then its width and height, both at least 0.000001; y grows downward ([Drawings](#drawings)). `size`, optional: the size it is drawn at, `[w, h]` in points, the view's width and height taken as points when not given, held to 2,048 points on its longer side and narrowed to the board, keeping its shape; a view of another shape is fitted into it and centred. `shapes`: the shapes, drawn in their order, each over the ones before it, each an object of exactly one geometry key and the fields every shape takes. `hash`, optional: in place of `view`, `size` and `shapes`, a drawing the store holds. |
 | `sound` | Since 0.1.0. `tone`: a tone the canvas makes, such as `{"shape": "sine", "hz": 440, "secs": 0.5}`, its shape `sine`, `square`, `triangle` or `click`, its pitch from 20 to 20,000 Hz and its length from 0.01 to 60 seconds, which a click may leave out, for 2,000 Hz and 0.03 seconds. `hash`, optional: in place of `tone`, a WAV or an OGG Vorbis file the store holds; a sound gives one of the two. `label`, optional: words beside its button. `loop`, optional: `true` to play it again from its start each time it ends, until it is stopped; `false` when not given. `volume`, optional: its gain, from 0, silent, to 1, the sound as it is; 1 when not given. It shows a button that plays it and stops it, its label and its length ([Sound](#sound)), and takes no `do` and no `marks`. |
-| `scene` | Since 0.1.0 (canvas #22, in the making). `nodes`: 1 to 1,000 nodes, groups and what they hold counted, each exactly one of a `model`, the hash of a GLB, or of a glTF whose buffers and images are inside it as `data:` URIs or are files the store holds, named by their store names, that the store holds (its images PNG or JPEG, and no extension required but those the canvas reads, which `describe` lists); a solid, `box`, `sphere`, `cylinder`, `cone` or `plane`; a `light`, `sun`, `point` or `spot`; or a `group` of nodes; each with its `id`, `move`, `turn` and `scale`, and the fields its geometry takes ([3D views](#3d-views)). `camera`, optional: the orbit camera, its `yaw` and `pitch` in degrees, its `distance` from its `target` [x, y, z], and its vertical `fov` in degrees, each optional; what it leaves out frames the scene's bounds. Each of `yaw`, `pitch`, `distance` and each element of `target` is a number or the name of a number of the board's state, which the camera follows both ways ([3D views](#3d-views)). `size`, optional: the size it is drawn at, `[w, h]` in points, 640 by 400 when not given. `background`, optional: the colour behind it, a name or `#rrggbb`. `ground`, optional: `false` for none, or the ground's `color`, `y` and `radius`. `ambient`, optional: the ambient light, a factor of the neutral one, 0 for none. `tonemapping`, optional: `false` draws each colour exactly as given. `orbit`, optional: `false` keeps the person's hand off the camera. It takes no `do` and no `marks`. |
+| `scene` | Since 0.1.0 (canvas #22, in the making). `nodes`: 1 to 1,000 nodes, groups and what they hold counted, each exactly one of a `model`, the hash of a GLB, or of a glTF whose buffers and images are inside it as `data:` URIs or are files the store holds, named by their store names, that the store holds (its images PNG or JPEG, and no extension required but those the canvas reads, which `describe` lists); a solid, `box`, `sphere`, `cylinder`, `cone` or `plane`; a `light`, `sun`, `point` or `spot`; or a `group` of nodes; each with its `id`, `move`, `turn` and `scale`, and the fields its geometry takes ([3D views](#3d-views)). `camera`, optional: the orbit camera, its `yaw` and `pitch` in degrees, its `distance` from its `target` [x, y, z], and its vertical `fov` in degrees, each optional; what it leaves out frames the scene's bounds. Each of `yaw`, `pitch`, `distance` and each element of `target` is a number or the name of a number of the board's state, which the camera follows both ways ([3D views](#3d-views)). `size`, optional: the size it is drawn at, `[w, h]` in points, 640 by 400 when not given. `background`, optional: the colour behind it, a name or `#rrggbb`. `ground`, optional: `false` for none, or the ground's `color`, `y` and `radius`. `ambient`, optional: the ambient light, a factor of the neutral one, 0 for none. `tonemapping`, optional: `false` draws each colour exactly as given. `orbit`, optional: `false` keeps the person's hand off the camera. Its item's `do` runs as the person clicks it, and its `send` carries the point of the scene the click hit ([3D views](#3d-views)); it takes no `marks`. |
 | `feed` | `chat`, optional: `true` for a field under the entries, in which the person writes a line and sends it to the board's session ([Chat](#chat)); `false` when not given. A feed holds no content of its own: its entries come from [say](#say) and from its field, and it takes no `do` and no `marks`. |
 | `button` | `label`: the words on the button. `value`, optional: the name of a number in the board's state, to which each press adds 1. Each press is a `press` event as well ([Events](#events)), unless the item has a `do`, which runs in its place; a button has `value`, a `do` or both. |
 | `toggle` | `label`, optional: words beside the checkbox. `value`: the name of a `true` or `false` value in the board's state; the checkbox is ticked while it is `true`, and a click flips it. |
@@ -349,7 +360,7 @@ board survives its source changing or going away.
 | `code` | `hash`, `size`, `lines`: how many lines it has, and `diff`: whether it is a diff. |
 | `draw` | `hash`, `size`, `shapes`: how many shapes it holds, its groups and the shapes they hold counted, `view` as it was put, and `drawn`, the `size` it was put with, when it gives one. |
 | `sound` | For a file: `hash`, `size`, `format` (`wav` or `ogg`), `rate`, its samples a second, and `channels`; for a tone, `tone` as it was put. For both, `secs`, how long it plays once, and `label`, `loop` and `volume` when it has them. |
-| `scene` | The fields it was put with, and `models`: each model's facts by its hash, `format` (`glb` or `gltf`), `size`, `scene`, the glTF scene it shows, `triangles`, `entities`, the nodes and primitives that scene spawns, `images`, `pixels`, those its images hold together, `decoded`, the bytes its accessors take as the canvas reads them, `animations`, `bounds`, and `suns`, `point_lights` and `spot_lights`, its own lights that scene shows; and `bounds`, what its models and solids show together, `[[x, y, z], [x, y, z]]`, left out for a scene of lights alone. |
+| `scene` | The fields it was put with, and `models`: each model's facts by its hash, `format` (`glb` or `gltf`), `size`, `scene`, the glTF scene it shows, `triangles`, `entities`, the nodes and primitives that scene spawns, `images`, `pixels`, those its images hold together, `decoded`, the bytes its accessors take as the canvas reads them, `animations`, `animation_names`, the name of each, in the file's order, left out for a model of none, `bounds`, and `suns`, `point_lights` and `spot_lights`, its own lights that scene shows; and `bounds`, what its models and solids show together, `[[x, y, z], [x, y, z]]`, left out for a scene of lights alone. |
 | `feed` | `chat` when it is `true`, as it was put, and `entries`: how many entries the feed holds now. |
 | `button` | The fields it was put with: `label`, and `value` when it has one. |
 | `toggle` | The fields it was put with: `value`, and `label` when it has one. |
@@ -456,7 +467,10 @@ A shape is an object with exactly one geometry key, which says what it is, and t
 - `text`: the words, one line, with `at`, `[x, y]`, the point it is placed at. `size`, optional, is its height in the
   drawing's units, above 0, 16 when not given. `align`, `left`, `center` or `right`, and `valign`, `top`, `middle` or
   `bottom`, say which of its edges or its middle sits on `at`; `center` and `middle` when not given, so that a label
-  sits on its point. Its colour is its `fill`.
+  sits on its point. Its colour is its `fill`. `background`, optional, a colour, draws a patch behind the words as the
+  canvas measures them, in the font it draws them in, a quarter of their height larger on each side, its corners
+  rounded, at the shape's `opacity` as the words are: a label that reads over any picture, with no guess at how wide
+  its words are. A click on the text falls on its patch too.
 - `group`: `[<shape>, ...]`, with `move`, `[dx, dy]`, `turn`, in degrees clockwise, and `scale`, a number or `[sx,
   sy]`, each optional, applied as SVG applies `translate`, `rotate` and `scale`, in that order, round the group's own
   origin: a shape's point is scaled first, then turned, then moved. Groups go at most 16 deep.
@@ -511,7 +525,11 @@ topmost shape's. A chord box, C major, whose dots name their strings, and a circ
 
 Since 0.1.0. A `sound` item shows a button, "Play", that plays it, or "Stop" while it plays, its `label`, and its
 length as m:ss.s. It plays a tone the canvas makes, or a file the canvas's store holds, named by its `hash`: a WAV, its
-samples PCM of 8, 16, 24 or 32 bits or 32-bit floats, or an OGG Vorbis, kept first with [content_put](#content_put).
+samples PCM of 8, 16, 24 or 32 bits or 32-bit floats, or an OGG Vorbis, kept first with [content_put](#content_put), or
+past 16 MiB, up to 256 MiB, with [content_part](#content_part). A sound that plays holds its file in memory, one copy
+that every sound playing the file shares: a WAV of 256 MiB, some 25 minutes of CD audio, holds 256 MiB while any
+sound plays it, however many do. The canvas reads the file on a thread of its own as the first of them starts, so a
+sound of a large file may start a little late, while every other sound and every clock's cue keeps its time.
 `canvas item put <board> <item> --kind sound --file chime.wav` does both, and a document's sound may name its file as
 an image does, with its `label`, `loop` and `volume` beside it. The canvas reads the file's format, length, sample rate
 and channels as the item is put, and decodes its first sample with the decoder that plays it, which must read the
@@ -673,15 +691,17 @@ that load count with the scene's own, each model's for each node that shows it, 
 own times its groups', is 0.000001 to 1,000,000 in magnitude along each axis: a negative one mirrors it, and a zero one,
 which would leave a light no way to shine, is `bad_content` at its place. A scene draws at most 10,000,000 triangles,
 each model's for each node that shows it, and a board's scenes 20,000,000 together; a board's models, each distinct
-model once, take at most 512 MiB as the canvas reads them, and their images hold at most 100,000,000 pixels. Past
+model once, take at most 2 GiB as the canvas reads them, and their images hold at most 100,000,000 pixels. Past
 these, the scene that takes the board past them is `too_large`.
 
 A model is read as it is put, every scene and node of its file, as the canvas's loader builds them all, whichever scene
-the canvas shows: its lists are counted before it is read, at most 16 scenes, 10,000 nodes, 10,000 meshes and 10,000
-primitives in them together, 1,000 materials, 65,536 accessors and as many buffer views, and 1,024 of each other list;
-its nodes are trees, as glTF asks, each node the child of at most one node and nested at most 64 deep; and all its
-scenes spawn at most 10,000 entities together, a node, a mesh's primitive or a light each. Its facts are those of the
-scene the canvas shows.
+the canvas shows. Its file, a GLB or a `.gltf`, holds at most 256 MiB, put in parts past 16 MiB
+([content_part](#content_part)), and its JSON, a `.gltf` or a GLB's JSON chunk, at most 16 MiB, which is checked before
+the JSON is read, as JSON costs many times its size as it is read. Its lists are counted before it is read, at most 16
+scenes, 10,000 nodes, 10,000 meshes and 10,000 primitives in them together, 1,000 materials, 65,536 accessors and as
+many buffer views, and 1,024 of each other list; its nodes are trees, as glTF asks, each node the child of at most one
+node and nested at most 64 deep; and all its scenes spawn at most 10,000 entities together, a node, a mesh's primitive
+or a light each. Its facts are those of the scene the canvas shows.
 
 What the loader reads beyond the meshes is checked too, so that a model the canvas keeps is one it loads. Its lights
 are of a type glTF names, of an intensity at least 0 and a range above 0, a spot light's cone within 0 to 90 degrees
@@ -690,20 +710,23 @@ samplers are at most 65,536 each, all its animations together, each channel nami
 of the model, its times floats and its values of the type glTF gives the property, held in the file. A primitive has
 at most 256 morph targets, each with positions, of at most 466,033 vertices, and a mesh at most 256 default weights;
 the model's morph targets take at most 128 MiB, 48 bytes a vertex a target. The bytes the canvas reads the model
-into, at most 256 MiB, count its accessors, its files, its morph targets, its animations' keyframes and the path of
-names the loader builds to each node of its scenes.
+into, at most 1 GiB, count its accessors, a GLB's binary chunk, which the loader holds beside them, its files, its
+morph targets, its animations' keyframes and the path of names the loader builds to each node of its scenes.
 
-A glTF's buffers and images are inside it as `data:` URIs, or files of the store, each a content put with
-`content_put` and named in the glTF's `uri` by its store name: the content's hash and the extension of its use,
-`<hash>.bin` for a buffer, and `<hash>.png` or `<hash>.jpg` for an image, as the image is a PNG or a JPEG. Any other
-URI, a path or a URL, is `bad_content`. The canvas reads the files as it reads the model, one at a time: a name the
-store lacks is `bad_content` at its place, such as `buffers[0]`, with the hint to put the file first; a buffer's file
-holds at least its `byteLength`; and an image's file is a PNG or a JPEG as its name says, within an image's caps, as
-an image inside the model is. The files' bytes count with the model's accessors, at most 256 MiB together a model and
-512 MiB a board, and their images' pixels with the model's. The command line does this for a `.gltf` with its files
-beside it: it reads each file the `.gltf` names, percent-decoded, from the `.gltf`'s folder or a subfolder, refusing a
-URL, an absolute path, a `..` segment, a backslash and an empty path, and a link that leads the file's real path out
-of the folder's, puts each file once, and writes its store name in place of its path.
+A glTF's buffers and images are inside it as `data:` URIs, or files of the store, each a content of up to 256 MiB put
+with `content_put`, or in parts with `content_part` past 16 MiB, and named in the glTF's `uri` by its store name: the
+content's hash and the extension of its use, `<hash>.bin` for a buffer, and `<hash>.png` or `<hash>.jpg` for an image,
+as the image is a PNG or a JPEG. Any other URI, a path or a URL, is `bad_content`. The canvas reads the files as it
+reads the model, one at a time: a name the store lacks is `bad_content` at its place, such as `buffers[0]`, with the
+hint to put the file first; a buffer's file holds at least its `byteLength`; and an image's file is a PNG or a JPEG as
+its name says, within an image's caps, as an image inside the model is. Of an image the put reads its header only: one
+whose rest does not decode fails as the view loads the model, and the view then says on its patch, in a line or two,
+which of the model's files failed, such as one of its images, a PNG, while the canvas's log has the whole error. The
+files' bytes count with the model's accessors, at most 1 GiB together a model and 2 GiB a board, and their images'
+pixels with the model's. The command line does this for a `.gltf` with its files beside it: it reads each file the
+`.gltf` names, percent-decoded, from the `.gltf`'s folder or a subfolder, refusing a URL, an absolute path, a `..`
+segment, a backslash and an empty path, and a link that leads the file's real path out of the folder's, puts each file
+once, and writes its store name in place of its path.
 
 A known limit of images in files: the canvas loads an image file of the store once, by its name, with the colour space
 and the sampler of the first texture that asks for it, and a later texture that asks for it with others gets the same
@@ -731,6 +754,44 @@ never written to disk and never read back; an agent that wants to know where the
 place, such as `items[2].content.camera.yaw`, one of another type than a number is `bad_document`, and no change
 declares a name no more, or gives it another type, while a scene names it.
 
+Since 0.1.0 (canvas #23), a click on a view picks a point of its scene. A press and release within egui's click
+threshold is a click, and a drag past it turns the camera, as before; a double-click brings the camera home and runs the
+`do` once, for its first click. On a view whose `orbit` is not `false`, the view itself takes the click, so a click on
+the item's title or caption runs nothing; with `orbit` `false`, a click anywhere on the item runs the `do`, on the view
+with its point. The click casts a ray from the camera through the spot clicked, and the nearest surface it hits is the
+point picked, from the sides of its faces the view draws: a solid's or the ground's front faces, as their back faces are
+culled; a model's front faces where its glTF material is single-sided, glTF's default, so that a view from inside a
+closed model picks nothing of it, as it shows nothing of it, and both sides where the material is double-sided. Each
+model is picked as it stands at rest, before any animation, and its triangles are hit however small, at any scale. On
+an item with a `do`,
+the `send` it runs carries `point`, `[x, y, z]`, where the click fell in the scene's metres; `node`, the id of the
+innermost node with an `id` round the surface hit, a solid or a model itself or a group round it; `at`, the point in
+that node's own space, its `move`, `turn` and `scale` undone; `normal`, the surface's normal in the scene's space,
+facing the camera, of length 1; and `mesh`, the glTF mesh's name, when a model's mesh was hit and its file names it.
+Each number is rounded to 0.001. The ground is a surface without a node: a click on it carries `point` and `normal`
+alone, so that an agent can place something where the person clicked. A click on the background, hitting nothing,
+runs the `do` without a point, as a click beside an image does, and so does a click while the view's models load.
+Without a `do`, a press on a view does only what it did before. The panel of notes picks a point too: the person's next
+note goes to the node and the point hit ([Notes](#notes)).
+
+A note at a point of a scene, the person's or an agent's ([note_add](#note_add)), is a numbered pin over the view where
+the point shows through its camera, as an image's pin is. It hides while the point is off the view or behind the
+camera, and while a surface stands in front of it, nearer the camera by more than 0.5% of its distance, and shows again
+as the camera turns. Pins are placed in the frames the view renders, which it does only while something in it moves,
+so they rest with it. A model of many triangles, 512 or more in a mesh, is picked through a hierarchy of boxes over
+them, which the canvas builds once for each model it loads, away from the window's frames: about 0.2 seconds and 23 MB
+for a terrain of 1.6 million triangles, beside the 29 MB of the copy of its triangles that picking keeps. Until it is
+there, a click still picks, and the view's pins wait, hidden; once it is, a pin costs well under a millisecond as the
+view turns. A [snapshot](#snapshot) draws them at its own camera, `state` and moments included, once they are placed.
+A note whose node the scene no longer has, whose point lies where no place of the scene can stand, or on an item that
+is no scene any more, shows as the item's note, in its badge, as an image's note past its pixels does.
+
+```json
+{"seq": 51, "time": 1765400060.25, "session": "s1", "board": "plan", "by": "person", "kind": "send", "payload": {"what": "spot", "values": {}, "item": "stand", "label": "The stand", "point": [0.12, 0.575, 0.0], "node": "ball", "normal": [0.4, 0.917, 0.0], "at": [0.12, 0.275, 0.0]}}
+{"protocol": 1, "session": "s1", "request": {"command": "note_add", "board": "plan", "item": "stand", "at": [0.12, 0.275, 0.0], "node": "ball", "text": "Less shine on this side."}}
+{"ok": true, "result": {"board": "plan", "note": 4}}
+```
+
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "pair", "title": "Before and after", "state": {"yaw": 30, "pitch": 20}, "layout": {"row": [{"item": "before"}, {"item": "after"}]}, "items": [{"id": "before", "content": {"kind": "scene", "size": [320, 240], "nodes": [{"box": [1, 1, 1]}], "camera": {"yaw": "yaw", "pitch": "pitch"}}}, {"id": "after", "content": {"kind": "scene", "size": [320, 240], "nodes": [{"sphere": 0.6}], "camera": {"yaw": "yaw", "pitch": "pitch"}}}]}}
 {"ok": true, "result": {"board": "pair", "revision": 1, "created": true, "changed": true}}
@@ -739,6 +800,58 @@ declares a name no more, or gives it another type, while a scene names it.
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "item_put", "board": "plan", "item": {"id": "stand", "title": "The stand", "content": {"kind": "scene", "size": [480, 320], "nodes": [{"id": "plinth", "box": [1.2, 0.1, 1.2], "move": [0, -0.05, 0], "color": "gray", "roughness": 0.8}, {"id": "ball", "sphere": 0.3, "move": [0, 0.3, 0], "color": "#c04020"}, {"id": "rig", "group": [{"light": "spot", "move": [2, 3, 2], "aim": [0, 0.3, 0], "strength": 2, "shadows": true}, {"light": "point", "move": [-2, 1, 0], "strength": 0.5, "color": "blue"}]}], "ambient": 0.5}}}}
 {"ok": true, "result": {"board": "plan", "item": "stand", "revision": 4, "replaced": false}}
+```
+
+Since 0.1.0 (canvas #56), a scene moves. Each number of a node's `move`, `turn` and `scale`, and a light's `strength`,
+is a number or the name of a number the board's state declares, as the camera's are: the node follows the value as it
+changes, whoever changes it, a name that holds no number counting as 0, or as 1 for a scale or a strength. A value is
+held to what a put lets the field give, as a track's keys are: a `move` and a `turn` within 1,000,000 either side, a
+scale's size within 0.000001 to 1,000,000, its sign kept, so that 0 is the least scale, and a strength at least 0 and at
+most 1,000,000; so is a track's value between its keys. Two views whose nodes name the same values move them together,
+in the same frame, as their cameras turn together. A name the state does not declare is `no_such_state` at its place,
+such as `items[1].content.nodes[0].move[2]`, one of another type than a number `bad_document`, and no change declares a
+name no more, or gives it another type, while a node names it. A [track](#tracks-and-transitions) moves a node's `move`,
+`turn` and `scale`, a light's `strength` and `color`, and the camera's `yaw`, `pitch`, `distance` and `target`, each
+where the field gives numbers or is left out: one that names a value is the state's to move, and a track of it is
+`bad_document` at the track's `property`. A camera field a track moves stands where the track puts it in each frame, in
+place of the person's turn of it. What moves is placed again in the frame it moves, and its picking with it, which
+carries the pins of notes at its points: nothing is loaded or read again, and a scene that stays still draws no frame.
+The ground and the framing of a camera the scene leaves out stay where the scene was put.
+
+A model, a solid or a group takes `do`, actions of its own, which a click on it, or on what it holds, runs in place of
+the item's: the innermost node with a `do` round the surface hit runs its own, and its `send` carries what the item's
+would; a click on another node, on the ground or on the background runs the item's. A node's `do` is checked as an
+item's is, at its place, such as `items[1].content.nodes[2].do[0]`. With `drag` true, a node is the person's to move: a
+press without Shift on it, or on what it holds, and a drag from there carry it in the horizontal plane through the point
+pressed, and write where it stands into the three names of its `move`, `"move": ["x", "y", "z"]`, in metres of its
+parent's space, rounded to 0.001, as the pointer goes and once more as the button is let go, as the person's change,
+with no event, as a slider's move does. The drag follows the pointer past the view's edge, as the camera would see the
+spot there, and writes once more wherever the button is let go. Where the ray from the camera through the pointer meets
+the plane nowhere ahead, as above the horizon, or past what the camera draws, a hundred times its distance from its
+target and at least 1,000 m, or where a number it would write is past 1,000,000 metres, the node stays where it last
+stood. Such a drag turns no camera, and one that starts anywhere else, or while the view's models load, turns it as
+before. A node that gives `do` or `drag` gives an `id`, and one that gives `drag` its `move` as three names; otherwise
+it is `bad_content` at its place. A light takes neither.
+
+A model node takes `animation`, `{"name": "Walk", "clock": "walk"}`: its model's animation of that name, posed at its
+clock's position, the beats taken as seconds, round the animation's length, so that a clock at a tempo of 60 plays it at
+its own speed, a running clock plays it again and again, a paused clock holds it and a seek moves it, and a
+[snapshot](#snapshot)'s moments pose it at theirs. The name is one of the model's `animation_names`, which
+[board_get](#board_get) gives among its facts in the file's order, an animation without a name as an empty string, which
+no node names: another is `bad_content` at the node's `animation.name`, and a clock the document does not declare
+`no_such_clock` at its `animation.clock`. The node's model plays it on every node of its scene that the animation moves,
+and a model that shows the same file twice plays each as its own node says. The model's file is read once, its
+animations with it, and a view shows its picture, and a snapshot takes it, once they are there. The picking and the
+bounds take the model at rest, so that a click on a part the animation has carried away picks where the part stood.
+And while nodes move, a click and the pins of notes take them where they stood a frame before the picture shows them,
+in the window; a snapshot waits for its scenes to settle, and is not affected.
+
+A camera that flies round a stand as a clock runs, a ball the person drags across the floor, and a lamp that breathes
+with the same clock:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "flight", "title": "Round the stand", "state": {"x": 0.5, "y": 0.3, "z": 0}, "clocks": {"flight": {"tempo": 60, "loop": [0, 8]}}, "items": [{"id": "play", "content": {"kind": "transport", "label": "Flight", "clock": "flight"}}, {"id": "stand", "content": {"kind": "scene", "size": [480, 320], "nodes": [{"id": "plinth", "box": [2, 0.1, 2], "move": [0, -0.05, 0], "color": "gray"}, {"id": "ball", "sphere": 0.3, "move": ["x", "y", "z"], "color": "#c04020", "drag": true, "do": [{"send": "ball"}]}, {"id": "lamp", "light": "point", "move": [0, 2, 0], "color": "orange"}], "camera": {"distance": 5, "target": [0, 0.3, 0]}}}], "tracks": [{"clock": "flight", "item": "stand", "property": "yaw", "keys": [[0, -180], [8, 180]]}, {"clock": "flight", "item": "stand", "property": "pitch", "keys": [[0, 15], [4, 45], [8, 15]], "ease": "in_out"}, {"clock": "flight", "item": "stand", "shape": "lamp", "property": "strength", "keys": [[0, 0.5], [4, 2], [8, 0.5]]}]}}
+{"ok": true, "result": {"board": "flight", "revision": 1, "created": true, "changed": true}}
 ```
 
 ## Layouts
@@ -759,7 +872,7 @@ whether the node is drawn ([Live properties](#live-properties)):
 | `{"item": "<item>"}` | An item of the board, placed here. |
 | `{"pages": [<node>, ...], "page": "<name>"}` | Nodes of which one shows at a time: the one whose index, from 0, the number `<name>` of the board's [state](#state) holds. A value below 0 shows the first page, one past the end the last, and a fraction the page below it. |
 | `{"scroll": <node>}` | A region whose node scrolls inside it, up and down. |
-| `{"layers": [<node>, ...]}` | Nodes drawn over one another in one place, each later one over those before it, the place as large as the largest of them. |
+| `{"layers": [<node>, ...]}` | Nodes drawn over one another in one place, each later one over those before it, the place as large as the largest of them, narrowed to the room it is drawn in when its nodes reach past it. |
 
 A weight is the node's share of its row's width against its siblings' weights: 1 when it is not given. In a column,
 each node takes the height its content needs, one under another, as a board scrolls and so has no height to share;
@@ -796,7 +909,13 @@ its top.
 A node in `layers` with neither `at` nor `size` fills their place, from its top left corner and across its width.
 One may give `"at": [x, y]`, where its top left corner goes, in points from the top left of the layers' place, each
 from 0 to 100,000, and `"size": [width, height]`, in points, each above 0 and at most 100,000, its content cut at its
-edges; a node that gives only `at` is as large as its content, and one that gives only `size` starts at `[0, 0]`:
+edges; a node that gives only `at` is as large as its content, and one that gives only `size` starts at `[0, 0]`.
+Layers whose nodes reach past the width of the room they are drawn in, as far as the farthest of each `at`'s x plus
+its `size`'s width, are narrowed to it, keeping their shape, as an image too wide for its room is: each node's `at` and `size` are
+scaled by the same factor, and a node with neither fills the narrowed place. So a composition of pictures, or a map
+with pins at points of it, stays whole and in register in any window, and a [snapshot](#snapshot) lays it out as the
+window does. What a node holds is laid out in its narrowed place as anywhere: an image or a drawing narrows with it,
+and so do the 8 points the canvas leaves above each item, while words keep their font size. Layers within their room are never enlarged:
 
 ```json
 {"layers": [{"item": "map"}, {"item": "pin", "at": [120, 40], "size": [24, 24]}]}
@@ -879,7 +998,7 @@ What runs them:
 | --- | --- |
 | A button's `do` | As the person presses the button, in place of its `press` event. A button with a `do` may leave out `value`; one with both counts its presses in `value` as well. |
 | A field's `do` | As the person presses Enter in a field of one line, or Ctrl+Enter in a field of several, where Enter starts a new line. |
-| The `do` of a text, a Markdown, an image, a table, a styled text, a code view or a drawing | As the person clicks the item. A `send` that a click on the image of an image item ran carries the pixel it fell on, `point` ([Events](#events)); one that a click on a drawing ran, the spot it fell on in the drawing's units, `point`, and the shape it fell on, `shape` ([Drawings](#drawings)). |
+| The `do` of a text, a Markdown, an image, a table, a styled text, a code view, a drawing or a 3D view | As the person clicks the item; a 3D view whose `orbit` is not `false`, as the person clicks its view, and once for a double-click ([3D views](#3d-views)). A `send` that a click on the image of an image item ran carries the pixel it fell on, `point` ([Events](#events)); one that a click on a drawing ran, the spot it fell on in the drawing's units, `point`, and the shape it fell on, `shape` ([Drawings](#drawings)); and since 0.1.0, one that a click on a 3D view ran, the point of the scene it hit, `point`, with `node`, `at`, `normal` and `mesh` ([3D views](#3d-views)). |
 | A styled text's link | `{"links": {"<name>": [<action>, ...]}}`: as the person clicks a span whose `link` names it, in place of the item's `do`. A `send` it runs carries the span's words as `label` and the link's name as `link` ([Styled text and code](#styled-text-and-code)). |
 | A key of `keys` | `{"<key>": [<action>, ...], ...}`: as the person presses the key while the board is in front and no widget has the keyboard, so that one press does not do two things: a field has it while the person types into it, a number's box while the person types a number, and a button or a slider the person reached with Tab, which takes Space, Enter or the arrows itself, until Escape or a click elsewhere. A click on a button gives it no keyboard. A key is named as egui names it, such as `ArrowRight`, `Enter`, `Space`, `A`, `Num1` or `F2`, with `Ctrl+`, `Shift+` or `Ctrl+Shift+` before it, in that order; [describe](#describe) lists the names in `key_names`. A key held down runs its actions once. |
 | A `when` | `{"changes": "<name>", "do": [<action>, ...]}`: as the value `changes` names changes, whoever changed it: the person, the stand-in, an agent's [state_set](#state_set), or an action. The `when`s of the values that changed run after the frame's other actions, each once, in the document's order; a value that changed and changed back sets off none. A change the actions of a `when` make sets off no `when`, so that no loop can form. |
@@ -966,9 +1085,20 @@ The properties, each of the type its expression must give:
 | `label` | a control | string | The control's words, in place of its `label`, cut as a live `title` is; a press's event carries them, and a `send` by the control. |
 | `text` | a text | string | Drawn in place of the text the content holds, as it would be. |
 | `markdown` | a Markdown | string | Rendered in place of the source the content holds. |
+| `clip_left`, `clip_top`, `clip_right`, `clip_bottom` | every item | number | Since 0.1.0 (canvas #24). The edges the item is drawn within, each a fraction of its box, the box a `mark` frames round its title, its content or control and its caption: `clip_left` and `clip_right` from its left, `clip_top` and `clip_bottom` from its top. All it draws, its title and caption with it, is cut at them, and nothing of it outside them takes the pointer, so that a click there reaches what lies under it. A value below 0 counts as 0 and one above 1 as 1, and while one gives no value its edge is the box's own: 0 for `clip_left` and `clip_top`, 1 for `clip_right` and `clip_bottom`. An edge at the box's own cuts nothing on its side, so that a marked item's frame, drawn round its box, still shows there. A left edge at or past the right one, or a top at or past the bottom, draws nothing of the item, which still takes its room. |
 
 A layout's node gives `shown` alone, and needs no `id` for it. A row shares its width among the nodes it draws, as
 though a node not drawn were not in it.
+
+An image over another in [layers](#layouts), its `clip_left` following a value, is a wipe from the one to the other:
+the image under it shows left of the line, and the image over it right of it. `canvas compare` writes such a board,
+with a slider for the value `wipe`; the put below gives the image over its edge. For two 3D views, their cameras name
+the same values, and they turn together ([3D views](#3d-views)).
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "item_put", "board": "compare", "item": {"id": "after", "content": {"kind": "image", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788"}, "live": {"clip_left": {"value": "wipe"}}}}}
+{"ok": true, "result": {"board": "compare", "item": "after", "revision": 2, "replaced": true}}
+```
 
 A toggle that shows a note, a label that follows a number, and a button that takes a press only while a field holds
 text:
@@ -982,8 +1112,9 @@ The board works the expressions out as it draws, with the values as they stand i
 runs: drawing them adds no frame, so a board that nothing changes draws nothing. Each step of the arithmetic that
 goes past the largest number a number holds gives that number, of its sign, so that a sum of large numbers still
 compares. One that gives no value, as a `format` past a text value's cap of 65,536 bytes, leaves a title, a caption,
-a label, a text or a Markdown as the item gives it, and counts as `false` for `shown`, `enabled` and `mark`: the item
-or the node is not drawn, the control is drawn greyed, and the item is not framed.
+a label, a text or a Markdown as the item gives it, and a clip edge at the box's own edge, and counts as `false` for
+`shown`, `enabled` and `mark`: the item or the node is not drawn, the control is drawn greyed, and the item is not
+framed.
 
 Each expression is checked where its document or its patch is, against the board's state as the change meets it, as
 an action's names are ([Actions](#actions)): a property its item's kind lacks is `bad_content`; a name the state does
@@ -1041,14 +1172,14 @@ front or not, and runs it at the start of the first frame after. A frame that co
 their order, at most 32 a clock, so 512 a board, and the canvas's log counts those it passes over; once a cue plays,
 pauses or seeks its own clock, the cues of that clock after it in that frame do not run. Each cue's actions are a
 trigger of their own, with the `when`s they set off ([Actions](#actions)), and the events they record say `by` `clock`:
-a `send` carries `clock`, the clock, and `at`, the cue's beat, in place of an item, a key or a `when`, and a `send` of a
+a `send` carries `clock`, the clock, and `beat`, the cue's beat, in place of an item, a key or a `when`, and a `send` of a
 `when` that a cue set off carries that `when` ([Events](#events)). Neither marks anything unread. While a clock of the
 board in front runs, the window draws every frame the screen shows, so that what follows a clock moves smoothly; once
 every one stands, it draws only as anything else changes.
 
 In a window, a frame comes when the window system gives one, so that a cue runs up to a frame after its beat while
 the window draws every frame, and later while it is minimized, when it is given fewer frames; the events the cue
-records carry its beat all the same, in `at`, and when it ran, in `time`. A cue's play sounds on its beat all the
+records carry its beat all the same, in `beat`, and when it ran, in `time`. A cue's play sounds on its beat all the
 same, placed ahead on the sound device ([Sound](#sound)).
 
 A `board_apply` that declares a clock the board has already keeps where it stands and whether it runs, a changed loop
@@ -1104,10 +1235,13 @@ What a track moves, each property of one type:
 
 | Target | Properties |
 | --- | --- |
-| An item, by `item` | Its [live properties](#live-properties), each where its kind has it: `shown`, `mark` and `enabled`, true or false; `title`, `caption` and `label`, strings of at most 4,096 bytes; `text` and `markdown`, strings of at most 65,536 bytes. |
+| An item, by `item` | Its [live properties](#live-properties), each where its kind has it: `shown`, `mark` and `enabled`, true or false; `title`, `caption` and `label`, strings of at most 4,096 bytes; `text` and `markdown`, strings of at most 65,536 bytes; and since 0.1.0 `clip_left`, `clip_top`, `clip_right` and `clip_bottom`, numbers from 0 to 1, which go from key to key as the ease takes them, so that a deck wipes a picture in. |
 | A layout's node, by `node`, its `id` | `shown`, true or false; and a pages node's `page`, a number, the page it then shows in place of its value's, its whole part counted as a value's is. |
 | A drawing's shape, by `item` and `shape`, its `id` | `shown`, true or false: a shape is shown unless a track hides it; `opacity`, from 0 to 1; `fill` and `stroke`, colours, a name or `#rrggbb`; `stroke_width`, at least 0. |
 | A drawing's group, by `item` and `shape` | What a shape takes, and its `move`, a point `[dx, dy]`; its `turn`, in degrees; and its `scale`, a number or `[sx, sy]`, as the group's own are. |
+| A scene's camera, by `item` | Since 0.1.0 (canvas #56), besides the item's live properties: `yaw`, in degrees; `pitch`, from -89 to 89; `distance`, from 0.001; and `target`, a point `[x, y, z]`, each number within 1,000,000 either side of 0. |
+| A scene's node, by `item` and `shape`, its `id` | Since 0.1.0: `move`, a point `[x, y, z]`; `turn`, degrees, a number about y or `[x, y, z]`; and `scale`, a number or `[sx, sy, sz]`, each 0.000001 to 1,000,000 in magnitude, as the node's own are, each number going from key to key on its own, so that a turn from 350 to 10 degrees goes back the long way. A point light, or a light that gives `aim`, takes no `turn`. |
+| A scene's light, by `item` and `shape` | What a node takes, and its `strength`, at least 0, and its `color`, a colour, its name's light shade whatever the theme, as the light's own is. |
 
 At most one track moves a property, and a property a track moves has no live expression: a second track is
 `bad_document` at the track, and a track beside a live expression `bad_document` at its `property`. A later change
@@ -1142,15 +1276,16 @@ it ends, and what leaves the page, the old page or what fades out, takes no inpu
 it ends, and a [stand_in](#stand_in)'s step aims at what will be drawn. At most one transition eases a property.
 
 Each track and transition is checked with its document, each problem at its place, such as `tracks[3].keys[2]` or
-`transitions[0].secs`, with the code a problem of its kind has: a clock the document does not declare,
-`no_such_clock`; an item the document lacks, `no_such_item`; a node id the layout lacks, or a shape id the drawing
-lacks, `bad_document`; a property the target lacks, `bad_content`, as for a live property; a key of another type,
-beats out of order, a beat or a number out of range, a string past its property's cap, an ease a property does not
-take, and `secs` out of its range, `bad_document`, the string `too_large`; and past a cap, `too_large`. A later change
-that takes a track's target away, an `item_remove`, an `item_put` or a `layout_set`, leaves the track in the
-document, where it moves nothing until a change brings the target back. A [board_patch](#board_patch) keeps a board's
-tracks and transitions, as it keeps its clocks; the document applied again changes them, and
-[board_get](#board_get) answers them as the document gives them.
+`transitions[0].secs`, with the code a problem of its kind has: a clock the document does not declare, `no_such_clock`;
+an item the document lacks, `no_such_item`; a node id the layout lacks, a shape id the drawing lacks, or a node id the
+scene lacks, `bad_document`; a `shape` on an item that is neither a drawing nor a scene, `bad_content`; a field of a
+scene that names a value of the board's state, `bad_document` at the track's `property`; a property the target lacks,
+`bad_content`, as for a live property; a key of another type, beats out of order, a beat or a number out of range, a
+string past its property's cap, an ease a property does not take, and `secs` out of its range, `bad_document`, the
+string `too_large`; and past a cap, `too_large`. A later change that takes a track's target away, an `item_remove`, an
+`item_put` or a `layout_set`, leaves the track in the document, where it moves nothing until a change brings the target
+back. A [board_patch](#board_patch) keeps a board's tracks and transitions, as it keeps its clocks; the document applied
+again changes them, and [board_get](#board_get) answers them as the document gives them.
 
 A song at 120 beats a minute whose playhead crosses four bars of four beats on a drawing 640 units wide, with the part
 it plays under the drawing, and the words of each part on a deck whose page slides as it turns:
@@ -1174,9 +1309,11 @@ feed ([Chat](#chat)):
 {"seq": 45, "time": 1765400010.5, "session": "s1", "board": "review", "by": "person", "kind": "send", "payload": {"what": "opened", "values": {"seen": true}, "item": "intro", "label": "the plan", "link": "plan"}}
 {"seq": 46, "time": 1765400012.0, "session": "s1", "board": "song", "by": "person", "kind": "send", "payload": {"what": "picked", "values": {}, "item": "chord", "label": "C major", "point": [29.215, 85.5], "shape": "a3"}}
 {"seq": 46, "time": 1765400012.5, "session": "s1", "board": "review", "by": "person", "kind": "note", "payload": {"note": 1, "item": "after", "point": [240, 160], "text": "Less shine here."}}
+{"seq": 46, "time": 1765400015.0, "session": "s1", "board": "plan", "by": "person", "kind": "send", "payload": {"what": "spot", "values": {}, "item": "stand", "point": [0.12, 0.575, 0.0], "node": "ball", "normal": [0.4, 0.917, 0.0], "at": [0.12, 0.275, 0.0]}}
+{"seq": 46, "time": 1765400016.5, "session": "s1", "board": "plan", "by": "person", "kind": "note", "payload": {"note": 2, "item": "stand", "at": [0.12, 0.275, 0.0], "node": "ball", "text": "This side."}}
 {"seq": 47, "time": 1765400020.75, "session": "s1", "board": "review", "by": "person", "kind": "rating", "payload": {"helpful": true, "revision": 3}}
 {"seq": 48, "time": 1765400031.5, "session": "s1", "board": "talk", "by": "person", "kind": "chat", "payload": {"item": "chat", "entry": 2, "text": "Yes, go ahead."}}
-{"seq": 49, "time": 1765400040.0, "session": "s1", "board": "song", "by": "clock", "kind": "send", "payload": {"what": "beat", "values": {"bar": 1}, "clock": "song", "at": 5}}
+{"seq": 49, "time": 1765400040.0, "session": "s1", "board": "song", "by": "clock", "kind": "send", "payload": {"what": "beat", "values": {"bar": 1}, "clock": "song", "beat": 5}}
 ```
 
 | Field | What |
@@ -1191,11 +1328,11 @@ feed ([Chat](#chat)):
 
 | Kind | Payload |
 | --- | --- |
-| `note` | `note`: the note's number on its board, as [note_list](#note_list) gives it. `item`, when the note is on an item rather than on the board. `point`, when it is at a pixel of an image item: `[x, y]` in the stored image's own pixels, as a `send`'s `point`. `text`: what the person wrote. |
+| `note` | `note`: the note's number on its board, as [note_list](#note_list) gives it. `item`, when the note is on an item rather than on the board. `point`, when it is at a pixel of an image item: `[x, y]` in the stored image's own pixels, as a `send`'s `point`. `at`, since 0.1.0, when it is at a point of a scene item: `[x, y, z]`, in the space of `node`, or in the scene's own without one ([3D views](#3d-views)). `node`, with `at`: the node of the scene whose space it is in. `text`: what the person wrote. |
 | `rating` | `helpful`: `true` for Helpful, `false` for Not helpful. `revision`: the board's revision the person rated. |
 | `chat` | `item`: the feed. `entry`: the entry's number in the feed. `text`: the line the person sent, not blank. |
 | `press` | `item`: the button's item. `label`: the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it. |
-| `send` | `what`: what the action calls it. `values`: each value the action names, with its value as it stood after the actions before it; `{}` for none. One of `item`, `key`, `when` and, since 0.1.0, `clock`, what ran it: `item`, the item whose `do` or link ran it, with `label`, the words the person saw on it, a button's or a field's label or another item's title, when it shows any, or the words of the span of a link clicked, `point`, when a click on an image or a drawing ran it, where it fell, `shape`, since 0.1.0, when a click on a shape of a drawing with an `id` ran it, that id, and `link`, since 0.1.0, when a click on a styled text's link ran it, the link's name; `key`, the key as the document binds it; `when`, the value whose change the `when` follows; `clock`, the clock whose cue ran it, with `at`, the cue's beat: its `at`, or the position of its `every` that the clock passed. |
+| `send` | `what`: what the action calls it. `values`: each value the action names, with its value as it stood after the actions before it; `{}` for none. One of `item`, `key`, `when` and, since 0.1.0, `clock`, what ran it: `item`, the item whose `do` or link ran it, with `label`, the words the person saw on it, a button's or a field's label or another item's title, when it shows any, or the words of the span of a link clicked, `point`, when a click on an image, a drawing or, since 0.1.0, a 3D view ran it, where it fell, `shape`, since 0.1.0, when a click on a shape of a drawing with an `id` ran it, that id, since 0.1.0 for a click on a 3D view `node`, the id of the innermost node with an `id` round the surface hit, with `at`, the point in that node's space, `normal`, the surface's normal, and `mesh`, the glTF mesh's name of a model's mesh hit ([3D views](#3d-views)), and `link`, since 0.1.0, when a click on a styled text's link ran it, the link's name; `key`, the key as the document binds it; `when`, the value whose change the `when` follows; `clock`, the clock whose cue ran it, with `beat`, the cue's beat: its `at`, or the position of its `every` that the clock passed. |
 
 A `send` that a click on an image item ran carries `point`, `[x, y]`: the pixel of the stored image the click's press
 fell on, wherever near it the button is let go, from its top left, each a whole number from 0 to the image's width or
@@ -1209,6 +1346,11 @@ A `send` that a click on a drawing ran carries `point` as well, `[x, y]` in the 
 of the innermost group with one round a shape that has none, its fill or its stroke counted ([Drawings](#drawings)).
 A press on no shape with an id, its own or its group's, carries `point` alone. A click on a drawing not yet made ready
 carries neither, as a click on an image still loading carries no `point`.
+
+Since 0.1.0, a `send` that a click on a 3D view ran carries `point` as `[x, y, z]`, the point of the scene the click
+hit, in metres, each rounded to 0.001, and with it `normal`, and `node` with `at` and `mesh` when the surface hit has
+them ([3D views](#3d-views)). Its `at` is that point in the node's space, three numbers, always: a clock's cue carries
+its beat in `beat`. A click on the background, or on a view whose models still load, carries none of them.
 
 The canvas of this build sends `press`, each time a button without a `do` is pressed, as a button is how the person
 tells the agent something; the button's count goes up in the board's state as well. It sends `send` each time a `send`
@@ -1296,7 +1438,8 @@ with its agent at the moment.
 
 ## Notes
 
-A note is a remark fixed to a board, to one of its items, or to a pixel of an image item. The person writes one in
+A note is a remark fixed to a board, to one of its items, to a pixel of an image item, or, since 0.1.0, to a point of
+a scene item ([3D views](#3d-views)). The person writes one in
 the canvas's window, and the session's agent with [note_add](#note_add); [note_list](#note_list) answers every note of
 a board, oldest first, each with these fields:
 
@@ -1307,7 +1450,9 @@ a board, oldest first, each with these fields:
 | `time` | When it was written, in seconds since the Unix epoch, to the millisecond. |
 | `item` | The item it is on; left out for a note on the board. |
 | `point` | With `item`, an image: the pixel it is at, `[x, y]` in the stored image's own pixels from its top left, as a `send`'s `point` ([Events](#events)); left out for a note on the item as a whole. |
-| `to` | The note it answers, whose `item` and `point` it takes. Only an agent's note has one. |
+| `at` | Since 0.1.0. With `item`, a scene: the point it is at, `[x, y, z]`, in the space of `node`, or in the scene's own without one, so that it moves with its node when the node is moved; left out otherwise. |
+| `node` | Since 0.1.0. With `at`: the id of the node of the scene whose space `at` is in. |
+| `to` | The note it answers, whose `item`, `point`, `at` and `node` it takes. Only an agent's note has one. |
 | `text` | What it says: 1 to 4,096 bytes, not blank. |
 
 A board's notes are kept beside it on the canvas's disk, in a file of their own in the board's directory, a note of the
@@ -1317,7 +1462,8 @@ and its values as they are.
 [board_apply](#board_apply) and [board_patch](#board_patch) leave the notes alone, those on an item the new document
 drops among them: such a note is still listed, and shows on an item of that id again when one comes back.
 [board_remove](#board_remove) takes the notes along. A point past the pixels of the image an item shows now, as when
-a smaller image took its place, shows as a note on the item. A board holds at most 200 notes, the person's and the
+a smaller image took its place, shows as a note on the item, and so does a note at a point of a scene in a node the
+scene no longer has. A board holds at most 200 notes, the person's and the
 agents' together ([Content and limits](#content-and-limits)).
 
 The person's words are theirs. A note of the person's, or of the stand-in in the person's place, reaches the agent as
@@ -1328,13 +1474,15 @@ not given again.
 
 In the window, a Notes toggle at the right end of the tab bar, with the count of the board in front, opens a panel at
 the right that lists the board's notes, each with who wrote it, for a note of the person's "sent" or "read" as its
-`note` event was given to the agent or not ([Sent and read](#sent-and-read)), where it is and a button that removes
-it, above the one
-line in which the person writes a note: on the board, or on an item or at a pixel of an image that the person picks on
-the board, a line no request, board or action fills. On the board, a note at a pixel is a numbered pin over the image
-as it is scaled, and an item's other notes are a badge with their count at its top right, neither of which takes room;
-the pointer over one shows its notes, a click on one opens the panel there, and a [snapshot](#snapshot) draws them as
-the window does, but not the panel.
+`note` event was given to the agent or not ([Sent and read](#sent-and-read)), where it is, saying so of an item the
+board no longer has, or of a node the scene no longer has, and a button that removes it, above the one line in which the
+person writes a note: on the board, or on an item, at a pixel of an image or at a point of a 3D view that the person
+picks on the board, a line no request, board or action fills. On the board, a note at a pixel is a numbered pin over the
+image as it is scaled, a note at a point of a scene a pin over the view where the point shows ([3D views](#3d-views)),
+and an item's other notes are a badge with their count beside the top right of what the item draws, clear of its mark's
+frame, or over that corner where the item's place leaves no room beside it or its clip edges would cut it there, none of
+which takes room; the pointer over one shows its notes, a click on one opens the panel there, and a
+[snapshot](#snapshot) draws them as the window does, but not the panel.
 
 Beside the Notes toggle, Helpful and Not helpful rate the board in front: a press records a `rating` event by `person`
 with the board's revision ([Events](#events)), and the pair shows that pick until the board's next revision or the
@@ -1481,7 +1629,7 @@ canvas whose limits lack it is too old for it. The answer, shortened here to one
 
 ```json
 {"protocol": 1, "request": {"command": "describe"}}
-{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "clock", "content_put", "content_has", "snapshot", "events", "watch", "note_add", "note_list", "note_remove", "say", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"], "live": [{"name": "shown", "type": "expression", "required": false, "means": "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in cannot reach it", "since": "0.1.0"}, {"name": "title", "type": "expression", "required": false, "means": "text: the heading above the item, in place of its `title`", "since": "0.1.0"}, {"name": "caption", "type": "expression", "required": false, "means": "text: the line below the item, in place of its `caption`", "since": "0.1.0"}, {"name": "mark", "type": "expression", "required": false, "means": "true or false: whether the item is framed for the person to see, in place of its `mark`; one that gives no value frames nothing", "since": "0.1.0"}, {"name": "text", "type": "expression", "required": false, "means": "text: what the item shows, in place of its content's text", "since": "0.1.0"}]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type, or an expression that gives one, computed from the values as they stand after the actions before it; an action has exactly one of `set`, `toggle`, `step`, `send`, `clock` and `sound`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view or a drawing; a button with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that names one of its item's `links` runs that link's actions in its place", "since": "0.1.0"}], "key_names": ["ArrowDown"], "operators": [{"name": "value", "type": "id", "required": false, "means": "a value of the board's state, by its name, which the state declares: of its type", "since": "0.1.0"}], "tracks": [{"name": "clock", "type": "id", "required": true, "means": "the clock whose position the track follows, as its loop wraps it, which the document declares", "since": "0.1.0"}], "transitions": [{"name": "item", "type": "id", "required": false, "means": "the item whose `shown` it fades; a transition names `item` or `node`", "since": "0.1.0"}], "targets": [{"name": "item:text", "type": "object", "required": false, "means": "an item of the kind `text`, by `item`: `shown`, true or false; `title`, a string of at most 4,096 bytes; `caption`, a string of at most 4,096 bytes; `mark`, true or false; `text`, a string of at most 65,536 bytes", "since": "0.1.0"}], "eases": [{"name": "step", "type": "string", "required": false, "means": "the key's value holds until the next key; a track's only, and always for true or false and strings", "since": "0.1.0"}], "moments": [{"name": "clocks", "type": "object", "required": false, "means": "positions in beats by the name of a clock the board's document declares, each within 1,000,000 either side of 0, taken as a seek takes one: a loop wraps it, and one below 0 is a count-in; a clock left out stands where it stands now, playing or not", "since": "0.1.0"}], "chimes": [{"name": "board", "type": "string", "required": false, "means": "\"A new board\": an agent's request made a board its session did not have: a `board_new` that answers `created`, or a `board_apply` that makes one; off until the person turns it on in the window's \"Chimes\" menu, and passed over while the person types in the canvas, for the board in front of the window that has the focus, and within two seconds of the last chime", "since": "0.1.0"}], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "beats": 1000000, "board_expression_nodes": 4096, "board_items": 1000, "board_marks": 1000, "board_scenes": 16, "board_shadowed_lamps": 8, "board_track_keys": 10000, "board_triangles": 20000000, "chat_line_bytes": 4096, "clocks": 16, "code_lines": 20000, "content_bytes": 16777216, "cues": 256, "cues_a_frame": 32, "draw_points": 100000, "draw_shapes": 10000, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "expression_depth": 16, "expression_nodes": 256, "feed_entries": 1000, "feeds_bytes": 2097152, "group_depth": 16, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "links": 100, "marks": 100, "model_triangles": 2000000, "note_bytes": 4096, "notes": 200, "page_points": 10000, "patch_changes": 1000, "say_bytes": 16384, "say_spans": 1000, "scene_lamps": 64, "scene_models": 64, "scene_nodes": 1000, "scene_shadowed_lamps": 4, "scene_suns": 10, "scene_triangles": 10000000, "shape_points": 4096, "small_line_bytes": 1048576, "snapshot_moments": 16, "sound_secs": 86400, "sounds": 32, "spans": 250000, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 2147483648, "table_cells": 250000, "table_columns": 1000, "tempo": 1000, "track_keys": 1000, "tracks": 256, "transition_secs": 10, "transitions": 256, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
+{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "clock", "content_put", "content_part", "content_has", "snapshot", "events", "watch", "note_add", "note_list", "note_remove", "say", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"], "live": [{"name": "shown", "type": "expression", "required": false, "means": "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in cannot reach it", "since": "0.1.0"}, {"name": "title", "type": "expression", "required": false, "means": "text: the heading above the item, in place of its `title`", "since": "0.1.0"}, {"name": "caption", "type": "expression", "required": false, "means": "text: the line below the item, in place of its `caption`", "since": "0.1.0"}, {"name": "mark", "type": "expression", "required": false, "means": "true or false: whether the item is framed for the person to see, in place of its `mark`; one that gives no value frames nothing", "since": "0.1.0"}, {"name": "text", "type": "expression", "required": false, "means": "text: what the item shows, in place of its content's text", "since": "0.1.0"}, {"name": "clip_left", "type": "expression", "required": false, "means": "a number: the left edge the item is drawn within, a fraction of its box, the box a mark frames, from its left, 0 when it gives none; outside 0 to 1 it counts as the nearer end, a left edge at or past the right one, or a top at or past the bottom, draws nothing, and nothing outside the edges takes the pointer", "since": "0.1.0"}, {"name": "clip_top", "type": "expression", "required": false, "means": "a number: the top edge it is drawn within, a fraction of its box from its top, 0 when it gives none; as `clip_left`", "since": "0.1.0"}, {"name": "clip_right", "type": "expression", "required": false, "means": "a number: the right edge it is drawn within, a fraction of its box from its left, 1 when it gives none; as `clip_left`", "since": "0.1.0"}, {"name": "clip_bottom", "type": "expression", "required": false, "means": "a number: the bottom edge it is drawn within, a fraction of its box from its top, 1 when it gives none; as `clip_left`", "since": "0.1.0"}]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type, or an expression that gives one, computed from the values as they stand after the actions before it; an action has exactly one of `set`, `toggle`, `step`, `send`, `clock` and `sound`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view, a drawing or a 3D view, whose click picks a point of its scene; a button with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that names one of its item's `links` runs that link's actions in its place, and a click on a 3D view's node that gives `do`, or on what the node holds, the `do` of the innermost such node round the surface hit", "since": "0.1.0"}], "key_names": ["ArrowDown"], "operators": [{"name": "value", "type": "id", "required": false, "means": "a value of the board's state, by its name, which the state declares: of its type", "since": "0.1.0"}], "tracks": [{"name": "clock", "type": "id", "required": true, "means": "the clock whose position the track follows, as its loop wraps it, which the document declares", "since": "0.1.0"}], "transitions": [{"name": "item", "type": "id", "required": false, "means": "the item whose `shown` it fades; a transition names `item` or `node`", "since": "0.1.0"}], "targets": [{"name": "item:text", "type": "object", "required": false, "means": "an item of the kind `text`, by `item`: `shown`, true or false; `title`, a string of at most 4,096 bytes; `caption`, a string of at most 4,096 bytes; `mark`, true or false; `text`, a string of at most 65,536 bytes; `clip_left`, a number from 0 to 1; `clip_top`, a number from 0 to 1; `clip_right`, a number from 0 to 1; `clip_bottom`, a number from 0 to 1", "since": "0.1.0"}], "eases": [{"name": "step", "type": "string", "required": false, "means": "the key's value holds until the next key; a track's only, and always for true or false and strings", "since": "0.1.0"}], "moments": [{"name": "clocks", "type": "object", "required": false, "means": "positions in beats by the name of a clock the board's document declares, each within 1,000,000 either side of 0, taken as a seek takes one: a loop wraps it, and one below 0 is a count-in; a clock left out stands where it stands now, playing or not", "since": "0.1.0"}], "chimes": [{"name": "board", "type": "string", "required": false, "means": "\"A new board\": an agent's request made a board its session did not have: a `board_new` that answers `created`, or a `board_apply` that makes one; off until the person turns it on in the window's \"Chimes\" menu, and passed over while the person types in the canvas, for the board in front of the window that has the focus, and within two seconds of the last chime", "since": "0.1.0"}], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "beats": 1000000, "board_expression_nodes": 4096, "board_items": 1000, "board_marks": 1000, "board_scenes": 16, "board_shadowed_lamps": 8, "board_track_keys": 10000, "board_triangles": 20000000, "chat_line_bytes": 4096, "clocks": 16, "code_lines": 20000, "content_bytes": 16777216, "cues": 256, "cues_a_frame": 32, "draw_points": 100000, "draw_shapes": 10000, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "expression_depth": 16, "expression_nodes": 256, "feed_entries": 1000, "feeds_bytes": 2097152, "group_depth": 16, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "links": 100, "marks": 100, "model_triangles": 2000000, "note_bytes": 4096, "notes": 200, "open_puts": 4, "page_points": 10000, "part_idle_secs": 600, "parted_bytes": 268435456, "patch_changes": 1000, "say_bytes": 16384, "say_spans": 1000, "scene_lamps": 64, "scene_models": 64, "scene_nodes": 1000, "scene_shadowed_lamps": 4, "scene_suns": 10, "scene_triangles": 10000000, "shape_points": 4096, "small_line_bytes": 1048576, "snapshot_moments": 16, "sound_secs": 86400, "sounds": 32, "spans": 250000, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 17179869184, "table_cells": 250000, "table_columns": 1000, "tempo": 1000, "track_keys": 1000, "tracks": 256, "transition_secs": 10, "transitions": 256, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
 ```
 
 ### board_new
@@ -1533,8 +1681,9 @@ problems may stay there, as a content a client put does.
 
 `canvas board apply <board> --file <document>` reads a document, the request without its `command` and `board`, in
 which a content may give `file`, a path read as `canvas item put --file` reads it, in place of its own field, such as
-`{"kind": "image", "file": "before.png"}`. It sends with [content_put](#content_put) only the files the store lacks,
-as [content_has](#content_has) says, and then the board in one call: the same document again sends no file and makes
+`{"kind": "image", "file": "before.png"}`. It sends only the files the store lacks, as [content_has](#content_has)
+says, each with [content_put](#content_put), or past 16 MiB in parts with [content_part](#content_part), and then the
+board in one call: the same document again sends no file and makes
 no revision. It checks the document as the canvas does, with the crate's `document_problems`, `state_problems`,
 `doing_problems`, `action_problems`, `clock_problems`, `clock_use_problems` and, since 0.1.0, `track_problems`, and
 answers `bad_document` before
@@ -1704,7 +1853,8 @@ A table:
 
 The same image on another board, named by its hash, which [content_put](#content_put) answered: nothing but the
 hash travels, and the board holds the item as if the file had come in the call. A sound's file is always named so, and
-`canvas item put --kind sound --file <path>` keeps the WAV or the OGG with `content_put` first ([Sound](#sound)):
+`canvas item put --kind sound --file <path>` keeps the WAV or the OGG with `content_put` first, or past 16 MiB in
+parts with `content_part` ([Sound](#sound)):
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "item_put", "board": "review", "item": {"id": "before", "caption": "0.26.1", "content": {"kind": "image", "hash": "b3c1f6e2a9d04c7e8f1a2b3c4d5e6f70", "alt": "the old hair, side view"}}}}
@@ -1811,7 +1961,53 @@ session. An image, its file shortened here to its first 16 bytes:
 
 `canvas content put --kind <kind>` reads a file or stdin as `canvas item put` does, a table from CSV or JSON, and
 sends it as the kind's content is kept; a sound, since 0.1.0, as its WAV or OGG file is, once its header reads
-([Sound](#sound)).
+([Sound](#sound)). A content past 16 MiB, an image, a sound or a model of up to 256 MiB, it sends in parts with
+[content_part](#content_part), and prints the same answer.
+
+### content_part
+
+Since 0.1.0 (canvas #60). Puts one part of a content too large for a [content_put](#content_put), an image's file, a
+sound's or a model's of up to 256 MiB, and answers where the put stands, whatever the part did: the whole's `hash` and
+`size`, and `received`, how many of its bytes, from the first, the canvas holds. `hash` and `size` are the whole
+content's, which the client knows before it sends a byte; `offset` is where the part goes, and `bytes`, 1 to 16 MiB in
+base64, its bytes. A part at `offset` equal to `received` is added; any other is not taken, and the answer says where
+to go on. So a client that lost an answer carries on from `received`, and so does a second client that puts the same
+content at once: as each part goes at `received`, the two write one file. Once `received` is `size`, the whole is in
+the store, checked against its hash, and an item names it by its hash as one that `content_put` kept. A content the
+store holds already answers `received` equal to `size` at once. It needs no session.
+
+The canvas hashes the parts as they come, and keeps them aside until the last, which moves the whole into place. A
+`size` of 0, or a part that is empty or ends past `size`, is `bad_request`; a `size` past 256 MiB, a part past 16 MiB,
+or a fifth put while four are under way, `too_large`. The first part of a put reserves its whole `size` in the store,
+before a byte is written, so that two puts never both pass the store's cap: a store without room for it is
+`store_full`. Parts that do not make the content of their hash are `bad_content`, and the put is dropped; so is a put
+the canvas was making when it stopped, and a put whose client sent no part for 600 seconds, at the next put of any
+kind, a `content_put`, a part of any put, or a content an `item_put`, a `board_apply` or a `board_patch` carries,
+which frees the room it reserved. A client that keeps sending parts keeps its put, however slowly. A part that ends
+short of `size`, such as a last part of a client that miscounted, leaves `received` short of it: the put waits for the
+rest, or is dropped when idle. A put is named by its `hash` and its `size` together: a part that says another `size`
+than a put of its hash under way starts a put of its own, which reserves its size too, so that a client that gave a
+wrong size never blocks one that gives the right one; the wrong one never ends, and is dropped when idle. A whole
+`content_put` of a content whose put in parts is under way ends that put, its room the whole's, and its next part
+answers `received` equal to `size`. A model of 50 MiB, each part shortened here to a few bytes: its first, its last,
+and the first again from a client that lost the last answer:
+
+```json
+{"protocol": 1, "request": {"command": "content_part", "hash": "6d2f0c1e8a9b47d3a5e4f60718293a4b", "size": 52428800, "offset": 0, "bytes": "Z2xURgIAAAA="}}
+{"ok": true, "result": {"hash": "6d2f0c1e8a9b47d3a5e4f60718293a4b", "size": 52428800, "received": 16777216}}
+{"protocol": 1, "request": {"command": "content_part", "hash": "6d2f0c1e8a9b47d3a5e4f60718293a4b", "size": 52428800, "offset": 50331648, "bytes": "AAAAAA=="}}
+{"ok": true, "result": {"hash": "6d2f0c1e8a9b47d3a5e4f60718293a4b", "size": 52428800, "received": 52428800}}
+{"protocol": 1, "request": {"command": "content_part", "hash": "6d2f0c1e8a9b47d3a5e4f60718293a4b", "size": 52428800, "offset": 0, "bytes": "Z2xURgIAAAA="}}
+{"ok": true, "result": {"hash": "6d2f0c1e8a9b47d3a5e4f60718293a4b", "size": 52428800, "received": 52428800}}
+```
+
+The command line sends a content past 16 MiB so, in parts of 16 MiB, each at the `received` of the answer before. A
+part sent at `received` is always taken, and a put the canvas dropped answers 0, where the next part is taken, so a
+canvas whose `received` does not move forward twice in a row has a bug: the command line stops sending, and answers
+`internal` of its own, with the hint to report it; what the canvas holds of the put is dropped when idle. A canvas
+from before `content_part`
+refuses the request; the command line then answers `older_canvas`, with the hint to restart the canvas from its own
+build.
 
 ### content_has
 
@@ -1997,14 +2193,20 @@ that can only run a command to its end uses `canvas events --wait` instead.
 
 Writes a note on a board as the session's agent, and answers its number ([Notes](#notes)). `text` is what it says;
 `item` puts it on an item, and `item` with `point` at a pixel of an image item, `[x, y]` in the stored image's own
-pixels; `to` answers another note, by its number, and takes that note's place, so it gives neither `item` nor
-`point`. The canvas checks in this order:
+pixels; since 0.1.0, `item` with `at` at a point of a scene item, `[x, y, z]`, in the space of the node `node` names,
+or in the scene's own without one, as a click's `send` gives them ([3D views](#3d-views)); `to` answers another note,
+by its number, and takes that note's place, so it gives none of `item`, `point` and `at`. The canvas checks in this
+order:
 
-1. The note's own shape: a blank text is `bad_content`, a text past 4,096 bytes `too_large`, and a `point` without an
-   `item`, or a `to` with either, `bad_request`.
+1. The note's own shape: a blank text is `bad_content`, a text past 4,096 bytes `too_large`, and a `point` or an `at`
+   without an `item`, a `node` without an `at`, a `point` with an `at`, or a `to` with `item`, `point` or `at`,
+   `bad_request`.
 2. The board: `no_such_board`.
 3. What the note names: a `to` that names no note of the board is `no_such_note`, an `item` the board does not have
-   `no_such_item`, and a `point` on an item that is no image, or past its pixels, `bad_content`.
+   `no_such_item`, a `point` on an item that is no image, or past its pixels, `bad_content`, and an `at` on an item
+   that is no scene, with a number past 1,000,000 in magnitude, as a node's `move` is held, so that its pin could
+   never show, or with a `node` the scene does not have, `bad_content`. The command line refuses such an `at` before
+   it calls, `bad_arguments`.
 4. The cap: a board that holds 200 notes is `too_large`.
 
 The note is kept on disk before the canvas answers. It makes no revision and no event, and marks the board's tab, as
@@ -2020,9 +2222,9 @@ another pixel:
 {"ok": false, "error": {"code": "no_such_note", "message": "board `review` has no note 9", "hint": "`canvas note list review` lists the board's notes with their numbers"}}
 ```
 
-`canvas note add <board> [--item <item> [--point <x>,<y>]] [--to <n>] (--file <path> | --stdin)` reads the text
-from a file or stdin, never from an argument, so that shell quoting cannot change what the person reads, and checks
-the note's own shape as the canvas does, in the same order, before it sends anything.
+`canvas note add <board> [--item <item> [--point <x>,<y> | --at <x>,<y>,<z> [--node <id>]]] [--to <n>] (--file <path> | --stdin)`
+reads the text from a file or stdin, never from an argument, so that shell quoting cannot change what the person
+reads, and checks the note's own shape as the canvas does, in the same order, before it sends anything.
 
 ### note_list
 
@@ -2103,12 +2305,12 @@ scrolling region is scrolled.
 
 | Step | What it does |
 | --- | --- |
-| `{"click": "<item>"}` | Presses the primary button at the centre of the item's control, of a sound's button, which plays or stops it and allows sound on the board ([Sound](#sound)), or of an item with a `do`, which runs as it is clicked ([Actions](#actions)), and lets it go there; with `"at": [0.25, 0.5]`, at that spot, two fractions of the control's width and height from its top left corner. Of an image with a `do`, the spot is one of the image as it is drawn, without its title and caption, so that a test aims at a pixel, at its centre, at any scale: `[0, 0]` is the top left pixel, `[1, 1]` the bottom right one, and the `send` the click records carries the pixel in `point` ([Events](#events)). Of a drawing, the spot is one of the drawing as it is drawn, half a point inside its edges, and the `send` the click records carries it in the drawing's units in `point`, and the shape it falls on in `shape` ([Drawings](#drawings)). A click into a field gives it the keyboard focus. |
+| `{"click": "<item>"}` | Presses the primary button at the centre of the item's control, of a sound's button, which plays or stops it and allows sound on the board ([Sound](#sound)), or of an item with a `do`, which runs as it is clicked ([Actions](#actions)), and lets it go there; with `"at": [0.25, 0.5]`, at that spot, two fractions of the control's width and height from its top left corner. Of an image with a `do`, the spot is one of the image as it is drawn, without its title and caption, so that a test aims at a pixel, at its centre, at any scale: `[0, 0]` is the top left pixel, `[1, 1]` the bottom right one, and the `send` the click records carries the pixel in `point` ([Events](#events)). Of a drawing, the spot is one of the drawing as it is drawn, half a point inside its edges, and the `send` the click records carries it in the drawing's units in `point`, and the shape it falls on in `shape` ([Drawings](#drawings)). Since 0.1.0, of a scene with a `do`, the spot is one of the view, and the click picks a point of the scene as the person's does, which the `send` carries ([3D views](#3d-views)): on a canvas started with `CANVAS_HEADLESS=render` alone, as only that one draws scenes, and once the page's view of the scene is built. A click before then is `bad_request` before the pointer moves, after the steps before it ran: run it again in a moment. A click into a field gives it the keyboard focus. |
 | `{"click": "<item>", "link": "<name>"}` | Clicks a styled text's link, as the person would: at the middle of the first character in sight of the spans that name it, which runs the link's actions in place of the item's `do` ([Styled text and code](#styled-text-and-code)). It takes no `at`. Since 0.1.0. |
-| `{"drag": "<item>", "from": [0.5, 0.5], "to": [0.9, 0.5]}` | Presses at the spot `from` of the item's control, moves to `to` with the button held, and lets go there. On a scene it orbits the camera as the person's drag does, and with `"shift": true` pans it; a camera field that names a value of the state sets it ([3D views](#3d-views)). A scene takes no `click` yet: one is `bad_request`, as is a `drag` on a scene whose `orbit` is `false`. |
+| `{"drag": "<item>", "from": [0.5, 0.5], "to": [0.9, 0.5]}` | Presses at the spot `from` of the item's control, moves to `to` with the button held, and lets go there. On a scene it orbits the camera as the person's drag does, and with `"shift": true` pans it; a camera field that names a value of the state sets it. Since 0.1.0 (canvas #56), a drag without `shift` that starts on a node with `drag`, or on what it holds, moves the node in place of the camera, writing the values of its `move` as the person's does ([3D views](#3d-views)). A `drag` on a scene whose `orbit` is `false` is `bad_request`. |
 | `{"type": "<text>"}` | Types the text into what has the keyboard focus. |
 | `{"key": "<name>"}` | Presses the key and lets it go, with `"ctrl": true` or `"shift": true` held down: a key as egui names it, such as `Enter`, `Tab`, `Backspace`, `ArrowLeft` or `A`, or as a board binds it, such as `Num1` ([Actions](#actions)). A key the board binds runs its actions unless a field has the keyboard. Since 0.1.0 the canvas's own keys do as they do in the window, and none of the three runs a binding: `F5` brings the step's board to the front and into the full view, or ends the full view when it shows that board; `Escape` leaves the full view that shows that board, when no field has the keyboard, as a board's `Escape` runs in the normal view; and `F6`, which opens the window's panel of notes, does nothing, as the stand-in's page has none ([board_show](#board_show)). |
-| `{"note": "<text>", "on": "<item>", "at": [0.25, 0.5]}` | Writes a note as the person writes one in the window's panel of notes, by `stand_in`, which records its `note` event ([Notes](#notes)): on the board, or with `on` on that item, or with `at` as well at the pixel of the image `on` names that the spot falls on, two fractions of the image as it is drawn, read as a `click`'s `at`, whether the image has a `do` or not. While the image's picture is not there yet, the note is on the image. Since 0.1.0. |
+| `{"note": "<text>", "on": "<item>", "at": [0.25, 0.5]}` | Writes a note as the person writes one in the window's panel of notes, by `stand_in`, which records its `note` event ([Notes](#notes)): on the board, or with `on` on that item, or with `at` as well at the pixel of the image `on` names that the spot falls on, two fractions of the image as it is drawn, read as a `click`'s `at`, whether the image has a `do` or not. While the image's picture is not there yet, the note is on the image. On a scene, `at` is a spot of the view, and the note is at the point of the scene the ray through it hits, in the space of the innermost node with an `id` round the surface hit, with `at` and `node`, as the person's pick of a spot in the panel puts it ([3D views](#3d-views)), and on the scene as a whole where the ray hits nothing; as for a `click` on a scene, once the page's view of the scene is built, and `bad_request` before then. Since 0.1.0. |
 | `{"rate": "helpful"}` | Rates the board as the person rates it with the pair in the window's tab bar ([Notes](#notes)), `helpful` or `not_helpful`, at its latest revision, by `stand_in`: the same pick as the last one at that revision records nothing, and any other records a `rating` event ([Events](#events)). Since 0.1.0. |
 | `{"chat": "<item>", "text": "<words>"}` | Sends a line in the field of a feed with `chat`, as the person sends one: clicks into the field, types the words at its end and presses Enter, by `stand_in`, which makes the feed's entry and records a `chat` event ([Chat](#chat)). A line that is blank once trimmed is not sent, as the field sends none. Since 0.1.0. |
 | `{"allow": "sound"}` | Presses the board's "Allow sound here", as the person presses it, which allows sound on the board until the canvas ends ([Sound](#sound)). The board shows it under its title once a sound of it was refused, until sound is allowed there: a step while it shows none, or while it is out of sight, is `bad_request` as it runs. A canvas started for tests plays its sounds silently. Since 0.1.0. |
@@ -2119,7 +2321,7 @@ and so is a `note` step with `at` and no `on`, or a `rate` step that gives neith
 than 100 steps are `too_large`; a `size` out of range is `bad_content`; a `note` step's text is checked as
 [note_add](#note_add) checks one, blank `bad_content` and past 4,096 bytes `too_large`; a `chat` step's words past 4,096
 bytes are `too_large`; a step that names an item the board does not have is `no_such_item`, a `note` step's `at` on an
-item that is no image `bad_content`, a `note` step that would take the board past 200 notes `too_large`, and a `click`
+item that is neither an image nor a scene `bad_content`, a `note` step that would take the board past 200 notes `too_large`, and a `click`
 that names an item that is no control or sound and has no `do`, a `drag` that names an item that is no control, a
 `click` with `link` on an item that is no styled text, of a link the item lacks, or of a link no span in sight names, a
 key egui does not name, or a `chat` step on an item that is no feed or on a feed without `chat`, `bad_request`. So is a

@@ -200,7 +200,8 @@ cannot drift apart. `canvas start` runs the app binary beside its own executable
   person or the agent. A **track** moves a live property with a clock through keyframes, a **transition** eases a
   property to a new value, and a **cue** runs actions at a position.
 - **Store**: content-addressed copies of every file shown. A document names content by its hash, so content the
-  store has is never sent twice.
+  store has is never sent twice. A picture, a sound or a model of up to 256 MiB goes in parts of 16 MiB (#60); the
+  store holds at most 16 GiB until #33 collects what no board uses.
 - **Events**: a numbered log kept on disk, of what the agent should hear about: an answer, a line of chat, a pick,
   a point, a note, a press the board passes on. A slider's every move is state, not an event.
 
@@ -282,7 +283,7 @@ canvas events [--since N] [--wait S]               one page; for a harness that 
 canvas watch [--since N]                           one line per event, as it happens
 canvas ask <board> ... [--wait S]                  kit: a question; with --wait the answer in the same call
 canvas say <board> (--file F | --stdin)            kit: a line in the board's chat
-canvas code | diff | chart | slides | guitar ...   kit: a board from a few arguments
+canvas code | diff | chart | slides | compare | guitar ...  kit: a board from a few arguments
 canvas help | kinds
 ```
 
@@ -420,7 +421,12 @@ lights' shadows.
     to 1,000,000 on each axis; a scene draws at most 10,000,000 triangles and has at most 4 point or spot lights that
     cast shadows; a board, all its scenes together, at most 20,000,000 triangles, 8 shadowed lamps, 512 MiB of model
     data and 100,000,000 image pixels; a model file at most 16 scenes, 10,000 nodes, meshes and primitives each,
-    1,000 materials, 65,536 accessors and buffer views, and 1,024 of each other list.
+    1,000 materials, 65,536 accessors and buffer views, and 1,024 of each other list. Canvas #60 raised the model
+    data to 2 GiB a board and 1 GiB a model, by the owner's decision of the same day (decision 8).
+13. **The store holds at most 16 GiB** (#60), up from 2 GiB, asked the same day for #60: files of 256 MiB would fill
+    2 GiB after about eight large models, and every put would then be refused until the person cleared the store
+    with the canvas stopped. Collecting what no board uses stays with #33 (M7). Not chosen: keeping 2 GiB until #33,
+    or bringing #33's collecting forward.
 
 ## Open decisions (the owner's)
 

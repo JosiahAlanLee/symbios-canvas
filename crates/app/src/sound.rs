@@ -20,8 +20,10 @@
 //! something else, its `hash`, `tone` or `loop` changed, and when its board is removed ([`Sounds::keep_board`],
 //! [`Sounds::forget_board`]); any other change of its item keeps it playing, and a new `volume` applies as it plays.
 //!
-//! A sound is decoded as it plays, from its file's bytes, which the device reads once and shares among the sounds that
-//! play them, and nothing decoded is kept; a tone is made as it plays ([`ToneSource`]). Every decoder is built so that
+//! A sound is decoded as it plays, from its file's bytes, read once on a thread of their own and shared among the
+//! sounds that play them, never copied, and nothing decoded is kept; a tone is made as it plays ([`ToneSource`]). The
+//! device's thread never reads a file (canvas #60, whose files reach 256 MiB): a play whose file is being read waits
+//! for its bytes while every other play goes on ([`Files`]). Every decoder is built so that
 //! one that panics is a sound refused, or one that does not play, and never a call without an answer or a thread that
 //! ends ([`check_decodes`]).
 //!
@@ -1435,12 +1437,17 @@ enum Command {
     Place(Playable, Handle, Placement),
     /// Close the device, and end, unless a play comes after it.
     Close,
+    /// The bytes of the file of a hash, which a reading thread read, or why they could not be read: the plays that
+    /// wait for them go on ([`Files`]).
+    Read(String, Result<FileBytes, String>),
 }
 
 /// The thread that holds the device open: what it is asked, and how it stands. The engine sends it a play, and the
 /// thread decides to close, each with `state` locked, so that no play is sent to a thread that has decided to end.
+/// The thread holds only a weak handle of `commands`, to hand to the threads that read its files, so that it still ends
+/// once the engine's device lets go of the link.
 struct Link {
-    commands: mpsc::Sender<Command>,
+    commands: Arc<mpsc::Sender<Command>>,
     state: Arc<Mutex<DeviceState>>,
 }
 
@@ -1450,7 +1457,8 @@ impl Link {
     }
 }
 
-/// What reads a sound's file from the store, by its hash, for the device's thread.
+/// What reads a sound's file from the store, by its hash, and checks it against its hash, on a reading thread of its
+/// own ([`Serving::read_apart`]): never on the device's thread.
 type ReadFile = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
 
 /// What opens the sound device: the default output of the person's machine ([`DefaultOutput`]), or a test's.
@@ -1502,8 +1510,8 @@ impl Mixer for rodio::MixerDeviceSink {
 /// long for a frame. The plays that come while it opens wait for it, in their order, those that come after a close
 /// too, so that no second thread opens it while one does; a play whose sound has ended or been stopped by the time it
 /// opens does not play late ([`Handle::over`]). A device that does not open plays nothing, the log says why once, and
-/// the next play tries again. The thread reads a file from the store once for all the sounds that play it, and
-/// decodes it as it plays, so that the frame neither reads nor decodes ([`Files`]).
+/// the next play tries again. A file is read from the store once for all the sounds that play it, on a thread of its
+/// own, and decoded as it plays, so that neither the frame nor the device's thread reads it ([`Files`]).
 pub struct Device {
     read: ReadFile,
     opener: Arc<dyn Opener>,
@@ -1542,9 +1550,11 @@ impl Device {
     /// Opens the device on a thread of its own; `said` when the last try failed and the log said why already.
     fn open(&mut self, said: bool) -> Option<&Link> {
         let (commands, asked) = mpsc::channel();
+        let commands = Arc::new(commands);
         let state = Arc::new(Mutex::new(DeviceState::Opening));
         let serving = Serving {
             read: Arc::clone(&self.read),
+            back: Arc::downgrade(&commands),
             opener: Arc::clone(&self.opener),
             wake: self.wake.clone(),
             state: Arc::clone(&state),
@@ -1630,6 +1640,9 @@ impl Output for Device {
 /// sound runs out, and its state, which `status` reads.
 struct Serving {
     read: ReadFile,
+    /// Where a reading thread sends the bytes it read: the thread's own commands, held weakly, so that the thread
+    /// still ends once the engine's device lets go of them ([`Link`]).
+    back: Weak<mpsc::Sender<Command>>,
     opener: Arc<dyn Opener>,
     wake: Option<Waker>,
     state: Arc<Mutex<DeviceState>>,
@@ -1697,22 +1710,49 @@ impl Serving {
             spent.try_iter().for_each(drop);
             log_moves();
             match command {
-                Command::Play(sound, handle) => self.start(&mut *mixer, &mut files, &sound, handle),
-                Command::Place(sound, handle, placement) => {
-                    self.place(&cue, &mut files, (&sound, format), handle, placement);
+                Command::Play(..) | Command::Place(..) => {
+                    if let Some((command, bytes)) = self.gather(&mut files, command) {
+                        self.run(&mut *mixer, (&cue, format), command, bytes);
+                    }
+                }
+                Command::Read(hash, read) => {
+                    self.deliver(&mut *mixer, (&cue, format), &mut files, hash, read);
                 }
                 Command::Close => {
-                    let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    match asked.try_recv() {
-                        // A play that came after the close, as the device opened or played, keeps it open.
-                        Ok(after) => pending = Some(after),
-                        Err(_) => {
-                            *state = DeviceState::Closed;
-                            break;
+                    // The engine closes once nothing plays: a play that waits for its file and is over by now waits
+                    // no more.
+                    files.forget_over(Instant::now());
+                    let closed = loop {
+                        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        match asked.try_recv() {
+                            // Bytes read for plays that wait: they go on, without the state held, as the engine
+                            // reads it every frame, and the close is decided after them.
+                            Ok(Command::Read(hash, read)) => {
+                                drop(state);
+                                self.deliver(&mut *mixer, (&cue, format), &mut files, hash, read);
+                            }
+                            // A play that came after the close, as the device opened or played, keeps it open.
+                            Ok(after) => {
+                                pending = Some(after);
+                                break false;
+                            }
+                            Err(_) => {
+                                *state = DeviceState::Closed;
+                                break true;
+                            }
                         }
+                    };
+                    if closed {
+                        break;
                     }
                 }
             }
+        }
+        let waited = files.waiting();
+        if waited > 0 {
+            debug!(
+                "{waited} sounds that waited for their files' bytes do not play: the sound device closed"
+            );
         }
         drop(mixer);
         spent.try_iter().for_each(drop);
@@ -1720,9 +1760,136 @@ impl Serving {
         self.set(DeviceState::Closed);
     }
 
-    /// Starts `sound` on `mixer`, its file from `files`; one whose sound has ended or been stopped by now does not
+    /// `command`, a play or a placed play, with the bytes of its file when it plays one and they are here: none when
+    /// they are being read, and the command waits for them in `files` ([`Files`]), its file's read started on a thread
+    /// of its own if no other command started it. So the device's thread never reads, hashes or copies a file, and a
+    /// command after it does not wait for it. A command whose sound is over by now needs no bytes: it goes on at once,
+    /// to be passed over.
+    fn gather(&self, files: &mut Files, command: Command) -> Option<(Command, Option<FileBytes>)> {
+        let (Command::Play(sound, handle) | Command::Place(sound, handle, _)) = &command else {
+            return Some((command, None));
+        };
+        let Played::File { hash, .. } = &sound.what else {
+            return Some((command, None));
+        };
+        if handle.over(Instant::now()) {
+            return Some((command, None));
+        }
+        if let Some(bytes) = files.held(hash) {
+            return Some((command, Some(bytes)));
+        }
+        if let Some((_, waiting)) = files.reading.get_mut(hash) {
+            waiting.push(command);
+            return None;
+        }
+        let hash = hash.clone();
+        match self.read_apart(&hash) {
+            Ok(()) => {
+                files.reading.insert(hash, (Instant::now(), vec![command]));
+            }
+            Err(why) => warn!("a sound does not play: {why}"),
+        }
+        None
+    }
+
+    /// Reads the file `hash` on a thread of its own, which sends its bytes, or why they could not be read, back to
+    /// this device's thread as a command ([`Command::Read`]), whose plays wait for them meanwhile.
+    fn read_apart(&self, hash: &str) -> Result<(), String> {
+        let Some(back) = self.back.upgrade().map(|back| (*back).clone()) else {
+            return Err(format!(
+                "the sound `{hash}` is not read, as the sound device closes"
+            ));
+        };
+        let read = Arc::clone(&self.read);
+        let hash = hash.to_owned();
+        thread::Builder::new()
+            .name("sound-read".into())
+            .spawn(move || {
+                let bytes = read(&hash).map(FileBytes::from);
+                // INTENTIONAL: a device's thread that has ended plays nothing more, and drops the bytes here.
+                let _ = back.send(Command::Read(hash, bytes));
+            })
+            .map(drop)
+            .map_err(|error| format!("no thread starts to read a sound's file: {error}"))
+    }
+
+    /// Takes the bytes of the file `hash`, as its reading thread `read` them, into `files`, and runs the commands that
+    /// waited for them, in their order ([`Serving::run`]). A placed play whose beat has passed meanwhile plays late,
+    /// as the timeline starts one placed in time whose frame it has computed, and the log says how late; a file that
+    /// could not be read is said in the log once, for all the plays that waited for it.
+    fn deliver(
+        &self,
+        mixer: &mut dyn Mixer,
+        cued: (
+            &mpsc::Sender<Cued>,
+            (rodio::ChannelCount, rodio::SampleRate),
+        ),
+        files: &mut Files,
+        hash: String,
+        read: Result<FileBytes, String>,
+    ) {
+        let Some((began, waiting)) = files.reading.remove(&hash) else {
+            return;
+        };
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(why) => {
+                if !waiting.is_empty() {
+                    warn!("{} plays of a sound do not play: {why}", waiting.len());
+                }
+                return;
+            }
+        };
+        files.keep(&hash, &bytes);
+        let now = Instant::now();
+        debug!(
+            "the sound `{hash}` was read in {:.1} ms, and {} plays waited for it",
+            now.saturating_duration_since(began).as_secs_f64() * 1000.0,
+            waiting.len()
+        );
+        for command in waiting {
+            if let Command::Place(_, handle, placement) = &command
+                && placement.at < now
+                && !handle.over(now)
+            {
+                warn!(
+                    "a sound placed on a clock's beat plays {:.1} ms late: its file `{hash}` was still being read",
+                    now.saturating_duration_since(placement.at).as_secs_f64() * 1000.0
+                );
+            }
+            self.run(mixer, cued, command, Some(bytes.clone()));
+        }
+    }
+
+    /// Runs `command`, a play or a placed play, with `bytes`, its file's when it plays one.
+    fn run(
+        &self,
+        mixer: &mut dyn Mixer,
+        (cue, format): (
+            &mpsc::Sender<Cued>,
+            (rodio::ChannelCount, rodio::SampleRate),
+        ),
+        command: Command,
+        bytes: Option<FileBytes>,
+    ) {
+        match command {
+            Command::Play(sound, handle) => self.start(mixer, bytes, &sound, handle),
+            Command::Place(sound, handle, placement) => {
+                self.place(cue, bytes, (&sound, format), handle, placement);
+            }
+            Command::Close | Command::Read(..) => {}
+        }
+    }
+
+    /// Starts `sound` on `mixer`, its file's `bytes` given; one whose sound has ended or been stopped by now does not
     /// start ([`Handle::over`]).
-    fn start(&self, mixer: &mut dyn Mixer, files: &mut Files, sound: &Playable, handle: Handle) {
+    fn start(
+        &self,
+        mixer: &mut dyn Mixer,
+        bytes: Option<FileBytes>,
+        sound: &Playable,
+        handle: Handle,
+    ) {
         if handle.over(Instant::now()) {
             debug!(
                 "a sound that ended or was stopped before the device could play it does not play late"
@@ -1734,7 +1901,7 @@ impl Serving {
             Played::Chime(_) => None,
             Played::File { .. } | Played::Tone(_) => self.wake.clone(),
         };
-        match source(files, &self.read, sound) {
+        match source(bytes, sound) {
             Ok(source) => mixer.add(Stoppable::new(source, handle, wake)),
             Err(why) => warn!("a sound does not play: {why}"),
         }
@@ -1742,13 +1909,13 @@ impl Serving {
 }
 
 impl Serving {
-    /// Hands `sound`, its file from `files`, to the timeline through `cue`, as its `placement` says, converted here to
-    /// the device's `format`, its channels and its sample rate, so that the timeline builds nothing as it plays; one
+    /// Hands `sound`, its file's `bytes` given, to the timeline through `cue`, as its `placement` says, converted here
+    /// to the device's `format`, its channels and its sample rate, so that the timeline builds nothing as it plays; one
     /// stopped by now, or whose time has ended, is not handed on ([`Handle::over`]).
     fn place(
         &self,
         cue: &mpsc::Sender<Cued>,
-        files: &mut Files,
+        bytes: Option<FileBytes>,
         (sound, (channels, rate)): (&Playable, (rodio::ChannelCount, rodio::SampleRate)),
         handle: Handle,
         placement: Placement,
@@ -1757,7 +1924,7 @@ impl Serving {
             debug!("a placed sound that was taken back before the device took it does not play");
             return;
         }
-        match source(files, &self.read, sound) {
+        match source(bytes, sound) {
             Ok(source) => {
                 let source = rodio::source::UniformSourceIterator::new(
                     Stoppable::new(source, handle.clone(), self.wake.clone()),
@@ -1776,37 +1943,82 @@ impl Serving {
     }
 }
 
-/// The files the device's sounds play, by their hashes: each read from the store once for all the sounds that play it
-/// at once, which share its bytes, and let go when the last of them ends.
+/// A sound's file as the sounds that play it share it: the one buffer its reading thread read it into, which every
+/// decoder that plays it reads through a cursor of its own, so that a file of 256 MiB is held once, never copied, while
+/// it plays.
+#[derive(Clone)]
+struct FileBytes(Arc<Vec<u8>>);
+
+impl From<Vec<u8>> for FileBytes {
+    /// The bytes `read`, shared as they are, without a copy.
+    fn from(read: Vec<u8>) -> Self {
+        Self(Arc::new(read))
+    }
+}
+
+impl AsRef<[u8]> for FileBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// The files the device's sounds play, by their hashes (canvas #60): each read from the store once for all the sounds
+/// that play it at once, which share its bytes, and let go when the last of them ends; and the files being read, each
+/// on a thread of its own ([`Serving::read_apart`]), with the commands that wait for its bytes, in their order, and the
+/// instant its read began. Only the commands of a file being read wait for it: every other command goes on at once,
+/// so that a file of 256 MiB, which takes a tenth of a second or more to read and check against its hash, never
+/// holds up a cue placed on another beat, a chime, or another sound.
 #[derive(Default)]
-struct Files(HashMap<String, Weak<[u8]>>);
+struct Files {
+    held: HashMap<String, Weak<Vec<u8>>>,
+    reading: HashMap<String, (Instant, Vec<Command>)>,
+}
 
 impl Files {
-    /// The bytes of the file `hash`, shared with the sounds that play it, or read with `read` when none does.
-    fn get(&mut self, hash: &str, read: &ReadFile) -> Result<Arc<[u8]>, String> {
-        if let Some(bytes) = self.0.get(hash).and_then(Weak::upgrade) {
-            return Ok(bytes);
+    /// The bytes of the file `hash`, when a sound that plays it holds them.
+    fn held(&self, hash: &str) -> Option<FileBytes> {
+        self.held.get(hash).and_then(Weak::upgrade).map(FileBytes)
+    }
+
+    /// Keeps a weak handle of `bytes`, the file `hash`'s, for the plays of it that come while a sound holds them, and
+    /// lets go of those of files no sound holds any longer.
+    fn keep(&mut self, hash: &str, bytes: &FileBytes) {
+        self.held.retain(|_, held| held.strong_count() > 0);
+        self.held.insert(hash.to_owned(), Arc::downgrade(&bytes.0));
+    }
+
+    /// Drops the commands that wait for a file and whose sounds are over by `now` ([`Handle::over`]); the files' reads
+    /// go on, and their bytes go to the commands that come for them after.
+    fn forget_over(&mut self, now: Instant) {
+        for (_, waiting) in self.reading.values_mut() {
+            waiting.retain(|command| match command {
+                Command::Play(_, handle) | Command::Place(_, handle, _) => !handle.over(now),
+                Command::Close | Command::Read(..) => false,
+            });
         }
-        self.0.retain(|_, held| held.strong_count() > 0);
-        let bytes: Arc<[u8]> = read(hash)?.into();
-        self.0.insert(hash.to_owned(), Arc::downgrade(&bytes));
-        Ok(bytes)
+    }
+
+    /// How many commands wait for their files' bytes.
+    fn waiting(&self) -> usize {
+        self.reading
+            .values()
+            .map(|(_, waiting)| waiting.len())
+            .sum()
     }
 }
 
 /// The source that plays `sound`, made as it plays, at a gain of 1, as its handle gives the gain
-/// ([`Stoppable`]): a file's bytes from `files`, decoded as it plays, from the start again each time it ends while it
-/// loops ([`decoder`]); a tone ([`ToneSource`]); or a chime's notes ([`ChimeSource`]).
+/// ([`Stoppable`]): a file's `bytes`, decoded as it plays, from the start again each time it ends while it loops
+/// ([`decoder`]); a tone ([`ToneSource`]); or a chime's notes ([`ChimeSource`]).
 fn source(
-    files: &mut Files,
-    read: &ReadFile,
+    bytes: Option<FileBytes>,
     sound: &Playable,
 ) -> Result<Box<dyn rodio::Source + Send>, String> {
     Ok(match &sound.what {
         Played::Tone(tone) => Box::new(ToneSource::new(tone, 1.0, sound.looped)),
         Played::Chime(kind) => Box::new(ChimeSource::new(*kind)),
         Played::File { hash, format } => {
-            let bytes = files.get(hash, read)?;
+            let bytes = bytes.ok_or_else(|| format!("the sound `{hash}` came without its file"))?;
             decoder(bytes, *format, sound.looped)
                 .map_err(|why| format!("the sound `{hash}` does not decode: {why}"))?
         }
@@ -1833,7 +2045,7 @@ fn panic_words(payload: &(dyn std::any::Any + Send)) -> String {
 /// The decoder of a file `bytes` of `format`, which loops when `looped`, built so that a decoder that panics as it is
 /// built is an error, and leaves the thread that builds it running.
 fn decoder(
-    bytes: Arc<[u8]>,
+    bytes: FileBytes,
     format: SoundFormat,
     looped: bool,
 ) -> Result<Box<dyn rodio::Source + Send>, String> {
@@ -1861,8 +2073,9 @@ fn decoder(
 /// decodes as the canvas will play it: its decoder, the one that plays it, built, its first sample read, and its
 /// sample rate and channels those of `facts`, as a put of a sound checks it, so that a file whose header reads and
 /// whose samples do not, or that its decoder reads otherwise than its header, is refused then, [`Code::BadContent`].
-/// A decoder that panics is a refusal too, and the call that put the sound is answered.
-pub fn check_decodes(bytes: &[u8], facts: &SoundFacts) -> Result<(), Failure> {
+/// A decoder that panics is a refusal too, and the call that put the sound is answered. It takes the bytes, as the
+/// decoder reads from bytes of its own: a put of a sound of 256 MiB holds it once, never a copy beside it (canvas #60).
+pub fn check_decodes(bytes: Vec<u8>, facts: &SoundFacts) -> Result<(), Failure> {
     let not = |why: String| {
         Failure::new(
             Code::BadContent,
@@ -1872,7 +2085,7 @@ pub fn check_decodes(bytes: &[u8], facts: &SoundFacts) -> Result<(), Failure> {
     };
     let decoded = catch_unwind(AssertUnwindSafe(|| {
         let mut decoder = rodio::decoder::DecoderBuilder::new()
-            .with_data(Cursor::new(bytes.to_vec()))
+            .with_data(Cursor::new(bytes))
             .with_hint(hint(facts.format))
             .build()?;
         let channels = rodio::Source::channels(&decoder).get();
@@ -3523,7 +3736,7 @@ mod tests {
         assert_eq!(*format, Some(SoundFormat::Ogg));
         assert!((secs - 0.5).abs() < 0.01, "{secs}");
         assert_eq!((*rate, *channels), (Some(22_050), Some(1)));
-        assert!(check_decodes(ogg, &read_sound(ogg).unwrap()).is_ok());
+        assert!(check_decodes(ogg.to_vec(), &read_sound(ogg).unwrap()).is_ok());
     }
 
     #[test]
@@ -3541,7 +3754,7 @@ mod tests {
         let cut = &ogg[..first_page];
         let headed = read_sound(cut);
         let failure = match headed {
-            Ok(facts) => check_decodes(cut, &facts).unwrap_err(),
+            Ok(facts) => check_decodes(cut.to_vec(), &facts).unwrap_err(),
             Err(failure) => failure,
         };
         assert_eq!(failure.code, Code::BadContent);
@@ -3553,7 +3766,7 @@ mod tests {
             rate: 8000,
             channels: 1,
         };
-        let failure = check_decodes(&empty, &facts).unwrap_err();
+        let failure = check_decodes(empty, &facts).unwrap_err();
         assert_eq!(failure.code, Code::BadContent);
         assert!(
             failure.message.contains("does not decode"),
@@ -3658,7 +3871,7 @@ mod tests {
             let file = hidden_fmt(rate);
             let facts = read_sound(&file).unwrap();
             assert_eq!((facts.rate, facts.channels), (8000, 1), "the header walk");
-            let failure = check_decodes(&file, &facts).unwrap_err();
+            let failure = check_decodes(file.clone(), &facts).unwrap_err();
             assert_eq!(failure.code, Code::BadContent);
             assert!(
                 failure.message.contains(says),
@@ -4037,6 +4250,97 @@ mod tests {
         assert_eq!(reads.load(Ordering::Relaxed), 2);
         device.close();
         assert_eq!(next_seen(&saw), Seen::Closed);
+    }
+
+    #[test]
+    fn a_file_slow_to_read_holds_up_no_other_play_nor_a_cue_and_a_cue_of_it_plays_late_rather_than_never()
+     {
+        let (opener, _, _, saw, _) = fake(false);
+        let timeline = Arc::clone(&opener.timeline);
+        // A reader that holds the file's bytes until the test lets it go, as a disk does with a file of 256 MiB.
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let bytes = wav(1, 8000, 16, 800);
+        let read: ReadFile = {
+            let reads = Arc::clone(&reads);
+            Arc::new(move |_: &str| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                released
+                    .lock()
+                    .unwrap()
+                    .recv()
+                    .map_err(|_| "the test ended".to_owned())?;
+                Ok(bytes.clone())
+            })
+        };
+        let mut device = Device::with_opener(read, Arc::new(opener), None);
+        let far = Instant::now() + Duration::from_secs(3600);
+        let file = Playable {
+            what: Played::File {
+                hash: "0e7d91c4b2f35a6819e2d3c4b5a69788".to_owned(),
+                format: SoundFormat::Wav,
+            },
+            looped: false,
+            volume: 1.0,
+        };
+
+        // A play of the file, whose read waits; a cue of a click placed ahead; a cue of the file itself, on a beat
+        // that passes while it is read; and a click at once.
+        device.play(file.clone(), Handle::new(0.25, Some(far)), Instant::now());
+        device.place(
+            click(),
+            Handle::new(1.0, Some(far + Duration::from_secs(1))),
+            Placement {
+                at: far,
+                placed: Instant::now(),
+                replaces: None,
+            },
+        );
+        let beat = Instant::now();
+        device.place(
+            file.clone(),
+            Handle::new(0.75, Some(far)),
+            Placement {
+                at: beat,
+                placed: beat,
+                replaces: None,
+            },
+        );
+        device.play(click(), Handle::new(0.5, Some(far)), Instant::now());
+
+        // The click plays, and the cue reaches the timeline, before its beat, while the file is still being read.
+        assert_eq!(next_seen(&saw), Seen::Added(0.5));
+        let mut held = timeline
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the device has a timeline");
+        let samples: Vec<f32> = held.by_ref().take(64).collect();
+        assert!(samples.iter().all(|sample| *sample == 0.0));
+        assert_eq!(held.held(), (1, 0), "the click's cue waits for its beat");
+        // The file read, its play starts, and its cue too, late, rather than never; the file was read once for both.
+        release.send(()).unwrap();
+        assert_eq!(next_seen(&saw), Seen::Added(0.25));
+        device.play(click(), Handle::new(0.125, Some(far)), Instant::now());
+        assert_eq!(next_seen(&saw), Seen::Added(0.125));
+        let _: Vec<f32> = held.by_ref().take(64).collect();
+        let (waiting, playing) = held.held();
+        assert_eq!(
+            waiting + playing,
+            2,
+            "both cues on the timeline: {:?}",
+            held.held()
+        );
+        assert_eq!(device.dropped_late(), 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 1, "read once");
+        device.close();
+        assert_eq!(next_seen(&saw), Seen::Closed);
+        // The bytes a reading thread hands over are the ones the sounds share, never copied.
+        let read = wav(1, 8000, 16, 8);
+        let at = read.as_ptr();
+        let shared = FileBytes::from(read);
+        assert_eq!(shared.clone().as_ref().as_ptr(), at);
     }
 
     /// The marks of a clock in `epoch` at `timing`, never cut.

@@ -1153,6 +1153,8 @@ mod tests {
             time: 1_765_400_000.125,
             item: Some(id("photo")),
             point: Some([240, 160]),
+            at: None,
+            node: None,
             to: None,
             text: text.into(),
             event: None,

@@ -1093,7 +1093,7 @@ mod tests {
         cue(&mut boards, &mut events, secs(start, 1.2));
 
         let page = events.page(&s1, 0, None);
-        // Each send as (by, what, clock, at, when).
+        // Each send as (by, what, clock, beat, when).
         type Sent = (By, String, Option<String>, Option<f64>, Option<String>);
         let sent: Vec<Sent> = page
             .events
@@ -1102,6 +1102,7 @@ mod tests {
                 EventKind::Send {
                     what,
                     clock,
+                    beat,
                     at,
                     when,
                     ..
@@ -1109,7 +1110,10 @@ mod tests {
                     event.by,
                     what.to_string(),
                     clock.as_ref().map(ToString::to_string),
-                    *at,
+                    {
+                        assert_eq!(*at, None, "a cue's send has a beat and no point");
+                        *beat
+                    },
                     when.as_ref().map(ToString::to_string),
                 ),
                 other => panic!("{other:?}"),
@@ -1566,6 +1570,7 @@ mod tests {
                 point: None,
                 shape: None,
                 link: None,
+                picked: None,
             },
             actions: serde_json::from_value(json!([
                 {"clock": "song", "seek": 0, "transport": "play"},

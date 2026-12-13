@@ -30,23 +30,28 @@ use symbios_canvas_protocol::{
 
 use crate::boards::{Boards, Source};
 use crate::events::{EventLog, Happened};
+use crate::picks::Picked;
 
 /// What set a list of actions off, as the events its `send`s record say it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Trigger {
-    /// An item's `do`, or a link of it: the item, the words the person saw on it, where on an image the click fell, and
-    /// the link whose span was clicked.
+    /// An item's `do`, or a link of it: the item, the words the person saw on it, where on an image, a drawing or a
+    /// scene the click fell, what on a scene it hit, and the link whose span was clicked.
     Item {
         /// The item.
         item: Id,
         /// A button's or a field's label, or another item's title; none when it shows none.
         label: Option<String>,
-        /// Where a click on an image fell, `[x, y]` in the stored image's own pixels from its top left, or on a
-        /// drawing, in its units; none for a click beside the image or the drawing, and for every other item.
+        /// Where a click on an image fell, `[x, y]` in the stored image's own pixels from its top left, on a drawing,
+        /// in its units, or on a scene, on the surface it hit in the scene's metres; none for a click beside the
+        /// image, the drawing or the scene, for one on a scene that hit nothing, and for every other item.
         point: Option<Point>,
         /// The shape of a drawing a click fell on, by its id or its innermost group's; none for a click on no shape
         /// with one, and for every other item.
         shape: Option<Id>,
+        /// What a click on a scene hit besides where (canvas #23): the node, the point in its space, the normal and
+        /// the glTF mesh's name; none for every other click.
+        picked: Option<Picked>,
         /// The link of a styled text whose span was clicked, which runs its actions in place of the item's `do`; none
         /// for the `do`. Its words are `label`.
         link: Option<Id>,
@@ -249,6 +254,7 @@ pub fn perform(
                             point,
                             shape,
                             link,
+                            ..
                         } => (
                             Some(item.clone()),
                             label.clone(),
@@ -286,7 +292,17 @@ pub fn perform(
                             Some((clock.clone(), *at)),
                         ),
                     };
-                    let (clock, at) = cue.unzip();
+                    let (clock, beat) = cue.unzip();
+                    let picked = match &run.trigger {
+                        Trigger::Item {
+                            picked: Some(picked),
+                            ..
+                        } => Some(picked.clone()),
+                        _ => None,
+                    };
+                    let at = picked
+                        .as_ref()
+                        .and_then(|picked| picked.at.map(Box::new));
                     events.append(
                         session,
                         board,
@@ -298,10 +314,16 @@ pub fn perform(
                             label,
                             point,
                             shape,
+                            node: picked.as_ref().and_then(|picked| picked.node.clone()),
+                            normal: picked.as_ref().map(|picked| Box::new(picked.normal)),
+                            mesh: picked
+                                .and_then(|picked| picked.mesh)
+                                .map(String::into_boxed_str),
                             link,
                             key,
                             when,
                             clock,
+                            beat,
                             at,
                         },
                     );
@@ -690,6 +712,7 @@ mod tests {
                 label: Some("Note".into()),
                 point: Some(Point::Pixel([12, 34])),
                 shape: None,
+                picked: None,
             },
             json!([
                 {"step": "count"},
@@ -719,9 +742,13 @@ mod tests {
                 label: Some("Note".into()),
                 point: Some(Point::Pixel([12, 34])),
                 shape: None,
+                node: None,
+                normal: None,
+                mesh: None,
                 key: None,
                 when: None,
                 clock: None,
+                beat: None,
                 at: None,
             }
         );

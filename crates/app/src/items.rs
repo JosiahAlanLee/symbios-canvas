@@ -14,7 +14,7 @@ use symbios_canvas_protocol::track::{self, Listed, Track, Transition};
 use symbios_canvas_protocol::{
     Change, Clocks, Code, Content, ContentHash, Failure, HeldContent, HeldItem, Id, ImageFormat,
     Item, Keys, Kind, MAX_BOARD_ITEMS, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
-    ModelFacts, Node, Problem, State, When, action_problems, board_costs_past,
+    MAX_PARTED_BYTES, ModelFacts, Node, Problem, State, When, action_problems, board_costs_past,
     board_decoded_failure, board_expression_problem, board_marks_problem, board_scenes_problem,
     clock_problems, clock_use_problems, control_problems, document_problems, doing_problems,
     live_problems, page_problems, read_code, read_draw, read_model, read_sound, read_styled,
@@ -125,7 +125,8 @@ impl ReadBack {
     /// model the call has not read yet are refused as a board past it is ([`board_decoded_failure`]), and no more
     /// is read: a board that holds the call's models would be refused anyway, and each model costs up to
     /// [`MAX_MODEL_DECODED`](symbios_canvas_protocol::scene::MAX_MODEL_DECODED) of reading and hashing its files,
-    /// which a call of many models would multiply.
+    /// which a call of many models would multiply. A model's file, and each file it names, is checked to hold at most
+    /// [`MAX_PARTED_BYTES`] before it is read.
     fn model(&mut self, store: &Store, hash: &ContentHash) -> Result<ModelFacts, Failure> {
         if let Some(found) = self.1.get(hash) {
             return found.clone();
@@ -133,20 +134,14 @@ impl ReadBack {
         if self.2 > MAX_BOARD_DECODED {
             return Err(board_decoded_failure(self.2));
         }
-        let found = store
-            .get(hash.as_str())
-            .map_err(|error| not_in_store(hash, &error))
+        // A model's file is a content put in parts (canvas #60), and its length is checked before it is read.
+        let found = within(store, hash, MAX_PARTED_BYTES, "the model", MODEL_HINT)
+            .and_then(|()| {
+                store
+                    .get(hash.as_str())
+                    .map_err(|error| not_in_store(hash, &error))
+            })
             .and_then(|bytes| {
-                if bytes.len() > MAX_CONTENT_BYTES {
-                    return Err(Failure::new(
-                        Code::TooLarge,
-                        format!(
-                            "the model `{hash}` holds {} bytes, past the cap of {MAX_CONTENT_BYTES}",
-                            bytes.len()
-                        ),
-                        "decimate it, or scale its textures down, until its GLB keeps to the cap",
-                    ));
-                }
                 read_model(&bytes, &mut |file: &ContentHash| model_file(store, file))
             });
         if !matches!(&found, Err(failure) if failure.code == Code::NoSuchContent) {
@@ -162,10 +157,28 @@ impl ReadBack {
     }
 }
 
+/// The hint of a model past the cap of a content put in parts.
+const MODEL_HINT: &str = "decimate it, or scale its textures down, until its file keeps to the cap";
+
 /// The file of the store `hash` that a model names by its store name, for [`read_model`]: none when the store lacks it
 /// or holds only a spoiled copy, so that the model is refused with what to put first; a file the store cannot read is
-/// [`Code::Io`].
+/// [`Code::Io`], and one past [`MAX_PARTED_BYTES`], the most a content put in parts holds, is refused before it is
+/// read.
 fn model_file(store: &Store, hash: &ContentHash) -> Result<Option<Vec<u8>>, Failure> {
+    match store.size(hash.as_str()) {
+        Ok(size) if size > MAX_PARTED_BYTES => {
+            return Err(past_cap(
+                "the model's file",
+                hash,
+                size,
+                MAX_PARTED_BYTES,
+                MODEL_HINT,
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(not_in_store(hash, &error)),
+    }
     match store.get(hash.as_str()) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error)
@@ -387,7 +400,7 @@ pub fn keep_document(
     problems.extend(action_problems(
         held_at.iter().map(|index| {
             let item = &items[*index];
-            (*index, &item.id, item.actions.as_slice(), &item.links)
+            (*index, &item.id, item.actions.as_slice(), item.lists())
         }),
         keys,
         when,
@@ -412,7 +425,7 @@ pub fn keep_document(
                 *index,
                 &item.id,
                 item.actions.as_slice(),
-                &item.links,
+                item.lists(),
                 &item.live,
                 control,
             )
@@ -436,7 +449,7 @@ pub fn keep_document(
                 *index,
                 &item.id,
                 item.actions.as_slice(),
-                &item.links,
+                item.lists(),
                 &item.live,
             )
         }),
@@ -480,7 +493,7 @@ pub fn keep_document(
                 *index,
                 &item.id,
                 item.actions.as_slice(),
-                &item.links,
+                item.lists(),
                 &item.live,
             )
         }),
@@ -539,6 +552,7 @@ fn motion_problems(
                 kind: item.content.kind(),
                 live: &item.live,
                 shapes: shapes.get(id),
+                scene: item.scene_of(),
             },
             None if given.contains(id) => track::Found::Unread,
             None => track::Found::Missing,
@@ -682,20 +696,18 @@ fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure
 /// ([`ReadBack::content`]). Nothing is written: a put keeps nothing it has not checked, but `content_put` keeps bytes
 /// of any kind, and only the item says what they are.
 fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Failure> {
+    // Its length first, from the disk, within the most its kind may hold (canvas #60), so that a content far past it,
+    // such as a model of 256 MiB named as a text, is never read.
+    let hint = if kind.most_bytes() > MAX_CONTENT_BYTES as u64 {
+        "show less at once: scale an image down, or shorten a sound"
+    } else {
+        "show less at once: split a text or a table over several items"
+    };
+    within(store, hash, kind.most_bytes(), "the content", hint)?;
     let bytes = store
         .get(hash.as_str())
         .map_err(|error| not_in_store(hash, &error))?;
     let size = count(bytes.len());
-    if bytes.len() > MAX_CONTENT_BYTES {
-        return Err(Failure::new(
-            Code::TooLarge,
-            format!(
-                "the content `{hash}` holds {} bytes, past the cap of {MAX_CONTENT_BYTES}",
-                bytes.len()
-            ),
-            "show less at once: scale an image down, or split a text or a table over several items",
-        ));
-    }
     let hash_text = hash.to_string();
     let content = match kind {
         // None comes here: a control has no `hash` to name a content by, as it holds none.
@@ -806,7 +818,7 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Fa
         // go beside them ([`keep_reading`]).
         Kind::Sound => {
             let facts = read_sound(&bytes)?;
-            check_decodes(&bytes, &facts)?;
+            check_decodes(bytes, &facts)?;
             HeldContent::Sound {
                 hash: Some(hash_text),
                 size: Some(size),
@@ -825,6 +837,33 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Fa
         content,
         links: Vec::new(),
     })
+}
+
+/// Whether the store's content `hash`, which `what` names, holds at most `most` bytes, as the disk says, before it is
+/// read: past it, [`Code::TooLarge`] with `hint`; one the store lacks, [`Code::NoSuchContent`].
+fn within(
+    store: &Store,
+    hash: &ContentHash,
+    most: u64,
+    what: &str,
+    hint: &str,
+) -> Result<(), Failure> {
+    let size = store
+        .size(hash.as_str())
+        .map_err(|error| not_in_store(hash, &error))?;
+    if size > most {
+        return Err(past_cap(what, hash, size, most, hint));
+    }
+    Ok(())
+}
+
+/// The failure of the store's content `hash`, which `what` names, that holds `size` bytes, past `most`, with `hint`.
+fn past_cap(what: &str, hash: &ContentHash, size: u64, most: u64, hint: &str) -> Failure {
+    Failure::new(
+        Code::TooLarge,
+        format!("{what} `{hash}` holds {size} bytes, past the cap of {most}"),
+        hint,
+    )
 }
 
 /// The failure for a content the store could not give back.
@@ -1218,6 +1257,124 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_picture_past_one_calls_cap_is_held_from_the_store_and_each_kind_past_its_own_cap_is_refused_unread()
+     {
+        let dir = TestDir::new("keep-parted");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        // A PNG of 3 by 2 pixels made past 16 MiB by a private chunk the decoder passes over, as a picture put in parts
+        // (canvas #60) may be.
+        let small = png(3, 2);
+        let mut chunk = b"skIp".to_vec();
+        chunk.resize(4 + MAX_CONTENT_BYTES + 1024, 7);
+        let crc = crc32(&chunk);
+        let mut large = small[..33].to_vec();
+        large.extend_from_slice(&u32::try_from(chunk.len() - 4).unwrap().to_be_bytes());
+        large.extend_from_slice(&chunk);
+        large.extend_from_slice(&crc.to_be_bytes());
+        large.extend_from_slice(&small[33..]);
+        let picture = store.put(&large).unwrap();
+
+        let held = keep(&store, &by_hash(Kind::Image, &picture, None)).unwrap();
+
+        assert_eq!(
+            held.content,
+            HeldContent::Image {
+                hash: picture.to_string(),
+                format: ImageFormat::Png,
+                size: large.len() as u64,
+                width: 3,
+                height: 2,
+                alt: None,
+            }
+        );
+        // A text as long is past a text's cap, and refused by its length before it is read: a copy the disk spoiled
+        // would be told as lacking if it were read.
+        let text = store.put(&vec![b'x'; large.len()]).unwrap();
+        std::fs::write(store.dir().join(text.as_str()), vec![b'y'; large.len()]).unwrap();
+        let refused = keep(&store, &by_hash(Kind::Text, &text, None)).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message),
+            (
+                Code::TooLarge,
+                format!(
+                    "the content `{text}` holds {} bytes, past the cap of {MAX_CONTENT_BYTES}",
+                    large.len()
+                )
+            )
+        );
+        // A file past what a content put in parts holds, which no put makes, is refused unread as a picture, a sound
+        // and a model alike: a file of holes, which takes no room on the disk.
+        let past = ContentHash::of(b"past every cap");
+        std::fs::File::create(store.dir().join(past.as_str()))
+            .unwrap()
+            .set_len(MAX_PARTED_BYTES + 1)
+            .unwrap();
+        for kind in [Kind::Image, Kind::Sound] {
+            let refused = keep(&store, &by_hash(kind, &past, None)).unwrap_err();
+            assert_eq!(refused.code, Code::TooLarge, "{kind:?}");
+            assert!(
+                refused
+                    .message
+                    .ends_with(&format!("past the cap of {MAX_PARTED_BYTES}")),
+                "{refused:?}"
+            );
+        }
+        let refused = ReadBack::default().model(&store, &past).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.message),
+            (
+                Code::TooLarge,
+                format!(
+                    "the model `{past}` holds {} bytes, past the cap of {MAX_PARTED_BYTES}",
+                    MAX_PARTED_BYTES + 1
+                )
+            )
+        );
+    }
+
+    #[test]
+    fn a_file_beside_a_gltf_past_what_a_content_put_in_parts_holds_is_refused_by_its_length_unread()
+    {
+        let dir = TestDir::new("keep-model-file-past");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        // A file of holes, which takes no room on the disk, past what a content put in parts holds, under the name the
+        // glTF gives its buffer: no put makes one, and read, it would be told as a spoiled copy, lacking.
+        let past = ContentHash::of(b"a file beside, past every cap");
+        std::fs::File::create(store.dir().join(past.as_str()))
+            .unwrap()
+            .set_len(MAX_PARTED_BYTES + 1)
+            .unwrap();
+        let gltf = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                           "min": [0, 0, 0], "max": [0, 0, 0]}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+            "buffers": [{"byteLength": 36, "uri": format!("{past}.bin")}]
+        })
+        .to_string()
+        .into_bytes();
+        let model = store.put(&gltf).unwrap();
+
+        let refused = ReadBack::default().model(&store, &model).unwrap_err();
+
+        assert_eq!(
+            (refused.code, refused.message),
+            (
+                Code::TooLarge,
+                format!(
+                    "the model's file `{past}` holds {} bytes, past the cap of {MAX_PARTED_BYTES}",
+                    MAX_PARTED_BYTES + 1
+                )
+            )
+        );
+        assert_eq!(refused.hint, MODEL_HINT);
+    }
+
+    #[test]
     fn a_content_named_by_its_hash_is_read_from_the_store_and_held_as_a_put_of_it_would_be() {
         let dir = TestDir::new("keep-by-hash");
         let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
@@ -1557,9 +1714,9 @@ pub(crate) mod tests {
      {
         let dir = TestDir::new("items-document-decoded");
         let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
-        // A file of 200 KiB that each model names in a thousand buffers: about 195 MiB a model as the loader reads it,
-        // so that two models keep within a board's 512 MiB and three pass it.
-        let bin = vec![0_u8; 200 * 1024];
+        // A file of 800 KiB that each model names in a thousand buffers: about 781 MiB a model as the loader reads it,
+        // so that two models keep within a board's 2 GiB and three pass it.
+        let bin = vec![0_u8; 800 * 1024];
         let bin_hash = store.put(&bin).unwrap();
         let model = |name: &str| -> Vec<u8> {
             serde_json::json!({

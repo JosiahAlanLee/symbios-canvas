@@ -3,7 +3,8 @@
 //!
 //! - A stage is a root entity on a render layer of its own, which it hands down to all it holds as they spawn
 //!   (`Propagate<RenderLayers>`): an entity for each node, under its group's, a group's holding its nodes; a glTF
-//!   instance of each model, loaded from the canvas's store through the asset source `store` ([`register_source`]);
+//!   instance of each model, whose file is loaded whole from the canvas's store through the asset source `store`
+//!   ([`register_source`]), once, its scene and its animations' clips held as its parts ([`Model`]);
 //!   each solid of a mesh and a material that every stage shares, one for each shape and size and one for each colour
 //!   and surface; the scene's lights, or the neutral sun when it has none; and the ground, which receives shadows and
 //!   casts none. Beside it, a 3D camera on the same layer renders into an image of the item's size in pixels, before
@@ -24,14 +25,15 @@
 //! - A pass gives each scene's camera as its numbers stand in the pass: the values of the board's state it names, and
 //!   the person's turn of the rest ([`crate::controls::Controls::scene`]). After the window's pass, [`follow`] gives a
 //!   view drawn before another view's turn of the values both name those values, so that the two turn together in the
-//!   frame. A snapshot poses its own stages from its page's values, or each moment's, and the window's stay as they
-//!   are.
+//!   frame, and their nodes that name them move together. A snapshot poses its own stages from its page's values, or
+//!   each moment's, and the window's stay as they are.
 //! - A change of a node's `move`, `turn` or `scale`, or of a light's `aim`, any node's inside its groups, moves its
-//!   entity in place, and the ground with what the scene shows, and nothing loads again. A change of the ambient
-//!   light, the tonemapping, the background or the camera changes the camera alone. Any other change, and a change of
-//!   theme, which shades the colours a scene names, builds the stage anew: its camera stays idle while the new models
-//!   load, and the pass draws the last picture meanwhile, unless the image was made anew at another size, which leaves
-//!   it blank, "loading".
+//!   entity in place, and the ground with what the scene shows, and nothing loads again: the picking is found again
+//!   from every entity, the ground's included, on the copies of the meshes it has. A change of the ambient light,
+//!   the tonemapping, the background or the camera changes the camera alone. Any other change, and a change of theme,
+//!   which shades the colours a scene names, builds the stage anew: its camera stays idle while the new models load,
+//!   and the pass draws the last picture meanwhile, unless the image was made anew at another size, which leaves it
+//!   blank, "loading".
 //! - A new size, as the window or the layout changes, makes the image anew at it. A stage whose picture was whole and
 //!   whose models are there renders it in the same frame, before egui paints it, and the pass draws it meanwhile, as
 //!   the window shows no "loading" while it is resized; a stage whose models load is blank at its new size, "loading".
@@ -47,6 +49,27 @@
 //!   out of sight: its camera renders nothing, its settling and its models' loading wait until the window draws it
 //!   again, and it keeps the views busy only once it is drawn. A picture's stages go on every frame, and each keeps
 //!   the views busy while the picture lasts.
+//! - Each node entity carries the node's id when it has one ([`NodeId`]), and each stage keeps what a click on its view
+//!   can hit ([`Picking`]), built from its entities once its models are there, and again as its nodes move: each mesh
+//!   entity's surface in the scene's space, with the innermost node with an id round it, the ground's without one. A
+//!   model's meshes live in the render world alone, so each mesh the render world would take whole is copied first,
+//!   its positions and indices, in the frame it comes ([`copy_meshes`]); the canvas's own solids keep theirs in the
+//!   main world, and are copied as a stage first picks them. A large copy builds its hierarchy on another thread
+//!   ([`PickMesh::shared`]); while one of a stage's is still to come, the stage keeps the views busy, and a picture
+//!   waits for it, so that the pins of its notes are placed. The pass that draws a view gets the picking with the
+//!   stage's picture, while it is that of the scene the pass draws ([`want`]).
+//! - What the board moves of a scene (canvas #56), the values of the board's state its nodes' fields name, the tracks
+//!   on its nodes and the time of its models' animations, comes with each pass as [`Moves`], worked out by the pass
+//!   ([`crate::controls::Controls::scene`]). A stage applies them only where they changed since the last: the
+//!   transforms of the nodes' entities, a light's strength and colour, and each animation's player, seeked to the
+//!   clock's position and paused, so that a snapshot of a moment poses it exactly. Nothing loads, no mesh is copied
+//!   and no hierarchy is built again: the picking is placed anew from where each surface stands under its node
+//!   ([`Anchor`]), its model's parts at rest, so a click picks an animated model's rest pose. The ground and the
+//!   framing stay as the scene was put. A view renders while what moves it changes, and rests otherwise. A pass gets
+//!   the picking as the last sync left it, so while nodes move, a click and a pin take them where they stood a frame
+//!   before; a snapshot settles first. An animation's clip comes with its model's one load, and the stage is ready
+//!   only once it is there; one whose clip's length is not known yet is not sought, and is sought again in each frame,
+//!   its stage busy meanwhile ([`seek`]).
 //! - The scenes the passes of a frame drew are staged first, then the stages of the window whose item, board or
 //!   session went, or that it has not drawn for [`KEPT_FOR`], go; then, while the window keeps more than
 //!   [`KEPT_STAGES`] stages or more than [`KEPT_PIXELS`] pixels in their images, the one it drew longest ago goes. A
@@ -58,22 +81,25 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use bevy::app::{HierarchyPropagatePlugin, Propagate, PropagateSet};
+use bevy::app::{AnimationSystems, HierarchyPropagatePlugin, Propagate, PropagateSet};
 use bevy::asset::io::{
     AssetReader, AssetReaderError, AssetSourceBuilder, PathStream, Reader, VecReader,
 };
-use bevy::asset::{LoadState, RecursiveDependencyLoadState, RenderAssetUsages};
+use bevy::asset::{
+    AssetEventSystems, AssetLoadError, LoadState, RecursiveDependencyLoadState, RenderAssetUsages,
+};
 use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
 use bevy::camera::{CameraUpdateSystems, ClearColorConfig, ImageRenderTarget, RenderTarget};
 use bevy::diagnostic::FrameCount;
 use bevy::ecs::schedule::{IntoScheduleConfigs, ScheduleConfigs};
 use bevy::ecs::system::ScheduleSystem;
-use bevy::gltf::{GltfAssetLabel, GltfLoaderSettings};
+use bevy::gltf::{Gltf, GltfLoaderSettings, GltfMeshName};
 use bevy::light::cluster::GlobalClusterSettings;
 use bevy::light::{
     AmbientLight, CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLight,
     NotShadowCaster, PointLight, SpotLight,
 };
+use bevy::math::Affine3A;
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     Extent3d, PipelineCache, TextureDimension, TextureFormat, TextureUsages,
@@ -83,13 +109,14 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 use bevy::transform::TransformSystems;
 use bevy::world_serialization::{WorldAsset, WorldAssetRoot, WorldInstance, WorldInstanceSpawner};
 use bevy_egui::{EguiPostUpdateSet, EguiTextureHandle, EguiUserTextures, egui};
-use symbios_canvas_protocol::scene::{self, Pose};
+use symbios_canvas_protocol::scene::{self, Pose, Triple};
 use symbios_canvas_protocol::{
-    CameraAt, CameraField, Ground, HeldContent, Id, LightKind, ModelFacts, NodeGeometry, Scene,
-    SceneNode, State, StateValue,
+    CameraAt, CameraField, CameraValue, Ground, HeldContent, Id, ImageFormat, LightKind,
+    ModelFacts, ModelFile, NodeGeometry, Scene, SceneNode, State, StateValue,
 };
 
 use crate::boards::Boards;
+use crate::picks::{self, PickMesh, Picking, Sides, Surface};
 use crate::store::Store;
 
 /// The name of the asset source that serves the canvas's store: `store://<hash>.glb`, and the files a glTF names by
@@ -184,8 +211,11 @@ fn model_hash(path: &Path) -> Option<&str> {
 }
 
 impl AssetReader for StoreReader {
+    /// The file `path` names, read whole from the store; each read is said in the log, so that a load that reads a
+    /// model's file again shows (canvas #56).
     async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
         let hash = model_hash(path).ok_or_else(|| AssetReaderError::NotFound(path.to_owned()))?;
+        info!("the store serves {} to a load", path.display());
         match self.0.get(hash) {
             Ok(bytes) => Ok(VecReader::new(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -226,7 +256,8 @@ pub fn plugin(app: &mut App) {
             ..Views::default()
         })
         .add_systems(Startup, cluster_by_layer)
-        .add_systems(PostUpdate, in_order(sync));
+        .add_systems(PostUpdate, in_order(sync))
+        .add_systems(PostUpdate, copy_meshes.after(AssetEventSystems));
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
             .insert_resource(RenderedNote(note))
@@ -244,14 +275,15 @@ fn cluster_by_layer(settings: Option<ResMut<GlobalClusterSettings>>) {
 }
 
 /// Where [`sync`] runs in `PostUpdate`: after egui's passes, which note the scenes they drew, and before the
-/// transforms propagate, the cameras update and the stages' layers are handed down, so that the frame that moved a
-/// camera renders it, from where it was moved to.
+/// animations pose their targets, the transforms propagate, the cameras update and the stages' layers are handed down,
+/// so that the frame that moved a camera or seeked an animation renders it, from where it was moved to.
 fn in_order<M>(
     system: impl IntoScheduleConfigs<ScheduleSystem, M>,
 ) -> ScheduleConfigs<ScheduleSystem> {
     system
         .after(EguiPostUpdateSet::EndPass)
         .before(TransformSystems::Propagate)
+        .before(AnimationSystems)
         .before(CameraUpdateSystems)
         .before(PropagateSet::<RenderLayers>::default())
 }
@@ -319,45 +351,133 @@ pub enum Showing {
     Failed(String),
 }
 
-/// A scene a pass drew: the stage's key, its content, its camera's numbers as the pass has them, its size in pixels,
-/// the colour behind it when it gives none and whether the pass draws in the dark theme, which shades a background
-/// named by its colour.
+/// A scene a pass drew: the stage's key, its content, its camera's numbers as the pass has them, what the board moves
+/// of its nodes (canvas #56), the values of the board's state its camera's fields and its nodes' fields name, its size
+/// in pixels, the colour behind it when it gives none and whether the pass draws in the dark theme, which shades a
+/// background named by its colour.
 struct Wanted {
     key: ViewKey,
     content: Option<Arc<HeldContent>>,
     camera: CameraAt,
+    moves: Option<Arc<Moves>>,
     follows: Vec<(CameraField, Id)>,
+    node_follows: Vec<(usize, NodeField, Id)>,
     pixels: [u32; 2],
     behind: [u8; 3],
     dark: bool,
+}
+
+/// A number of a node's fields that names a value of the board's state (canvas #56): a component of its `move` or its
+/// `turn`, its `scale` along an axis, or a light's `strength`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeField {
+    /// Its `move` along x, y or z.
+    At(usize),
+    /// Its `turn` about x, y or z.
+    Turn(usize),
+    /// Its `scale` along x, y or z.
+    Scale(usize),
+    /// A light's `strength`.
+    Strength,
+}
+
+impl NodeField {
+    /// Sets the field of `moved` to `number`, held to what a put lets it give, as a node's field reads the state
+    /// ([`SceneNode::place_with`] and the others).
+    fn set(self, moved: &mut NodeMove, number: f64) {
+        match self {
+            Self::At(axis) => moved.at[axis] = scene::held_number(number, 0.0),
+            Self::Turn(axis) => moved.turn[axis] = scene::held_number(number, 0.0),
+            Self::Scale(axis) => moved.scale[axis] = scene::held_scale(number),
+            Self::Strength => moved.strength = scene::held_strength(number),
+        }
+    }
+}
+
+/// The values of the board's state the fields of `nodes` name, each with its node's place in [`Moves`], in the order
+/// [`scene::walk_nodes`] visits them, and the field it moves: a name a `turn` gives as one number turns about y, and
+/// one a `scale` gives as one number scales along each axis.
+fn node_follows(nodes: &[SceneNode]) -> Vec<(usize, NodeField, Id)> {
+    let mut found = Vec::new();
+    let mut place = 0;
+    scene::walk_nodes(nodes, &mut |node| {
+        let mut name = |field: NodeField, value: &CameraValue| {
+            if let Some(name) = value.name() {
+                found.push((place, field, name.clone()));
+            }
+        };
+        for (axis, value) in node.at.iter().flatten().enumerate() {
+            name(NodeField::At(axis), value);
+        }
+        match &node.turn {
+            Some(Triple::One(about_y)) => name(NodeField::Turn(1), about_y),
+            Some(Triple::Three(turns)) => {
+                for (axis, value) in turns.iter().enumerate() {
+                    name(NodeField::Turn(axis), value);
+                }
+            }
+            None => {}
+        }
+        match &node.scale {
+            Some(Triple::One(all)) => {
+                for axis in 0..3 {
+                    name(NodeField::Scale(axis), all);
+                }
+            }
+            Some(Triple::Three(each)) => {
+                for (axis, value) in each.iter().enumerate() {
+                    name(NodeField::Scale(axis), value);
+                }
+            }
+            None => {}
+        }
+        if let Some(strength) = &node.strength {
+            name(NodeField::Strength, strength);
+        }
+        place += 1;
+    });
+    found
 }
 
 /// What one egui context's passes and the stages share: the scenes the last pass drew, and what each stage has ready.
 #[derive(Default)]
 pub struct Seen {
     wanted: Vec<Wanted>,
-    shows: HashMap<ViewKey, (Showing, Arc<HeldContent>)>,
+    shows: HashMap<ViewKey, Shows>,
 }
+
+/// What a stage has ready for its context's next pass: what it shows, the content it shows it for, and what a click
+/// on it hits, once its scene is built (canvas #23).
+type Shows = (Showing, Arc<HeldContent>, Option<Arc<Picking>>);
 
 /// The link of one egui context to its stages ([`Views::link`]).
 pub type Link = Arc<Mutex<Seen>>;
 
-/// What the scene `content` of `key` shows, seen through its camera's numbers `camera` as the pass has them, drawn
+/// What the scene `content` of `key` shows, seen through its camera's numbers `camera` as the pass has them, its nodes
+/// moved as `moves` says, none for a scene that stands as it was put (canvas #56), drawn
 /// `pixels` in size with `behind` behind it when it gives no background, in the dark theme when `dark`: noted for
 /// [`sync`], with the content when the stage has another or none; and what its stage has ready now, from the frame
-/// before, its last picture while it is rebuilt.
+/// before, its last picture while it is rebuilt, with what a click on it can hit, while the stage's nodes and ground
+/// stand as `content` has them ([`Build::Same`]).
 pub fn want(
     link: &Link,
     key: ViewKey,
-    (content, camera): (&HeldContent, CameraAt),
+    (content, camera, moves): (&HeldContent, CameraAt, Option<Moves>),
     pixels: [u32; 2],
     behind: [u8; 3],
     dark: bool,
-) -> Showing {
+) -> (Showing, Option<Arc<Picking>>) {
     let mut seen = link.lock().unwrap_or_else(PoisonError::into_inner);
-    let (showing, same) = match seen.shows.get(&key) {
-        Some((showing, held)) => (showing.clone(), **held == *content),
-        None => (Showing::Loading, false),
+    let (showing, same, picking) = match seen.shows.get(&key) {
+        Some((showing, held, picking)) => {
+            let same = **held == *content;
+            let picking = picking
+                .as_ref()
+                .filter(|_| same || build_change(held, content) == Build::Same)
+                .map(Arc::clone);
+            (showing.clone(), same, picking)
+        }
+        None => (Showing::Loading, false, None),
     };
     let follows = match content {
         HeldContent::Scene {
@@ -370,21 +490,28 @@ pub fn want(
             .collect(),
         _ => Vec::new(),
     };
+    let node_follows = match content {
+        HeldContent::Scene { nodes, .. } => node_follows(nodes),
+        _ => Vec::new(),
+    };
     seen.wanted.push(Wanted {
         key,
         content: (!same).then(|| Arc::new(content.clone())),
         camera,
+        moves: moves.map(Arc::new),
         follows,
+        node_follows,
         pixels,
         behind,
         dark,
     });
-    showing
+    (showing, picking)
 }
 
-/// Takes the values of the board's state the pass changed, `changed`, into the cameras of the scenes it drew that name
-/// them: a view drawn before another view's turn in the pass turns with it in the same frame, as two views that name
-/// the same values turn together.
+/// Takes the values of the board's state the pass changed, `changed`, into the cameras and the nodes of the scenes it
+/// drew that name them: a view drawn before another view's turn or drag in the pass, or another control's change,
+/// turns and moves with it in the same frame, as two views that name the same values turn together, and their nodes
+/// move together (canvas #56).
 pub fn follow(link: &Link, changed: &State) {
     if changed.is_empty() {
         return;
@@ -396,18 +523,31 @@ pub fn follow(link: &Link, changed: &State) {
                 wanted.camera.set(*field, Some(*number));
             }
         }
+        for (place, field, name) in &wanted.node_follows {
+            if let Some(StateValue::Number(number)) = changed.get(name)
+                && let Some(moves) = &mut wanted.moves
+                && let Some(moved) = Arc::make_mut(moves).0.get_mut(*place)
+            {
+                field.set(moved, *number);
+            }
+        }
     }
 }
 
 /// Whether every scene the context's pass drew so far is ready, rendered or failed, from a stage of its content at
-/// its size: what a picture waits for before it counts its settled frames.
+/// its size, with its picking ready to place pins ([`Picking::ready`]): what a picture waits for before it counts its
+/// settled frames, so that it shows the pins of a large model's notes.
 pub fn all_ready(link: &Link) -> bool {
     let seen = link.lock().unwrap_or_else(PoisonError::into_inner);
     seen.wanted.iter().all(|wanted| {
         wanted.content.is_none()
-            && seen.shows.get(&wanted.key).is_some_and(|(showing, _)| {
-                matches!(showing, Showing::Ready(_) | Showing::Failed(_))
-            })
+            && seen
+                .shows
+                .get(&wanted.key)
+                .is_some_and(|(showing, _, picking)| {
+                    matches!(showing, Showing::Ready(_) | Showing::Failed(_))
+                        && picking.as_ref().is_none_or(|picking| picking.ready())
+                })
     })
 }
 
@@ -419,6 +559,21 @@ pub fn wanted_items(link: &Link) -> Vec<Id> {
         .iter()
         .map(|wanted| wanted.key.item.clone())
         .collect()
+}
+
+/// Shows the scene of `key` to the context of `link` as ready, with `content` and what a click on it can hit,
+/// `picking`, as a stage would after a frame: for tests of a pass that picks on a view without a renderer.
+#[cfg(test)]
+pub fn show_ready(link: &Link, key: ViewKey, content: &HeldContent, picking: Picking) {
+    let mut seen = link.lock().unwrap_or_else(PoisonError::into_inner);
+    seen.shows.insert(
+        key,
+        (
+            Showing::Ready(egui::TextureId::User(0)),
+            Arc::new(content.clone()),
+            Some(Arc::new(picking)),
+        ),
+    );
 }
 
 /// The pixels of a place of `points` at `pixels_per_point`: each side at least 1 and at most [`MAX_SIDE`].
@@ -440,6 +595,8 @@ pub struct Views {
     solids: Solids,
     note: Arc<Mutex<Note>>,
     busy: bool,
+    /// The copies of the meshes a stage may pick on, by their assets ([`PickMesh`]).
+    copies: HashMap<AssetId<Mesh>, Arc<PickMesh>>,
 }
 
 /// A context that draws scenes: its link, held weakly so that its stages go with it, and whether its stages go when
@@ -461,8 +618,9 @@ impl Views {
         link
     }
 
-    /// Whether a stage loads, settles, or waits for the render world to say that it rendered whole: the window then
-    /// draws a frame every [`BUSY_FRAME`].
+    /// Whether a stage loads, settles, waits for the render world to say that it rendered whole, or waits for the
+    /// hierarchy of a large model's copy, which its pins wait for ([`Picking::ready`]): the window then draws a frame
+    /// every [`BUSY_FRAME`].
     pub fn busy(&self) -> bool {
         self.busy
     }
@@ -631,9 +789,8 @@ struct Stage {
     content: Arc<HeldContent>,
     /// The entity of each node, in the order [`scene::walk_nodes`] visits them, groups before what they hold.
     nodes: Vec<Entity>,
-    /// Each model's scene and the instance of it, one for each node whose model has facts, with whether its own
-    /// lights load and cast shadows, as its node says ([`SceneNode::model_lights`]): none when they do not load.
-    models: Vec<(Handle<WorldAsset>, Entity, Option<bool>)>,
+    /// Each model it shows, one for each node whose model has facts, its file held whole ([`Model`]).
+    models: Vec<Model>,
     /// The suns that cast shadows, the neutral one among them, whose cascades fit the scene and its camera.
     suns: Vec<Entity>,
     /// The ground, when the scene has one.
@@ -646,11 +803,48 @@ struct Stage {
     pose: Option<Pose>,
     clear: Color,
     progress: Progress,
+    /// What a click on its view can hit, once its models are there; none while they load, or failed.
+    picking: Option<Arc<Picking>>,
+    /// Where each of the picking's surfaces stands under its node, in the picking's order, and the node of each of
+    /// its nodes, so that the picking is placed anew as the nodes move (canvas #56).
+    anchors: (Vec<Anchor>, Vec<usize>),
+    /// The parent of each node, by its place in `nodes`; none for one under the root.
+    parents: Vec<Option<usize>>,
+    /// What the board moves of its nodes as they stand now; none while they stand as the content puts them.
+    moves: Option<Arc<Moves>>,
+    /// The animations its models' instances play (canvas #56).
+    playing: Vec<Playing>,
     /// When its context's pass drew it last.
     drawn: Instant,
     /// Whether its context's pass drew it in this frame: a stage of the window that it did not draw is out of sight,
     /// and neither renders nor moves on.
     in_sight: bool,
+}
+
+/// A model a stage shows, for a node whose model has facts: the model's file, loaded whole ([`load_model`]), which
+/// holds its scenes and the clips of its animations as its parts, so that they stay while the stage holds it and the
+/// file is read once, whatever the stage takes from it (canvas #56); which of its scenes the node shows, and that
+/// scene's handle once the file is there; the instance of the scene, an entity of its own until then; the node's place
+/// in the stage's order; whether the model's own lights load and cast shadows, as its node says
+/// ([`SceneNode::model_lights`]), none when they do not load; and the place among the file's animations of the one the
+/// node plays, if any.
+struct Model {
+    file: Handle<Gltf>,
+    scene: usize,
+    shown: Option<Handle<WorldAsset>>,
+    instance: Entity,
+    node: usize,
+    lights: Option<bool>,
+    clip: Option<usize>,
+}
+
+impl Model {
+    /// The clip of the animation its node plays, from its file as `world` holds it: none for a node that plays none,
+    /// or while the file is not there.
+    fn clip(&self, world: &World) -> Option<Handle<AnimationClip>> {
+        let gltf = world.get_resource::<Assets<Gltf>>()?.get(&self.file)?;
+        gltf.animations.get(self.clip?).cloned()
+    }
 }
 
 /// Every frame, after egui's passes: each scene a pass drew gets its stage, spawned, sized, rebuilt and posed as the
@@ -724,19 +918,25 @@ fn sync_at(world: &mut World, now: Instant) {
         .iter()
         .map(|stage| owner_of(&views, stage).is_some_and(|owner| owner.follows_boards))
         .collect();
-    for (stage, window) in views.stages.iter_mut().zip(&windows) {
+    let Views { stages, copies, .. } = &mut views;
+    for (stage, window) in stages.iter_mut().zip(&windows) {
         if *window && !stage.in_sight {
             rest(world, stage);
         } else {
-            advance(world, stage, frame, note);
+            advance(world, stage, (frame, note), copies);
         }
     }
-    // Only what is in sight keeps the views busy: the stages the window drew in this frame, and every picture's.
-    views.busy = views
-        .stages
-        .iter()
-        .zip(&windows)
-        .any(|(stage, window)| (stage.in_sight || !*window) && stage.progress.busy());
+    // Only what is in sight keeps the views busy: the stages the window drew in this frame, and every picture's. A
+    // stage whose picking waits for a hierarchy keeps them busy too, as nothing else wakes the window to place its
+    // pins once the hierarchy is there.
+    views.busy = views.stages.iter().zip(&windows).any(|(stage, window)| {
+        (stage.in_sight || !*window)
+            && (stage.progress.busy()
+                || stage
+                    .picking
+                    .as_ref()
+                    .is_some_and(|picking| !picking.ready()))
+    });
     for link in &owners {
         let mut seen = link.lock().unwrap_or_else(PoisonError::into_inner);
         let ours = Arc::downgrade(link);
@@ -746,7 +946,10 @@ fn sync_at(world: &mut World, now: Instant) {
             .filter(|stage| Weak::ptr_eq(&stage.owner, &ours))
             .map(|stage| {
                 let showing = stage.progress.showing(stage.texture);
-                (stage.key.clone(), (showing, Arc::clone(&stage.content)))
+                (
+                    stage.key.clone(),
+                    (showing, Arc::clone(&stage.content), stage.picking.clone()),
+                )
             })
             .collect();
     }
@@ -840,11 +1043,16 @@ fn stage_wanted(world: &mut World, views: &mut Views, link: &Link, wanted: Wante
             views.stages.len() - 1
         }
     };
-    let Views { stages, solids, .. } = views;
+    let Views {
+        stages,
+        solids,
+        copies,
+        ..
+    } = views;
     let stage = &mut stages[index];
     stage.drawn = now;
     stage.in_sight = true;
-    let mut placed = false;
+    let (mut placed, mut moved) = (false, false);
     if let Some(content) = wanted.content
         && *content != *stage.content
     {
@@ -852,6 +1060,8 @@ fn stage_wanted(world: &mut World, views: &mut Views, link: &Link, wanted: Wante
             Build::Same => {}
             Build::Moved => {
                 place_nodes(world, stage, &content);
+                // The entities stand as the content puts them: what the board moves is applied to them anew.
+                stage.moves = None;
                 placed = true;
             }
             Build::New => rebuild(world, solids, stage, &content),
@@ -866,6 +1076,31 @@ fn stage_wanted(world: &mut World, views: &mut Views, link: &Link, wanted: Wante
         let content = Arc::clone(&stage.content);
         rebuild(world, solids, stage, &content);
         stage.progress.changed();
+    }
+    // What the board moves, applied where it changed, and the picking placed anew with it (canvas #56).
+    if wanted.moves != stage.moves {
+        let content = Arc::clone(&stage.content);
+        apply_moves(
+            world,
+            stage,
+            &content,
+            (stage.moves.as_deref(), wanted.moves.as_deref()),
+        );
+        stage.moves = wanted.moves;
+        moved = true;
+        seek(world, stage);
+        stage.progress.changed();
+    }
+    if matches!(stage.progress.loading, Loading::Rendered(_)) {
+        if placed {
+            // The put moved the ground too, which hangs under the root: the picking is found again from every
+            // entity's transform, its meshes the copies it has.
+            let (picking, anchors) = picking_of(world, stage, copies);
+            stage.picking = Some(Arc::new(picking));
+            stage.anchors = anchors;
+        } else if moved {
+            stage.picking = repick(world, stage);
+        }
     }
     if wanted.pixels != stage.pixels {
         world
@@ -970,7 +1205,7 @@ fn named_or(color: Option<&str>, dark: bool, otherwise: [u8; 3]) -> [u8; 3] {
 
 /// Where a scene's camera is in an image of `pixels`, its numbers `camera` as the pass had them; none for a content
 /// that is no scene.
-fn pose_of(content: &HeldContent, camera: &CameraAt, pixels: [u32; 2]) -> Option<Pose> {
+pub fn pose_of(content: &HeldContent, camera: &CameraAt, pixels: [u32; 2]) -> Option<Pose> {
     let HeldContent::Scene { bounds, .. } = content else {
         return None;
     };
@@ -978,27 +1213,25 @@ fn pose_of(content: &HeldContent, camera: &CameraAt, pixels: [u32; 2]) -> Option
     Some(scene::pose(camera, *bounds, aspect))
 }
 
-/// Places the camera `camera` where `pose` says, looking at its target, with its field of view.
+/// Places the camera `camera` where `pose` says, looking at its target, with its field of view and the planes it draws
+/// within ([`picks::near_plane`], [`picks::far_plane`]).
 fn place_camera(world: &mut World, camera: Entity, pose: &Pose) {
-    let eye = point(pose.eye());
-    let target = point(pose.target);
-    let distance = pose.distance as f32;
     if let Some(mut transform) = world.get_mut::<Transform>(camera) {
-        *transform = Transform::from_translation(eye).looking_at(target, Vec3::Y);
+        *transform = picks::camera_transform(pose);
     }
     if let Some(mut projection) = world.get_mut::<Projection>(camera) {
         *projection = Projection::Perspective(PerspectiveProjection {
             fov: (pose.fov as f32).to_radians(),
-            near: (distance * 1e-3).max(1e-3),
-            far: (distance * 100.0).max(1000.0),
+            near: picks::near_plane(pose),
+            far: picks::far_plane(pose),
             ..default()
         });
     }
 }
 
 /// A point of a scene, in the GPU's numbers.
-fn point([x, y, z]: [f64; 3]) -> Vec3 {
-    Vec3::new(x as f32, y as f32, z as f32)
+fn point(at: [f64; 3]) -> Vec3 {
+    picks::scene_point(at)
 }
 
 /// Lights the camera `camera` as `content` says: its ambient light, a factor of [`NEUTRAL_AMBIENT`], and its
@@ -1176,6 +1409,11 @@ fn new_stage(
         pose: None,
         clear,
         progress: Progress::new(),
+        picking: None,
+        anchors: (Vec::new(), Vec::new()),
+        parents: Vec::new(),
+        moves: None,
+        playing: Vec::new(),
         drawn: Instant::now(),
         in_sight: true,
     };
@@ -1321,13 +1559,89 @@ impl Views {
     }
 }
 
-/// Where a node puts what it shows, inside its parent: its `move`, `turn` and `scale`; a light that aims turned to
-/// shine from where it stands toward its `aim`, a sun that does not toward where the neutral sun shines from, and a
-/// spot light that does not straight down, each turned by its `turn`, as a light shines along its own -z.
+/// What the board moves of a scene's nodes in a pass (canvas #56): each node as it stands, in the order
+/// [`scene::walk_nodes`] visits them, groups before what they hold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Moves(pub Vec<NodeMove>);
+
+/// One node of a scene as the board moves it in a pass ([`Moves`]): its fields' numbers, each name of the board's
+/// state read, and each property a track moves as the track gives it at its clock's position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NodeMove {
+    /// Where it stands in its parent.
+    pub at: [f64; 3],
+    /// Its turn, as degrees about x, y and z.
+    pub turn: [f64; 3],
+    /// Its scale along x, y and z.
+    pub scale: [f64; 3],
+    /// A light's strength, a factor of the neutral light of its kind; 1 for any other node.
+    pub strength: f64,
+    /// A light's colour in sRGB, as a track gives it; none for the node's own.
+    pub color: Option<[u8; 3]>,
+    /// The time of a model's animation, in seconds: its clock's position in beats; none for a node that plays none.
+    pub seconds: Option<f64>,
+}
+
+impl NodeMove {
+    /// The node as the scene puts it: each name of the board's state counted as 0, or 1 for a scale or a strength.
+    pub fn rest(node: &SceneNode) -> Self {
+        Self {
+            at: node.place(),
+            turn: node.turn_degrees(),
+            scale: node.scale_factors(),
+            strength: node.strength_with(&|_| None),
+            color: None,
+            seconds: None,
+        }
+    }
+}
+
+/// Where the space of the parent of `node`, one of `nodes`, stands in the scene, the nodes standing as `moves` says,
+/// or as the scene puts them where it gives none (canvas #56): what a drag of the node carries its moves into. None
+/// for a node not among them.
+pub fn parent_frame(
+    nodes: &[SceneNode],
+    moves: Option<&Moves>,
+    node: &SceneNode,
+) -> Option<Affine3A> {
+    fn walk(
+        nodes: &[SceneNode],
+        moves: Option<&Moves>,
+        sought: &SceneNode,
+        (parent, index): (Affine3A, &mut usize),
+    ) -> Option<Affine3A> {
+        for node in nodes {
+            let place = *index;
+            *index += 1;
+            if std::ptr::eq(node, sought) {
+                return Some(parent);
+            }
+            let moved = moves
+                .and_then(|moves| moves.0.get(place).copied())
+                .unwrap_or_else(|| NodeMove::rest(node));
+            let frame = parent * node_transform_at(node, &moved).compute_affine();
+            if let Some(found) = walk(node.held(), moves, sought, (frame, index)) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    walk(nodes, moves, node, (Affine3A::IDENTITY, &mut 0))
+}
+
+/// Where a node puts what it shows, inside its parent, as the scene was put ([`node_transform_at`]).
 fn node_transform(node: &SceneNode) -> Transform {
-    let at = node.at.unwrap_or([0.0; 3]);
-    let [x, y, z, w] = scene::turn_quaternion(node.turn_degrees());
-    let [sx, sy, sz] = node.scale_factors();
+    node_transform_at(node, &NodeMove::rest(node))
+}
+
+/// Where a node puts what it shows, inside its parent, standing as `moved` says (canvas #56): its `move`, `turn` and
+/// `scale`; a light that aims turned to shine from where it stands toward its `aim`, a sun that does not toward where
+/// the neutral sun shines from, and a spot light that does not straight down, each turned by its `turn`, as a light
+/// shines along its own -z.
+fn node_transform_at(node: &SceneNode, moved: &NodeMove) -> Transform {
+    let at = moved.at;
+    let [x, y, z, w] = scene::turn_quaternion(moved.turn);
+    let [sx, sy, sz] = moved.scale;
     let turn = Quat::from_xyzw(x as f32, y as f32, z as f32, w as f32);
     let shines = match (&node.geometry, &node.aim) {
         (NodeGeometry::Light(_), Some(aim)) => Some((point(*aim) - point(at), Quat::IDENTITY)),
@@ -1356,6 +1670,11 @@ fn node_transform(node: &SceneNode) -> Transform {
 fn rebuild(world: &mut World, solids: &mut Solids, stage: &mut Stage, content: &HeldContent) {
     world.entity_mut(stage.root).despawn_children();
     stage.progress.rebuilt();
+    stage.picking = None;
+    stage.anchors = (Vec::new(), Vec::new());
+    stage.parents.clear();
+    stage.moves = None;
+    stage.playing.clear();
     stage.nodes.clear();
     stage.models.clear();
     stage.suns.clear();
@@ -1378,7 +1697,7 @@ fn rebuild(world: &mut World, solids: &mut Solids, stage: &mut Stage, content: &
         stage,
         models,
     };
-    builder.spawn(world, nodes, root);
+    builder.spawn(world, nodes, (root, None));
     if Scene::neutral_sun(nodes, models) {
         let sun = world
             .spawn((
@@ -1442,8 +1761,14 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
-    /// Spawns `nodes` under `parent`, each with what it holds, noting each node's entity in the stage's order.
-    fn spawn(&mut self, world: &mut World, nodes: &[SceneNode], parent: Entity) {
+    /// Spawns `nodes` under `parent`, the entity of the node at `of` in the stage's order or the root, each with what
+    /// it holds, noting each node's entity and its parent's place in the stage's order.
+    fn spawn(
+        &mut self,
+        world: &mut World,
+        nodes: &[SceneNode],
+        (parent, of): (Entity, Option<usize>),
+    ) {
         for node in nodes {
             let placed = (node_transform(node), ChildOf(parent));
             let entity = match &node.geometry {
@@ -1451,16 +1776,30 @@ impl Builder<'_> {
                     let Some(facts) = self.models.get(hash.as_str()) else {
                         // No scene the canvas holds names a model without its facts; a group stands in its place,
                         // so the nodes keep their order.
-                        self.stage
-                            .nodes
-                            .push(world.spawn((placed, Visibility::default())).id());
+                        let entity = world.spawn((placed, Visibility::default())).id();
+                        name_node(world, entity, node);
+                        self.stage.nodes.push(entity);
+                        self.stage.parents.push(of);
                         continue;
                     };
-                    let handle = load_model(&self.server, hash.as_str(), facts);
-                    let instance = world.spawn((WorldAssetRoot(handle.clone()), placed)).id();
-                    self.stage
-                        .models
-                        .push((handle, instance, node.model_lights()));
+                    // The instance of its scene stands in its place, and gets the scene once the file is there
+                    // ([`show_models`]).
+                    let instance = world.spawn((placed, Visibility::default())).id();
+                    let clip = node.animation.as_ref().and_then(|animation| {
+                        facts
+                            .animation_names
+                            .iter()
+                            .position(|name| *name == animation.name)
+                    });
+                    self.stage.models.push(Model {
+                        file: load_model(&self.server, hash.as_str(), facts),
+                        scene: usize::try_from(facts.scene).unwrap_or(0),
+                        shown: None,
+                        instance,
+                        node: self.stage.nodes.len(),
+                        lights: node.model_lights(),
+                        clip,
+                    });
                     instance
                 }
                 NodeGeometry::Group(_) => world.spawn((placed, Visibility::default())).id(),
@@ -1481,8 +1820,11 @@ impl Builder<'_> {
                     self.solid(world, node, MeshKey::Plane(bits(*two)), placed)
                 }
             };
+            name_node(world, entity, node);
             self.stage.nodes.push(entity);
-            self.spawn(world, node.held(), entity);
+            self.stage.parents.push(of);
+            let index = self.stage.nodes.len() - 1;
+            self.spawn(world, node.held(), (entity, Some(index)));
         }
     }
 
@@ -1523,7 +1865,7 @@ impl Builder<'_> {
     ) -> Entity {
         let [red, green, blue] = named_or(node.color.as_deref(), true, [255, 255, 255]);
         let color = Color::srgb_u8(red, green, blue);
-        let strength = node.strength.unwrap_or(1.0) as f32;
+        let strength = node.strength_with(&|_| None) as f32;
         let range = node.range.unwrap_or(scene::LAMP_RANGE) as f32;
         let shadows = node.casts_shadows();
         match kind {
@@ -1606,31 +1948,73 @@ fn place_nodes(world: &mut World, stage: &Stage, content: &HeldContent) {
     }
 }
 
-/// The scene of the model under `hash` that the canvas shows, as the asset server loads it from the store: without
-/// the model's own cameras, which would render into the window; with its own lights, which stay on the instances
-/// whose node loads them and go from the others before their camera renders ([`model_lights`]), as one asset of a
-/// model serves every node that shows it; its meshes and materials kept in the render world alone.
-fn load_model(server: &AssetServer, hash: &str, facts: &ModelFacts) -> Handle<WorldAsset> {
-    let scene = usize::try_from(facts.scene).unwrap_or(0);
-    let path = format!("{STORE_SOURCE}://{hash}.{}", facts.format.extension());
+/// The file of the model under `hash`, as the asset server loads it from the store, whole: its scenes, of which a node
+/// shows the one its facts name, and its animations' clips are parts of the one load, so that the file is read once,
+/// however many of its parts a stage takes, and a clip is there when the scene is (canvas #56). A part asked for by
+/// its label would be a load of its own, which reads the file again (bevy_asset 0.20.1, `server/mod.rs`,
+/// `load_internal`, which loads a labelled asset's file anew). Without the model's own cameras, which would render
+/// into the window; with its own lights, which stay on the instances whose node loads them and go from the others
+/// before their camera renders ([`model_lights`]), as one asset of a model serves every node that shows it; its meshes
+/// and materials kept in the render world alone.
+fn load_model(server: &AssetServer, hash: &str, facts: &ModelFacts) -> Handle<Gltf> {
     server
         .load_builder()
-        .with_settings(|settings: &mut GltfLoaderSettings| {
-            settings.load_cameras = false;
-            settings.load_lights = true;
-            settings.load_meshes = RenderAssetUsages::RENDER_WORLD;
-            settings.load_materials = RenderAssetUsages::RENDER_WORLD;
-        })
-        .load(GltfAssetLabel::Scene(scene).from_asset(path))
+        .with_settings(gltf_settings)
+        .load(model_path(hash, facts))
+}
+
+/// The path the asset server loads the model under `hash` from: `store://<hash>.glb` or `.gltf`.
+fn model_path(hash: &str, facts: &ModelFacts) -> String {
+    format!("{STORE_SOURCE}://{hash}.{}", facts.format.extension())
+}
+
+/// How the canvas loads every model's file ([`load_model`]), the same for every stage, so that the asset server serves
+/// each from the one load.
+fn gltf_settings(settings: &mut GltfLoaderSettings) {
+    settings.load_cameras = false;
+    settings.load_lights = true;
+    settings.load_meshes = RenderAssetUsages::RENDER_WORLD;
+    settings.load_materials = RenderAssetUsages::RENDER_WORLD;
 }
 
 /// Takes a stage a frame further, the `frame`th, `note` what the render world said last: its models' loading, and
 /// whether its camera renders in the frame ([`Progress::step`]).
-fn advance(world: &mut World, stage: &mut Stage, frame: u32, note: Note) {
-    let loaded = (stage.progress.loading == Loading::Models).then(|| models_loading(world, stage));
+fn advance(
+    world: &mut World,
+    stage: &mut Stage,
+    (frame, note): (u32, Note),
+    copies: &mut HashMap<AssetId<Mesh>, Arc<PickMesh>>,
+) {
+    let loading = stage.progress.loading == Loading::Models;
+    if loading {
+        show_models(world, stage);
+    }
+    let loaded = loading.then(|| models_loading(world, stage));
     if loaded == Some(Loading::Rendered(0)) {
-        // The models came in this frame, and the camera renders them first in it: their lights as their nodes say.
+        // The models came in this frame, and the camera renders them first in it: their lights as their nodes say,
+        // what a click on the view can hit, at rest, and the animations they play, at their clocks' positions.
         model_lights(world, stage);
+        let (picking, anchors) = picking_of(world, stage, copies);
+        stage.picking = Some(Arc::new(picking));
+        stage.anchors = anchors;
+        start_animations(world, stage);
+        seek(world, stage);
+    } else if stage
+        .playing
+        .iter()
+        .any(|playing| playing.seconds.is_none())
+    {
+        // An animation whose clip's length is not known yet is sought again in each frame, its stage settling and
+        // so busy meanwhile, as a snapshot waits for it ([`seek`]).
+        let sought = seek(world, stage);
+        if sought
+            || stage
+                .playing
+                .iter()
+                .any(|playing| playing.seconds.is_none())
+        {
+            stage.progress.changed();
+        }
     }
     let renders = stage.progress.step(loaded, frame, note);
     if let Some(mut camera) = world.get_mut::<Camera>(stage.camera)
@@ -1646,7 +2030,12 @@ fn advance(world: &mut World, stage: &mut Stage, frame: u32, note: Note) {
 /// handed down to them as they spawned; their colours, intensities and ranges as Bevy's loader converts the file's.
 fn model_lights(world: &mut World, stage: &mut Stage) {
     let mut lights = Vec::new();
-    for (_, instance, loads) in &stage.models {
+    for Model {
+        instance,
+        lights: loads,
+        ..
+    } in &stage.models
+    {
         let mut held = vec![*instance];
         while let Some(entity) = held.pop() {
             if let Some(children) = world.get::<Children>(entity) {
@@ -1694,8 +2083,30 @@ fn rest(world: &mut World, stage: &Stage) {
     }
 }
 
-/// How far a stage's models have come: failed when one failed to load, or what it needs did, there when each is loaded
-/// with all it needs and its instance has spawned. A stage of no model has them all at once.
+/// Gives each model instance of the stage whose file came its scene, the one its node shows, to spawn.
+fn show_models(world: &mut World, stage: &mut Stage) {
+    for model in &mut stage.models {
+        if model.shown.is_some() {
+            continue;
+        }
+        let Some(scene) = world
+            .get_resource::<Assets<Gltf>>()
+            .and_then(|files| files.get(&model.file))
+            .and_then(|gltf| gltf.scenes.get(model.scene))
+            .cloned()
+        else {
+            continue;
+        };
+        world
+            .entity_mut(model.instance)
+            .insert(WorldAssetRoot(scene.clone()));
+        model.shown = Some(scene);
+    }
+}
+
+/// How far a stage's models have come: failed when one failed to load, or what it needs did, or its file has no scene
+/// of the place its facts give; there when each file is loaded, its scene with all it needs, the clip of the animation
+/// its node plays with it, and its instance has spawned. A stage of no model has them all at once.
 ///
 /// What a model needs fails apart from the model: an image the glTF names as a file of the store (`<hash>.png`) is an
 /// asset of its own, which the model's materials depend on, and which the put checks only by its header. When it does
@@ -1704,26 +2115,480 @@ fn rest(world: &mut World, stage: &Stage) {
 /// without the second check its view would wait for good, keeping the window drawing and every snapshot waiting.
 fn models_loading(world: &World, stage: &Stage) -> Loading {
     let server = world.resource::<AssetServer>();
-    for (handle, ..) in &stage.models {
-        if let LoadState::Failed(error) = server.load_state(handle) {
-            return Loading::Failed(error.to_string());
+    for model in &stage.models {
+        let handles = [
+            Some(model.file.id().untyped()),
+            model.shown.as_ref().map(|shown| shown.id().untyped()),
+        ];
+        for handle in handles.into_iter().flatten() {
+            if let LoadState::Failed(error) = server.load_state(handle) {
+                return failed(&stage.key, &error);
+            }
+            if let RecursiveDependencyLoadState::Failed(error) =
+                server.recursive_dependency_load_state(handle)
+            {
+                return failed(&stage.key, &error);
+            }
         }
-        if let RecursiveDependencyLoadState::Failed(error) =
-            server.recursive_dependency_load_state(handle)
+        if let Some(gltf) = world
+            .get_resource::<Assets<Gltf>>()
+            .and_then(|files| files.get(&model.file))
         {
-            return Loading::Failed(error.to_string());
+            if gltf.scenes.get(model.scene).is_none() {
+                return Loading::Failed(format!(
+                    "the model's file has {} scenes, and its facts name scene {}",
+                    gltf.scenes.len(),
+                    model.scene
+                ));
+            }
+            if let Some(clip) = model.clip
+                && gltf.animations.get(clip).is_none()
+            {
+                return Loading::Failed(format!(
+                    "the model's file has {} animations, and its facts name animation {clip}",
+                    gltf.animations.len()
+                ));
+            }
         }
     }
-    for (handle, instance, _) in &stage.models {
+    for model in &stage.models {
+        let Some(shown) = &model.shown else {
+            return Loading::Models;
+        };
         let spawned = world
             .get_resource::<WorldInstanceSpawner>()
-            .zip(world.get::<WorldInstance>(*instance))
+            .zip(world.get::<WorldInstance>(model.instance))
             .is_some_and(|(spawner, spawned)| spawner.instance_is_ready(**spawned));
-        if !server.is_loaded_with_dependencies(handle) || !spawned {
+        let clip = model.clip.is_none()
+            || model.clip(world).is_some_and(|clip| {
+                world
+                    .get_resource::<Assets<AnimationClip>>()
+                    .is_some_and(|clips| clips.contains(&clip))
+            });
+        if !server.is_loaded_with_dependencies(shown) || !spawned || !clip {
             return Loading::Models;
         }
     }
     Loading::Rendered(0)
+}
+
+/// A model of the view `key` failed to load with `error`: the view says in the canvas's own words which of the
+/// model's files failed ([`failed_words`]), and that the log says why; the log has the same words and the whole
+/// error, with the board and the item, once each time the view's stage is built, as a stage stops asking how its
+/// models load once one has failed ([`advance`]), and a stage built again, as a new document or another theme builds
+/// one, asks again.
+fn failed(key: &ViewKey, error: &AssetLoadError) -> Loading {
+    let words = failed_words(error);
+    warn!(
+        "board {}/{}, item {}: {words}: {error}",
+        key.session, key.board, key.item
+    );
+    Loading::Failed(format!("{words}; the canvas's log says why"))
+}
+
+/// What a view says of a model that failed to load with `error`: which of the model's files failed, read from the
+/// store name of the asset that failed ([`ModelFile::read`]), the model's own file, one of its images or one of its
+/// buffers, and whether the store lacks it or it does not load. An image the glTF names as a file of the store is an
+/// asset of its own, which the put checked by its header alone, so it is the file that fails most. Bevy's own words
+/// name the file by its store name, the loader by its type, and end in the decoder's error, a debug dump among them:
+/// they are the log's ([`failed`]).
+fn failed_words(error: &AssetLoadError) -> String {
+    let (path, missing) = match error {
+        AssetLoadError::AssetLoaderError(failed) => (failed.path().path(), false),
+        AssetLoadError::AssetReaderError(AssetReaderError::NotFound(path)) => {
+            (path.as_path(), true)
+        }
+        _ => return "the model does not load".to_owned(),
+    };
+    let used = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(ModelFile::read)
+        .map(|(_, used)| used);
+    let file = match used {
+        Some(ModelFile::Image(ImageFormat::Png)) => "one of the model's images, a PNG,",
+        Some(ModelFile::Image(ImageFormat::Jpeg)) => "one of the model's images, a JPEG,",
+        Some(ModelFile::Buffer) => "one of the model's buffers",
+        None => "the model's file",
+    };
+    match (missing, used) {
+        (true, _) => format!("{file} is not in the canvas's store"),
+        (false, Some(ModelFile::Image(_))) => format!("{file} does not decode"),
+        (false, _) => format!("{file} does not load"),
+    }
+}
+
+/// The id of a scene's node, on the entity a stage spawns for it when the node gives one: what a click on the view
+/// names as the innermost node round the surface it hit ([`picking_of`]).
+#[derive(Component, Debug, Clone, PartialEq)]
+pub struct NodeId(pub Id);
+
+/// Puts the id `node` gives, if any, on its entity `entity`.
+fn name_node(world: &mut World, entity: Entity, node: &SceneNode) {
+    if let Some(id) = &node.id {
+        world.entity_mut(entity).insert(NodeId(id.clone()));
+    }
+}
+
+/// Copies the positions and indices of each mesh that comes, in the frame it comes, when the render world would take
+/// its data whole, as it takes a model's ([`load_model`]); and lets go of the copy of each mesh that goes. The render
+/// world takes a mesh's data as it extracts the mesh, at the end of the frame whose `AssetEvent::Added` it reads
+/// (bevy_render 0.20.1, `render_asset.rs`, `extract_render_asset`, which calls `Mesh::take_gpu_data` for a mesh whose
+/// usage is `RENDER_WORLD` alone); the event is written in `PostUpdate`, in `AssetEventSystems` (bevy_asset 0.20.1,
+/// `lib.rs`), which this runs after, so the data is still there. A mesh kept in the main world as well, as the
+/// canvas's own solids are, is copied as a stage first picks it ([`copy_of`]).
+pub fn copy_meshes(
+    mut events: MessageReader<AssetEvent<Mesh>>,
+    meshes: Res<Assets<Mesh>>,
+    mut views: ResMut<Views>,
+) {
+    for event in events.read() {
+        match event {
+            AssetEvent::Added { id } | AssetEvent::Modified { id } => {
+                if let Some(mesh) = meshes
+                    .get(*id)
+                    .filter(|mesh| mesh.asset_usage == RenderAssetUsages::RENDER_WORLD)
+                    && let Some(copy) = PickMesh::shared(mesh)
+                {
+                    views.copies.insert(*id, copy);
+                }
+            }
+            AssetEvent::Removed { id } | AssetEvent::Unused { id } => {
+                views.copies.remove(id);
+            }
+            AssetEvent::LoadedWithDependencies { .. } => {}
+        }
+    }
+}
+
+/// The copy of the mesh `id` a stage picks on: the one [`copy_meshes`] took, or one made now from the mesh while the
+/// main world holds its data, and kept; none for a mesh that has neither, or no surface.
+fn copy_of(
+    world: &World,
+    copies: &mut HashMap<AssetId<Mesh>, Arc<PickMesh>>,
+    id: AssetId<Mesh>,
+) -> Option<Arc<PickMesh>> {
+    if let Some(copy) = copies.get(&id) {
+        return Some(Arc::clone(copy));
+    }
+    let copy = PickMesh::shared(world.get_resource::<Assets<Mesh>>()?.get(id)?)?;
+    copies.insert(id, Arc::clone(&copy));
+    Some(copy)
+}
+
+/// What a click on the stage's view can hit, from what it holds now: each mesh entity under its root, in the scene's
+/// space as the entities' transforms place it, each with the innermost node with an id round it, found from the root
+/// down as each node's entity carries its id ([`NodeId`]); the ground's without one, as it stands under the root. Each
+/// is hit from the sides the view draws: the canvas's own solids and ground from the front, as their back faces are
+/// culled; a model's meshes as their materials cull ([`Sides::drawn`]), glTF's default single-sided material from the
+/// front, a double-sided one from both, and one whose material is no `StandardMaterial` from both, as one the canvas
+/// cannot read is not known to hide anything.
+/// Transforms are composed here, not read from `GlobalTransform`, which Bevy propagates after [`sync`]. With it come
+/// where each surface stands under the innermost node of the stage round it, and the node of each of the picking's
+/// nodes, by their places in the stage's order, so that the picking is placed anew as the nodes move ([`repick`]).
+fn picking_of(
+    world: &World,
+    stage: &Stage,
+    copies: &mut HashMap<AssetId<Mesh>, Arc<PickMesh>>,
+) -> (Picking, (Vec<Anchor>, Vec<usize>)) {
+    let places: HashMap<Entity, usize> = stage
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, entity)| (*entity, index))
+        .collect();
+    let mut picking = Picking::default();
+    let (mut anchors, mut node_anchors) = (Vec::new(), Vec::new());
+    // Each entity, with where its parent stands in the scene, the picking's node round it, and the stage's node
+    // round it with where its parent stands in that node.
+    type Walked = (Entity, Affine3A, Option<usize>, (Option<usize>, Affine3A));
+    let mut held: Vec<Walked> = vec![(
+        stage.root,
+        Affine3A::IDENTITY,
+        None,
+        (None, Affine3A::IDENTITY),
+    )];
+    while let Some((entity, parent, node, (under, below))) = held.pop() {
+        let local = if entity == stage.root {
+            Affine3A::IDENTITY
+        } else {
+            world
+                .get::<Transform>(entity)
+                .map_or(Affine3A::IDENTITY, Transform::compute_affine)
+        };
+        let to_scene = parent * local;
+        let (under, below) = match places.get(&entity) {
+            Some(place) => (Some(*place), Affine3A::IDENTITY),
+            None => (under, below * local),
+        };
+        let node = match world.get::<NodeId>(entity) {
+            Some(NodeId(id)) => {
+                picking.nodes.push((id.clone(), to_scene));
+                node_anchors.push(under.unwrap_or_default());
+                Some(picking.nodes.len() - 1)
+            }
+            None => node,
+        };
+        if let Some(mesh) = world.get::<Mesh3d>(entity)
+            && let Some(copy) = copy_of(world, copies, mesh.0.id())
+        {
+            let own = stage.ground == Some(entity) || places.contains_key(&entity);
+            let cull = if own {
+                None
+            } else {
+                world
+                    .get::<MeshMaterial3d<StandardMaterial>>(entity)
+                    .and_then(|material| {
+                        world
+                            .get_resource::<Assets<StandardMaterial>>()?
+                            .get(&material.0)
+                    })
+                    .and_then(|material| material.cull_mode)
+            };
+            let anchor = Anchor {
+                under,
+                below,
+                own,
+                cull,
+            };
+            picking.surfaces.push(Surface {
+                mesh: copy,
+                to_scene,
+                node,
+                mesh_name: world.get::<GltfMeshName>(entity).map(|name| name.0.clone()),
+                sides: anchor.sides(&to_scene),
+            });
+            anchors.push(anchor);
+        }
+        if let Some(children) = world.get::<Children>(entity) {
+            held.extend(
+                children
+                    .iter()
+                    .map(|child| (child, to_scene, node, (under, below))),
+            );
+        }
+    }
+    (picking, (anchors, node_anchors))
+}
+
+/// Where a surface of a stage's picking stands under the innermost node of the stage round it (canvas #56): the
+/// node's place in the stage's order, none for a surface under the root, as the ground is; where the surface stands in
+/// that node's space, its model's parts at rest; whether it is the canvas's own, a solid or the ground, hit from the
+/// front; and how its material culls, for a model's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Anchor {
+    under: Option<usize>,
+    below: Affine3A,
+    own: bool,
+    cull: Option<bevy::render::render_resource::Face>,
+}
+
+impl Anchor {
+    /// The sides a ray hits of its surface placed by `to_scene` ([`Sides::drawn`]).
+    fn sides(&self, to_scene: &Affine3A) -> Sides {
+        if self.own {
+            Sides::Front
+        } else {
+            Sides::drawn(self.cull, to_scene)
+        }
+    }
+}
+
+/// The stage's picking placed anew where its nodes' entities stand now (canvas #56): each surface's and each node's
+/// place in the scene composed from the transforms of the stage's nodes alone, and each surface where it stands under
+/// its node, as [`picking_of`] found it. Its meshes are the same copies, and no hierarchy is built again; none while
+/// the stage has no picking.
+fn repick(world: &World, stage: &Stage) -> Option<Arc<Picking>> {
+    let picking = stage.picking.as_ref()?;
+    let mut frames: Vec<Affine3A> = Vec::with_capacity(stage.nodes.len());
+    for (entity, parent) in stage.nodes.iter().zip(&stage.parents) {
+        let local = world
+            .get::<Transform>(*entity)
+            .map_or(Affine3A::IDENTITY, Transform::compute_affine);
+        let parent = parent
+            .and_then(|parent| frames.get(parent).copied())
+            .unwrap_or(Affine3A::IDENTITY);
+        frames.push(parent * local);
+    }
+    let frame = |under: Option<usize>| {
+        under
+            .and_then(|under| frames.get(under).copied())
+            .unwrap_or(Affine3A::IDENTITY)
+    };
+    let (anchors, node_anchors) = &stage.anchors;
+    let surfaces = picking
+        .surfaces
+        .iter()
+        .zip(anchors)
+        .map(|(surface, anchor)| {
+            let to_scene = frame(anchor.under) * anchor.below;
+            Surface {
+                mesh: Arc::clone(&surface.mesh),
+                to_scene,
+                node: surface.node,
+                mesh_name: surface.mesh_name.clone(),
+                sides: anchor.sides(&to_scene),
+            }
+        })
+        .collect();
+    let nodes = picking
+        .nodes
+        .iter()
+        .zip(node_anchors)
+        .map(|((id, _), under)| (id.clone(), frame(Some(*under))))
+        .collect();
+    Some(Arc::new(Picking { surfaces, nodes }))
+}
+
+/// Applies what the board moves of the stage's scene `content` (canvas #56), from `old` to `new`, each none for the
+/// nodes as the content puts them: each node's entity whose place, turn or scale changed moves, and each light whose
+/// strength or colour changed takes them. What did not change is not touched.
+fn apply_moves(
+    world: &mut World,
+    stage: &Stage,
+    content: &HeldContent,
+    (old, new): (Option<&Moves>, Option<&Moves>),
+) {
+    let HeldContent::Scene { nodes, .. } = content else {
+        return;
+    };
+    let mut index = 0;
+    scene::walk_nodes(nodes, &mut |node| {
+        let place = index;
+        index += 1;
+        let rest = || NodeMove::rest(node);
+        let was = old
+            .and_then(|old| old.0.get(place).copied())
+            .unwrap_or_else(rest);
+        let now = new
+            .and_then(|new| new.0.get(place).copied())
+            .unwrap_or_else(rest);
+        let Some(entity) = stage.nodes.get(place).copied() else {
+            return;
+        };
+        if (was.at, was.turn, was.scale) != (now.at, now.turn, now.scale)
+            && let Some(mut transform) = world.get_mut::<Transform>(entity)
+        {
+            *transform = node_transform_at(node, &now);
+        }
+        if let NodeGeometry::Light(_) = node.geometry
+            && (was.strength, was.color) != (now.strength, now.color)
+        {
+            light_as(world, entity, node, &now);
+        }
+    });
+}
+
+/// The light `entity`, of the node `node`, as `moved` gives its strength and colour (canvas #56): its colour as
+/// [`Builder::light`] takes it when a track gives none.
+fn light_as(world: &mut World, entity: Entity, node: &SceneNode, moved: &NodeMove) {
+    let [red, green, blue] = moved
+        .color
+        .unwrap_or_else(|| named_or(node.color.as_deref(), true, [255, 255, 255]));
+    let color = Color::srgb_u8(red, green, blue);
+    let strength = moved.strength as f32;
+    if let Some(mut sun) = world.get_mut::<DirectionalLight>(entity) {
+        sun.color = color;
+        sun.illuminance = NEUTRAL_SUN_LUX * strength;
+    } else if let Some(mut lamp) = world.get_mut::<PointLight>(entity) {
+        lamp.color = color;
+        lamp.intensity = NEUTRAL_LAMP_LUMENS * strength;
+    } else if let Some(mut lamp) = world.get_mut::<SpotLight>(entity) {
+        lamp.color = color;
+        lamp.intensity = NEUTRAL_LAMP_LUMENS * strength;
+    }
+}
+
+/// An animation a model's instance plays (canvas #56): the node's place in the stage's order, the animation players
+/// of its instance, which hold the graph of the animation's clip, the clip and its node in the graph, and the time it
+/// was seeked to last.
+struct Playing {
+    node: usize,
+    players: Vec<Entity>,
+    clip: Handle<AnimationClip>,
+    index: AnimationNodeIndex,
+    seconds: Option<f64>,
+}
+
+/// Starts, paused, the animation each model node of the stage plays, once its instance has spawned (canvas #56): the
+/// clip of that name, a part of the model's file that the stage holds ([`Model`]), in a graph of its own, on every
+/// animation player the glTF loader put in the instance, one for each root of the file's animations. The graph is
+/// threaded in the next frame (bevy_animation 0.20.1, `thread_animation_graphs`, which runs before the frame's asset
+/// events), so the pose shows a frame after the models, within the frames the camera settles in.
+fn start_animations(world: &mut World, stage: &mut Stage) {
+    let wanted: Vec<(usize, Entity, Handle<AnimationClip>)> = stage
+        .models
+        .iter()
+        .filter_map(|model| Some((model.node, model.instance, model.clip(world)?)))
+        .collect();
+    for (node, instance, clip) in wanted {
+        let (graph, index) = AnimationGraph::from_clip(clip.clone());
+        let graph = world.resource_mut::<Assets<AnimationGraph>>().add(graph);
+        let mut players = Vec::new();
+        let mut held = vec![instance];
+        while let Some(entity) = held.pop() {
+            if let Some(children) = world.get::<Children>(entity) {
+                held.extend(children.iter());
+            }
+            if let Some(mut player) = world.get_mut::<AnimationPlayer>(entity) {
+                player.play(index).pause();
+                players.push(entity);
+            }
+        }
+        for player in &players {
+            world
+                .entity_mut(*player)
+                .insert(AnimationGraphHandle(graph.clone()));
+        }
+        stage.playing.push(Playing {
+            node,
+            players,
+            clip,
+            index,
+            seconds: None,
+        });
+    }
+}
+
+/// Seeks each animation the stage's models play to the time the board gives it now ([`NodeMove::seconds`]), 0 when
+/// it gives none, round the clip's length, where it changed since the last seek (canvas #56); whether any did. One
+/// whose clip is not there, its length unknown, is not sought and its time not noted, so that it is sought once the
+/// clip is there ([`advance`]), and a time past the clip's length is never posed as the clip's end.
+fn seek(world: &mut World, stage: &mut Stage) -> bool {
+    let mut sought = false;
+    for playing in &mut stage.playing {
+        let seconds = stage
+            .moves
+            .as_ref()
+            .and_then(|moves| moves.0.get(playing.node))
+            .and_then(|moved| moved.seconds)
+            .unwrap_or(0.0);
+        if playing.seconds == Some(seconds) {
+            continue;
+        }
+        let Some(length) = world
+            .get_resource::<Assets<AnimationClip>>()
+            .and_then(|clips| clips.get(&playing.clip))
+            .map(|clip| f64::from(clip.duration()))
+        else {
+            continue;
+        };
+        playing.seconds = Some(seconds);
+        sought = true;
+        let at = if length > 0.0 && seconds.is_finite() {
+            seconds.rem_euclid(length)
+        } else {
+            seconds.max(0.0)
+        };
+        for player in &playing.players {
+            if let Some(mut player) = world.get_mut::<AnimationPlayer>(*player)
+                && let Some(active) = player.animation_mut(playing.index)
+            {
+                active.set_seek_time(at as f32);
+            }
+        }
+    }
+    sought
 }
 
 /// A stage goes: its root with all it holds, its camera, its image and egui's texture of it; its layer goes back to
@@ -1748,7 +2613,7 @@ mod tests {
 
     use super::*;
     use bevy::app::TaskPoolPlugin;
-    use symbios_canvas_protocol::{HeldItem, ModelFormat, ModelLights, ModelLightsWith};
+    use symbios_canvas_protocol::{HeldItem, ModelFormat, ModelLights, ModelLightsWith, Point};
 
     #[test]
     fn a_scene_past_f32s_range_or_of_no_number_gets_no_cascade_and_never_panics() {
@@ -1954,7 +2819,7 @@ mod tests {
             want(
                 &link,
                 key(),
-                (&content, CameraAt::default()),
+                (&content, CameraAt::default(), None),
                 [64, 48],
                 [32, 48, 64],
                 true,
@@ -1971,11 +2836,12 @@ mod tests {
             want(
                 &link,
                 key(),
-                (&content, CameraAt::default()),
+                (&content, CameraAt::default(), None),
                 [64, 48],
                 [32, 48, 64],
                 true
-            ),
+            )
+            .0,
             Showing::Ready(texture)
         );
         sync_at(app.world_mut(), now);
@@ -1986,11 +2852,12 @@ mod tests {
             want(
                 &link,
                 key(),
-                (&content, CameraAt::default()),
+                (&content, CameraAt::default(), None),
                 [96, 72],
                 [32, 48, 64],
                 true
-            ),
+            )
+            .0,
             Showing::Ready(texture)
         );
         sync_at(app.world_mut(), now);
@@ -2010,11 +2877,12 @@ mod tests {
             want(
                 &link,
                 key(),
-                (&content, CameraAt::default()),
+                (&content, CameraAt::default(), None),
                 [96, 72],
                 [32, 48, 64],
                 true
-            ),
+            )
+            .0,
             Showing::Kept(texture),
             "the next pass draws it, not \"loading\""
         );
@@ -2035,17 +2903,18 @@ mod tests {
                 let mut seen = link.lock().unwrap();
                 seen.wanted.clear();
                 seen.shows
-                    .insert(key(), (showing.clone(), Arc::new(content.clone())));
+                    .insert(key(), (showing.clone(), Arc::new(content.clone()), None));
             }
             assert_eq!(
                 want(
                     &link,
                     key(),
-                    (&content, CameraAt::default()),
+                    (&content, CameraAt::default(), None),
                     [8, 8],
                     [0; 3],
                     true
-                ),
+                )
+                .0,
                 showing
             );
             assert_eq!(all_ready(&link), ready, "{showing:?}");
@@ -2065,7 +2934,14 @@ mod tests {
             target: [Some(0.0), Some(1.0), Some(0.0)],
             ..CameraAt::default()
         };
-        want(&link, key(), (&content, before), [64, 48], [0; 3], true);
+        want(
+            &link,
+            key(),
+            (&content, before, None),
+            [64, 48],
+            [0; 3],
+            true,
+        );
         let changed = State::from([
             (id("yaw"), StateValue::Number(-90.0)),
             (id("high"), StateValue::Number(2.5)),
@@ -2206,6 +3082,7 @@ mod tests {
                         pixels: 0,
                         decoded: 0,
                         animations: 0,
+                        animation_names: Vec::new(),
                         suns: 0,
                         point_lights: 0,
                         spot_lights: 0,
@@ -2260,6 +3137,7 @@ mod tests {
         app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
             .init_asset::<Image>()
             .init_asset::<WorldAsset>()
+            .init_asset::<Gltf>()
             .init_asset::<Mesh>()
             .init_asset::<StandardMaterial>()
             .init_resource::<EguiUserTextures>()
@@ -2348,7 +3226,7 @@ mod tests {
         want(
             link,
             key(),
-            (content, CameraAt::default()),
+            (content, CameraAt::default(), None),
             [64, 48],
             [32, 48, 64],
             true,
@@ -2367,7 +3245,7 @@ mod tests {
         want(
             link,
             key.clone(),
-            (content, camera),
+            (content, camera, None),
             pixels,
             [32, 48, 64],
             true,
@@ -2683,7 +3561,7 @@ mod tests {
             app.world().resource::<Views>().stages[0]
                 .models
                 .iter()
-                .map(|(_, instance, _)| *instance)
+                .map(|model| model.instance)
                 .collect()
         };
         let first = instances(&app);
@@ -2891,7 +3769,7 @@ mod tests {
         let instances: Vec<(Entity, Option<bool>)> = stage
             .models
             .iter()
-            .map(|(_, instance, loads)| (*instance, *loads))
+            .map(|model| (model.instance, model.lights))
             .collect();
         assert_eq!(
             instances
@@ -3074,5 +3952,567 @@ mod tests {
         // A solid is turned by its turn alone.
         let turned = node_transform(&node(serde_json::json!({"box": [1, 1, 1], "turn": 90})));
         assert!(near(turned.rotation * Vec3::X, Vec3::NEG_Z));
+    }
+
+    #[test]
+    fn a_pass_gets_the_picking_of_the_scene_its_stage_built_and_none_for_one_it_must_build_anew() {
+        let content = held(serde_json::json!({"nodes": [{"id": "a", "box": [1, 1, 1]}]}));
+        let link = Link::default();
+        show_ready(&link, key(), &content, crate::picks::Picking::default());
+        let picking_of = |content: &HeldContent| {
+            want(
+                &link,
+                key(),
+                (content, CameraAt::default(), None),
+                [8, 8],
+                [0; 3],
+                true,
+            )
+            .1
+        };
+        let moved =
+            held(serde_json::json!({"nodes": [{"id": "a", "box": [1, 1, 1], "move": [1, 0, 0]}]}));
+        let another = held(serde_json::json!({"nodes": [{"id": "a", "sphere": 1}]}));
+        let behind = held(
+            serde_json::json!({"nodes": [{"id": "a", "box": [1, 1, 1]}], "background": "#102030"}),
+        );
+        assert!(picking_of(&content).is_some(), "the scene the stage built");
+        assert!(
+            picking_of(&behind).is_some(),
+            "a change of what stands nowhere in the scene keeps its surfaces"
+        );
+        assert!(
+            picking_of(&moved).is_none(),
+            "a node moved: the stage places it anew, and the picking with it, in its next sync"
+        );
+        assert!(
+            picking_of(&another).is_none(),
+            "a scene the stage builds anew"
+        );
+    }
+
+    /// The view of `content`, a scene whose camera gives every number, as a pass of 64 by 48 pixels drew it once its
+    /// stage on the [`bench`] was built: with what a click on it hits.
+    fn built_view(content: &HeldContent) -> (App, crate::picks::View) {
+        let HeldContent::Scene {
+            camera: Some(given),
+            ..
+        } = content
+        else {
+            panic!("a scene with a camera")
+        };
+        let camera = given.at(|_| None);
+        let pixels = [64, 48];
+        let mut app = bench(content);
+        let link = app.world_mut().resource_mut::<Views>().link(true);
+        draw_item(&link, &key(), content, pixels, camera);
+        sync_at(app.world_mut(), Instant::now());
+        let (_, picking) = want(
+            &link,
+            key(),
+            (content, camera, None),
+            pixels,
+            [32, 48, 64],
+            true,
+        );
+        let view = crate::picks::View {
+            place: egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(64.0, 48.0)),
+            pixels,
+            pose: pose_of(content, &camera, pixels).unwrap(),
+            picking,
+        };
+        (app, view)
+    }
+
+    /// Whether two points are the same to within a tenth of a millimetre, as f32's steps are at a few metres.
+    fn near(one: Vec3, other: Vec3) -> bool {
+        (one - other).length() < 1e-4
+    }
+
+    #[test]
+    fn a_click_through_the_middle_of_a_view_hits_the_box_there_with_its_normal_its_node_and_the_point_in_its_space()
+     {
+        // A box of 2 metres a side, standing on the ground, seen level from +z.
+        let content = held(serde_json::json!({
+            "nodes": [{"id": "crate", "box": [1, 1, 1], "scale": 2, "move": [0, 1, 0]}],
+            "camera": {"yaw": 0, "pitch": 0, "distance": 6, "target": [0, 1, 0]}
+        }));
+        let (app, view) = built_view(&content);
+        let stage = only_stage(&app);
+        assert_eq!(
+            app.world().get::<NodeId>(stage.nodes[0]),
+            Some(&NodeId(id("crate"))),
+            "the node's entity carries its id"
+        );
+        assert!(
+            app.world().get::<NodeId>(stage.ground.unwrap()).is_none(),
+            "the ground is no node"
+        );
+
+        let hit = view.hit_at(view.place.center()).expect("the box is hit");
+
+        assert!(near(hit.point, Vec3::new(0.0, 1.0, 1.0)), "{hit:?}");
+        assert!((hit.distance - 5.0).abs() < 1e-4, "{hit:?}");
+        assert!(near(hit.normal, Vec3::Z), "{hit:?}");
+        let (point, picked) = hit.sent();
+        assert_eq!(point, Point::Scene([0.0, 1.0, 1.0]));
+        assert_eq!(picked.node, Some(id("crate")));
+        assert_eq!(
+            picked.at,
+            Some([0.0, 0.0, 0.5]),
+            "the point in the box's own space, its move and its scale undone"
+        );
+        assert_eq!(picked.normal, [0.0, 0.0, 1.0]);
+        assert_eq!(picked.mesh, None, "a solid is no model's mesh");
+        // Past the box's edge, at the view's top, the click hits nothing: the background.
+        assert!(
+            view.hit_at(view.place.center_top() + egui::vec2(0.0, 0.5))
+                .is_none()
+        );
+        // Beside the view, nothing either.
+        assert!(view.hit_at(view.place.min - egui::vec2(1.0, 1.0)).is_none());
+    }
+
+    #[test]
+    fn a_solid_without_an_id_names_the_group_round_it_and_the_ground_names_no_node() {
+        let content = held(serde_json::json!({
+            "nodes": [{"id": "shelf", "move": [0, 1, 0], "group": [{"box": [1, 1, 1], "move": [0, 0, 1]}]}],
+            "camera": {"yaw": 0, "pitch": 0, "distance": 6, "target": [0, 1, 1]}
+        }));
+        let (_app, view) = built_view(&content);
+
+        let (point, picked) = view.hit_at(view.place.center()).expect("the box").sent();
+        assert_eq!(point, Point::Scene([0.0, 1.0, 1.5]));
+        assert_eq!(
+            picked.node,
+            Some(id("shelf")),
+            "the innermost node with an id"
+        );
+        assert_eq!(picked.at, Some([0.0, 0.0, 1.5]), "in the group's space");
+
+        // Looking down at the ground beside the box: a point and a normal, and no node.
+        let content = held(serde_json::json!({
+            "nodes": [{"id": "crate", "box": [1, 1, 1], "move": [0, 0.5, 0]}],
+            "camera": {"yaw": 0, "pitch": 60, "distance": 4, "target": [1.5, 0, 0]}
+        }));
+        let (_app, view) = built_view(&content);
+
+        let hit = view.hit_at(view.place.center()).expect("the ground");
+        assert!(near(hit.point, Vec3::new(1.5, 0.0, 0.0)), "{hit:?}");
+        let (_, picked) = hit.sent();
+        assert_eq!(picked.node, None);
+        assert_eq!(picked.at, None, "no node, no point in its space");
+        assert_eq!(picked.normal, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn a_pin_shows_where_its_point_does_and_hides_behind_a_box_behind_the_camera_or_in_a_node_gone()
+    {
+        let content = held(serde_json::json!({
+            "nodes": [{"id": "crate", "box": [1, 1, 1], "move": [0, 0.5, 0]}],
+            "camera": {"yaw": 0, "pitch": 0, "distance": 5, "target": [0, 0.5, 0]}
+        }));
+        let (_app, view) = built_view(&content);
+
+        let pins = view.pins(&[
+            // On the box's front face, in its space: shown, where the middle of the view is.
+            ([0.0, 0.0, 0.5], Some(id("crate"))),
+            // On its back face, behind it.
+            ([0.0, 0.0, -0.5], Some(id("crate"))),
+            // Beside it, in the scene's space: shown, to the right of the middle.
+            ([1.5, 0.5, 0.0], None),
+            // Behind the camera.
+            ([0.0, 0.5, 8.0], None),
+            // In a node the scene has not.
+            ([0.0, 0.0, 0.5], Some(id("gone"))),
+            // Half a millimetre inside the front face, as a point rounded to 0.001 may be: shown, within the tolerance.
+            ([0.0, 0.0, 0.4995], Some(id("crate"))),
+        ]);
+
+        let middle = view.place.center();
+        let shown = |pin: Option<egui::Pos2>| pin.expect("shown");
+        assert!((shown(pins[0]) - middle).length() < 1e-3, "{pins:?}");
+        assert_eq!(pins[1], None, "hidden by the box in front of it");
+        assert!(
+            shown(pins[2]).x > middle.x && (shown(pins[2]).y - middle.y).abs() < 1e-3,
+            "{pins:?}"
+        );
+        assert_eq!(pins[3], None, "behind the camera");
+        assert_eq!(pins[4], None, "no node of that id");
+        assert!((shown(pins[5]) - middle).length() < 1e-3, "{pins:?}");
+        // Off the view, past its edge.
+        assert_eq!(view.pins(&[([40.0, 0.5, 0.0], None)]), [None]);
+    }
+
+    /// A pass of the context of `link` draws `content` as the scene of [`key`], its nodes moved as `moves` says, and
+    /// the stages sync.
+    fn pass_moved(app: &mut App, link: &Link, content: &HeldContent, moves: Option<Moves>) {
+        want(
+            link,
+            key(),
+            (content, CameraAt::default(), moves),
+            [64, 48],
+            [0; 3],
+            true,
+        );
+        sync_at(app.world_mut(), Instant::now());
+    }
+
+    #[test]
+    fn what_the_board_moves_moves_nodes_and_lights_in_place_and_the_picking_with_them_and_rests_when_it_stays()
+     {
+        let content = held(serde_json::json!({"nodes": [
+            {"group": [{"id": "crate", "box": [1, 1, 1]}], "id": "cart"},
+            {"light": "point", "id": "lamp", "move": [0, 3, 0], "color": "#00ff00"}
+        ], "ground": false}));
+        let HeldContent::Scene { nodes, .. } = &content else {
+            unreachable!()
+        };
+        let rest: Vec<NodeMove> = {
+            let mut rest = Vec::new();
+            scene::walk_nodes(nodes, &mut |node| rest.push(NodeMove::rest(node)));
+            rest
+        };
+        let mut app = bench(&content);
+        let link = app.world_mut().resource_mut::<Views>().link(true);
+        pass_moved(&mut app, &link, &content, None);
+        let before = Arc::clone(only_stage(&app).picking.as_ref().expect("built"));
+        let (cart, lamp) = (only_stage(&app).nodes[0], only_stage(&app).nodes[2]);
+        let crate_at = |app: &App| {
+            let picking = only_stage(app).picking.clone().unwrap();
+            let (_, frame) = picking
+                .nodes
+                .iter()
+                .find(|(id, _)| id.as_str() == "crate")
+                .cloned()
+                .expect("the crate");
+            (Vec3::from(frame.translation), picking)
+        };
+        assert!(near(crate_at(&app).0, Vec3::ZERO));
+
+        // The cart moved and turned, the lamp brighter and red.
+        let mut moved = rest.clone();
+        moved[0].at = [2.0, 0.0, 0.0];
+        moved[0].turn = [0.0, 90.0, 0.0];
+        moved[2].strength = 2.0;
+        moved[2].color = Some([255, 0, 0]);
+        pass_moved(&mut app, &link, &content, Some(Moves(moved.clone())));
+        let world = app.world();
+        let placed = world.get::<Transform>(cart).unwrap();
+        assert!(near(placed.translation, Vec3::new(2.0, 0.0, 0.0)));
+        assert!(
+            near(placed.rotation * Vec3::X, Vec3::NEG_Z),
+            "turned 90 degrees about y"
+        );
+        let light = world.get::<PointLight>(lamp).unwrap();
+        assert_eq!(light.intensity, NEUTRAL_LAMP_LUMENS * 2.0);
+        assert_eq!(light.color, Color::srgb_u8(255, 0, 0));
+        let (at, picking) = crate_at(&app);
+        assert!(near(at, Vec3::new(2.0, 0.0, 0.0)), "{at}");
+        assert!(
+            Arc::ptr_eq(&picking.surfaces[0].mesh, &before.surfaces[0].mesh),
+            "the same copy of the mesh, placed anew"
+        );
+        assert!(near(
+            Vec3::from(picking.surfaces[0].to_scene.translation),
+            Vec3::new(2.0, 0.0, 0.0)
+        ));
+        assert_eq!(
+            app.world().resource::<Views>().stages[0].progress.settle,
+            SETTLE_FRAMES - 1,
+            "its camera rendered the move, and settles"
+        );
+        // The same again changes nothing: the camera settles, and the picking stays the one it has.
+        for _ in 0..=SETTLE_FRAMES {
+            pass_moved(&mut app, &link, &content, Some(Moves(moved.clone())));
+        }
+        assert_eq!(only_stage(&app).progress.settle, 0, "at rest");
+        assert!(Arc::ptr_eq(&crate_at(&app).1, &picking));
+        // Back to the scene as put: the lamp its own colour and strength again.
+        pass_moved(&mut app, &link, &content, None);
+        let world = app.world();
+        assert!(near(
+            world.get::<Transform>(cart).unwrap().translation,
+            Vec3::ZERO
+        ));
+        let light = world.get::<PointLight>(lamp).unwrap();
+        assert_eq!(
+            (light.intensity, light.color),
+            (NEUTRAL_LAMP_LUMENS, Color::srgb_u8(0, 255, 0))
+        );
+        assert!(near(crate_at(&app).0, Vec3::ZERO));
+    }
+
+    #[test]
+    fn a_drag_carries_a_move_into_the_space_of_the_nodes_parent_as_the_board_moves_it() {
+        let content = held(serde_json::json!({"nodes": [
+            {"group": [{"id": "crate", "box": [1, 1, 1], "move": ["x", "y", "z"]}], "id": "cart",
+             "move": [5, 0, 0], "scale": 2}
+        ]}));
+        let HeldContent::Scene { nodes, .. } = &content else {
+            unreachable!()
+        };
+        let inner = &nodes[0].held()[0];
+        let frame = parent_frame(nodes, None, inner).unwrap();
+        assert!(near(
+            Vec3::from(frame.translation),
+            Vec3::new(5.0, 0.0, 0.0)
+        ));
+        assert!(near(frame.matrix3 * Vec3::X, Vec3::new(2.0, 0.0, 0.0)));
+        let mut moved = vec![NodeMove::rest(&nodes[0]), NodeMove::rest(inner)];
+        moved[0].at = [0.0, 1.0, 0.0];
+        let frame = parent_frame(nodes, Some(&Moves(moved)), inner).unwrap();
+        assert!(near(
+            Vec3::from(frame.translation),
+            Vec3::new(0.0, 1.0, 0.0)
+        ));
+        assert_eq!(
+            parent_frame(nodes, None, &nodes[0]),
+            Some(Affine3A::IDENTITY)
+        );
+    }
+
+    #[test]
+    fn an_animation_is_seeked_paused_to_its_time_round_its_length_and_poses_its_joint_there() {
+        use bevy::animation::animation_curves::{AnimatableCurve, AnimatableKeyframeCurve};
+        use bevy::animation::{AnimatedBy, AnimationPlugin, AnimationTargetId, animated_field};
+        let content = held(serde_json::json!({"nodes": [{"box": [1, 1, 1]}]}));
+        let mut app = bench(&content);
+        app.add_plugins((bevy::time::TimePlugin, AnimationPlugin));
+        let link = app.world_mut().resource_mut::<Views>().link(true);
+        pass_moved(&mut app, &link, &content, None);
+        // A joint of a model, as the glTF loader spawns one: under an animation player, which plays a clip that
+        // moves it 2 metres along x in 2 seconds.
+        let name = Name::new("joint");
+        let target = AnimationTargetId::from_name(&name);
+        let mut clip = AnimationClip::default();
+        clip.add_curve_to_target(
+            target,
+            AnimatableCurve::new(
+                animated_field!(Transform::translation),
+                AnimatableKeyframeCurve::new([(0.0, Vec3::ZERO), (2.0, Vec3::new(2.0, 0.0, 0.0))])
+                    .unwrap(),
+            ),
+        );
+        let clip = app
+            .world_mut()
+            .resource_mut::<Assets<AnimationClip>>()
+            .add(clip);
+        let (graph, index) = AnimationGraph::from_clip(clip.clone());
+        let graph = app
+            .world_mut()
+            .resource_mut::<Assets<AnimationGraph>>()
+            .add(graph);
+        let mut player = AnimationPlayer::default();
+        player.play(index).pause();
+        let player = app
+            .world_mut()
+            .spawn((player, AnimationGraphHandle(graph)))
+            .id();
+        let joint = app
+            .world_mut()
+            .spawn((name, target, AnimatedBy(player), Transform::default()))
+            .id();
+        // The graph is threaded in the frame after it came.
+        app.update();
+        let HeldContent::Scene { nodes, .. } = &content else {
+            unreachable!()
+        };
+        let mut pose_at = |seconds: f64| -> (bool, Vec3) {
+            let mut views = app.world_mut().remove_resource::<Views>().unwrap();
+            let stage = &mut views.stages[0];
+            if stage.playing.is_empty() {
+                stage.playing.push(Playing {
+                    node: 0,
+                    players: vec![player],
+                    clip: clip.clone(),
+                    index,
+                    seconds: None,
+                });
+            }
+            stage.moves = Some(Arc::new(Moves(vec![NodeMove {
+                seconds: Some(seconds),
+                ..NodeMove::rest(&nodes[0])
+            }])));
+            let sought = seek(app.world_mut(), stage);
+            app.world_mut().insert_resource(views);
+            app.update();
+            (
+                sought,
+                app.world().get::<Transform>(joint).unwrap().translation,
+            )
+        };
+        for (seconds, x) in [(0.5, 0.5), (1.5, 1.5), (3.0, 1.0), (-0.5, 1.5), (0.0, 0.0)] {
+            let (sought, at) = pose_at(seconds);
+            assert!(sought, "{seconds}");
+            assert!(near(at, Vec3::new(x, 0.0, 0.0)), "at {seconds} s: {at}");
+        }
+        // The same time again seeks nothing, and the pose holds, paused, as the frames go on.
+        let (sought, at) = pose_at(0.0);
+        assert!(!sought && near(at, Vec3::ZERO));
+        app.update();
+        assert!(near(
+            app.world().get::<Transform>(joint).unwrap().translation,
+            Vec3::ZERO
+        ));
+    }
+
+    #[test]
+    fn a_put_that_moves_a_node_places_the_grounds_picking_where_the_ground_now_lies() {
+        let content = held(
+            serde_json::json!({"nodes": [{"id": "crate", "box": [1, 1, 1], "move": [0, 0.5, 0]}]}),
+        );
+        let moved = held(
+            serde_json::json!({"nodes": [{"id": "crate", "box": [1, 1, 1], "move": [10, 0.5, 0]}]}),
+        );
+        assert_eq!(build_change(&content, &moved), Build::Moved);
+        let mut app = bench(&content);
+        let link = app.world_mut().resource_mut::<Views>().link(true);
+        pass_moved(&mut app, &link, &content, None);
+        pass_moved(&mut app, &link, &content, None);
+        pass_moved(&mut app, &link, &moved, None);
+        pass_moved(&mut app, &link, &moved, None);
+        let stage = only_stage(&app);
+        let ground = stage.ground.expect("a ground");
+        let lies = app.world().get::<Transform>(ground).unwrap().translation;
+        assert!(near(lies, Vec3::new(10.0, 0.0, 0.0)), "{lies}");
+        let picking = stage.picking.clone().expect("picking");
+        let surface = picking
+            .surfaces
+            .iter()
+            .find(|surface| surface.node.is_none())
+            .expect("the ground's surface");
+        let picked = Vec3::from(surface.to_scene.translation);
+        assert!(
+            near(lies, picked),
+            "the ground lies at {lies}, its picking at {picked}"
+        );
+    }
+
+    #[test]
+    fn a_view_drawn_before_another_changed_the_values_its_nodes_name_moves_them_in_the_same_frame()
+    {
+        let content = held(serde_json::json!({"nodes": [
+            {"box": [1, 1, 1], "move": ["x", 0, "z"], "turn": "spin", "scale": "big"},
+            {"group": [{"light": "point", "strength": "glow"}], "scale": [1, "tall", 1]}
+        ]}));
+        let HeldContent::Scene { nodes, .. } = &content else {
+            unreachable!()
+        };
+        let mut rest = Vec::new();
+        scene::walk_nodes(nodes, &mut |node| rest.push(NodeMove::rest(node)));
+        let link = Link::default();
+        want(
+            &link,
+            key(),
+            (&content, CameraAt::default(), Some(Moves(rest.clone()))),
+            [64, 48],
+            [0; 3],
+            true,
+        );
+        let changed = State::from([
+            (id("x"), StateValue::Number(2.0)),
+            (id("z"), StateValue::Number(-1.0)),
+            (id("spin"), StateValue::Number(90.0)),
+            (id("big"), StateValue::Number(0.0)),
+            (id("tall"), StateValue::Number(3.0)),
+            (id("glow"), StateValue::Number(-1.0)),
+            (id("other"), StateValue::Number(5.0)),
+        ]);
+
+        follow(&link, &changed);
+
+        let seen = link.lock().unwrap();
+        let moves = seen.wanted[0].moves.as_deref().expect("its moves");
+        assert_eq!(moves.0[0].at, [2.0, 0.0, -1.0]);
+        assert_eq!(
+            moves.0[0].turn,
+            [0.0, 90.0, 0.0],
+            "a number turns it about y"
+        );
+        assert_eq!(
+            moves.0[0].scale,
+            [scene::MIN_SCENE_SCALE; 3],
+            "one name scales it along each axis, held to the least scale"
+        );
+        assert_eq!(moves.0[1].scale, [1.0, 3.0, 1.0]);
+        assert_eq!(moves.0[2].strength, 0.0, "a strength held at least 0");
+        assert_eq!(
+            moves.0[2].at, rest[2].at,
+            "what names nothing the pass changed stands"
+        );
+    }
+
+    #[test]
+    fn an_animation_whose_clip_is_not_there_is_sought_again_each_frame_its_stage_busy_until_it_is()
+    {
+        use bevy::animation::animation_curves::{AnimatableCurve, AnimatableKeyframeCurve};
+        use bevy::animation::{AnimationPlugin, AnimationTargetId, animated_field};
+        let content = held(serde_json::json!({"nodes": [{"box": [1, 1, 1]}]}));
+        let HeldContent::Scene { nodes, .. } = &content else {
+            unreachable!()
+        };
+        let mut app = bench(&content);
+        app.add_plugins((bevy::time::TimePlugin, AnimationPlugin));
+        let link = app.world_mut().resource_mut::<Views>().link(true);
+        let at = |seconds: f64| {
+            Some(Moves(vec![NodeMove {
+                seconds: Some(seconds),
+                ..NodeMove::rest(&nodes[0])
+            }]))
+        };
+        pass_moved(&mut app, &link, &content, at(2.5));
+        // A clip of a second that is not there yet.
+        let clip = app
+            .world()
+            .resource::<Assets<AnimationClip>>()
+            .reserve_handle();
+        app.world_mut().resource_mut::<Views>().stages[0]
+            .playing
+            .push(Playing {
+                node: 0,
+                players: Vec::new(),
+                clip: clip.clone(),
+                index: AnimationNodeIndex::new(0),
+                seconds: None,
+            });
+        let mut views = app.world_mut().remove_resource::<Views>().unwrap();
+        let sought = seek(app.world_mut(), &mut views.stages[0]);
+        assert!(
+            !sought && views.stages[0].playing[0].seconds.is_none(),
+            "not sought without its length"
+        );
+        app.world_mut().insert_resource(views);
+        for _ in 0..=SETTLE_FRAMES {
+            pass_moved(&mut app, &link, &content, at(2.5));
+            let stage = only_stage(&app);
+            assert_eq!(
+                stage.playing[0].seconds, None,
+                "no time noted while its length is unknown"
+            );
+            assert!(stage.progress.settle > 0, "it keeps its stage busy");
+        }
+        let mut whole = AnimationClip::default();
+        whole.add_curve_to_target(
+            AnimationTargetId::from_name(&Name::new("joint")),
+            AnimatableCurve::new(
+                animated_field!(Transform::translation),
+                AnimatableKeyframeCurve::new([(0.0, Vec3::ZERO), (1.0, Vec3::X)]).unwrap(),
+            ),
+        );
+        app.world_mut()
+            .resource_mut::<Assets<AnimationClip>>()
+            .insert(&clip, whole)
+            .unwrap();
+        for _ in 0..=SETTLE_FRAMES {
+            pass_moved(&mut app, &link, &content, at(2.5));
+        }
+        let stage = only_stage(&app);
+        assert_eq!(
+            stage.playing[0].seconds,
+            Some(2.5),
+            "sought once its length is known"
+        );
+        assert_eq!(stage.progress.settle, 0, "and at rest");
     }
 }

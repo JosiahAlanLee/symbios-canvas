@@ -384,6 +384,19 @@ pub struct ContentKept {
     pub size: u64,
 }
 
+/// What `content_part` answers (canvas #60): where the put of the content stands once the part came, whether it was
+/// taken or not, so that a client carries on from `received`, and so does a second client putting the same content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentPartKept {
+    /// The whole content's hash, as the part named it.
+    pub hash: ContentHash,
+    /// The whole content's length in bytes, as the part said it.
+    pub size: u64,
+    /// How many of its bytes the canvas holds, from the first: where the next part goes. Equal to `size` once the whole
+    /// is in the store, checked against its hash, and an item may name it.
+    pub received: u64,
+}
+
 /// What `content_has` answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentLacking {
@@ -793,6 +806,14 @@ mod tests {
             json!({ "hash": hash, "size": 8 }),
         );
         round_trip(
+            &ContentPartKept {
+                hash: hash.clone(),
+                size: 52_428_800,
+                received: 16_777_216,
+            },
+            json!({ "hash": hash, "size": 52_428_800, "received": 16_777_216 }),
+        );
+        round_trip(
             &ContentLacking {
                 lacking: vec![hash.clone()],
             },
@@ -893,6 +914,8 @@ mod tests {
                     time: 1_765_400_000.125,
                     item: Some(id("photo")),
                     point: Some([240, 160]),
+                    at: None,
+                    node: None,
                     to: None,
                     text: "Less shine here.".into(),
                 },
@@ -902,6 +925,8 @@ mod tests {
                     time: 1_765_400_001.5,
                     item: Some(id("photo")),
                     point: Some([240, 160]),
+                    at: None,
+                    node: None,
                     to: Some(1),
                     text: "Toned down.".into(),
                 },

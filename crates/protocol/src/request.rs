@@ -26,8 +26,8 @@ pub struct Call {
     /// The protocol version the client speaks: the [`PROTOCOL_VERSION`] of its build.
     pub protocol: u32,
     /// The agent session the request comes from. A session reaches only its own boards and their events. Every
-    /// request names one but `status`, `stop`, `describe`, `board_list` with `all`, `content_put` and `content_has`
-    /// ([`Request::needs_session`]).
+    /// request names one but `status`, `stop`, `describe`, `board_list` with `all`, `content_put`, `content_part` and
+    /// `content_has` ([`Request::needs_session`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<Id>,
     /// What the client asks.
@@ -269,6 +269,24 @@ pub enum Request {
         /// the JSON object of its columns and rows.
         bytes: Bytes,
     },
+    /// Since 0.1.0 (canvas #60): one part of a content put in parts, one too large for a `content_put`, of up to
+    /// [`MAX_PARTED_BYTES`](crate::MAX_PARTED_BYTES): [`ContentPartKept`](crate::ContentPartKept), where the put
+    /// stands, taken or not. A part at `offset` equal to what the canvas holds of the content, `received`, is added to
+    /// it; any other is not taken, and the answer says where to go on, so that a client that lost an answer, or a
+    /// second one that puts the same content, carries on from there, and every order in which parts so sent arrive
+    /// writes the same file. Once `received` is `size`, the whole is in the store, checked against `hash`, and an item
+    /// names it by that hash as one a `content_put` kept. A content the store holds already answers so at once. It
+    /// needs no session.
+    ContentPart {
+        /// The whole content's hash, which the client computes from its file before it sends a byte.
+        hash: ContentHash,
+        /// The whole content's length in bytes, 1 to [`MAX_PARTED_BYTES`](crate::MAX_PARTED_BYTES).
+        size: u64,
+        /// Where in the content the part goes: the bytes before it the canvas holds already.
+        offset: u64,
+        /// The part's bytes, 1 to [`MAX_CONTENT_BYTES`](crate::MAX_CONTENT_BYTES), which end at most at `size`.
+        bytes: Bytes,
+    },
     /// Which of `hashes` the canvas's store lacks: [`ContentLacking`](crate::ContentLacking). A copy the disk spoiled
     /// counts as lacking, so that a client sends it again, which mends it. It needs no session.
     ContentHas {
@@ -341,11 +359,12 @@ pub enum Request {
     /// ([`Note`](crate::Note)). The note is kept beside the board, makes no revision and no event, and marks the
     /// board's tab, as `board_show` does, without bringing it to the front. The canvas checks in this order: the
     /// note's own shape ([`check_note`](crate::check_note)): a blank text is [`Code::BadContent`], one past
-    /// [`MAX_NOTE_BYTES`](crate::MAX_NOTE_BYTES) [`Code::TooLarge`], and a `point` without an `item`, or a `to` with
-    /// either, [`Code::BadRequest`]; then the board, [`Code::NoSuchBoard`]; then what the note names: a `to` that
-    /// names no note of the board is [`Code::NoSuchNote`], an `item` the board does not have [`Code::NoSuchItem`],
-    /// and a `point` on an item that is no image, or past its pixels, [`Code::BadContent`]; last, a board that holds
-    /// [`MAX_NOTES`](crate::MAX_NOTES) notes is [`Code::TooLarge`].
+    /// [`MAX_NOTE_BYTES`](crate::MAX_NOTE_BYTES) [`Code::TooLarge`], and a `point` or an `at` without an `item`, a
+    /// `node` without an `at`, a `point` with an `at`, or a `to` with a place of its own, [`Code::BadRequest`]; then
+    /// the board, [`Code::NoSuchBoard`]; then what the note names: a `to` that names no note of the board is
+    /// [`Code::NoSuchNote`], an `item` the board does not have [`Code::NoSuchItem`], a `point` on an item that is no
+    /// image, or past its pixels, an `at` on an item that is no scene, and a `node` the scene does not have,
+    /// [`Code::BadContent`]; last, a board that holds [`MAX_NOTES`](crate::MAX_NOTES) notes is [`Code::TooLarge`].
     NoteAdd {
         /// The board.
         board: Id,
@@ -358,7 +377,16 @@ pub enum Request {
         /// a `send` event's `point` gives one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<[u32; 2]>,
-        /// The note it answers, by its number, whose `item` and `point` it takes: it gives neither of its own.
+        /// Since 0.1.0 (canvas #23): with `item`, a scene, the point it is at, `[x, y, z]`, in the space of `node`, its
+        /// `move`, `turn` and `scale` undone, as a `send` event's `at` gives one, or without `node` in the scene's own
+        /// space, in metres, as a `send` event's `point` gives one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<[f64; 3]>,
+        /// Since 0.1.0 (canvas #23): with `at`, the node of the scene whose space `at` is in, by its id, as a `send`
+        /// event's `node` names it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<Id>,
+        /// The note it answers, by its number, whose place it takes: it gives none of its own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<u64>,
     },
@@ -437,6 +465,7 @@ impl Request {
         "state_set",
         "clock",
         "content_put",
+        "content_part",
         "content_has",
         "snapshot",
         "events",
@@ -468,6 +497,7 @@ impl Request {
             Self::StateSet { .. } => "state_set",
             Self::Clock { .. } => "clock",
             Self::ContentPut { .. } => "content_put",
+            Self::ContentPart { .. } => "content_part",
             Self::ContentHas { .. } => "content_has",
             Self::Snapshot { .. } => "snapshot",
             Self::Events { .. } => "events",
@@ -481,7 +511,7 @@ impl Request {
     }
 
     /// Whether the request needs a session: all but `status`, `stop`, `describe`, `board_list` with `all`,
-    /// `content_put` and `content_has`.
+    /// `content_put`, `content_part` and `content_has`.
     pub fn needs_session(&self) -> bool {
         !matches!(
             self,
@@ -490,18 +520,24 @@ impl Request {
                 | Self::Describe
                 | Self::BoardList { all: true }
                 | Self::ContentPut { .. }
+                | Self::ContentPart { .. }
                 | Self::ContentHas { .. }
         )
     }
 
     /// Whether the request carries content or long values, and so is read with the cap of [`MAX_LINE_BYTES`] rather
-    /// than [`MAX_SMALL_LINE_BYTES`], on a path of its own: `item_put`, `content_put`, `board_apply`, `board_patch`
-    /// and `state_set`, whose values may hold texts of up to [`MAX_STATE_TEXT_BYTES`](crate::MAX_STATE_TEXT_BYTES)
-    /// each.
+    /// than [`MAX_SMALL_LINE_BYTES`], on a path of its own: `item_put`, `content_put`, `content_part`, `board_apply`,
+    /// `board_patch` and `state_set`, whose values may hold texts of up to
+    /// [`MAX_STATE_TEXT_BYTES`](crate::MAX_STATE_TEXT_BYTES) each.
     pub fn carries_content(command: &str) -> bool {
         matches!(
             command,
-            "item_put" | "content_put" | "board_apply" | "board_patch" | "state_set"
+            "item_put"
+                | "content_put"
+                | "content_part"
+                | "board_apply"
+                | "board_patch"
+                | "state_set"
         )
     }
 
@@ -594,8 +630,8 @@ fn bad_size(text: &str) -> Failure {
 /// - Any other call in another protocol version is refused with [`Code::ProtocolMismatch`] before the rest of it is
 ///   read, since its shape may be one this build does not know.
 /// - A line past [`MAX_LINE_BYTES`] is refused with [`Code::TooLarge`], and so is one past
-///   [`MAX_SMALL_LINE_BYTES`] unless it is an `item_put`, a `content_put`, a `board_apply`, a `board_patch` or a
-///   `state_set`, the calls that carry content or long values ([`Request::carries_content`]). Each of those is read
+///   [`MAX_SMALL_LINE_BYTES`] unless it is an `item_put`, a `content_put`, a `content_part`, a `board_apply`, a
+///   `board_patch` or a `state_set`, the calls that carry content or long values ([`Request::carries_content`]). Each of those is read
 ///   straight into place, without the intermediate copy of the whole line that reading a [`Request`] makes, and a
 ///   table in an item past its caps, a patch past [`MAX_PATCH_CHANGES`], or a state past
 ///   [`MAX_STATE_NAMES`](crate::MAX_STATE_NAMES), is refused with [`Code::TooLarge`] where reading passes them; so
@@ -609,7 +645,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                 "the request holds {} bytes, past the cap of {MAX_LINE_BYTES}",
                 line.len()
             ),
-            "send less at once: a content is at most 16 MiB",
+            "send less at once: a `content_put` or a part of a `content_part` carries at most 16 MiB",
         ));
     }
     // An array would read as the fields in order, which no client means.
@@ -664,6 +700,27 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                 session: call.session,
                 request: Request::ContentPut {
                     bytes: call.request.bytes,
+                },
+            });
+        }
+        Some("content_part") => {
+            let call: ContentPartCall =
+                serde_json::from_str(line).map_err(|error| bad_request(error.to_string()))?;
+            let ContentPartRequest {
+                hash,
+                size,
+                offset,
+                bytes,
+                ..
+            } = call.request;
+            return Ok(Call {
+                protocol,
+                session: call.session,
+                request: Request::ContentPart {
+                    hash,
+                    size,
+                    offset,
+                    bytes,
                 },
             });
         }
@@ -771,8 +828,8 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                  content",
                 line.len()
             ),
-            "send less at once: only item_put, content_put, board_apply, board_patch and state_set carry content or \
-             long values, and any other request is short",
+            "send less at once: only item_put, content_put, content_part, board_apply, board_patch and state_set \
+             carry content or long values, and any other request is short",
         ));
     }
     serde_json::from_str(line).map_err(|error| {
@@ -953,6 +1010,29 @@ struct ContentPutCall {
 struct ContentPutRequest {
     #[serde(rename = "command")]
     _command: IgnoredAny,
+    bytes: Bytes,
+}
+
+/// A `content_part` call, read on a path of its own for the same reason as an [`ItemPutCall`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContentPartCall {
+    #[serde(rename = "protocol")]
+    _protocol: IgnoredAny,
+    #[serde(default)]
+    session: Option<Id>,
+    request: ContentPartRequest,
+}
+
+/// The request of a [`ContentPartCall`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContentPartRequest {
+    #[serde(rename = "command")]
+    _command: IgnoredAny,
+    hash: ContentHash,
+    size: u64,
+    offset: u64,
     bytes: Bytes,
 }
 
@@ -1497,6 +1577,8 @@ mod tests {
                 text: "Less shine here.".into(),
                 item: None,
                 point: None,
+                at: None,
+                node: None,
                 to: None,
             },
             json!({ "command": "note_add", "board": "plan", "text": "Less shine here." }),
@@ -1507,6 +1589,8 @@ mod tests {
                 text: "Here.".into(),
                 item: Some(id("photo")),
                 point: Some([240, 160]),
+                at: None,
+                node: None,
                 to: None,
             },
             json!({
@@ -1519,9 +1603,26 @@ mod tests {
                 text: "Toned down.".into(),
                 item: None,
                 point: None,
+                at: None,
+                node: None,
                 to: Some(1),
             },
             json!({ "command": "note_add", "board": "plan", "text": "Toned down.", "to": 1 }),
+        );
+        round_trip(
+            Request::NoteAdd {
+                board: id("plan"),
+                text: "A tear.".into(),
+                item: Some(id("chair")),
+                point: None,
+                at: Some([0.25, 1.0, -0.5]),
+                node: Some(id("seat")),
+                to: None,
+            },
+            json!({
+                "command": "note_add", "board": "plan", "text": "A tear.", "item": "chair", "at": [0.25, 1.0, -0.5],
+                "node": "seat"
+            }),
         );
         round_trip(
             Request::NoteList { board: id("plan") },
@@ -1899,6 +2000,8 @@ mod tests {
                 text: "x".into(),
                 item: None,
                 point: None,
+                at: None,
+                node: None,
                 to: Some(1),
             },
             Request::NoteList { board: id("b") },
@@ -2054,6 +2157,14 @@ mod tests {
             (
                 r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "point": [1.5, 2]}}"#,
                 "1.5",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "at": [1, 2]}}"#,
+                "invalid length 2",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "node": "a b"}}"#,
+                "not ' '",
             ),
             (
                 r#"{"protocol": 1, "request": {"command": "note_add", "board": "a", "text": "x", "to": "1"}}"#,
@@ -2286,6 +2397,74 @@ mod tests {
         }
         assert!(Request::carries_content("content_put") && Request::carries_content("item_put"));
         assert!(!Request::carries_content("content_has"));
+    }
+
+    #[test]
+    fn a_content_part_carries_a_part_past_the_small_cap_on_its_own_path_and_needs_no_session() {
+        let hash = ContentHash::of(b"the whole");
+        let call = Call::new(
+            None,
+            Request::ContentPart {
+                hash: hash.clone(),
+                size: 3 * MAX_SMALL_LINE_BYTES as u64,
+                offset: 0,
+                bytes: Bytes(vec![0x5a; 2 * MAX_SMALL_LINE_BYTES]),
+            },
+        );
+        let line = serde_json::to_string(&call).unwrap();
+        assert!(line.len() > MAX_SMALL_LINE_BYTES);
+        assert_eq!(read_call(&line).unwrap(), call);
+        assert!(Request::carries_content("content_part"));
+        assert!(!call.request.needs_session());
+        // The command may come last; the fields keep the protocol page's order when written.
+        let last = format!(
+            r#"{{"request": {{"bytes": "eA==", "offset": 7, "size": 8, "hash": "{hash}", "command": "content_part"}}, "protocol": 1}}"#
+        );
+        assert_eq!(
+            read_call(&last).unwrap().request,
+            Request::ContentPart {
+                hash: hash.clone(),
+                size: 8,
+                offset: 7,
+                bytes: Bytes(b"x".to_vec())
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(read_call(&last).unwrap().request).unwrap(),
+            json!({"command": "content_part", "hash": hash, "size": 8, "offset": 7, "bytes": "eA=="})
+        );
+        for (line, reason) in [
+            (
+                format!(
+                    r#"{{"protocol": 1, "request": {{"command": "content_part", "hash": "{hash}", "size": 8, "offset": 0, "bytes": "eA==", "kind": "text"}}}}"#
+                ),
+                "kind",
+            ),
+            (
+                format!(
+                    r#"{{"protocol": 1, "request": {{"command": "content_part", "hash": "{hash}", "size": 8, "bytes": "eA=="}}}}"#
+                ),
+                "offset",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "content_part", "hash": "5e1f", "size": 8, "offset": 0, "bytes": "eA=="}}"#.to_owned(),
+                "32 lowercase",
+            ),
+            (
+                format!(
+                    r#"{{"protocol": 1, "request": {{"command": "content_part", "hash": "{hash}", "size": -1, "offset": 0, "bytes": "eA=="}}}}"#
+                ),
+                "-1",
+            ),
+        ] {
+            let failure = read_call(&line).unwrap_err();
+            assert_eq!(failure.code, Code::BadRequest, "{line}");
+            assert!(
+                failure.message.contains(reason),
+                "{line}: {}",
+                failure.message
+            );
+        }
     }
 
     #[test]
@@ -2689,6 +2868,8 @@ mod tests {
                 text: "x".into(),
                 item: None,
                 point: None,
+                at: None,
+                node: None,
                 to: None
             }
             .needs_session()

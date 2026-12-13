@@ -338,6 +338,10 @@ pub struct Shape {
     pub align: Option<Align>,
     /// How a text sits on its point up and down; [`Valign::Middle`] when not given.
     pub valign: Option<Valign>,
+    /// A text's patch ([`Color`]): drawn behind its words as the canvas measures them, a little larger, its corners
+    /// rounded, so that a label reads over a picture without its writer guessing how wide its words are; none when
+    /// not given. It takes the shape's opacity, as its words do.
+    pub background: Option<String>,
     /// A group's move, `[dx, dy]`, as SVG's translate: `move` on the wire.
     pub moved: Option<[f64; 2]>,
     /// A group's turn, in degrees, clockwise (y down), round its own origin, as SVG's rotate.
@@ -364,6 +368,7 @@ impl Shape {
             size: None,
             align: None,
             valign: None,
+            background: None,
             moved: None,
             turn: None,
             scale: None,
@@ -386,7 +391,7 @@ impl Shape {
 
     /// Its fields as they are written, with whether each is given, but its geometry: those its geometry takes first,
     /// then those every shape takes.
-    fn fields(&self) -> [(&'static str, bool); 14] {
+    fn fields(&self) -> [(&'static str, bool); 15] {
         [
             ("radius", self.radius.is_some()),
             ("inner", self.inner.is_some()),
@@ -394,6 +399,7 @@ impl Shape {
             ("size", self.size.is_some()),
             ("align", self.align.is_some()),
             ("valign", self.valign.is_some()),
+            ("background", self.background.is_some()),
             ("move", self.moved.is_some()),
             ("turn", self.turn.is_some()),
             ("scale", self.scale.is_some()),
@@ -411,13 +417,23 @@ impl Shape {
         let own: &[&str] = match &self.geometry {
             Geometry::Rect(_) => &["radius"],
             Geometry::Arc(_) => &["inner", "arrow"],
-            Geometry::Text(_) => &["at", "size", "align", "valign"],
+            Geometry::Text(_) => &["at", "size", "align", "valign", "background"],
             Geometry::Group(_) => &["move", "turn", "scale"],
             Geometry::Line(_) | Geometry::Polyline(_) | Geometry::Curve(_) => &["arrow"],
             Geometry::Polygon(_) | Geometry::Circle(_) => &[],
         };
-        const SPECIFIC: [&str; 10] = [
-            "radius", "inner", "at", "size", "align", "valign", "move", "turn", "scale", "arrow",
+        const SPECIFIC: [&str; 11] = [
+            "radius",
+            "inner",
+            "at",
+            "size",
+            "align",
+            "valign",
+            "background",
+            "move",
+            "turn",
+            "scale",
+            "arrow",
         ];
         if let Some((field, _)) = self
             .fields()
@@ -444,7 +460,11 @@ impl Shape {
                 ));
             }
         }
-        for (field, color) in [("stroke", &self.stroke), ("fill", &self.fill)] {
+        for (field, color) in [
+            ("stroke", &self.stroke),
+            ("fill", &self.fill),
+            ("background", &self.background),
+        ] {
             if let Some(color) = color
                 && Color::parse(color).is_none()
             {
@@ -635,7 +655,9 @@ fn field_hint(field: &str) -> &'static str {
         "move" | "turn" | "scale" => {
             "`move`, `turn` and `scale` are a group's: put the shape in a group to move it"
         }
-        _ => "`at`, `size`, `align` and `valign` are a text's: leave them out of other shapes",
+        _ => {
+            "`at`, `size`, `align`, `valign` and `background` are a text's: leave them out of other shapes"
+        }
     }
 }
 
@@ -816,6 +838,9 @@ impl Serialize for Shape {
         if let Some(valign) = &self.valign {
             map.serialize_entry("valign", valign)?;
         }
+        if let Some(background) = &self.background {
+            map.serialize_entry("background", background)?;
+        }
         if let Some(moved) = &self.moved {
             map.serialize_entry("move", moved)?;
         }
@@ -851,7 +876,7 @@ impl Serialize for Shape {
 }
 
 /// Every field a shape reads, its geometry keys first, as a message lists them.
-pub const SHAPE_FIELDS: [&str; 25] = [
+pub const SHAPE_FIELDS: [&str; 26] = [
     "line",
     "polyline",
     "polygon",
@@ -867,6 +892,7 @@ pub const SHAPE_FIELDS: [&str; 25] = [
     "size",
     "align",
     "valign",
+    "background",
     "move",
     "turn",
     "scale",
@@ -1226,6 +1252,7 @@ impl<'de> DeserializeSeed<'de> for ShapeSeed<'_> {
                         "size" => shape.size = Some(map.next_value()?),
                         "align" => shape.align = Some(map.next_value()?),
                         "valign" => shape.valign = Some(map.next_value()?),
+                        "background" => shape.background = Some(map.next_value()?),
                         "move" => shape.moved = Some(map.next_value()?),
                         "turn" => shape.turn = Some(map.next_value()?),
                         "scale" => shape.scale = Some(map.next_value()?),
@@ -1365,6 +1392,7 @@ mod tests {
             {"arc": [50.0, 50.0, 40.0, -105.0, -75.0], "inner": 25.0, "fill": "yellow", "arrow": "start"},
             {"curve": [[0.0, 0.0], [5.0, 10.0], [10.0, 0.0], [15.0, 5.0]], "fill": "pink"},
             {"text": "Am", "at": [50.0, 10.0], "size": 12.0, "align": "left", "valign": "top", "fill": "purple"},
+            {"text": "Before", "at": [4.0, 4.0], "background": "#101010", "fill": "#ffffff", "opacity": 0.8},
             {"group": [
                 {"group": [{"circle": [0.0, 0.0, 1.0]}], "scale": [2.0, -1.0]},
                 {"text": "x", "at": [0.0, 0.0]}
@@ -1377,13 +1405,14 @@ mod tests {
         let read = drawing(wire.clone());
         read.check().unwrap();
         assert_eq!(serde_json::to_value(&read).unwrap(), wire);
-        assert_eq!(read.count(), 12);
-        assert_eq!(read.points(), 2 + 3 + 3 + 1 + 1 + 1 + 4 + 1 + 1 + 1);
-        let Geometry::Group(inner) = &read.shapes[8].geometry else {
+        assert_eq!(read.count(), 13);
+        assert_eq!(read.points(), 2 + 3 + 3 + 1 + 1 + 1 + 4 + 1 + 1 + 1 + 1);
+        assert_eq!(read.shapes[8].background.as_deref(), Some("#101010"));
+        let Geometry::Group(inner) = &read.shapes[9].geometry else {
             panic!("a group reads as one");
         };
         assert_eq!(inner[0].scale, Some(Scale::Each([2.0, -1.0])));
-        assert_eq!(read.shapes[8].scale, Some(Scale::Both(1.5)));
+        assert_eq!(read.shapes[9].scale, Some(Scale::Both(1.5)));
         let mut content = wire.clone();
         content["kind"] = json!("draw");
         let item: Content = serde_json::from_value(content.clone()).unwrap();
@@ -1558,6 +1587,17 @@ mod tests {
                 json!({"text": "a", "at": [0, 0], "size": 0}),
                 Code::BadContent,
                 "content.shapes[0].size".to_owned(),
+            ),
+            // A text's patch is a colour as a fill is, and a text's alone.
+            (
+                json!({"text": "a", "at": [0, 0], "background": "#10101"}),
+                Code::BadContent,
+                "content.shapes[0].background".to_owned(),
+            ),
+            (
+                json!({"rect": [0, 0, 1, 1], "background": "gray"}),
+                Code::BadContent,
+                "content.shapes[0]` is a rect, which takes no `background`".to_owned(),
             ),
             (
                 json!({"text": "x".repeat(4_097), "at": [0, 0]}),

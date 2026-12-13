@@ -32,7 +32,8 @@ use crate::Id;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "StepWire", into = "StepWire")]
 pub enum Step {
-    /// A press and a release of the primary button at a spot of the item's control, `at`, or at its centre.
+    /// A press and a release of the primary button at a spot of the item's control, `at`, or at its centre. On a scene
+    /// with a `do` (canvas #23), a spot of its view, whose click picks the point of the scene there.
     Click {
         /// The item.
         item: Id,
@@ -49,7 +50,9 @@ pub enum Step {
         link: Id,
     },
     /// A press at a spot of the item's control, a move to another with the button held, and a release there. On a
-    /// scene (canvas #22) it turns the camera as the person's drag does: it orbits, or with `shift` it pans.
+    /// scene (canvas #22) it turns the camera as the person's drag does: it orbits, or with `shift` it pans; one
+    /// without `shift` that starts on a node with `drag`, or on what it holds, moves the node instead, writing the
+    /// values of its `move` as the person's does (canvas #56).
     Drag {
         /// The item.
         item: Id,
@@ -90,15 +93,20 @@ pub enum Step {
         ctrl: bool,
     },
     /// A note written as the person writes one in the window's panel of notes, by the stand-in: on the board, on the
-    /// item `on`, or at the pixel of the image `on` that the spot `at` falls on, once its picture is there; on the
-    /// image while it is not. It is a note by `stand_in`, and a `note` event as the person's is.
+    /// item `on`, at the pixel of the image `on` that the spot `at` falls on, once its picture is there, on the image
+    /// while it is not; or, since 0.1.0 (canvas #23), at the point of the scene of the 3D view `on` that the ray
+    /// through the spot `at` of the view hits, in the space of the innermost node with an id round the surface hit,
+    /// with that node, as the panel's pick of a spot puts it, on the view while the ray hits nothing. A view whose
+    /// stage is not ready to pick yet is refused, as a click on it is. It is a note by `stand_in`, and a `note` event as
+    /// the person's is.
     Note {
         /// What the note says: from 1 to [`MAX_NOTE_BYTES`](crate::MAX_NOTE_BYTES) bytes, not blank.
         text: String,
         /// The item it is on; on the board when not given.
         on: Option<Id>,
-        /// With `on`, an image: the spot, two fractions of the image's width and height as it is drawn, from its top
-        /// left corner, each from 0 to 1, which names a pixel as a click's `at` does.
+        /// With `on`, an image or a 3D view: the spot, two fractions of the image's or the view's width and height as
+        /// it is drawn, from its top left corner, each from 0 to 1, which names a pixel of an image as a click's `at`
+        /// does, and a point of a scene as a click's on a view does.
         at: Option<[f64; 2]>,
     },
     /// The board rated as the person rates it with the pair in the window's tab bar, by the stand-in: `helpful` or
@@ -317,14 +325,17 @@ impl TryFrom<StepWire> for Step {
         if let Some(text) = wire.note {
             if wire.at.is_some() && wire.on.is_none() {
                 return Err(
-                    "a `note` step's `at` is a spot of the image `on` names, and it names none"
+                    "a `note` step's `at` is a spot of the image or the 3D view `on` names, and it names none"
                         .into(),
                 );
             }
             return Ok(Self::Note {
                 text,
                 on: wire.on,
-                at: wire.at.map(|at| spot("at", "the image", at)).transpose()?,
+                at: wire
+                    .at
+                    .map(|at| spot("at", "the image's or the 3D view", at))
+                    .transpose()?,
             });
         }
         if let Some(link) = wire.link {
@@ -665,11 +676,11 @@ mod tests {
             (json!({"type": "x", "note": "y"}), "gives `type` and `note`"),
             (
                 json!({"note": "x", "at": [0.5, 0.5]}),
-                "`at` is a spot of the image `on` names, and it names none",
+                "`at` is a spot of the image or the 3D view `on` names, and it names none",
             ),
             (
                 json!({"note": "x", "on": "a", "at": [1.5, 0.5]}),
-                "two fractions of the image's width and height",
+                "two fractions of the image's or the 3D view's width and height",
             ),
             (
                 json!({"note": "x", "on": "a", "by": [0, 1]}),

@@ -34,11 +34,11 @@ use crate::{
     MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES, MAX_FEEDS_BYTES,
     MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
     MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_NOTE_BYTES, MAX_NOTES,
-    MAX_PATCH_CHANGES, MAX_SAY_BYTES, MAX_SAY_SPANS, MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES,
-    MAX_SOUND_SECS, MAX_SOUNDS, MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES,
-    MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
-    MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES,
-    MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
+    MAX_OPEN_PUTS, MAX_PART_IDLE_SECS, MAX_PARTED_BYTES, MAX_PATCH_CHANGES, MAX_SAY_BYTES,
+    MAX_SAY_SPANS, MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES, MAX_SOUND_SECS, MAX_SOUNDS, MAX_SPANS,
+    MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS,
+    MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS,
+    MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
 };
 
 /// The build of the canvas this crate belongs to, as `status` reports a running canvas's in `app`.
@@ -254,6 +254,12 @@ fn kind(name: &str, shows: &str, fields: Vec<FieldInfo>, limits: Vec<String>) ->
     }
 }
 
+/// What `describe` says of the live `clip_left`, for the other three clip edges to point at (canvas #24).
+const CLIP_LEFT: &str = "a number: the left edge the item is drawn within, a fraction of its box, the box a mark \
+                         frames, from its left, 0 when it gives none; outside 0 to 1 it counts as the nearer end, \
+                         a left edge at or past the right one, or a top at or past the bottom, draws nothing, and \
+                         nothing outside the edges takes the pointer";
+
 /// The live properties of an item of the kind `kind`, in the order of [`Live::PROPERTIES`], as [`Live::of_kind`]
 /// gives them: each an expression of its type, which the board's values decide as the board is drawn.
 pub fn live_fields(kind: &str) -> Vec<FieldInfo> {
@@ -271,6 +277,13 @@ pub fn live_fields(kind: &str) -> Vec<FieldInfo> {
                            one that gives no value frames nothing",
                 "label" => "text: the control's words, in place of its `label`; a press's event carries them",
                 "text" => "text: what the item shows, in place of its content's text",
+                "clip_left" => CLIP_LEFT,
+                "clip_top" => "a number: the top edge it is drawn within, a fraction of its box from its top, 0 \
+                               when it gives none; as `clip_left`",
+                "clip_right" => "a number: the right edge it is drawn within, a fraction of its box from its \
+                                 left, 1 when it gives none; as `clip_left`",
+                "clip_bottom" => "a number: the bottom edge it is drawn within, a fraction of its box from its \
+                                  top, 1 when it gives none; as `clip_left`",
                 _ => "text: the Markdown the item renders, in place of its content's",
             };
             field(property, "expression", false, means)
@@ -543,7 +556,10 @@ pub fn layout_fields() -> Vec<FieldInfo> {
             false,
             format!(
                 "nodes drawn over one another in one place, each later one over those before it, the place as \
-                 large as the largest of them; {one}"
+                 large as the largest of them. Layers whose nodes' `at` and `size` reach past the width of the room \
+                 they are drawn in are narrowed to it, keeping their shape, as an image is: each node's `at` and \
+                 `size` scaled by one factor, a node with neither filling the narrowed place, its words keeping \
+                 their font size; never enlarged; {one}"
             ),
         ),
         field(
@@ -613,9 +629,11 @@ pub fn step_fields() -> Vec<FieldInfo> {
             false,
             "with `click`: the spot, two fractions of the control's width and height from its top left corner, each \
              from 0 to 1, of an image with a `do` the image's as it is drawn, so that a spot names a pixel, and of a \
-             drawing with a `do` the drawing's as it is drawn, its view's top left corner [0, 0]; the centre when not \
-             given. With `note` and `on`, an image: the spot of the image as it is drawn whose pixel \
-             the note is at, read as a click's",
+             drawing with a `do` the drawing's as it is drawn, its view's top left corner [0, 0], and of a scene with \
+             a `do` the view's, whose click picks the point of the scene there once the page's view of it is built, on \
+             a canvas that draws scenes; the centre when not given. With `note` and `on`, an image: the spot of the \
+             image as it is drawn whose pixel the note is at, read as a click's; or, since 0.1.0, a 3D view: the spot \
+             of the view through which the point of its scene the note is at is picked, as a click's",
         ),
         field(
             "link",
@@ -631,8 +649,10 @@ pub fn step_fields() -> Vec<FieldInfo> {
             false,
             format!(
                 "a press at `from` on the item's control, a move to `to` with the button held, and a release there; \
-                 on a scene, which takes no `click` yet, it orbits the camera as the person's drag does, or pans it \
-                 with `shift`, and a camera field that names a value of the state sets it; {one}"
+                 on a scene it orbits the camera as the person's drag does, or pans it with `shift`, and a camera \
+                 field that names a value of the state sets it; one without `shift` that starts on a node with \
+                 `drag`, or on what it holds, moves the node instead, writing the values of its `move` as the \
+                 person's does; {one}"
             ),
         ),
         field(
@@ -711,7 +731,8 @@ pub fn step_fields() -> Vec<FieldInfo> {
             "id",
             false,
             "with `note`: the item the note is on, and with `at`, an image, the one whose pixel it is at, once its \
-             picture is there; on the board when not given",
+             picture is there, or, since 0.1.0, a 3D view, the one at whose point of its scene the ray through the \
+             spot hits it is, with the node round it, once the view is ready to pick; on the board when not given",
         ),
         field(
             "rate",
@@ -856,8 +877,8 @@ pub fn transition_fields() -> Vec<FieldInfo> {
     ]
 }
 
-/// What a track or a transition moves (canvas #50): an item of each kind, a layout's node, a pages node, a shape and a
-/// group, each with the properties it takes and their types.
+/// What a track or a transition moves (canvas #50): an item of each kind, a layout's node, a pages node, a shape, a
+/// group, and a scene's node and light (canvas #56), each with the properties it takes and their types.
 pub fn target_fields() -> Vec<FieldInfo> {
     use crate::track::{On, Takes};
     let typed = |on: On<'_>| -> String {
@@ -874,6 +895,9 @@ pub fn target_fields() -> Vec<FieldInfo> {
                     Takes::Point => "a point [x, y]".to_owned(),
                     Takes::Colour => "a colour, a name or #rrggbb".to_owned(),
                     Takes::Scale => "a number or [sx, sy]".to_owned(),
+                    Takes::Triple => "a point [x, y, z]".to_owned(),
+                    Takes::Turn => "degrees, a number about y or [x, y, z]".to_owned(),
+                    Takes::Scale3 => "a number or [sx, sy, sz]".to_owned(),
                 };
                 Some(format!("`{property}`, {what}"))
             })
@@ -926,6 +950,26 @@ pub fn target_fields() -> Vec<FieldInfo> {
             format!(
                 "a drawing's group, by `item` and `shape`: {}; `move`, `turn` and `scale` as the group's own are",
                 typed(On::Shape { group: true })
+            ),
+        ),
+        field(
+            "scene_node",
+            "object",
+            false,
+            format!(
+                "a scene's node that is no light, by `item` and `shape`, the node's `id` (canvas #56): {}; a point \
+                 light, or a light that gives `aim`, takes no `turn`",
+                typed(On::SceneNode { light: false, aims: false })
+            ),
+        ),
+        field(
+            "scene_light",
+            "object",
+            false,
+            format!(
+                "a scene's light, by `item` and `shape`: {}; the `color` of a key is the light's colour, mixed in \
+                 linear light",
+                typed(On::SceneNode { light: true, aims: false })
             ),
         ),
     ]);
@@ -1289,11 +1333,12 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     "point",
                     "number[]",
                     false,
-                    "with `item`, when a click on an image or a drawing ran it: [x, y], where the click fell, on an \
-                     image in the stored image's own pixels from its top left, each a whole number from 0 to its \
-                     width or height less 1, however the image is drawn, and on a drawing in the drawing's own units, \
-                     rounded to 0.001; left out for a click beside the image or the drawing, on its title or its \
-                     caption",
+                    "with `item`, when a click on an image, a drawing or a scene ran it: where the click fell, on an \
+                     image [x, y] in the stored image's own pixels from its top left, each a whole number from 0 to \
+                     its width or height less 1, however the image is drawn, on a drawing [x, y] in the drawing's own \
+                     units, rounded to 0.001, and on a scene, since 0.1.0, [x, y, z] on the surface the click hit, in \
+                     the scene's metres, rounded to 0.001; left out for a click beside the image, the drawing or the \
+                     scene, on its title or its caption, and for a click on a scene that hit nothing",
                 ),
                 field(
                     "shape",
@@ -1302,6 +1347,35 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     "with `item`, a drawing, when a click on it ran it: the id of the topmost shape with an id under \
                      the click, its stroke or its fill counted, a shape without one counting as its innermost group \
                      with one; left out when the click fell on no such shape",
+                ),
+                field(
+                    "node",
+                    "id",
+                    false,
+                    "with `point`, a scene's: the id of the innermost node with an id round the surface the click \
+                     hit, a solid or a model itself or a group round it, with `at`; left out for the ground, and for \
+                     a surface no node with an id holds",
+                ),
+                field(
+                    "at",
+                    "number[]",
+                    false,
+                    "with `node`: [x, y, z], the point the click hit in the node's own space, its `move`, `turn` and \
+                     `scale` undone, rounded to 0.001, as a note's `at` takes it",
+                ),
+                field(
+                    "normal",
+                    "number[]",
+                    false,
+                    "with `point`, a scene's: [x, y, z], the normal of the surface hit, facing the camera, in the \
+                     scene's space, of length 1, rounded to 0.001",
+                ),
+                field(
+                    "mesh",
+                    "string",
+                    false,
+                    "with `point`, a scene's: the name of the glTF mesh hit, when a model's mesh was hit and its \
+                     file names it",
                 ),
                 field(
                     "link",
@@ -1326,10 +1400,10 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     "clock",
                     "id",
                     false,
-                    "the clock whose cue ran it, with `at`; the event says `by` `clock`",
+                    "the clock whose cue ran it, with `beat`; the event says `by` `clock`",
                 ),
                 field(
-                    "at",
+                    "beat",
                     "number",
                     false,
                     "with `clock`: the beat of the cue that ran it, its `at`, or the position of an `every` it passed",
@@ -1338,9 +1412,9 @@ pub fn event_kinds() -> Vec<EventInfo> {
         },
         EventInfo {
             kind: "note".to_owned(),
-            means: "the person wrote a note, on the board, on an item or at a pixel of an image item, once it is \
-                    kept; `note_list` lists it with the rest. An agent's own note is no event, and neither is a note \
-                    removed"
+            means: "the person wrote a note, on the board, on an item, at a pixel of an image item or at a point \
+                    of a scene item, once it is kept; `note_list` lists it with the rest. An agent's own note is no \
+                    event, and neither is a note removed"
                 .to_owned(),
             since: FIRST.to_owned(),
             payload: vec![
@@ -1363,6 +1437,19 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     false,
                     "with `item`, an image: [x, y], the pixel it is at, in the stored image's own pixels from its top \
                      left, as a `send`'s `point`; left out for a note on the item as a whole",
+                ),
+                field(
+                    "at",
+                    "number[]",
+                    false,
+                    "since 0.1.0, with `item`, a scene: [x, y, z], the point it is at, in the space of `node`, as a \
+                     `send`'s `at`, or without `node` in the scene's own space, as a `send`'s `point`",
+                ),
+                field(
+                    "node",
+                    "id",
+                    false,
+                    "since 0.1.0, with `at`: the node of the scene whose space `at` is in",
                 ),
                 field("text", "string", true, "what the person wrote"),
             ],
@@ -1536,9 +1623,11 @@ pub fn trigger_fields() -> Vec<FieldInfo> {
             "action[]",
             false,
             "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one \
-             of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view or a drawing; a \
-             button with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that \
-             names one of its item's `links` runs that link's actions in its place",
+             of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view, a drawing or a \
+             3D view, whose click picks a point of its scene; a button with `do` records no `press`, and may leave \
+             out `value`. A click on a span of a styled text that names one of its item's `links` runs that link's \
+             actions in its place, and a click on a 3D view's node that gives `do`, or on what the node holds, the \
+             `do` of the innermost such node round the surface hit",
         ),
         field(
             "keys",
@@ -1810,6 +1899,8 @@ impl FieldInfo {
 /// agent puts, and the controls the person operates.
 pub fn kinds() -> Vec<KindInfo> {
     let content = bytes(MAX_CONTENT_BYTES);
+    // A picture, a sound and a model may be larger in the store, put in parts (canvas #60).
+    let parted = bytes(usize::try_from(MAX_PARTED_BYTES).unwrap_or(usize::MAX));
     let or_hash = "; or `hash` in its place";
     // An image's base64 is what the cap of a call is made for; a text's escapes are not.
     let call = format!(
@@ -1877,7 +1968,10 @@ pub fn kinds() -> Vec<KindInfo> {
                 ),
             ],
             vec![
-                format!("a PNG or JPEG file of at most {content}"),
+                format!(
+                    "a PNG or JPEG file of at most {content} carried in its item, or of at most {parted} in the \
+                     store, named by `hash`, which `content_part` puts in parts"
+                ),
                 format!(
                     "at most {} pixels a side and {} pixels in all, as it unpacks",
                     thousands(MAX_IMAGE_SIDE),
@@ -2075,7 +2169,10 @@ pub fn kinds() -> Vec<KindInfo> {
                          cubic one, whose fill fills it closed by the line between its ends; `text`, one line of \
                          words, with `at`, [x, y], `size`, its height in units, {TEXT_SIZE} when left out, `align`, \
                          `left`, `center` or `right`, and `valign`, `top`, `middle` or `bottom`, both centred when \
-                         left out, in the colour of its `fill`; `group`, a list of shapes, with `move`, [dx, dy], \
+                         left out, in the colour of its `fill`, and `background`, a colour of the kinds `stroke` \
+                         takes, below, drawn behind the words as the canvas measures them, a quarter of their height \
+                         larger on each side, its corners rounded, at the shape's `opacity`, so that a label reads \
+                         over a picture without its width guessed; `group`, a list of shapes, with `move`, [dx, dy], \
                          `turn`, degrees clockwise, and `scale`, a number or [sx, sy], each optional, applied as \
                          SVG's translate, rotate and scale, in that order, round the group's origin, at most \
                          {MAX_GROUP_DEPTH} groups deep. And, each optional: `id`, unique in the item, its groups \
@@ -2181,7 +2278,10 @@ pub fn kinds() -> Vec<KindInfo> {
                 ),
             ],
             vec![
-                format!("a file at most {content}, in the store"),
+                format!(
+                    "a file at most {parted}, in the store, which `content_part` puts in parts past {content}; a \
+                     sound that plays holds its file in memory"
+                ),
                 format!(
                     "a file that plays at most {} seconds once, a day",
                     thousands(u64::from(MAX_SOUND_SECS))
@@ -2227,8 +2327,16 @@ pub fn kinds() -> Vec<KindInfo> {
                          item, groups included, of an item's id's form; `move`, [x, y, z]; `turn`, degrees, a number \
                          about y, or [x, y, z] applied about the parent's x, then y, then z; and `scale`, a number or \
                          [sx, sy, sz]. A sun without `aim` shines from where the neutral sun does, a spot light \
-                         straight down, each turned by its `turn`. A node with no geometry key, two, or a field no \
-                         node takes does not read; a field its geometry does not take is `bad_content` at its place",
+                         straight down, each turned by its `turn`. Each number of a node's `move`, `turn` and \
+                         `scale`, and a light's `strength`, is a number or the name of a number the board's state \
+                         declares, which the node follows as the value changes, and a track moves each of them that \
+                         names none. A model, a solid or a group with an `id` takes `do`, the actions a click on it \
+                         runs in place of the item's, and `drag`, true to let the person move it with a drag in the \
+                         horizontal plane through the point pressed, which writes its `move`, three names, as it goes; \
+                         a model takes `animation`, {{\"name\": the name of one of its model's animations, \"clock\": \
+                         a clock the board's document declares}}, posed at its clock's position in beats taken as \
+                         seconds, round the animation's length. A node with no geometry key, two, or a field no node \
+                         takes does not read; a field its geometry does not take is `bad_content` at its place",
                         thousands(crate::scene::MAX_SCENE_NODES as u64),
                         crate::scene::LAMP_RANGE,
                         crate::scene::SPOT_ANGLE,
@@ -2258,7 +2366,9 @@ pub fn kinds() -> Vec<KindInfo> {
                          numbers is the window's own, kept while the camera stays as it was put, never read back. A \
                          double-click, or Home, brings the camera back to where it starts, a named value to its \
                          starting value. A name the state does not declare is `no_such_state` at its place, such as \
-                         `items[2].content.camera.yaw`, and one of another type than a number `bad_document`",
+                         `items[2].content.camera.yaw`, and one of another type than a number `bad_document`. A \
+                         track by `item` moves `yaw`, `pitch`, `distance` and `target` where they name no value, in \
+                         place of the person's turn",
                         crate::scene::FOV_RANGE[0],
                         crate::scene::FOV_RANGE[1],
                         crate::scene::SCENE_YAW,
@@ -2337,24 +2447,26 @@ pub fn kinds() -> Vec<KindInfo> {
                     crate::scene::MAX_BOARD_SCENES
                 ),
                 format!(
-                    "a board's scenes together at most {} MiB of their models' accessors as the canvas reads them and \
+                    "a board's scenes together at most {} GiB of their models' accessors as the canvas reads them and \
                      {} pixels of their images, each distinct model once, {} triangles drawn, and {} point and spot \
                      lights that cast shadows: past them, the scene that passes them is refused",
-                    crate::scene::MAX_BOARD_DECODED / (1024 * 1024),
+                    crate::scene::MAX_BOARD_DECODED / (1024 * 1024 * 1024),
                     thousands(crate::scene::MAX_BOARD_PIXELS),
                     thousands(crate::scene::MAX_BOARD_TRIANGLES),
                     crate::scene::MAX_BOARD_SHADOWED_LAMPS
                 ),
                 format!(
-                    "a model at most {content} in the store; at most {} triangles in its meshes and in the scene it \
-                     shows, {} elements an accessor, {} MiB as the canvas reads it, its accessors, its files, its \
-                     morph targets, its animations' keyframes and its nodes' paths of names together, and {} \
+                    "a model at most {parted} in the store, which `content_part` puts in parts past {content}, and \
+                     its JSON, a `.gltf` or a GLB's JSON chunk, at most {content}; at most {} triangles in its meshes \
+                     and in the scene it shows, {} elements an accessor, {} GiB as the canvas reads it, its \
+                     accessors, a GLB's binary chunk, its files, its morph targets, its animations' keyframes and its \
+                     nodes' paths of names together, and {} \
                      entities, a node, a mesh's primitive or a light each, all its scenes together; its nodes \
                      trees, each the child of at most one node, nested at most {} deep, and its numbers at most {} \
                      in magnitude",
                     thousands(crate::scene::MAX_MODEL_TRIANGLES),
                     thousands(crate::scene::MAX_ACCESSOR_COUNT),
-                    crate::scene::MAX_MODEL_DECODED / (1024 * 1024),
+                    crate::scene::MAX_MODEL_DECODED / (1024 * 1024 * 1024),
                     thousands(crate::scene::MAX_MODEL_ENTITIES),
                     crate::scene::MAX_MODEL_DEPTH,
                     thousands(crate::scene::MAX_MODEL_NUMBER),
@@ -2450,6 +2562,9 @@ pub fn limits() -> BTreeMap<String, u64> {
     let count = |number: usize| u64::try_from(number).unwrap_or(u64::MAX);
     [
         ("content_bytes", count(MAX_CONTENT_BYTES)),
+        ("parted_bytes", MAX_PARTED_BYTES),
+        ("open_puts", count(MAX_OPEN_PUTS)),
+        ("part_idle_secs", MAX_PART_IDLE_SECS),
         ("image_side", u64::from(MAX_IMAGE_SIDE)),
         ("image_pixels", MAX_IMAGE_PIXELS),
         ("store_bytes", MAX_STORE_BYTES),
@@ -2740,6 +2855,7 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.parse::<crate::ContentHash>().is_ok()),
             "number" => value.is_number(),
+            "number or number[]" => value.is_number() || is_of(value, "number[]"),
             "boolean" => value.is_boolean(),
             "object" => value.is_object(),
             "item[]" => value
@@ -3364,7 +3480,35 @@ mod tests {
         }
         assert_eq!(eases, ["step", "linear", "in", "out", "in_out"]);
         let targets = target_fields();
-        assert_eq!(targets.len(), crate::Content::KINDS.len() + 4);
+        assert_eq!(targets.len(), crate::Content::KINDS.len() + 6);
+        let scene = targets
+            .iter()
+            .find(|field| field.name == "item:scene")
+            .unwrap();
+        assert!(
+            scene.means.contains("`yaw`, a number")
+                && scene.means.contains("`target`, a point [x, y, z]"),
+            "{}",
+            scene.means
+        );
+        let node = targets
+            .iter()
+            .find(|field| field.name == "scene_node")
+            .unwrap();
+        assert!(
+            node.means.contains("`turn`, degrees") && !node.means.contains("`strength`"),
+            "{}",
+            node.means
+        );
+        let light = targets
+            .iter()
+            .find(|field| field.name == "scene_light")
+            .unwrap();
+        assert!(
+            light.means.contains("`strength`, a number of at least 0"),
+            "{}",
+            light.means
+        );
         let draw = targets
             .iter()
             .find(|field| field.name == "item:draw")
@@ -3524,7 +3668,7 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 75);
+        assert_eq!(described.limits.len(), 78);
         assert_eq!(described.limits["scene_nodes"], 1_000);
         assert_eq!(described.limits["scene_shadowed_lamps"], 4);
         assert_eq!(described.limits["board_shadowed_lamps"], 8);
@@ -3585,6 +3729,10 @@ mod tests {
         assert_eq!(described.limits["events_page_bytes"], 1024 * 1024);
         assert_eq!(described.limits["wait_secs"], 110);
         assert_eq!(described.limits["content_bytes"], 16 * 1024 * 1024);
+        assert_eq!(described.limits["parted_bytes"], 256 * 1024 * 1024);
+        assert_eq!(described.limits["open_puts"], 4);
+        assert_eq!(described.limits["part_idle_secs"], 600);
+        assert_eq!(described.limits["store_bytes"], 16 * 1024 * 1024 * 1024);
         assert_eq!(described.limits["state_names"], 1_000);
         assert_eq!(described.limits["state_text_bytes"], 65_536);
         assert_eq!(described.limits["state_bytes"], 1_048_576);
@@ -3631,6 +3779,8 @@ mod tests {
                 note: 3,
                 item: Some(item.clone()),
                 point: Some([5, 6]),
+                at: Some([0.5, 1.0, 0.0]),
+                node: Some(Id::new("seat").unwrap()),
                 text: "louder".into(),
             },
             EventKind::Rating {
@@ -3658,10 +3808,14 @@ mod tests {
                 label: Some("Note".into()),
                 point: Some(crate::Point::Units([3.0, 4.5])),
                 shape: Some(Id::new("dot").unwrap()),
+                node: Some(Id::new("seat").unwrap()),
+                normal: Some(Box::new([0.0, 1.0, 0.0])),
+                mesh: Some("Seat".into()),
                 key: Some("Ctrl+Enter".into()),
                 when: Some(Id::new("text").unwrap()),
                 clock: Some(Id::new("song").unwrap()),
-                at: Some(4.0),
+                beat: Some(4.0),
+                at: Some(Box::new([0.25, 0.2, 0.0])),
             },
         ];
         for kind in &every {
@@ -3760,6 +3914,8 @@ mod tests {
                 ("note", true),
                 ("item", false),
                 ("point", false),
+                ("at", false),
+                ("node", false),
                 ("text", true)
             ]
         );
@@ -3819,10 +3975,10 @@ mod tests {
             for field in &info.live {
                 assert_eq!(field.r#type, "expression", "{field:?}");
                 assert!(!field.required && field.since == FIRST, "{field:?}");
-                let sample = if Live::type_of(&field.name) == crate::StateType::Bool {
-                    json!(true)
-                } else {
-                    json!("words")
+                let sample = match Live::type_of(&field.name) {
+                    crate::StateType::Bool => json!(true),
+                    crate::StateType::Number => json!(0.5),
+                    crate::StateType::Text => json!("words"),
                 };
                 live.insert(field.name.clone(), sample);
             }

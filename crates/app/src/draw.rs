@@ -22,7 +22,9 @@
 //! magnitude of a group's scale's determinant, so that a scale of two numbers widens a line by their geometric mean,
 //! the width that keeps its area. A text's size is scaled the same way, and it turns with its groups; its height on
 //! the page is held to [`TEXT_POINTS`], and to whole half points, so that resizing the window does not make egui lay
-//! its glyphs out at a new size in every pass. A line or a polyline has no area: a fill does not fill it, and does not
+//! its glyphs out at a new size in every pass. A text with a `background` is painted on a patch of it, round its
+//! words as egui lays them out, larger by [`PATCH_MARGIN`] of their height on each side and turned with them, so that
+//! no writer has to guess how wide its words come out; a click on the patch falls on the text. A line or a polyline has no area: a fill does not fill it, and does not
 //! keep it from being stroked in the theme's text colour. A path of fewer than two points apart on the page, and a
 //! text whose size is not finite, are passed over, so that nothing epaint cannot draw reaches it.
 //!
@@ -69,6 +71,10 @@ pub const TEXT_POINTS: [f32; 2] = [1.0, 400.0];
 
 /// How far from a shape's stroke a press still counts as on it, in points.
 pub const HIT_POINTS: f64 = 3.0;
+
+/// How far a text's patch reaches past its words on each side, and the radius of its corners, as a share of the
+/// words' height on the page: enough to read as a patch round them, which a quarter of the height is.
+pub const PATCH_MARGIN: f32 = 0.25;
 
 /// A point of the drawing, in its units.
 type Point = [f64; 2];
@@ -235,13 +241,14 @@ impl Motion {
     }
 }
 
-/// What a track gives a drawing's shape in a pass: true or false, a number, a point, or the way from one colour to
-/// another, and how far along it.
+/// What a track gives a drawing's shape, or a scene's node or camera, in a pass: true or false, a number, a point, a
+/// scene's point of three numbers (canvas #56), or the way from one colour to another, and how far along it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Moved {
     Bool(bool),
     Number(f64),
     Point([f64; 2]),
+    Triple([f64; 3]),
     Colour(Color, Color, f32),
 }
 
@@ -257,6 +264,7 @@ impl Moved {
             Sample::At(KeyValue::Bool(value)) => Self::Bool(*value),
             Sample::At(KeyValue::Number(value)) => Self::Number(*value),
             Sample::At(KeyValue::Point(value)) => Self::Point(*value),
+            Sample::At(KeyValue::Triple(value)) => Self::Triple(*value),
             Sample::At(text @ KeyValue::Text(_)) => {
                 let colour = colour(text)?;
                 Self::Colour(colour, colour, 0.0)
@@ -268,7 +276,12 @@ impl Moved {
                 (Some([x1, y1]), Some([x2, y2])) => {
                     Self::Point([x1 + (x2 - x1) * t, y1 + (y2 - y1) * t])
                 }
-                _ => Self::Colour(colour(from)?, colour(to)?, t as f32),
+                _ => match (from.triple(), to.triple()) {
+                    (Some(from), Some(to)) => {
+                        Self::Triple([0, 1, 2].map(|axis| from[axis] + (to[axis] - from[axis]) * t))
+                    }
+                    _ => Self::Colour(colour(from)?, colour(to)?, t as f32),
+                },
             },
         })
     }
@@ -280,7 +293,8 @@ impl Moved {
         }
     }
 
-    fn number(self) -> Option<f64> {
+    /// Its number, when it is a finite one.
+    pub fn number(self) -> Option<f64> {
         match self {
             Self::Number(value) => Some(value).filter(|value| value.is_finite()),
             _ => None,
@@ -297,7 +311,7 @@ impl Moved {
     }
 
     /// The colour on the theme `visuals`: the two shaded for it, and mixed in linear light.
-    fn colour(self, dark: bool) -> Option<egui::Color32> {
+    pub fn colour(self, dark: bool) -> Option<egui::Color32> {
         let Self::Colour(from, to, t) = self else {
             return None;
         };
@@ -423,6 +437,8 @@ enum Form {
         angle: f64,
         align: Align,
         valign: Valign,
+        /// The colour of the patch behind its words, when it has one.
+        background: Option<Color>,
     },
 }
 
@@ -976,6 +992,7 @@ fn ready(shape: &Shape, given: &Inherited, flatness: f64) -> Ready {
                 angle: map.angle(),
                 align: shape.align.unwrap_or(Align::Center),
                 valign: shape.valign.unwrap_or(Valign::Middle),
+                background: color(shape.background.as_ref()),
             }
         }
         // Groups are walked by `ready_all`, and never come here.
@@ -1830,6 +1847,7 @@ pub fn paint(
                 angle,
                 align,
                 valign,
+                background,
             } => {
                 if pose_scale <= 0.0 {
                     continue;
@@ -1862,13 +1880,30 @@ pub fn paint(
                 let (sin, cos) = (angle as f32).sin_cos();
                 let turn = |x: f32, y: f32| egui::vec2(x * cos - y * sin, x * sin + y * cos);
                 let top_left = anchor - turn(across, down);
+                // The patch, round the words as the galley measures them, turned with them round the same corner;
+                // a click on it falls on the text, as one on the words does.
+                let margin = match background {
+                    Some(_) => PATCH_MARGIN * points,
+                    None => 0.0,
+                };
                 let corners = [
-                    top_left,
-                    top_left + turn(size.x, 0.0),
-                    top_left + turn(size.x, size.y),
-                    top_left + turn(0.0, size.y),
+                    top_left + turn(-margin, -margin),
+                    top_left + turn(size.x + margin, -margin),
+                    top_left + turn(size.x + margin, size.y + margin),
+                    top_left + turn(-margin, size.y + margin),
                 ];
                 frame.texts.push((index, corners.map(in_units)));
+                if let Some(background) = background {
+                    let patch = egui::Rect::from_min_size(top_left, size).expand(margin);
+                    painter.add(
+                        egui::epaint::RectShape::filled(
+                            patch,
+                            margin,
+                            paint_color(Some(*background), visuals, opacity),
+                        )
+                        .with_angle_and_pivot(angle as f32, top_left),
+                    );
+                }
                 painter.add(
                     egui::epaint::TextShape::new(top_left, galley, color).with_angle(angle as f32),
                 );
@@ -2581,6 +2616,120 @@ mod tests {
             }
         }
         assert!(vertices > 0, "the polygon and the text are drawn");
+    }
+
+    #[test]
+    fn a_texts_background_is_a_rounded_patch_round_its_words_as_measured_wide_letters_too_and_takes_a_click()
+     {
+        // Twenty W's, the widest letters, which no estimate of a width per character held: drawn at 16 points, the
+        // second turned a quarter round its point.
+        let words = "W".repeat(20);
+        let wire = json!({"view": [0, 0, 600, 200], "shapes": [
+            {"id": "label", "text": words, "at": [20, 40], "size": 16, "align": "left", "background": "#101010",
+             "fill": "#ffffff", "opacity": 0.8},
+            {"group": [{"text": "WW", "at": [0, 0], "background": "#101010"}], "move": [300, 150], "turn": 90},
+            {"text": "plain", "at": [500, 40]}
+        ]});
+        let shown = Arc::new(ShownDrawing::of(&drawing(wire.clone())));
+        let place = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 200.0));
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..egui::RawInput::default()
+            },
+            |ui| {
+                paint(ui, &shown, place, &[]);
+            },
+        );
+        output.textures_delta.clear();
+        let shapes: Vec<egui::Shape> = output
+            .shapes
+            .into_iter()
+            .map(|clipped| clipped.shape)
+            .collect();
+        let patches: Vec<&egui::epaint::RectShape> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        let texts: Vec<&egui::epaint::TextShape> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            patches.len(),
+            2,
+            "a patch for each text with a background, none for the plain one"
+        );
+        assert_eq!(texts.len(), 3);
+        // Each patch is drawn before its words, under them.
+        let first_patch = shapes
+            .iter()
+            .position(|shape| matches!(shape, egui::Shape::Rect(_)));
+        let first_text = shapes
+            .iter()
+            .position(|shape| matches!(shape, egui::Shape::Text(_)));
+        assert!(first_patch < first_text);
+
+        let (patch, text) = (patches[0], texts[0]);
+        // The words as egui laid them out, a line's height, and the ink of their glyphs inside it.
+        let words_rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+        assert!(words_rect.contains_rect(text.visual_bounding_rect()));
+        let margin = PATCH_MARGIN * 16.0;
+        assert!(
+            words_rect.width() > 20.0 * 16.0 * 0.62 + 50.0,
+            "wide letters: {words_rect:?}"
+        );
+        assert!(
+            patch.rect.contains_rect(words_rect),
+            "the patch {:?} holds the words {words_rect:?}",
+            patch.rect
+        );
+        for (patch_side, words_side) in [
+            (patch.rect.left(), words_rect.left() - margin),
+            (patch.rect.right(), words_rect.right() + margin),
+            (patch.rect.top(), words_rect.top() - margin),
+            (patch.rect.bottom(), words_rect.bottom() + margin),
+        ] {
+            assert!(
+                (patch_side - words_side).abs() < 1.0,
+                "{patch:?} round {words_rect:?}"
+            );
+        }
+        assert!(patch.corner_radius.nw > 0, "rounded corners");
+        // In the colour given, at the shape's opacity, as its words are.
+        assert_eq!(
+            patch.fill,
+            egui::Color32::from_rgb(16, 16, 16).gamma_multiply(0.8)
+        );
+        // The turned one turns with its words, round the same corner.
+        assert_eq!(patches[1].angle, texts[1].angle);
+        assert!((patches[1].angle - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+
+        // A click on the patch, past the words, names the text, and one past the patch nothing.
+        let drawn = drawn(wire, place);
+        let left = words_rect.left();
+        let middle = words_rect.center().y;
+        assert_eq!(
+            drawn
+                .shape_at(egui::pos2(left - margin / 2.0, middle))
+                .map(|id| id.as_str().to_owned())
+                .as_deref(),
+            Some("label")
+        );
+        assert_eq!(
+            drawn.shape_at(egui::pos2(left - margin - 2.0, middle)),
+            None
+        );
     }
 
     /// The tracks `wire`, as a document gives them.

@@ -151,10 +151,14 @@ impl Record {
                     label,
                     point,
                     shape,
+                    node,
+                    normal,
+                    mesh,
                     link,
                     key,
                     when,
                     clock,
+                    beat,
                     at,
                 } => EventKind::Send {
                     what: what.clone(),
@@ -163,21 +167,29 @@ impl Record {
                     label: label.clone(),
                     point: *point,
                     shape: shape.clone(),
+                    node: node.clone(),
+                    normal: normal.clone(),
+                    mesh: mesh.clone(),
                     link: link.clone(),
                     key: key.clone(),
                     when: when.clone(),
                     clock: clock.clone(),
-                    at: *at,
+                    beat: *beat,
+                    at: at.clone(),
                 },
                 Happened::Note {
                     note,
                     item,
                     point,
+                    at,
+                    node,
                     text,
                 } => EventKind::Note {
                     note: *note,
                     item: item.clone(),
                     point: *point,
+                    at: *at,
+                    node: node.clone(),
                     text: text.clone(),
                 },
                 Happened::Rating { helpful, revision } => EventKind::Rating {
@@ -225,13 +237,22 @@ pub enum Happened {
         /// The words the person saw on the item.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
-        /// Where on the image the click that ran it fell, in the stored image's pixels, or on the drawing, in its
-        /// units.
+        /// Where on the image the click that ran it fell, in the stored image's pixels, on the drawing, in its units,
+        /// or on the scene, in its metres.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<Point>,
         /// The shape of the drawing the click that ran it fell on.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shape: Option<Id>,
+        /// The node of the scene the click that ran it hit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<Id>,
+        /// The normal of the scene's surface the click that ran it hit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normal: Option<Box<[f64; 3]>>,
+        /// The glTF mesh of the scene the click that ran it hit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mesh: Option<Box<str>>,
         /// The link of a styled text whose actions ran it, as a span that names it was clicked.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link: Option<Id>,
@@ -246,7 +267,10 @@ pub enum Happened {
         clock: Option<Id>,
         /// The beat of that cue.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        at: Option<f64>,
+        beat: Option<f64>,
+        /// The point the click hit in the space of `node`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<Box<[f64; 3]>>,
     },
     /// A note was written, and kept on disk beside its board.
     Note {
@@ -258,6 +282,12 @@ pub enum Happened {
         /// The pixel of the item's image it is at, in the stored image's pixels.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<[u32; 2]>,
+        /// The point of the item's scene it is at, in the space of `node` or the scene's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<[f64; 3]>,
+        /// The node of the item's scene whose space `at` is in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<Id>,
         /// What it says.
         text: String,
     },
@@ -1736,6 +1766,8 @@ mod tests {
             note,
             item: item.map(id),
             point,
+            at: None,
+            node: None,
             text: "Less shine here.".into(),
         };
 
@@ -1751,6 +1783,38 @@ mod tests {
             Source::StandIn,
             note(2, Some("photo"), Some([240, 160])),
         );
+        // A note at a point of a scene, and a click on one whose `send` carries all a pick gives (canvas #23).
+        log.append(
+            &id("s1"),
+            &id("review"),
+            Source::Person,
+            Happened::Note {
+                note: 3,
+                item: Some(id("chair")),
+                point: None,
+                at: Some([0.25, 1.0, -0.5]),
+                node: Some(id("seat")),
+                text: "Less shine here.".into(),
+            },
+        );
+        let picked = Happened::Send {
+            what: id("spot"),
+            values: State::new(),
+            item: Some(id("chair")),
+            label: None,
+            point: Some(Point::Scene([0.25, 1.0, -0.5])),
+            shape: None,
+            node: Some(id("seat")),
+            normal: Some(Box::new([0.0, 1.0, 0.0])),
+            mesh: Some("Seat".into()),
+            link: None,
+            key: None,
+            when: None,
+            clock: None,
+            beat: None,
+            at: Some(Box::new([0.25, 0.2, 0.0])),
+        };
+        log.append(&id("s1"), &id("review"), Source::Person, picked);
         let page = log.page(&id("s1"), 0, None);
         drop(log);
         let back = EventLog::open(events.clone(), Duration::ZERO)
@@ -1763,8 +1827,20 @@ mod tests {
                 note: 2,
                 item: Some(id("photo")),
                 point: Some([240, 160]),
+                at: None,
+                node: None,
                 text: "Less shine here.".into()
             }
+        );
+        assert_eq!(
+            serde_json::to_value(&page.events[2]).unwrap()["payload"],
+            serde_json::json!({"note": 3, "item": "chair", "at": [0.25, 1.0, -0.5], "node": "seat",
+                               "text": "Less shine here."})
+        );
+        assert_eq!(
+            serde_json::to_value(&page.events[3]).unwrap()["payload"],
+            serde_json::json!({"what": "spot", "values": {}, "item": "chair", "point": [0.25, 1.0, -0.5],
+                               "node": "seat", "normal": [0.0, 1.0, 0.0], "mesh": "Seat", "at": [0.25, 0.2, 0.0]})
         );
         assert_eq!(
             (page.events[0].by, page.events[1].by),
@@ -3059,10 +3135,14 @@ mod tests {
                 label: None,
                 point: None,
                 shape: None,
+                node: None,
+                normal: None,
+                mesh: None,
                 link: None,
                 key: Some("Space".into()),
                 when: None,
                 clock: None,
+                beat: None,
                 at: None,
             },
         );
@@ -3207,6 +3287,8 @@ mod tests {
                 note: 1,
                 item: None,
                 point: None,
+                at: None,
+                node: None,
                 text: "Here.".into(),
             },
         );

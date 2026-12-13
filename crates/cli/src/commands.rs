@@ -8,17 +8,18 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
-    Answer, By, Bytes, Call, Code, Content, ContentHash, ContentLacking, Failure, Id, Item,
-    MAX_EVENTS_PAGE, MAX_MOMENTS, MAX_NOTE_BYTES, MAX_SAY_BYTES, MAX_SMALL_LINE_BYTES,
-    MAX_WAIT_SECS, Moment, PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken,
-    Span, State, StateRead, StateType, StateValue, Transport, check_label, check_moments,
-    check_note, check_say, socket_path,
+    Answer, By, Bytes, Call, Code, Content, ContentHash, ContentKept, ContentLacking,
+    ContentPartKept, Failure, Id, Item, Kind, MAX_CONTENT_BYTES, MAX_EVENTS_PAGE, MAX_MOMENTS,
+    MAX_NOTE_BYTES, MAX_SAY_BYTES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Moment, NotePlace,
+    PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken, Span, State, StateRead,
+    StateType, StateValue, Transport, check_label, check_moments, check_note, check_say,
+    socket_path,
 };
 
 use crate::Env;
 use crate::client::{self, Refusal, Reply};
 use crate::document::Document;
-use crate::kit::{Kit, Wait, Written, ask, chart, chat, code, diff, guitar, show, slides};
+use crate::kit::{Kit, Wait, Written, ask, chart, chat, code, compare, diff, guitar, show, slides};
 use crate::known::{self, Described};
 use crate::words::{Takes, Words, id, refused};
 use crate::{content, document, launch};
@@ -162,7 +163,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 41] = [
+static COMMANDS: [Command; 42] = [
     Command {
         takes: Takes {
             name: "help",
@@ -277,6 +278,12 @@ static COMMANDS: [Command; 41] = [
         does: slides::DOES,
         example: slides::EXAMPLE,
         runs: Runs::Kit(Kit::Slides),
+    },
+    Command {
+        takes: compare::TAKES,
+        does: compare::DOES,
+        example: compare::EXAMPLE,
+        runs: Runs::Kit(Kit::Compare),
     },
     Command {
         takes: guitar::CHORD_TAKES,
@@ -496,7 +503,8 @@ static COMMANDS: [Command; 41] = [
         does: "put an item on one of the session's boards, its content read from a file or stdin, or named with \
                --hash as a content the canvas's store holds, which `canvas content put` keeps; a put on an item the \
                board has replaces it in its place. A sound's WAV or OGG file is kept in the store first, and the \
-               item names it by its hash. A scene is read from its JSON, each node's `file`, a GLB or a glTF, \
+               item names it by its hash, and so is an image past 16 MiB; either holds up to 256 MiB, sent in parts. \
+               A scene is read from its JSON, each node's `file`, a GLB or a glTF, \
                kept in the store first with the files beside a glTF that it names, and named by its hash, as `board \
                apply` does. `canvas kinds` lists the kinds",
         example: "canvas item put plan intro --kind markdown --file intro.md --title \"Where we are\"",
@@ -597,7 +605,7 @@ static COMMANDS: [Command; 41] = [
                range, which holds the clock. A seek sets the position, in beats, at most 1,000,000 either side of \
                0, such as `-4` for a bar counted in before the song's first beat, and keeps the clock playing or \
                paused; it passes no cue. A clock that plays runs its cues as its position \
-               reaches them, each a `send` event `by` `clock` with its `clock` and its `at`. A clock's position is \
+               reaches them, each a `send` event `by` `clock` with its `clock` and its `beat`. A clock's position is \
                no revision, is kept on disk when it is paused or sought, and stands still after the canvas starts \
                again; `state get` shows every clock of the board. This changes no value and makes no event",
         example: "canvas clock song song seek 16",
@@ -620,7 +628,9 @@ static COMMANDS: [Command; 41] = [
                \"<hash>\"}. A glTF's buffers and images are inside it as `data:` URIs, or files beside it in its \
                folder or a subfolder, which are kept first, each by its hash, and named in the glTF by their store \
                names, `<hash>.bin`, `<hash>.png` or `<hash>.jpg`, in place of their paths; a URL, an absolute path \
-               or a `..` is refused, as the command line follows paths in the glTF's folder alone",
+               or a `..` is refused, as the command line follows paths in the glTF's folder alone. An image, a \
+               sound, a model and a file beside a glTF hold up to 256 MiB, sent in parts of 16 MiB past 16 MiB; any \
+               other kind at most 16 MiB",
         example: "canvas content put --kind image --file figure.png",
         runs: Runs::Content(OnContent::Put),
     },
@@ -714,22 +724,25 @@ static COMMANDS: [Command; 41] = [
     Command {
         takes: Takes {
             name: "note add",
-            usage: "canvas note add <board> [--item <item> [--point <x>,<y>]] [--to <n>] (--file <path> | --stdin) \
-                    [--session <session>]",
+            usage: "canvas note add <board> [--item <item> [--point <x>,<y> | --at <x>,<y>,<z> [--node <id>]]] \
+                    [--to <n>] (--file <path> | --stdin) [--session <session>]",
             arguments: &["<board>"],
-            values: &["item", "point", "to", "file", SESSION],
+            values: &["item", "point", "at", "node", "to", "file", SESSION],
             flags: &["stdin"],
             repeats: &[],
         },
         does: "write a note of the agent's on one of the session's boards, its text read from a file or stdin and \
                sent as written, 1 to 4,096 bytes of UTF-8 and not blank: on the board, on an item with --item, or \
                with --point at a pixel of an image item, x,y in the stored image's own pixels from its top left, as \
-               an event's `point` gives one; or, with --to and no place of its own, an answer to a note, by its \
-               number, which takes that note's place. It prints the note's number: numbers start at 1 and are never \
-               given again while the board lasts. The note is kept beside the board, in no revision, and a board \
-               holds at most 200 notes, the person's and the agents' together. It marks the board's tab as `board \
-               show` does, without bringing it to the front, and makes no event; the person's notes, written in \
-               the window, come as `note` events (`canvas events`)",
+               an event's `point` gives one; with --at at a point of a scene item, x,y,z in the space of the node \
+               --node names, as a `send` event's `at` gives one, or without --node in the scene's own metres, as its \
+               `point` gives one, which shows as a pin over the view while nothing stands in front of it; or, with \
+               --to and no place of its own, an answer to a note, by its number, which takes that note's place. It \
+               prints the note's number: numbers start at 1 and are never given again while the board lasts. The \
+               note is kept beside the board, in no revision, and a board holds at most 200 notes, the person's and \
+               the agents' together. It marks the board's tab as `board show` does, without bringing it to the \
+               front, and makes no event; the person's notes, written in the window, come as `note` events \
+               (`canvas events`)",
         example: "canvas note add review --item after --point 240,160 --file note.txt",
         runs: Runs::Note(OnNote::Add),
     },
@@ -1500,15 +1513,93 @@ fn put_lacking(
         let bytes = file
             .stored(env)
             .map_err(|problem| problems(vec![problem]))?;
-        let put = Request::ContentPut {
-            bytes: Bytes(bytes),
-        };
-        let reply = ask(socket, &Call::new(None, put))?;
+        let reply = put_content(socket, bytes)?;
         if !reply.answer.is_ok() {
             return Ok(Some(reply));
         }
     }
     Ok(None)
+}
+
+/// Keeps `bytes` in the canvas's store on `socket`, the one way the command line puts a content: in one `content_put`
+/// up to [`MAX_CONTENT_BYTES`], the most a call carries, and past it in parts of that size with `content_part` (canvas
+/// #60), each at the `received` the answer before gave, so that a second client putting the same content, or a put
+/// the canvas dropped and starts again, is followed. Answers the canvas's answer: for a put in parts, once the whole is
+/// in the store, a `content_put`'s answer of the whole ([`ContentKept`]), so that every put prints alike; or the
+/// answer that refused a part, as it came. A canvas whose `received` does not move forward twice in a row is a
+/// failure of its own, [`Code::Internal`], rather than a loop: each part goes at the `received` the canvas gave, which
+/// it takes, and a put the canvas dropped answers 0, where the next part is taken, so a canvas that takes neither is
+/// a bug in it, not a disk that failed. One from before `content_part` is told as older ([`ask()`]). A content of up to
+/// [`MAX_CONTENT_BYTES`] goes in one call, so a canvas from before parts takes it as it did.
+fn put_content(socket: &Path, bytes: Vec<u8>) -> Result<Reply, Failure> {
+    if bytes.len() <= MAX_CONTENT_BYTES {
+        let put = Request::ContentPut {
+            bytes: Bytes(bytes),
+        };
+        return ask(socket, &Call::new(None, put));
+    }
+    let hash = ContentHash::of(&bytes);
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let mut received = 0_u64;
+    let mut stalled = 0;
+    loop {
+        let from = usize::try_from(received).unwrap_or(usize::MAX);
+        let to = from.saturating_add(MAX_CONTENT_BYTES).min(bytes.len());
+        let part = Request::ContentPart {
+            hash: hash.clone(),
+            size,
+            offset: received,
+            bytes: Bytes(bytes[from..to].to_vec()),
+        };
+        let reply = ask(socket, &Call::new(None, part))?;
+        let Answer::Done(result) = &reply.answer else {
+            return Ok(reply);
+        };
+        let kept = serde_json::from_value::<ContentPartKept>(result.clone())
+            .ok()
+            .filter(|kept| kept.hash == hash && kept.size == size && kept.received <= size)
+            .ok_or_else(|| {
+                Failure::new(
+                    Code::Internal,
+                    format!(
+                        "the canvas's answer to a part of `{hash}` is not where a put of {size} bytes stands: {result}"
+                    ),
+                    "this is a bug in the canvas or in this command line: report it with the command",
+                )
+            })?;
+        if kept.received == size {
+            let whole = Answer::done(ContentKept { hash, size });
+            let line = serde_json::to_string(&whole).map_err(|error| {
+                Failure::new(
+                    Code::Internal,
+                    format!("the answer of a put in parts could not be written: {error}"),
+                    "this is a bug in the command line: report it with the command",
+                )
+            })?;
+            return Ok(Reply {
+                line,
+                answer: whole,
+            });
+        }
+        // A part not taken, or a put the canvas dropped and starts again, leaves `received` where it was or behind.
+        stalled = if kept.received > received {
+            0
+        } else {
+            stalled + 1
+        };
+        if stalled == 2 {
+            return Err(Failure::new(
+                Code::Internal,
+                format!(
+                    "the canvas took no part of `{hash}` twice in a row, each sent where it said, and holds {} of \
+                     its {size} bytes",
+                    kept.received
+                ),
+                "this is a bug in the canvas: report it with the command",
+            ));
+        }
+        received = kept.received;
+    }
 }
 
 /// An item command: its request, for the session that `--session` or `CANVAS_SESSION` names, and the canvas's
@@ -1547,14 +1638,38 @@ fn item(on: OnItem, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Fa
                     let bytes = content::load_stored(kind, path, alt, env)?;
                     let hash = ContentHash::of(&bytes);
                     let socket = socket_path(|name| env.var(name))?;
-                    let put = Request::ContentPut {
-                        bytes: Bytes(bytes),
-                    };
-                    let reply = ask(&socket, &Call::new(None, put))?;
+                    let reply = put_content(&socket, bytes)?;
                     if !reply.answer.is_ok() {
                         return Ok(reply);
                     }
                     content::stored_sound(hash)
+                }
+                // An image past what its `item_put` carries goes to the canvas's store first, in parts, and the item
+                // names it by its hash, as a sound does (canvas #60); a smaller one rides in its item, as before.
+                Source::File(_) | Source::Stdin if kind == "image" => {
+                    let path = match from {
+                        Source::File(path) => Some(path),
+                        _ => None,
+                    };
+                    let bytes = content::load_stored(kind, path, alt, env)?;
+                    if bytes.len() <= MAX_CONTENT_BYTES {
+                        Content::Image {
+                            image: Bytes(bytes),
+                            alt: alt.map(str::to_owned),
+                        }
+                    } else {
+                        let hash = ContentHash::of(&bytes);
+                        let socket = socket_path(|name| env.var(name))?;
+                        let reply = put_content(&socket, bytes)?;
+                        if !reply.answer.is_ok() {
+                            return Ok(reply);
+                        }
+                        Content::Stored {
+                            kind: Kind::Image,
+                            hash,
+                            alt: alt.map(str::to_owned),
+                        }
+                    }
                 }
                 // A scene's models go to the canvas's store first, those it lacks, each named by its hash in its node
                 // (canvas #22): the scene is held as it is put.
@@ -1688,8 +1803,8 @@ fn source<'a>(takes: &Takes, words: &'a Words) -> Result<Source<'a>, Failure> {
 }
 
 /// A content command, for the canvas's store, which is no session's: `content put` keeps a content read and checked
-/// as its kind, as `item put` reads it, a glTF's files beside it first, those the store lacks (canvas #22), and
-/// `content has` asks which hashes the store lacks.
+/// as its kind, as `item put` reads it, a glTF's files beside it first, those the store lacks (canvas #22), in parts
+/// past what one call carries ([`put_content`], canvas #60), and `content has` asks which hashes the store lacks.
 fn in_store(on: OnContent, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
     let request = match on {
         OnContent::Put => {
@@ -1737,9 +1852,8 @@ fn in_store(on: OnContent, takes: &Takes, words: &Words, env: &Env) -> Result<Re
                     ));
                 }
             };
-            Request::ContentPut {
-                bytes: Bytes(bytes),
-            }
+            let socket = socket_path(|name| env.var(name))?;
+            return put_content(&socket, bytes);
         }
         OnContent::Has => Request::ContentHas {
             hashes: words
@@ -2322,6 +2436,38 @@ fn note(on: OnNote, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Fa
                     })
                 })
                 .transpose()?;
+            let at = words
+                .value("at")
+                .map(|word| {
+                    let at = spot(word).ok_or_else(|| {
+                        refused(
+                            takes,
+                            format!(
+                                "`--at` is a point of the scene, x,y,z in metres such as 0.5,1,-0.25, not `{word}`"
+                            ),
+                        )
+                    })?;
+                    match at
+                        .iter()
+                        .find(|number| number.abs() > symbios_canvas_protocol::scene::MAX_SCENE_NUMBER)
+                    {
+                        Some(number) => Err(Failure::new(
+                            Code::BadArguments,
+                            format!(
+                                "`--at` holds {number}, and a point of a scene is at most 1,000,000 in magnitude on \
+                                 each axis"
+                            ),
+                            "give the point in metres, in the space of --node or of the scene, as a `send` event's \
+                             `at` or `point` gives one",
+                        )),
+                        None => Ok(at),
+                    }
+                })
+                .transpose()?;
+            let node = words
+                .value("node")
+                .map(|name| id("node", name))
+                .transpose()?;
             let to = words
                 .value("to")
                 .map(|word| {
@@ -2351,13 +2497,21 @@ fn note(on: OnNote, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Fa
                 text,
                 item: item.clone(),
                 point,
+                at,
+                node: node.clone(),
                 to,
             };
             let session = session(words, env)?;
             Call::new(session.clone(), add(String::new())).require_session()?;
             let socket = socket_path(|name| env.var(name))?;
             let text = note_text(path, env)?;
-            check_note(&text, item.as_ref(), point, to)?;
+            let place = NotePlace {
+                item: item.as_ref(),
+                point,
+                at,
+                node: node.as_ref(),
+            };
+            check_note(&text, place, to)?;
             return ask(&socket, &Call::new(session, add(text)));
         }
         OnNote::List => Request::NoteList { board },
@@ -2605,6 +2759,19 @@ fn only_feed(socket: &Path, session: &Id, board: &Id) -> Result<Id, Refusal> {
     }
 }
 
+/// A point of a scene written `x,y,z`, each a finite number such as `0.5`, `-1` or `2e-3`, as JSON would carry it.
+fn spot(word: &str) -> Option<[f64; 3]> {
+    let mut parts = word.split(',');
+    let mut number = || {
+        parts
+            .next()
+            .and_then(|part| part.trim().parse::<f64>().ok())
+            .filter(|number| number.is_finite())
+    };
+    let spot = [number()?, number()?, number()?];
+    parts.next().is_none().then_some(spot)
+}
+
 /// A pixel written `x,y`, each a whole number in digits only, such as `240,160`.
 fn pixel(word: &str) -> Option<[u32; 2]> {
     let (x, y) = word.split_once(',')?;
@@ -2785,6 +2952,7 @@ mod tests {
                     "chat",
                     "chart",
                     "slides",
+                    "compare",
                     "guitar chord",
                     "guitar scale",
                     "guitar circle",
@@ -3591,6 +3759,265 @@ mod tests {
             panic!("{:?}", refused.answer());
         };
         assert_eq!(failure.code, Code::BadContent, "{failure:?}");
+    }
+
+    /// A file of `size` bytes that the command line takes for a PNG: its signature, which is all it looks at, then
+    /// zeros. The canvas decodes it.
+    fn png_of(size: usize) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(size, 0);
+        bytes
+    }
+
+    /// A stand-in canvas on `socket` that answers `connections` calls of `content_part` as a canvas would that takes
+    /// each part at the offset it names, and hands back the calls it read.
+    fn taking_parts(
+        socket: &std::path::Path,
+        connections: usize,
+        then: &'static str,
+    ) -> std::thread::JoinHandle<Vec<Value>> {
+        canvas_by_command(socket, connections, move |call| {
+            let request = &call["request"];
+            if request["command"] != "content_part" {
+                return then.to_owned();
+            }
+            let part: Bytes = serde_json::from_value(request["bytes"].clone()).unwrap();
+            let received = request["offset"].as_u64().unwrap() + part.0.len() as u64;
+            json!({"ok": true, "result": {"hash": request["hash"], "size": request["size"], "received": received}})
+                .to_string()
+        })
+    }
+
+    #[test]
+    fn content_put_of_a_file_past_one_calls_cap_sends_it_in_parts_and_prints_the_wholes_answer() {
+        let dir = TestDir::new("content-put-parts");
+        let socket = dir.join("c.sock");
+        let file = dir.join("wide.png");
+        let bytes = png_of(20 * 1024 * 1024);
+        fs::write(&file, &bytes).unwrap();
+        let (hash, size) = (ContentHash::of(&bytes), bytes.len() as u64);
+        let canvas = taking_parts(&socket, 2, "");
+        let env = Env::new([("CANVAS_SOCKET", socket.clone().into_os_string())], None);
+
+        let output = run(
+            &args(&[
+                "content",
+                "put",
+                "--kind",
+                "image",
+                "--file",
+                file.to_str().unwrap(),
+            ]),
+            &env,
+        );
+
+        let calls = canvas.join().unwrap();
+        let parts: Vec<(u64, usize)> = calls
+            .iter()
+            .map(|call| {
+                let request = &call["request"];
+                assert_eq!(request["command"], "content_part");
+                assert_eq!(
+                    (&request["hash"], &request["size"]),
+                    (&json!(hash), &json!(size))
+                );
+                assert_eq!(call.get("session"), None, "the store is no session's");
+                let part: Bytes = serde_json::from_value(request["bytes"].clone()).unwrap();
+                (request["offset"].as_u64().unwrap(), part.0.len())
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (0, MAX_CONTENT_BYTES),
+                (MAX_CONTENT_BYTES as u64, 4 * 1024 * 1024)
+            ]
+        );
+        assert_eq!(
+            output.answer(),
+            &Answer::done(ContentKept {
+                hash: hash.clone(),
+                size
+            })
+        );
+
+        // A canvas whose `received` does not move forward twice in a row ends the put with a failure, not a loop: a
+        // bug in the canvas, not a disk that failed.
+        let stuck = dir.join("d.sock");
+        let answer =
+            json!({"ok": true, "result": {"hash": hash, "size": size, "received": 0}}).to_string();
+        let canvas = canvas_by_command(&stuck, 2, move |_| answer.clone());
+        let env = Env::new([("CANVAS_SOCKET", stuck.clone().into_os_string())], None);
+        let output = run(
+            &args(&[
+                "content",
+                "put",
+                "--kind",
+                "image",
+                "--file",
+                file.to_str().unwrap(),
+            ]),
+            &env,
+        );
+        assert_eq!(canvas.join().unwrap().len(), 2);
+        assert_eq!(
+            failure(&output).code,
+            Code::Internal,
+            "{:?}",
+            output.answer()
+        );
+        assert_eq!(
+            failure(&output).hint,
+            "this is a bug in the canvas: report it with the command"
+        );
+        assert!(
+            failure(&output).message.contains("took no part"),
+            "{:?}",
+            output.answer()
+        );
+    }
+
+    #[test]
+    fn item_put_of_an_image_past_one_calls_cap_keeps_it_in_the_store_in_parts_and_names_it_by_its_hash()
+     {
+        let dir = TestDir::new("item-put-parts");
+        let socket = dir.join("c.sock");
+        let file = dir.join("wide.png");
+        let bytes = png_of(20 * 1024 * 1024);
+        fs::write(&file, &bytes).unwrap();
+        let hash = ContentHash::of(&bytes).to_string();
+        let line = r#"{"ok": true, "result": {"board": "plan", "item": "view", "revision": 2, "replaced": false}}"#;
+        let canvas = taking_parts(&socket, 3, line);
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.clone().into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+
+        let output = run(
+            &args(&[
+                "item",
+                "put",
+                "plan",
+                "view",
+                "--kind",
+                "image",
+                "--file",
+                file.to_str().unwrap(),
+                "--alt",
+                "a wide view",
+            ]),
+            &env,
+        );
+
+        let calls = canvas.join().unwrap();
+        let commands: Vec<&Value> = calls
+            .iter()
+            .map(|call| &call["request"]["command"])
+            .collect();
+        assert_eq!(commands, ["content_part", "content_part", "item_put"]);
+        assert_eq!(
+            calls[2]["request"]["item"]["content"],
+            json!({"kind": "image", "hash": hash, "alt": "a wide view"})
+        );
+        assert_eq!(output.line().unwrap(), line);
+    }
+
+    #[test]
+    fn a_text_past_one_contents_cap_is_refused_before_any_call_and_an_image_as_long_is_not() {
+        // No canvas: a call would fail with `not_running`.
+        let dir = TestDir::new("text-past-cap");
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", dir.join("c.sock").into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+        let file = dir.join("long.txt");
+        fs::write(&file, vec![b'x'; 20 * 1024 * 1024]).unwrap();
+        let path = file.to_str().unwrap();
+
+        for line in [
+            &[
+                "item", "put", "plan", "notes", "--kind", "text", "--file", path,
+            ][..],
+            &["content", "put", "--kind", "text", "--file", path],
+            &["content", "put", "--kind", "table", "--file", path],
+        ] {
+            let output = run(&args(line), &env);
+            let failure = failure(&output);
+            assert_eq!(failure.code, Code::TooLarge, "{line:?}: {failure:?}");
+            assert!(
+                failure.message.contains(&format!(
+                    "holds more than the {MAX_CONTENT_BYTES} bytes a content of its kind may hold"
+                )),
+                "{failure:?}"
+            );
+        }
+        // An image as long is read, and goes to the canvas, which is not there.
+        fs::write(&file, png_of(20 * 1024 * 1024)).unwrap();
+        let output = run(
+            &args(&["content", "put", "--kind", "image", "--file", path]),
+            &env,
+        );
+        assert_eq!(failure(&output).code, Code::NotRunning);
+    }
+
+    #[test]
+    fn a_put_in_parts_to_a_canvas_from_before_them_says_the_canvas_is_older_and_how_to_get_a_newer_one()
+     {
+        let dir = TestDir::new("parts-older");
+        let socket = dir.join("c.sock");
+        let file = dir.join("wide.png");
+        fs::write(&file, png_of(20 * 1024 * 1024)).unwrap();
+        let mut before = describe::description();
+        before.build = "0.0.9".into();
+        before.requests.retain(|command| command != "content_part");
+        let description = described(&before);
+        // A canvas from before reads a long call only for a request it knows to carry content.
+        let refusal = json!({"ok": false, "error": {"code": "too_large",
+            "message": "the request holds 22369798 bytes, past the cap of 1048576 for a request that carries no content",
+            "hint": "send less at once"}})
+        .to_string();
+        let canvas = canvas_by_command(&socket, 2, move |call| {
+            if call["request"]["command"] == "describe" {
+                description.clone()
+            } else {
+                refusal.clone()
+            }
+        });
+        let env = Env::new([("CANVAS_SOCKET", socket.clone().into_os_string())], None);
+
+        let output = run(
+            &args(&[
+                "content",
+                "put",
+                "--kind",
+                "image",
+                "--file",
+                file.to_str().unwrap(),
+            ]),
+            &env,
+        );
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(calls[0]["request"]["command"], "content_part");
+        let failure = failure(&output);
+        assert_eq!(failure.code, Code::OlderCanvas, "{failure:?}");
+        assert!(
+            failure
+                .message
+                .contains("build 0.0.9, lacks what this call uses: the request `content_part`"),
+            "{failure:?}"
+        );
+        assert!(
+            failure.hint.contains("`canvas restart`"),
+            "{}",
+            failure.hint
+        );
     }
 
     #[test]
@@ -6904,7 +7331,7 @@ mod tests {
         std::fs::write(&file, "Less shine here,\nby the rim.\n").unwrap();
         let file = file.to_str().unwrap();
         let line = r#"{"ok": true, "result": {"board": "review", "note": 2}}"#;
-        let canvas = canvas_by_command(&socket, 3, move |_| line.to_owned());
+        let canvas = canvas_by_command(&socket, 5, move |_| line.to_owned());
 
         let at = run(
             &args(&[
@@ -6919,6 +7346,34 @@ mod tests {
         let on_board = run(
             &args(&["note", "add", "review", "--file", file, "--session", "s2"]),
             &session_env(&socket),
+        );
+        let on_a_node = run(
+            &args(&[
+                "note",
+                "add",
+                "review",
+                "--item",
+                "chair",
+                "--at",
+                "0.25,1,-5e-1",
+                "--node",
+                "seat",
+                "--stdin",
+            ]),
+            &session_env(&socket).with_input(&b"A tear."[..]),
+        );
+        let in_the_scene = run(
+            &args(&[
+                "note",
+                "add",
+                "review",
+                "--item",
+                "chair",
+                "--at",
+                "1.5, 0, 2",
+                "--stdin",
+            ]),
+            &session_env(&socket).with_input(&b"Here."[..]),
         );
 
         let calls = canvas.join().unwrap();
@@ -6938,7 +7393,17 @@ mod tests {
             calls[2]["request"],
             json!({"command": "note_add", "board": "review", "text": "Less shine here,\nby the rim.\n"})
         );
-        for output in [&at, &answer, &on_board] {
+        assert_eq!(
+            calls[3]["request"],
+            json!({"command": "note_add", "board": "review", "text": "A tear.", "item": "chair",
+                   "at": [0.25, 1.0, -0.5], "node": "seat"})
+        );
+        assert_eq!(
+            calls[4]["request"],
+            json!({"command": "note_add", "board": "review", "text": "Here.", "item": "chair",
+                   "at": [1.5, 0.0, 2.0]})
+        );
+        for output in [&at, &answer, &on_board, &on_a_node, &in_the_scene] {
             assert_eq!(output.line().unwrap(), line);
         }
     }
@@ -6987,8 +7452,8 @@ mod tests {
         assert_eq!(names, ["note add", "note list", "note remove"]);
         assert_eq!(
             help["commands"][0]["usage"],
-            "canvas note add <board> [--item <item> [--point <x>,<y>]] [--to <n>] (--file <path> | --stdin) \
-             [--session <session>]"
+            "canvas note add <board> [--item <item> [--point <x>,<y> | --at <x>,<y>,<z> [--node <id>]]] [--to <n>] \
+             (--file <path> | --stdin) [--session <session>]"
         );
         let group = run(&args(&["note"]), &Env::default());
         assert!(
@@ -7080,6 +7545,57 @@ mod tests {
                 "`--to` is the number of the note",
             ),
             (
+                &[
+                    "note", "add", "review", "--item", "chair", "--at", "1,2", "--stdin",
+                ][..],
+                Code::BadArguments,
+                "`--at` is a point of the scene, x,y,z",
+            ),
+            (
+                &[
+                    "note", "add", "review", "--item", "chair", "--at", "1,2,3,4", "--stdin",
+                ][..],
+                Code::BadArguments,
+                "not `1,2,3,4`",
+            ),
+            (
+                &[
+                    "note", "add", "review", "--item", "chair", "--at", "1,inf,3", "--stdin",
+                ][..],
+                Code::BadArguments,
+                "not `1,inf,3`",
+            ),
+            // Past what a scene's numbers may be, which no pin could show.
+            (
+                &[
+                    "note", "add", "review", "--item", "chair", "--at", "1,1e39,3", "--stdin",
+                ][..],
+                Code::BadArguments,
+                "and a point of a scene is at most 1,000,000 in magnitude",
+            ),
+            (
+                &[
+                    "note",
+                    "add",
+                    "review",
+                    "--item",
+                    "chair",
+                    "--at",
+                    "0,0,-1000000.5",
+                    "--stdin",
+                ][..],
+                Code::BadArguments,
+                "`--at` holds -1000000.5",
+            ),
+            (
+                &[
+                    "note", "add", "review", "--item", "chair", "--at", "1,2,3", "--node", "a b",
+                    "--stdin",
+                ][..],
+                Code::BadId,
+                "the node `a b`",
+            ),
+            (
                 &["note", "add", "review", "--file", huge][..],
                 Code::TooLarge,
                 "more than the 4096 bytes",
@@ -7113,6 +7629,35 @@ mod tests {
                 ][..],
                 Code::BadRequest,
                 "answers note 1",
+            ),
+            // A scene's point, checked before the call as the canvas checks it.
+            (
+                &["note", "add", "review", "--at", "1,2,3", "--stdin"][..],
+                Code::BadRequest,
+                "`at` is a point of a scene item, and the note names no `item`",
+            ),
+            (
+                &[
+                    "note", "add", "review", "--item", "chair", "--node", "seat", "--stdin",
+                ][..],
+                Code::BadRequest,
+                "the note gives no `at`",
+            ),
+            (
+                &[
+                    "note", "add", "review", "--item", "chair", "--point", "1,2", "--at", "1,2,3",
+                    "--stdin",
+                ][..],
+                Code::BadRequest,
+                "both `point`",
+            ),
+            (
+                &[
+                    "note", "add", "review", "--item", "chair", "--at", "1,2,3", "--to", "1",
+                    "--stdin",
+                ][..],
+                Code::BadRequest,
+                "gives no `item`, `point` or `at`",
             ),
             (
                 &["note", "list", "review", "3"][..],

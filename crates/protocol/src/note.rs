@@ -1,5 +1,6 @@
-//! Notes (canvas #19): remarks fixed to a board, to one of its items or to a pixel of an image item, by the person in
-//! the canvas's window or by the board's agent, kept beside the board and never in a revision of it.
+//! Notes (canvas #19): remarks fixed to a board, to one of its items, to a pixel of an image item or, since 0.1.0, to
+//! a point of a scene item (canvas #23), by the person in the canvas's window or by the board's agent, kept beside the
+//! board and never in a revision of it.
 
 use serde::Serialize;
 
@@ -11,8 +12,9 @@ use crate::{By, Code, Failure, Id, MAX_NOTE_BYTES};
 /// {"note": 3, "by": "person", "time": 1765400000.125, "item": "photo", "point": [240, 160], "text": "Less shine."}
 /// ```
 ///
-/// Its place is the board when it gives no `item`, the item when it gives one, and the pixel `point` of an image item
-/// when it gives both. A board's notes are kept beside it, never in a revision: a note makes no revision, `board_apply`
+/// Its place is the board when it gives no `item`, the item when it gives one, the pixel `point` of an image item when
+/// it gives both, and the point `at` of a scene item, in the space of its `node` or in the scene's own, when it gives
+/// `item` and `at`. A board's notes are kept beside it, never in a revision: a note makes no revision, `board_apply`
 /// and `board_patch` leave the notes alone, those on an item the board no longer has among them, which show on an
 /// item of that id again when one comes back, and `board_remove` takes them along.
 ///
@@ -39,24 +41,50 @@ pub struct Note {
     /// place, shows as the item's note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub point: Option<[u32; 2]>,
-    /// The note it answers, whose `item` and `point` it takes. Only an agent's note has one.
+    /// Since 0.1.0 (canvas #23): with `item`, a scene, the point it is at, `[x, y, z]`: in the space of `node`, its
+    /// `move`, `turn` and `scale` undone, as a `send` event's `at` gives one, or in the scene's own space, in metres,
+    /// without `node`, as a `send` event's `point` gives one. A note whose node the scene no longer has shows as the
+    /// item's note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
+    /// Since 0.1.0 (canvas #23): with `at`, the node of the scene whose space `at` is in, by its id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<Id>,
+    /// The note it answers, whose `item`, `point`, `at` and `node` it takes. Only an agent's note has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<u64>,
     /// What it says: from 1 to [`MAX_NOTE_BYTES`] bytes, not blank.
     pub text: String,
 }
 
+/// Where a note is put, as `note_add` carries it: its `item`, its `point` on an image and its `at` and `node` on a
+/// scene ([`check_note`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NotePlace<'a> {
+    /// The item it is on; on the board when not given.
+    pub item: Option<&'a Id>,
+    /// With `item`, an image: the pixel it is at.
+    pub point: Option<[u32; 2]>,
+    /// With `item`, a scene: the point it is at, in the space of `node`, or in the scene's own without one.
+    pub at: Option<[f64; 3]>,
+    /// With `at`: the node whose space `at` is in.
+    pub node: Option<&'a Id>,
+}
+
 /// Checks a note's own shape, as `note_add` carries it, before the board or anything the note names is looked at:
 /// its `text` is not blank ([`Code::BadContent`]) and holds at most [`MAX_NOTE_BYTES`] bytes ([`Code::TooLarge`]); a
-/// `point` comes with the `item` it is on, and a note that answers another, `to`, gives neither, as it takes the place
-/// of the note it answers ([`Code::BadRequest`]). The canvas checks so first, then the board, then what the note
-/// names, then the board's cap of notes; the command line checks so before it sends the call.
-pub fn check_note(
-    text: &str,
-    item: Option<&Id>,
-    point: Option<[u32; 2]>,
-    to: Option<u64>,
-) -> Result<(), Failure> {
+/// `point` and an `at` each come with the `item` it is on, a `node` with the `at` in its space, and a `point`, a pixel
+/// of an image, never with an `at`, a point of a scene; and a note that answers another, `to`, gives no place of its
+/// own, as it takes the place of the note it answers ([`Code::BadRequest`]). The canvas checks so first, then the
+/// board, then what the note names, then the board's cap of notes; the command line checks so before it sends the
+/// call.
+pub fn check_note(text: &str, place: NotePlace<'_>, to: Option<u64>) -> Result<(), Failure> {
+    let NotePlace {
+        item,
+        point,
+        at,
+        node,
+    } = place;
     if text.trim().is_empty() {
         return Err(Failure::new(
             Code::BadContent,
@@ -81,15 +109,39 @@ pub fn check_note(
             "name the image the point is on with `item`, or leave `point` out for a note on the board",
         ));
     }
+    if at.is_some() && item.is_none() {
+        return Err(Failure::new(
+            Code::BadRequest,
+            "a note's `at` is a point of a scene item, and the note names no `item`",
+            "name the scene the point is on with `item`, or leave `at` out for a note on the board",
+        ));
+    }
+    if node.is_some() && at.is_none() {
+        return Err(Failure::new(
+            Code::BadRequest,
+            "a note's `node` names the node whose space its `at` is in, and the note gives no `at`",
+            "give the point on the node with `at`, [x, y, z] in the node's own space, or leave `node` out",
+        ));
+    }
+    if point.is_some() && at.is_some() {
+        return Err(Failure::new(
+            Code::BadRequest,
+            "a note gives both `point`, a pixel of an image, and `at`, a point of a scene, and its item is one or the \
+             other",
+            "give `point` for a note on an image, or `at` for a note on a scene",
+        ));
+    }
+    // A `point`, an `at` and a `node` come with an `item` by now, so that an `item` is all a place of its own needs.
     if let Some(to) = to
-        && (item.is_some() || point.is_some())
+        && item.is_some()
     {
         return Err(Failure::new(
             Code::BadRequest,
             format!(
-                "a note that answers note {to} takes that note's place, and gives no `item` or `point` of its own"
+                "a note that answers note {to} takes that note's place, and gives no `item`, `point` or `at` of its own"
             ),
-            "leave `item` and `point` out of a note with `to`, or leave `to` out of a note with a place of its own",
+            "leave `item`, `point`, `at` and `node` out of a note with `to`, or leave `to` out of a note with a place \
+             of its own",
         ));
     }
     Ok(())
@@ -113,6 +165,8 @@ mod tests {
             time: 1_765_400_000.125,
             item: item.map(id),
             point,
+            at: None,
+            node: None,
             to,
             text: "Less shine here.".into(),
         }
@@ -157,6 +211,25 @@ mod tests {
                 },
                 with(&[("by", json!("stand_in")), ("to", json!(1))]),
             ),
+            (
+                Note {
+                    at: Some([0.25, 1.0, -0.5]),
+                    node: Some(id("seat")),
+                    ..note(Some("chair"), None, None)
+                },
+                with(&[
+                    ("item", json!("chair")),
+                    ("at", json!([0.25, 1.0, -0.5])),
+                    ("node", json!("seat")),
+                ]),
+            ),
+            (
+                Note {
+                    at: Some([1.5, 0.0, 2.0]),
+                    ..note(Some("chair"), None, None)
+                },
+                with(&[("item", json!("chair")), ("at", json!([1.5, 0.0, 2.0]))]),
+            ),
         ] {
             assert_eq!(serde_json::to_value(&note).unwrap(), wire);
         }
@@ -165,84 +238,167 @@ mod tests {
             serde_json::to_string(&note(Some("photo"), Some([240, 160]), Some(2))).unwrap(),
             r#"{"note":3,"by":"person","time":1765400000.125,"item":"photo","point":[240,160],"to":2,"text":"Less shine here."}"#
         );
+        let on_a_scene = Note {
+            at: Some([0.25, 1.0, -0.5]),
+            node: Some(id("seat")),
+            ..note(Some("chair"), None, None)
+        };
+        assert_eq!(
+            serde_json::to_string(&on_a_scene).unwrap(),
+            r#"{"note":3,"by":"person","time":1765400000.125,"item":"chair","at":[0.25,1.0,-0.5],"node":"seat","text":"Less shine here."}"#
+        );
+    }
+
+    /// The place of a note on `item`, at the pixel `point` or at the point `at` of `node`.
+    fn place<'a>(
+        item: Option<&'a Id>,
+        point: Option<[u32; 2]>,
+        at: Option<[f64; 3]>,
+        node: Option<&'a Id>,
+    ) -> NotePlace<'a> {
+        NotePlace {
+            item,
+            point,
+            at,
+            node,
+        }
     }
 
     #[test]
     fn a_notes_shape_is_checked_in_order_text_first() {
         let photo = id("photo");
-        let at = Some([3, 4]);
+        let seat = id("seat");
+        let pixel = Some([3, 4]);
+        let spot = Some([0.5, 1.0, -2.0]);
         let long = "a".repeat(MAX_NOTE_BYTES + 1);
         let blank_and_long = " ".repeat(MAX_NOTE_BYTES + 1);
-        for (text, item, point, to, code, says) in [
-            ("", None, None, None, Code::BadContent, "blank"),
-            (" \n\t", Some(&photo), at, None, Code::BadContent, "blank"),
+        for (text, place, to, code, says) in [
+            (
+                "",
+                place(None, None, None, None),
+                None,
+                Code::BadContent,
+                "blank",
+            ),
+            (
+                " \n\t",
+                place(Some(&photo), pixel, None, None),
+                None,
+                Code::BadContent,
+                "blank",
+            ),
             // Blank before too long, and before a place it cannot have.
             (
                 blank_and_long.as_str(),
-                None,
-                at,
+                place(None, pixel, spot, Some(&seat)),
                 Some(1),
                 Code::BadContent,
                 "blank",
             ),
             (
                 long.as_str(),
-                None,
-                None,
+                place(None, None, None, None),
                 None,
                 Code::TooLarge,
                 "4097 bytes",
             ),
             (
                 long.as_str(),
-                None,
-                at,
+                place(None, pixel, None, None),
                 None,
                 Code::TooLarge,
                 "past the cap of 4096",
             ),
-            ("here", None, at, None, Code::BadRequest, "names no `item`"),
             (
                 "here",
-                Some(&photo),
+                place(None, pixel, None, None),
                 None,
+                Code::BadRequest,
+                "`point` is a pixel of an image item, and the note names no `item`",
+            ),
+            (
+                "here",
+                place(Some(&photo), None, None, None),
                 Some(2),
                 Code::BadRequest,
                 "answers note 2",
             ),
             (
                 "here",
-                Some(&photo),
-                at,
+                place(Some(&photo), pixel, None, None),
                 Some(2),
                 Code::BadRequest,
-                "gives no `item` or `point`",
+                "gives no `item`, `point` or `at`",
             ),
             // A point without an item, before a `to` that would take a place.
             (
                 "here",
-                None,
-                at,
+                place(None, pixel, None, None),
                 Some(2),
                 Code::BadRequest,
                 "names no `item`",
             ),
+            // A scene's point comes with its item, a node with the point in its space, and never with a pixel.
+            (
+                "here",
+                place(None, None, spot, None),
+                None,
+                Code::BadRequest,
+                "`at` is a point of a scene item, and the note names no `item`",
+            ),
+            (
+                "here",
+                place(None, None, spot, Some(&seat)),
+                None,
+                Code::BadRequest,
+                "`at` is a point of a scene item, and the note names no `item`",
+            ),
+            (
+                "here",
+                place(Some(&photo), None, None, Some(&seat)),
+                None,
+                Code::BadRequest,
+                "`node` names the node whose space its `at` is in",
+            ),
+            (
+                "here",
+                place(Some(&photo), pixel, spot, None),
+                None,
+                Code::BadRequest,
+                "both `point`",
+            ),
+            (
+                "here",
+                place(Some(&photo), None, spot, Some(&seat)),
+                Some(2),
+                Code::BadRequest,
+                "gives no `item`, `point` or `at`",
+            ),
+            (
+                "here",
+                place(None, None, None, Some(&seat)),
+                Some(2),
+                Code::BadRequest,
+                "`node` names the node",
+            ),
         ] {
-            let failure = check_note(text, item, point, to).unwrap_err();
-            assert_eq!(failure.code, code, "{text:?} {item:?} {point:?} {to:?}");
+            let failure = check_note(text, place, to).unwrap_err();
+            assert_eq!(failure.code, code, "{text:?} {place:?} {to:?}");
             assert!(failure.message.contains(says), "{}", failure.message);
             assert!(!failure.hint.is_empty());
         }
         let most = "é".repeat(MAX_NOTE_BYTES / 2);
-        for (text, item, point, to) in [
-            ("here", None, None, None),
-            ("here", Some(&photo), None, None),
-            ("here", Some(&photo), at, None),
-            ("here", None, None, Some(1)),
-            (most.as_str(), None, None, None),
-            (" a ", None, None, None),
+        for (text, place, to) in [
+            ("here", place(None, None, None, None), None),
+            ("here", place(Some(&photo), None, None, None), None),
+            ("here", place(Some(&photo), pixel, None, None), None),
+            ("here", place(Some(&photo), None, spot, None), None),
+            ("here", place(Some(&photo), None, spot, Some(&seat)), None),
+            ("here", place(None, None, None, None), Some(1)),
+            (most.as_str(), place(None, None, None, None), None),
+            (" a ", place(None, None, None, None), None),
         ] {
-            assert_eq!(check_note(text, item, point, to), Ok(()), "{text:?}");
+            assert_eq!(check_note(text, place, to), Ok(()), "{text:?} {place:?}");
         }
     }
 
@@ -258,6 +414,8 @@ mod tests {
                 time: 1_765_400_000.125,
                 item: Some(long_id.clone()),
                 point: Some([u32::MAX, u32::MAX]),
+                at: Some([-f64::MAX, -f64::MAX, -f64::MAX]),
+                node: Some(long_id.clone()),
                 to: Some(u64::MAX),
                 text: text.clone(),
             })
