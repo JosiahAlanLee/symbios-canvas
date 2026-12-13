@@ -15,6 +15,7 @@
 //! ([`stand_in`]), which the canvas with a window refuses.
 
 mod actions;
+mod alarm;
 mod boards;
 mod chimes;
 mod clock;

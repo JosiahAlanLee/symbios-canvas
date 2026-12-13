@@ -420,8 +420,8 @@ pub fn item_fields() -> Vec<FieldInfo> {
             "mark",
             "boolean",
             false,
-            "whether the item is marked: drawn with a frame round its place in the accent colour, so that the person \
-             sees which one is meant; false when left out",
+            "whether the item is marked: drawn with a frame in the accent colour round what it draws, so that the \
+             person sees which one is meant; false when left out",
         ),
         field(
             "marks",

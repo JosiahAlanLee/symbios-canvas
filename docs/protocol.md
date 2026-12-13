@@ -242,7 +242,8 @@ Any item may have `live` beside `content`: properties the board works out from i
 item, such as whether it is shown, or a label that follows a number ([Live properties](#live-properties)).
 
 An agent marks an item for the person to see which one it means. `mark`, `true` or `false`, on any item: a marked item
-is drawn with a frame round its place in the theme's accent colour, and `false` or left out draws none; a live `mark`
+is drawn with a frame in the theme's accent colour round what it draws, its title, its content or control and its
+caption, such as a button's own edges, not the rest of its share of a row; `false` or left out draws none. A live `mark`
 decides it in its place, as the board's values change ([Live properties](#live-properties)). `marks`, on an image only,
 are regions of it in the stored image's own pixels, from its top left, each `{"at": [x, y], "size": [w, h], "label":
 "<words>"}`: a rectangle from its top left corner `at`, or, with `size` left out, a ring round the point `at`, drawn

@@ -3378,9 +3378,12 @@ fn a_click_on_an_image_tells_the_agent_which_pixel_was_picked_and_marks_show_the
     );
     let [left, top, right, bottom] = differing_box(&before, &framed).expect("the frame shows");
     eprintln!("the frame: ({left}, {top}) to ({right}, {bottom}); the images at {at:?}");
+    // Round what the item draws, its title and its picture, not across the board (canvas #59).
     assert!(
-        left < at[1].0 && right > 1270,
-        "across the board: {left} to {right}"
+        left < at[1].0 && right > at[1].0 + width && right < at[1].0 + width + 10,
+        "round the picture, from {} to {}: {left} to {right}",
+        at[1].0,
+        at[1].0 + width
     );
     assert!(
         top > at[0].1 + height && bottom < at[2].1,

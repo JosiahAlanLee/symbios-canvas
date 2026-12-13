@@ -33,10 +33,10 @@
 //! again only as its text changes, while it is drawn ([`LIVE_KEPT_FRAMES`]).
 //!
 //! An item the agent marks (canvas #18), by its `mark` or while its live `mark` gives true, is drawn with a frame round
-//! its place ([`draw_frame`]), and an image's `marks` over it, as it is scaled, once its picture is there
-//! ([`draw_marks`]). Neither moves anything, and both are drawn with the rest of the pass, in no frame of their own. A
-//! mark's words are drawn on one line beside it, cut short, and only those of an image in sight are laid out
-//! ([`draw_words`]); the pointer over a mark shows them whole.
+//! what it draws, a button's own rect rather than its share of a row (canvas #59, [`draw_frame`]), and an image's
+//! `marks` over it, as it is scaled, once its picture is there ([`draw_marks`]). Neither moves anything, and both are
+//! drawn with the rest of the pass, in no frame of their own. A mark's words are drawn on one line beside it, cut
+//! short, and only those of an image in sight are laid out ([`draw_words`]); the pointer over a mark shows them whole.
 //!
 //! A board's tracks (canvas #50) are read through the page's controls, at their clocks' positions: an item's or a
 //! node's `shown`, a pages node's `page`, an item's live properties, and a drawing's shapes, which are made ready for
@@ -988,16 +988,17 @@ impl Shown {
     }
 
     /// Draws one item as [`Shown::draw_item`] does, and notes where it was drawn ([`Controls::placed`]): from where it
-    /// starts to the bottom of what it drew, across the room it was drawn in. A marked item is framed there
-    /// ([`Controls::marked`], [`draw_frame`]). An item that is no control and has a `do` takes a click there
-    /// ([`Controls::clickable`]), an image's telling the pixel its press fell on while the picture is there; over that
-    /// click, the pointer over one of the image's marks shows the mark's whole words, and over a code view's line its
-    /// marks' words; and a styled text's links each take a click of their own, which runs the link's actions in place
-    /// of the `do` ([`Controls::links`]). While the person picks a spot for a note, a click anywhere on the item picks
-    /// it in place of all that ([`Controls::pickable`]). Over everything else go its notes' pins and badge
-    /// ([`draw_notes`]), and last, on a page that shows how the board stands with its agent, the mark of its latest
-    /// send ([`crate::heard::draw_mark`]): just before the first line of its title, which keeps room for it there
-    /// ([`keeps_mark_room`]), and at the top right corner of its control, or, for an item without a title, of the
+    /// starts to the bottom of what it drew, across the room it was drawn in. A marked item is framed round what it
+    /// drew, its title, its content or control and its caption, not round the rest of its room, as a button's share of
+    /// a row (canvas #59, [`Controls::marked`], [`draw_frame`]). An item that is no control and has a `do` takes a
+    /// click there ([`Controls::clickable`]), an image's telling the pixel its press fell on while the picture is
+    /// there; over that click, the pointer over one of the image's marks shows the mark's whole words, and over a code
+    /// view's line its marks' words; and a styled text's links each take a click of their own, which runs the link's
+    /// actions in place of the `do` ([`Controls::links`]). While the person picks a spot for a note, a click anywhere
+    /// on the item picks it in place of all that ([`Controls::pickable`]). Over everything else go its notes' pins and
+    /// badge ([`draw_notes`]), and last, on a page that shows how the board stands with its agent, the mark of its
+    /// latest send ([`crate::heard::draw_mark`]): just before the first line of its title, which keeps room for it
+    /// there ([`keeps_mark_room`]), and at the top right corner of its control, or, for an item without a title, of the
     /// place a click reaches, or of its own.
     fn draw_placed(
         &mut self,
@@ -1052,12 +1053,14 @@ impl Shown {
     ) {
         let top_left = ui.cursor().min;
         let width = ui.available_width().max(0.0);
-        let (image, over, title_line) = self.draw_item(ui, item, room, loader, controls);
+        // In a scope of its own, whose rect grows with what the item draws, and not with the width of its room.
+        let drawn = ui.scope(|ui| self.draw_item(ui, item, room, loader, controls));
+        let (image, over, title_line) = drawn.inner;
         let bottom = ui.min_rect().bottom().max(top_left.y);
         let rect = egui::Rect::from_min_max(top_left, egui::pos2(top_left.x + width, bottom));
         controls.placed(&item.id, rect, ui.clip_rect());
         if controls.marked(item) {
-            draw_frame(ui, rect);
+            draw_frame(ui, drawn.response.rect.intersect(rect));
         }
         // An item that is no control runs its `do` as the person clicks anywhere on it.
         if !matches!(item.content, HeldContent::Control(_)) {
@@ -1466,10 +1469,10 @@ struct Eased {
 
 /// Where `transition` stands at the time that comes with it, in seconds, for the target kept in `ctx` as `key`,
 /// which gives `value` in this pass, a page, or 1 for shown and 0 for hidden: the value it eases from, and how far it
-/// is, eased, from 0 to 1; none when none is under way, or with no transition. A change of the value starts one, when the target
-/// was drawn in the pass before: whatever changed it, the person, an action, a cue or a track. One under way when the
-/// value changes again ends at once, and the new one starts from the value the old one went to. While one is under
-/// way, the page asks egui for the next frame ([`egui::Context::request_repaint`]).
+/// is, eased, from 0 to 1; none when none is under way, or with no transition. A change of the value starts one, when
+/// the target was drawn in the pass before: whatever changed it, the person, an action, a cue or a track. One under
+/// way when the value changes again ends at once, and the new one starts from the value the old one went to. While one
+/// is under way, the page asks egui for the next frame ([`egui::Context::request_repaint`]).
 fn eased(
     ctx: &egui::Context,
     key: egui::Id,
@@ -1609,8 +1612,8 @@ pub(crate) fn drawing_size(view: [f64; 4], drawn: Option<[f64; 2]>, room: f32) -
     size * (room.max(0.0) / size.x.max(f32::MIN_POSITIVE)).min(1.0)
 }
 
-/// How far a marked item's frame stands off its place, in points: to its sides, into the gaps beside it, and down,
-/// into the space between it and the next item; up, it stands in the space above the item's title, which
+/// How far a marked item's frame stands off what the item drew, in points: to its sides, into the gaps beside it, and
+/// down, into the space between it and the next item; up, it stands in the space above the item's title, which
 /// [`Shown::draw_item`] leaves, at half its height.
 const FRAME_OFF: egui::Vec2 = egui::vec2(3.0, 2.0);
 
@@ -1840,18 +1843,18 @@ fn draw_notes(
 }
 
 /// Whether the title of `item` keeps room before its first line for the mark of the item's latest send
-/// ([`crate::heard::MARK_ROOM`]): that of an item that is no control but sends, by its `do` or by its links; a control's
-/// mark goes on its control. It keeps it on every page, a snapshot's too, so that a title starts and wraps where the
-/// window has it.
+/// ([`crate::heard::MARK_ROOM`]): that of an item that is no control but sends, by its `do` or by its links; a
+/// control's mark goes on its control. It keeps it on every page, a snapshot's too, so that a title starts and wraps
+/// where the window has it.
 fn keeps_mark_room(item: &HeldItem) -> bool {
     !matches!(item.content, HeldContent::Control(_))
         && (!item.actions.is_empty() || !item.links.is_empty())
 }
 
-/// Frames a marked item's place, `rect`, so that the person sees which one is meant: a line twice as thick as egui's
-/// selection stroke, in its colour, the theme's accent, round the place and off it ([`FRAME_OFF`]), so that it hides
-/// nothing of the item, and nothing moves as the mark comes and goes. It is cut where the item is cut, but for the
-/// frame's own room to each side, which a row's gaps leave.
+/// Frames what a marked item drew, `rect`, from the top of its place, so that the person sees which one is meant
+/// (canvas #59): a line twice as thick as egui's selection stroke, in its colour, the theme's accent, round it and off
+/// it ([`FRAME_OFF`]), so that it hides nothing of the item, and nothing moves as the mark comes and goes. It is cut
+/// where the item is cut, but for the frame's own room to each side, which a row's gaps leave.
 fn draw_frame(ui: &egui::Ui, rect: egui::Rect) {
     let accent = ui.visuals().selection.stroke;
     let stroke = egui::Stroke::new(accent.width.max(1.0) * 2.0, accent.color);
@@ -2981,6 +2984,22 @@ mod tests {
         egui::Visuals,
         HashMap<Id, crate::controls::Place>,
     ) {
+        let (shapes, visuals, drawn) = drawn_laid_out(items, None, values);
+        (shapes, visuals, drawn.items)
+    }
+
+    /// What one run of egui draws of `items`, laid out by `layout`, as [`drawn_live`] draws them: every shape, with
+    /// its clip, the theme's colours, and what the controls noted, where each item and each control was drawn.
+    fn drawn_laid_out(
+        items: &[HeldItem],
+        layout: Option<serde_json::Value>,
+        values: serde_json::Value,
+    ) -> (
+        Vec<egui::epaint::ClippedShape>,
+        egui::Visuals,
+        crate::controls::Drawn,
+    ) {
+        let layout: Option<Node> = layout.map(|layout| serde_json::from_value(layout).unwrap());
         let dir = TestDir::new("shown-marks");
         let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
         let (wake, _wakes) = mpsc::channel();
@@ -2995,14 +3014,18 @@ mod tests {
             )),
             ..egui::RawInput::default()
         };
-        let mut places = HashMap::new();
+        let mut drawn = None;
         let mut output = ctx.run_ui(input, |ui| {
             let mut controls = Controls::still(&values);
-            shown.draw(ui, items, None, &loader, &mut controls);
-            places = controls.finish().items;
+            shown.draw(ui, items, layout.as_ref(), &loader, &mut controls);
+            drawn = Some(controls.finish());
         });
         output.textures_delta.clear();
-        (output.shapes, ctx.global_style().visuals.clone(), places)
+        (
+            output.shapes,
+            ctx.global_style().visuals.clone(),
+            drawn.unwrap(),
+        )
     }
 
     /// The rects drawn with a line of `colour`, `width` points wide, with their clips.
@@ -3025,7 +3048,8 @@ mod tests {
     }
 
     #[test]
-    fn a_marked_item_is_framed_round_its_place_in_the_accent_colour_and_one_not_marked_is_not() {
+    fn a_marked_item_is_framed_round_what_it_draws_in_the_accent_colour_and_one_not_marked_is_not()
+    {
         let text = |id: &str, mark: bool| {
             item(serde_json::json!({
                 "id": id, "title": "A note", "caption": "its caption", "mark": mark,
@@ -3044,19 +3068,93 @@ mod tests {
 
         let frames = stroked(&shapes, accent, 2.0);
         let place = places[&Id::new("marked").unwrap()].rect;
+        assert_eq!(frames.len(), 1, "one frame: {frames:?}");
+        let frame = frames[0].0;
         assert_eq!(
-            frames.iter().map(|(frame, _)| *frame).collect::<Vec<_>>(),
-            [egui::Rect::from_min_max(
-                egui::pos2(place.left() - 3.0, place.top() + 4.0),
-                place.max + egui::vec2(3.0, 2.0)
-            )],
-            "one frame, round the marked item's place"
+            (frame.left(), frame.top(), frame.bottom()),
+            (place.left() - 3.0, place.top() + 4.0, place.bottom() + 2.0),
+            "round the marked item, off it as before"
+        );
+        // Round its title, its text and its caption, which are narrower than its place: not round the rest of it.
+        let words: Vec<egui::Rect> = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if place.contains_rect(text.visual_bounding_rect()) => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(words.len() >= 2, "{words:?}");
+        let widest = words
+            .iter()
+            .map(|words| words.right())
+            .fold(place.left(), f32::max);
+        assert!(
+            words.iter().all(|words| frame.contains_rect(*words)),
+            "{frame:?} round {words:?}"
+        );
+        assert!(
+            frame.right() < widest + 3.0 + 4.0 && frame.right() < place.right(),
+            "{frame:?}, its words to {widest}, its place {place:?}"
         );
         assert!(
             frames[0].0.bottom() < places[&Id::new("after").unwrap()].rect.top() + 8.0,
             "the frame keeps out of the next item's words"
         );
         assert!(stroked(&unmarked, accent, 2.0).is_empty());
+    }
+
+    #[test]
+    fn a_marked_button_in_a_row_is_framed_round_the_button_and_an_image_as_wide_as_its_place_as_before()
+     {
+        let button = |id: &str, mark: bool| {
+            item(serde_json::json!({
+                "id": id, "mark": mark, "content": {"kind": "button", "label": id, "value": "answer"},
+            }))
+        };
+        // A question board's row: Yes, marked, and No, each in half of the row.
+        let (shapes, visuals, drawn) = drawn_laid_out(
+            &[button("Yes", true), button("No", false)],
+            Some(serde_json::json!({"row": [{"item": "Yes"}, {"item": "No"}]})),
+            serde_json::json!({}),
+        );
+        let frames = stroked(&shapes, visuals.selection.stroke.color, 2.0);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let frame = frames[0].0;
+        let yes = Id::new("Yes").unwrap();
+        let (place, control) = (drawn.items[&yes].rect, drawn.places[&yes].rect);
+        assert!(place.width() > 300.0, "half of the row: {place:?}");
+        assert!(control.width() < 100.0, "the button: {control:?}");
+        for (side, off) in [
+            ("left", control.left() - frame.left()),
+            ("top", control.top() - frame.top()),
+            ("right", frame.right() - control.right()),
+            ("bottom", frame.bottom() - control.bottom()),
+        ] {
+            assert!(
+                (0.0..=5.0).contains(&off),
+                "{side}: {off} points off the button {control:?}: {frame:?}"
+            );
+        }
+
+        // An image as wide as its place: framed round its place, as before.
+        let image = item(serde_json::json!({
+            "id": "photo", "mark": true, "title": "A photo",
+            "content": {"kind": "image", "hash": "00000000000000000000000000000000", "format": "png", "size": 3,
+                        "width": 4000, "height": 1000},
+        }));
+        let (shapes, visuals, drawn) = drawn_laid_out(&[image], None, serde_json::json!({}));
+        let frames = stroked(&shapes, visuals.selection.stroke.color, 2.0);
+        let place = drawn.items[&Id::new("photo").unwrap()].rect;
+        assert_eq!(
+            frames.iter().map(|(frame, _)| *frame).collect::<Vec<_>>(),
+            [egui::Rect::from_min_max(
+                egui::pos2(place.left() - 3.0, place.top() + 4.0),
+                place.max + egui::vec2(3.0, 2.0)
+            )],
+            "round its place, which its picture fills"
+        );
     }
 
     /// Items drawn pass after pass in one egui context, as the window draws the board in front, with live controls,
@@ -3764,15 +3862,36 @@ mod tests {
             })),
         ];
         let framed = |values: serde_json::Value| -> Vec<&'static str> {
-            let (shapes, visuals, places) = drawn_shapes(&items, values);
+            let (shapes, visuals, drawn) = drawn_laid_out(&items, None, values);
             let frames = stroked(&shapes, visuals.selection.stroke.color, 2.0);
             ["a", "b"]
                 .into_iter()
                 .filter(|name| {
-                    let place = places[&Id::new(*name).unwrap()].rect;
-                    frames
-                        .iter()
-                        .any(|(frame, _)| frame.contains_rect(place.shrink2(egui::vec2(0.0, 4.0))))
+                    let id = Id::new(*name).unwrap();
+                    let place = drawn.items[&id].rect;
+                    // What the item drew: b its button, a its words.
+                    let what: Vec<egui::Rect> = if *name == "b" {
+                        vec![drawn.places[&id].rect]
+                    } else {
+                        shapes
+                            .iter()
+                            .filter_map(|clipped| match &clipped.shape {
+                                egui::Shape::Text(text)
+                                    if place.contains_rect(text.visual_bounding_rect()) =>
+                                {
+                                    Some(text.visual_bounding_rect())
+                                }
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                    assert!(!what.is_empty(), "{name} drew nothing to frame");
+                    // A frame round what the item drew, within its place but for the frame's own room.
+                    frames.iter().any(|(frame, _)| {
+                        place.expand2(egui::vec2(3.0, 2.0)).contains_rect(*frame)
+                            && (frame.top() - place.top() - 4.0).abs() < 0.01
+                            && what.iter().all(|what| frame.contains_rect(*what))
+                    })
                 })
                 .collect()
         };

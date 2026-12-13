@@ -35,8 +35,8 @@ pub struct Item {
     /// A line shown below the item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
-    /// Whether the item is marked: drawn with a frame round its place, so that the person sees which one the agent
-    /// means. False when not given, and written as none; a live `mark` decides it in its place ([`Live::mark`]).
+    /// Whether the item is marked: drawn with a frame round what it draws, so that the person sees which one the
+    /// agent means. False when not given, and written as none; a live `mark` decides it in its place ([`Live::mark`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mark: bool,
     /// Regions of an image that the agent marks, in its pixels, each drawn over the image with its words ([`Mark`]):

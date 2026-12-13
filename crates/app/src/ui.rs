@@ -122,7 +122,7 @@ fn window(
     }
     // As the menu shows them, read before the pass borrows the boards.
     let chimes_on = boards.sounds.chimes.on().to_vec();
-    let unwritten = boards.sounds.chimes.unwritten().map(str::to_owned);
+    let unwritten = boards.sounds.chimes.unwritten().cloned();
     let mut chimes_asked = chimes::Asked::default();
     let was_full = tabs.full();
     if canvas_keys.full {
@@ -185,7 +185,7 @@ fn window(
                          the notes",
                     )
                     .clicked();
-                chimes_asked = chimes::menu(&mut right, &chimes_on, unwritten.as_deref());
+                chimes_asked = chimes::menu(&mut right, &chimes_on, unwritten.as_ref());
                 panel.toggle(&mut right, notes.len());
                 if let Some(found) = found {
                     rated = rating::pair(&mut right, found.rated);
@@ -219,7 +219,7 @@ fn window(
                         .max_rect(row)
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                 );
-                chimes_asked = chimes::menu(&mut right, &chimes_on, unwritten.as_deref());
+                chimes_asked = chimes::menu(&mut right, &chimes_on, unwritten.as_ref());
                 ui.advance_cursor_after_rect(right.min_rect());
             });
     }
@@ -5434,8 +5434,18 @@ mod tests {
         );
         let open = windowed.pass(Vec::new());
         assert!(
-            open.iter().any(|(text, _)| text.contains("is not JSON")),
+            open.iter()
+                .any(|(text, _)| text.contains(chimes::Reason::NotAnObject.words())),
             "{open:?}"
+        );
+        assert!(
+            windowed
+                .boards
+                .sounds
+                .chimes
+                .unwritten()
+                .is_some_and(|why| why.full.contains("is not JSON")),
+            "the whole reason, for the log and the hover"
         );
 
         // A click aside closes it.
@@ -5604,8 +5614,51 @@ mod tests {
         }
     }
 
+    /// The board of a question with two answers in a row, as `canvas ask` makes it, its Yes picked and so marked,
+    /// drawn to pictures in the dark and the light theme for a person to look at in the directory `CANVAS_EXPORT`
+    /// names (canvas #59): the frame goes round the Yes button, not round its half of the row. Run it by hand:
+    /// `CANVAS_EXPORT=$PWD/exports/59 cargo test -p symbios-canvas --bin symbios-canvas -- --ignored answer_painted`.
+    #[test]
+    #[ignore = "draws pictures for a person to look at, by hand"]
+    fn the_marked_answer_painted() {
+        let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(std::path::PathBuf::from) else {
+            panic!("CANVAS_EXPORT names the directory the pictures go to");
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let choice = |index: u32, label: &str, value: &str| {
+            json!({
+                "id": format!("choice-{index}"),
+                "content": {"kind": "button", "label": label},
+                "do": [{"set": {"answer": value}}, {"send": "answer", "values": ["answer"]}],
+                "live": {"mark": {"eq": [{"value": "answer"}, value]}}
+            })
+        };
+        let mut windowed = Windowed::applied(
+            crate::control::tests::TestDir::new("ui-marked-answer"),
+            json!({
+                "items": [
+                    {"id": "question", "content": {"kind": "markdown",
+                        "markdown": "## Did a chime of three rising notes sound just now? ##"}},
+                    choice(1, "Yes", "yes"),
+                    choice(2, "No", "no")
+                ],
+                "layout": {"column": [{"item": "question"}, {"row": [{"item": "choice-1"}, {"item": "choice-2"}]}]},
+                "state": {"answer": "yes"}
+            }),
+        );
+        for (name, theme) in [
+            ("answer-marked-dark.png", egui::Theme::Dark),
+            ("answer-marked-light.png", egui::Theme::Light),
+        ] {
+            painted(&mut windowed, theme, 1.0, egui::vec2(700.0, 260.0))
+                .save(dir.join(name))
+                .unwrap();
+        }
+    }
+
     /// The window with the "Chimes" menu open, drawn to pictures in the dark and the light theme for a person to look
-    /// at in the directory `CANVAS_EXPORT` names (canvas #31). Run it by hand: `CANVAS_EXPORT=$PWD/exports/31 cargo
+    /// at in the directory `CANVAS_EXPORT` names (canvas #31), and again with the warning of a change not saved, as a
+    /// read-only settings file leaves it. Run it by hand: `CANVAS_EXPORT=$PWD/exports/31 cargo
     /// test -p symbios-canvas --bin symbios-canvas -- --ignored chimes_menu_painted`.
     #[test]
     #[ignore = "draws pictures for a person to look at, by hand"]
@@ -5636,5 +5689,35 @@ mod tests {
             .save(dir.join(name))
             .unwrap();
         }
+        // A read-only settings file: the change holds, and the menu says it was not saved.
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = config.join("settings.json");
+        std::fs::write(&file, r#"{"chimes": ["board", "chat"]}"#).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        windowed.boards.sounds.chimes.turn(ChimeKind::Show, true);
+        assert_eq!(
+            windowed
+                .boards
+                .sounds
+                .chimes
+                .unwritten()
+                .map(|why| why.reason),
+            Some(chimes::Reason::ReadOnly)
+        );
+        for (name, theme) in [
+            ("chimes-warning-dark.png", egui::Theme::Dark),
+            ("chimes-warning-light.png", egui::Theme::Light),
+        ] {
+            painted_open(
+                &mut windowed,
+                theme,
+                1.0,
+                egui::vec2(1000.0, 400.0),
+                Some(chimes::menu_id()),
+            )
+            .save(dir.join(name))
+            .unwrap();
+        }
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 }

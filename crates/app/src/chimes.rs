@@ -179,7 +179,7 @@ pub struct Chimes {
     /// The settings file; none when there is no place for it.
     file: Option<PathBuf>,
     /// Why the last change of the menu was not written to the settings file, which the menu says.
-    unwritten: Option<String>,
+    unwritten: Option<Unwritten>,
     /// The chimes asked for in this frame, of kinds turned on, that no rule has passed over yet.
     asked: Vec<ChimeKind>,
     /// When a chime last played.
@@ -208,8 +208,8 @@ impl Chimes {
     }
 
     /// Why the last change of the menu was not written to the settings file; none when it was.
-    pub fn unwritten(&self) -> Option<&str> {
-        self.unwritten.as_deref()
+    pub fn unwritten(&self) -> Option<&Unwritten> {
+        self.unwritten.as_ref()
     }
 
     /// Whether agents' requests asked for a chime in this frame, which its end plays or passes over ([`Chimes::take`]).
@@ -288,11 +288,12 @@ impl Chimes {
     pub fn turn(&mut self, kind: ChimeKind, on: bool) {
         let written = match &self.file {
             Some(file) => write_chimes(file, kind, on),
-            None => Err(
+            None => Err(Unwritten::new(
+                Reason::NoPlace,
                 "there is no place for the settings file, as neither XDG_CONFIG_HOME nor HOME is set to an absolute \
                  path: the change holds until the canvas ends"
                     .to_owned(),
-            ),
+            )),
         };
         match written {
             Ok(kinds) => {
@@ -311,9 +312,10 @@ impl Chimes {
         }
         match &self.unwritten {
             Some(why) => bevy::log::warn!(
-                "the person turned the chime `{}` {}; it is not kept: {why}",
+                "the person turned the chime `{}` {}; it is not kept: {}",
                 kind.name(),
-                if on { "on" } else { "off" }
+                if on { "on" } else { "off" },
+                why.full
             ),
             None => bevy::log::info!(
                 "the person turned the chime `{}` {}, kept in the settings file",
@@ -323,6 +325,64 @@ impl Chimes {
         }
     }
 }
+
+/// Why a change of the "Chimes" menu was not written to the settings file ([`write_chimes`]): the reason, which the
+/// menu says in a short line of the person's words ([`Reason::words`]), and the whole of it, with the file's path,
+/// which the log says and the menu shows as the pointer rests on that line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unwritten {
+    /// The reason.
+    pub reason: Reason,
+    /// The whole of it, with the file's path.
+    pub full: String,
+}
+
+impl Unwritten {
+    /// Why a change was not written: `reason`, the whole of it `full`.
+    fn new(reason: Reason, full: String) -> Self {
+        Self { reason, full }
+    }
+}
+
+/// The reasons a change of the "Chimes" menu is not written to the settings file ([`Unwritten`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// There is no place for the file: neither `XDG_CONFIG_HOME` nor `HOME` is set to an absolute path.
+    NoPlace,
+    /// The file is a symbolic link that leads to no file.
+    BrokenLink,
+    /// The file does not read.
+    DoesNotRead,
+    /// The file is no JSON object: not JSON, or JSON of another kind.
+    NotAnObject,
+    /// Its owner's mode bits do not let the file be written.
+    ReadOnly,
+    /// The file has more than one hard link, which a new file in its place would part.
+    HardLinked,
+    /// The file's `chimes` is not a list of names.
+    NotAList,
+    /// Writing it failed: its directory, the partial file beside it, or the move onto it.
+    WriteFailed,
+}
+
+impl Reason {
+    /// The menu's short line for the reason, in the person's words, without a path or mode bits.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::NoPlace => "Not saved: there is no place for the settings file.",
+            Self::BrokenLink => "Not saved: the settings file is a link that leads to no file.",
+            Self::DoesNotRead => "Not saved: the settings file cannot be read.",
+            Self::NotAnObject => "Not saved: the settings file is not a JSON object.",
+            Self::ReadOnly => "Not saved: the settings file is read-only.",
+            Self::HardLinked => "Not saved: the settings file has other hard links.",
+            Self::NotAList => "Not saved: the chimes in the settings file are not a list of names.",
+            Self::WriteFailed => "Not saved: the settings file could not be written.",
+        }
+    }
+}
+
+/// What the menu says under a change it could not save: for how long the change holds.
+pub const UNSAVED_HOLDS: &str = "This change lasts until the canvas closes.";
 
 /// The kinds `kinds`, each once, in the order of [`ChimeKind::ALL`].
 fn in_order(kinds: &[ChimeKind]) -> Vec<ChimeKind> {
@@ -334,26 +394,31 @@ fn in_order(kinds: &[ChimeKind]) -> Vec<ChimeKind> {
 
 /// The settings file at `path` as an object of its keys: none when it is not there; why, when it does not read, is
 /// not JSON or is no JSON object.
-fn read_object(path: &Path) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+fn read_object(
+    path: &Path,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, Unwritten> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(format!(
-                "the settings file {} does not read: {error}",
-                path.display()
+            return Err(Unwritten::new(
+                Reason::DoesNotRead,
+                format!(
+                    "the settings file {} does not read: {error}",
+                    path.display()
+                ),
             ));
         }
     };
     match serde_json::from_slice(&bytes) {
         Ok(serde_json::Value::Object(object)) => Ok(Some(object)),
-        Ok(_) => Err(format!(
-            "the settings file {} is no JSON object",
-            path.display()
+        Ok(_) => Err(Unwritten::new(
+            Reason::NotAnObject,
+            format!("the settings file {} is no JSON object", path.display()),
         )),
-        Err(error) => Err(format!(
-            "the settings file {} is not JSON: {error}",
-            path.display()
+        Err(error) => Err(Unwritten::new(
+            Reason::NotAnObject,
+            format!("the settings file {} is not JSON: {error}", path.display()),
         )),
     }
 }
@@ -407,18 +472,22 @@ static PARTIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// removed. An existing file keeps its mode; a new one is made owner-only, in a directory made owner-only when there is
 /// none.
 ///
-/// Left as it is, with why: a file that does not read, is not JSON or is no JSON object; one whose `chimes` is not a
-/// list of strings; one, or a link's target, that its owner's mode bits do not let be written, or that has more than
-/// one hard link, which a new file in its place would part; a link that does not resolve; and one whose directory
-/// cannot be written.
-pub fn write_chimes(path: &Path, kind: ChimeKind, on: bool) -> Result<Vec<ChimeKind>, String> {
+/// Left as it is, with why ([`Unwritten`]): a file that does not read, is not JSON or is no JSON object; one whose
+/// `chimes` is not a list of strings; one, or a link's target, that its owner's mode bits do not let be written, or
+/// that has more than one hard link, which a new file in its place would part; a link that does not resolve; and one
+/// whose directory cannot be written.
+pub fn write_chimes(path: &Path, kind: ChimeKind, on: bool) -> Result<Vec<ChimeKind>, Unwritten> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let linked = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
     let target = if linked {
         std::fs::canonicalize(path).map_err(|error| {
-            format!(
-                "the settings file {} is a link that does not lead to a file: {error}; the canvas leaves it as it is",
-                path.display()
+            Unwritten::new(
+                Reason::BrokenLink,
+                format!(
+                    "the settings file {} is a link that does not lead to a file: {error}; the canvas leaves it as it \
+                     is",
+                    path.display()
+                ),
             )
         })?
     } else {
@@ -428,26 +497,35 @@ pub fn write_chimes(path: &Path, kind: ChimeKind, on: bool) -> Result<Vec<ChimeK
         Ok(meta) => Some(meta),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            return Err(format!(
-                "the settings file {} does not read: {error}",
-                target.display()
+            return Err(Unwritten::new(
+                Reason::DoesNotRead,
+                format!(
+                    "the settings file {} does not read: {error}",
+                    target.display()
+                ),
             ));
         }
     };
     if let Some(meta) = &existing {
         let mode = meta.permissions().mode() & 0o7777;
         if mode & 0o200 == 0 {
-            return Err(format!(
-                "the settings file {} is not writable by its owner (mode {mode:o}): the canvas leaves it as it is",
-                target.display()
+            return Err(Unwritten::new(
+                Reason::ReadOnly,
+                format!(
+                    "the settings file {} is not writable by its owner (mode {mode:o}): the canvas leaves it as it is",
+                    target.display()
+                ),
             ));
         }
         if meta.nlink() > 1 {
-            return Err(format!(
-                "the settings file {} has {} hard links, which a new file in its place would part: the canvas leaves \
-                 it as it is",
-                target.display(),
-                meta.nlink()
+            return Err(Unwritten::new(
+                Reason::HardLinked,
+                format!(
+                    "the settings file {} has {} hard links, which a new file in its place would part: the canvas \
+                     leaves it as it is",
+                    target.display(),
+                    meta.nlink()
+                ),
             ));
         }
     }
@@ -458,10 +536,13 @@ pub fn write_chimes(path: &Path, kind: ChimeKind, on: bool) -> Result<Vec<ChimeK
             list.clone()
         }
         Some(other) => {
-            return Err(format!(
-                "the settings file {} gives `chimes` as {other}, not a list of the kinds' names such as \
-                 [\"board\", \"chat\"]: the canvas leaves it as it is",
-                target.display()
+            return Err(Unwritten::new(
+                Reason::NotAList,
+                format!(
+                    "the settings file {} gives `chimes` as {other}, not a list of the kinds' names such as \
+                     [\"board\", \"chat\"]: the canvas leaves it as it is",
+                    target.display()
+                ),
             ));
         }
     };
@@ -475,9 +556,12 @@ pub fn write_chimes(path: &Path, kind: ChimeKind, on: bool) -> Result<Vec<ChimeK
         .collect();
     settings.insert("chimes".to_owned(), serde_json::Value::Array(names));
     let failed = |error: std::io::Error| {
-        format!(
-            "the settings file {} could not be written: {error}",
-            target.display()
+        Unwritten::new(
+            Reason::WriteFailed,
+            format!(
+                "the settings file {} could not be written: {error}",
+                target.display()
+            ),
         )
     };
     let dir = target
@@ -564,17 +648,20 @@ pub fn when_it_plays(kind: ChimeKind) -> &'static str {
 }
 
 /// The "Chimes" button and its menu, in `ui`: a check box for each kind, with its words, checked while `on` holds it,
-/// and a "Play" button beside it that plays it, even while it is off; under them, in the theme's error colour,
-/// `unwritten`, why the last change was not kept in the settings file. Hovered, a box says when its kind plays, in the
-/// person's words ([`when_it_plays`]). A menu draws its buttons without a frame and its boxes without an edge, so
-/// here each box has an edge in the colour of the theme's text and each "Play" a button's fill, room and that edge,
-/// to be read at a glance in the light theme as in the dark. What the person did, for the caller to do after the pass.
+/// and a "Play" button beside it that plays it, even while it is off; under them, when the last change was not kept in
+/// the settings file, a separator and a short warning in the theme's warning colour, the reason in the person's words
+/// and for how long the change holds ([`Reason::words`], [`UNSAVED_HOLDS`]), wrapped to the width the rows give the
+/// menu, which it never widens; the whole of `unwritten`, with the file's path, shows as the pointer rests on it.
+/// Hovered, a box says when its kind plays, in the person's words ([`when_it_plays`]). A menu draws its buttons without
+/// a frame and its boxes without an edge, so here each box has an edge in the colour of the theme's text and each
+/// "Play" a button's fill, room and that edge, to be read at a glance in the light theme as in the dark. What the
+/// person did, for the caller to do after the pass.
 ///
 /// The menu stays open as its boxes and buttons are pressed, and closes with Escape or a click outside it. While it is
 /// open the board's keys do not run, so that the Escape that closes it, or a key pressed in it, does only that
 /// ([`crate::ui`]). The click outside that closes it also reaches what is under it, as egui's menus do: a button there
 /// is pressed by that click, as in every menu of egui.
-pub fn menu(ui: &mut egui::Ui, on: &[ChimeKind], unwritten: Option<&str>) -> Asked {
+pub fn menu(ui: &mut egui::Ui, on: &[ChimeKind], unwritten: Option<&Unwritten>) -> Asked {
     let mut asked = Asked::default();
     let button = ui.button("Chimes").on_hover_text(
         "a short sound as an agent asks for you, each off until you turn it on here; never for the board in front \
@@ -622,7 +709,22 @@ pub fn menu(ui: &mut egui::Ui, on: &[ChimeKind], unwritten: Option<&str>) -> Ask
                     }
                 });
             if let Some(why) = unwritten {
-                ui.colored_label(ui.visuals().error_fg_color, why);
+                // As wide as the rows, which the warning wraps to and never widens; its lines from the left, not
+                // spread across the width as the menu's justified layout would spread them.
+                let width = ui.min_rect().width();
+                let plain = egui::UiBuilder::new().layout(egui::Layout::top_down(egui::Align::Min));
+                ui.scope_builder(plain, |ui| {
+                    ui.set_max_width(width);
+                    ui.separator();
+                    let warning = format!("\u{26a0} {}\n{UNSAVED_HOLDS}", why.reason.words());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(warning).color(ui.visuals().warn_fg_color),
+                        )
+                        .wrap(),
+                    )
+                    .on_hover_text(&why.full);
+                });
             }
         });
     asked
@@ -718,18 +820,19 @@ mod tests {
 
         // A file that does not read, or whose `chimes` is not a list of names, is left as it is; the change holds, and
         // the menu says why.
-        for broken in [
-            "{\"sound\": ",
-            "[\"board\"]",
-            r#"{"chimes": ["board", 3]}"#,
-            r#"{"chimes": "board"}"#,
+        for (broken, reason) in [
+            ("{\"sound\": ", Reason::NotAnObject),
+            ("[\"board\"]", Reason::NotAnObject),
+            (r#"{"chimes": ["board", 3]}"#, Reason::NotAList),
+            (r#"{"chimes": "board"}"#, Reason::NotAList),
         ] {
             std::fs::write(&path, broken).unwrap();
             chimes.turn(ChimeKind::Chat, true);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
             assert!(chimes.on().contains(&ChimeKind::Chat));
             let why = chimes.unwritten().unwrap();
-            assert!(why.contains("settings file"), "{why}");
+            assert!(why.full.contains("settings file"), "{why:?}");
+            assert_eq!(why.reason, reason, "{broken}");
             chimes.turn(ChimeKind::Chat, false);
         }
 
@@ -737,11 +840,9 @@ mod tests {
         let mut placeless = Chimes::new(&[], None);
         placeless.turn(ChimeKind::Board, true);
         assert_eq!(placeless.on(), [ChimeKind::Board]);
-        assert!(
-            placeless
-                .unwritten()
-                .is_some_and(|why| why.contains("until the canvas ends"))
-        );
+        assert!(placeless.unwritten().is_some_and(
+            |why| why.full.contains("until the canvas ends") && why.reason == Reason::NoPlace
+        ));
     }
 
     /// The names of the files in `dir`, in order.
@@ -787,6 +888,113 @@ mod tests {
         let written: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(written, json!({"chimes": ["bell", "board"]}));
+    }
+
+    #[test]
+    fn each_reason_has_a_short_line_in_the_persons_words_and_a_link_to_no_file_is_one() {
+        let reasons = [
+            Reason::NoPlace,
+            Reason::BrokenLink,
+            Reason::DoesNotRead,
+            Reason::NotAnObject,
+            Reason::ReadOnly,
+            Reason::HardLinked,
+            Reason::NotAList,
+            Reason::WriteFailed,
+        ];
+        for reason in reasons {
+            let words = reason.words();
+            assert!(
+                words.starts_with("Not saved: ") && words.ends_with('.'),
+                "{words}"
+            );
+            for code in ['/', '`', '(', '_', '{'] {
+                assert!(!words.contains(code), "{words}");
+            }
+            assert!(!words.contains("mode") && !words.contains("XDG"), "{words}");
+        }
+        let dir = TestDir::new("chimes-dangling");
+        let path = dir.join("settings.json");
+        std::os::unix::fs::symlink("nowhere.json", &path).unwrap();
+        let mut chimes = Chimes::new(&[], Some(path.clone()));
+        chimes.turn(ChimeKind::Chat, true);
+        let why = chimes.unwritten().unwrap();
+        assert_eq!(why.reason, Reason::BrokenLink);
+        assert!(why.full.contains(&*path.to_string_lossy()), "{why:?}");
+        assert_eq!(chimes.on(), [ChimeKind::Chat], "the change holds");
+    }
+
+    /// The "Chimes" menu, open, in a window of 1,000 by 600 points, the warning of `unwritten` under it when given:
+    /// the rect of the popup, and the words it drew, each with its rect.
+    fn menu_drawn(unwritten: Option<&Unwritten>) -> (egui::Rect, Vec<(String, egui::Rect)>) {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        egui::Popup::open_id(&ctx, menu_id());
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000.0, 600.0),
+                    )),
+                    ..egui::RawInput::default()
+                },
+                |ui| {
+                    menu(ui, &[ChimeKind::Chat], unwritten);
+                },
+            );
+            output.textures_delta.clear();
+            shapes = output.shapes;
+        }
+        let words = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect();
+        let rect = ctx
+            .memory(|memory| memory.area_rect(menu_id()))
+            .expect("the menu is open");
+        (rect, words)
+    }
+
+    #[test]
+    fn the_menus_warning_is_short_wraps_to_its_rows_and_never_widens_it() {
+        let (bare, _) = menu_drawn(None);
+        let long = Unwritten::new(
+            Reason::NotAList,
+            format!(
+                "the settings file /{}/settings.json gives `chimes` as \"board\", not a list of the kinds' names: the \
+                 canvas leaves it as it is",
+                "a-very-long-directory-name".repeat(8)
+            ),
+        );
+        let (warned, words) = menu_drawn(Some(&long));
+        assert!(
+            (warned.width() - bare.width()).abs() < 2.0,
+            "{} points wide with the warning, {} without",
+            warned.width(),
+            bare.width()
+        );
+        assert!(
+            warned.height() > bare.height() + 30.0,
+            "the warning is under the rows"
+        );
+        let warning = words
+            .iter()
+            .find(|(text, _)| text.contains("Not saved"))
+            .unwrap_or_else(|| panic!("{words:?}"));
+        assert!(warning.0.contains(Reason::NotAList.words()), "{warning:?}");
+        assert!(warning.0.ends_with(UNSAVED_HOLDS), "{warning:?}");
+        assert!(
+            !warning.0.contains("a-very-long"),
+            "the path is not on the menu: {warning:?}"
+        );
+        assert!(warning.1.width() <= bare.width(), "{warning:?} in {bare:?}");
     }
 
     #[test]
@@ -858,9 +1066,11 @@ mod tests {
         );
         let why = chimes.unwritten().unwrap();
         assert!(
-            why.contains("is not writable by its owner") && why.contains("leaves it as it is"),
-            "{why}"
+            why.full.contains("is not writable by its owner")
+                && why.full.contains("leaves it as it is"),
+            "{why:?}"
         );
+        assert_eq!(why.reason, Reason::ReadOnly);
         mode(&path, 0o644);
 
         // Two hard links: a new file in its place would part them.
@@ -877,7 +1087,8 @@ mod tests {
         );
         assert!(chimes.on().is_empty(), "the change holds");
         let why = chimes.unwritten().unwrap();
-        assert!(why.contains("has 2 hard links"), "{why}");
+        assert!(why.full.contains("has 2 hard links"), "{why:?}");
+        assert_eq!(why.reason, Reason::HardLinked);
 
         // A directory that cannot be written: nothing is made in it.
         let dir = TestDir::new("chimes-closed-dir");
@@ -891,7 +1102,8 @@ mod tests {
         assert_eq!(listed(&dir), ["settings.json"]);
         assert_eq!(chimes.on(), [ChimeKind::Show, ChimeKind::Chat]);
         let why = chimes.unwritten().unwrap();
-        assert!(why.contains("could not be written"), "{why}");
+        assert!(why.full.contains("could not be written"), "{why:?}");
+        assert_eq!(why.reason, Reason::WriteFailed);
     }
 
     #[test]
@@ -910,6 +1122,7 @@ mod tests {
                     scope.spawn(move || {
                         (0..100)
                             .filter_map(|round| write_chimes(path, kind, round % 2 == 0).err())
+                            .map(|why| why.full)
                             .collect::<Vec<String>>()
                     })
                 })

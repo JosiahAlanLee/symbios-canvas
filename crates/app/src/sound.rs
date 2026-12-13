@@ -60,6 +60,7 @@ use symbios_canvas_protocol::{
     SoundFacts, SoundFormat, SoundSettings, SoundStatus,
 };
 
+use crate::alarm::Alarm;
 use crate::boards::{Boards, Source};
 use crate::chimes::{CHIME_VOLUME, ChimeSource, Chimes};
 use crate::clocks::Marks;
@@ -114,6 +115,12 @@ const CLICK_ATTACK: Duration = Duration::from_micros(500);
 
 /// How fast a click dies away: its amplitude falls by e each such part of its length.
 const CLICK_DECAY_PARTS: f64 = 5.0;
+
+/// The most moves of a device's line that wait for its thread to log them ([`Moved`]): 64. A move told is rare: none
+/// while the device keeps its timing, a few a minute while its thread is woken late at random or on a graph's cycles,
+/// as a stray now and then ([`HOLD_EARLY`]); the thread logs them at each play it is sent, a beat apart, and a burst
+/// past 64 drops the rest, as the device's own callback never waits for the log.
+const MOST_MOVES: usize = 64;
 
 /// The least time a thread that wakes the canvas for a sound sleeps, so that sounds ending close together wake it
 /// once.
@@ -881,8 +888,8 @@ impl Sounds {
     /// then as a sound that plays ([`Sounds::tick`]), with its time from there. It counts as the clock's: on a board
     /// the person has not allowed sound on, nothing is placed, and the cue's frame refuses its play as before. A play
     /// of a sound that started at that very instant already, as when a press plays a sound and starts the clock whose
-    /// first beat plays it, is that play ([`Placing::Same`]); one that a play of the clock's earlier epoch, committed on
-    /// the device, covers is that play ([`Placing::Committed`]). One whose instant has passed by more than
+    /// first beat plays it, is that play ([`Placing::Same`]); one that a play of the clock's earlier epoch, committed
+    /// on the device, covers is that play ([`Placing::Committed`]). One whose instant has passed by more than
     /// [`LATE_START`], or past [`MAX_PLACED`] that wait, is left to the frame that runs its cue. The play carries the
     /// handle of the sound of its item before it, which the device ends at the play's own sample.
     pub fn place(
@@ -1317,30 +1324,18 @@ pub fn tick(mut boards: ResMut<Boards>) {
 }
 
 /// Wakes the canvas, at the end of each frame, through `waker`, when its sounds next need a frame
-/// ([`Sounds::next_wake`]), as an idle canvas draws no frame of its own: a thread sleeps until then, and at least
-/// [`SOONEST_WAKE`]. One at a time: none starts while one that wakes the canvas by then still sleeps, and the frame it
-/// wakes looks again. While no sound plays and the device is closed, nothing wakes it.
-pub fn wake_for_sounds(boards: Res<Boards>, mut waking: Local<Option<Instant>>, waker: Res<Waker>) {
+/// ([`Sounds::next_wake`]), as an idle canvas draws no frame of its own: its alarm, one thread named `sound-due`,
+/// sleeps until then, and at least [`SOONEST_WAKE`] ([`Alarm`]). An earlier wake armed already stands, and the frame
+/// it wakes looks again. While no sound plays and the device is closed, nothing wakes it.
+pub fn wake_for_sounds(boards: Res<Boards>, mut alarm: Local<Option<Alarm>>, waker: Res<Waker>) {
     let Some(at) = boards.sounds.next_wake() else {
         return;
     };
     let now = Instant::now();
     let at = at.max(now.checked_add(SOONEST_WAKE).unwrap_or(now));
-    if waking.is_some_and(|waking| waking > now && waking <= at) {
-        return;
-    }
-    let wake = waker.clone();
-    let spawned = thread::Builder::new()
-        .name("sound-due".into())
-        .spawn(move || {
-            thread::sleep(at.saturating_duration_since(Instant::now()));
-            wake.wake();
-        });
-    match spawned {
-        Ok(_) => *waking = Some(at),
-        Err(error) => warn!(
-            "nothing wakes the canvas as its sounds end; the next call or input does: {error}"
-        ),
+    let alarm = alarm.get_or_insert_with(|| Alarm::new("sound-due"));
+    if let Err(error) = alarm.arm(at, &waker) {
+        warn!("nothing wakes the canvas as its sounds end; the next call or input does: {error}");
     }
 }
 
@@ -1672,17 +1667,23 @@ impl Serving {
         );
         self.set(DeviceState::Open);
         // The timeline that plays the placed sounds, each at its own sample, from now until the device closes; it
-        // hands back the sounds it has done with, for this thread to drop, as dropping one may free a file's bytes.
+        // hands back the sounds it has done with, for this thread to drop, as dropping one may free a file's bytes,
+        // and the moves of its line, for this thread to log as the next command comes, as its own thread may not.
         let format = mixer.format();
         let (cue, cued) = mpsc::channel();
         let (spend, spent) = mpsc::sync_channel(MAX_PLACED + MAX_SOUNDS);
-        mixer.add_timeline(Timeline::new(
-            format,
-            cued,
-            Arc::new(Instant::now),
-            (Arc::clone(&self.late), Arc::clone(&self.published)),
-            spend,
-        ));
+        let (tell, told) = mpsc::sync_channel(MOST_MOVES);
+        mixer.add_timeline(
+            Timeline::new(
+                format,
+                cued,
+                Arc::new(Instant::now),
+                (Arc::clone(&self.late), Arc::clone(&self.published)),
+                spend,
+            )
+            .telling(tell),
+        );
+        let log_moves = || told.try_iter().for_each(|moved| debug!("{moved}"));
         let mut files = Files::default();
         let mut pending = None;
         loop {
@@ -1694,6 +1695,7 @@ impl Serving {
                 },
             };
             spent.try_iter().for_each(drop);
+            log_moves();
             match command {
                 Command::Play(sound, handle) => self.start(&mut *mixer, &mut files, &sound, handle),
                 Command::Place(sound, handle, placement) => {
@@ -1714,6 +1716,7 @@ impl Serving {
         }
         drop(mixer);
         spent.try_iter().for_each(drop);
+        log_moves();
         self.set(DeviceState::Closed);
     }
 
@@ -1965,6 +1968,50 @@ impl rodio::Source for Stoppable {
 /// device, and its error, as a device's request rarely starts on a look, within a third of a millisecond.
 const LOOK_EVERY: u64 = 16;
 
+/// How long a pause of the device's thread must be, as a part of the last request the line followed, for the look
+/// after it to be taken as the first of a new request ([`Timeline::look`]): a quarter, and never less than half of
+/// [`LOOK_EVERY`]'s duration. A device asks for its next request a period after the one before, less the little time
+/// computing that one took, so that the pause before a request is most of a period. A pause within a request, as the
+/// thread is preempted, interrupted or meets a page fault while it computes, lasts a few milliseconds at most, less
+/// than a quarter of the owner's period of 2,048 frames, 11.6 ms at 44.1 kHz; taken for a request, it would be one
+/// early by as much of the request as was computed before it, up to a whole period (canvas #55, joint test of
+/// 2026-12-13). The look after a longer one is taken for a request, and held when it comes more than [`HOLD_EARLY`]
+/// early: a look held starts no request, so that a second pause in the same request is measured against the whole
+/// request, as the first was.
+const REQUEST_PAUSE: f64 = 0.25;
+
+/// How many requests the line takes as the device opens, its first among them, in which every one more than
+/// [`MOST_EARLY`] early moves it at once ([`Line`]): four. As it opens, a device asks for the periods of its buffer
+/// back to back, two on the owner's machine, and each the timeline tells apart from the one before comes early on the
+/// line drawn through those before it, by up to a period; four take in a buffer of up to four periods. After them, one
+/// more than [`HOLD_EARLY`] early is held for the next to confirm, so that one stray look does not move the beat.
+const OPENING: u64 = 4;
+
+/// How long every request must come more than [`STEP_LATE`] after the line before the line steps later at once
+/// ([`Line`]), in seconds: half a second, ten or more requests of a device, so that a gap the device did not make up,
+/// as after an underrun, is followed within it, not over seconds at the [`MOST_STRAY`] cap, and a few late wakes of
+/// the device's thread never set it off.
+const STEP_SPAN: f64 = 0.5;
+
+/// How much later than the line every request of [`STEP_SPAN`] must come for the line to step later ([`Line`]), in
+/// seconds: 4 ms, far above a device's jitter of a fraction of a millisecond. A loaded desktop wakes the device's
+/// thread late now and then, not every one of its wakes of half a second by more than this: one in time ends the run.
+/// Were every one late, the line would step by the least lateness of them, which the thread could not have beaten, and
+/// step back as the load ends: the requests then come early on it, and the second of them anchors it again.
+const STEP_LATE: f64 = 0.004;
+
+/// How much earlier than the line a request must come, after the device's opening, to be held for the next to confirm
+/// rather than anchor the line at once ([`Line`]), in seconds: 4 ms. A look the timeline takes for a request after a
+/// pause within one ([`REQUEST_PAUSE`]) comes early by as much of the request as was computed before the pause, less
+/// the pause, mostly far more than this. The device's own requests come early on the line by less: between two that
+/// anchor it, the line drifts later than their lower envelope, as each late request pulls it a little, by up to a few
+/// milliseconds while the device's thread is woken late at random or on a graph's cycles (10.67 ms on the owner's
+/// machine). Anchoring on each of those at once keeps the beat on the envelope; holding them, the line drifts later
+/// between two in a row, and the beat with it (canvas #55: with wakes 2 to 8 ms late, half the requests more than 4 ms
+/// off the line instead of a quarter, with a graph's cycles, two thirds instead of a tenth). A stray look of less than
+/// this anchors the line by no more than it, which each request after it then corrects.
+const HOLD_EARLY: f64 = 0.004;
+
 /// How long the line through the device's requests is smoothed over, in seconds ([`Line`]): two, so that a request
 /// late by the scheduler moves it by a hundredth of its lateness at most, while a device's clock a little fast or slow
 /// is followed within seconds.
@@ -1989,13 +2036,22 @@ const MOST_EARLY: f64 = 0.001;
 /// worked out from the instants the device asked for the first sample of each of its requests. A device asks for a
 /// buffer of samples at a time, at instants that follow its own clock, which runs a little fast or slow against the
 /// system's, and a request comes late now and then, as its thread is woken late, but never early. So the line is
-/// anchored on the lower envelope of the requests: one that comes more than [`MOST_EARLY`] before it moves it to that
-/// request at once, which takes the device's first requests, asked for back to back to fill its buffer, out of it.
-/// Otherwise each request corrects it towards itself, by at most [`MOST_STEP`]: by a least-squares fit of the
-/// requests since it was anchored while they are few, and then smoothed over [`SMOOTHING`] seconds, so that the rate
-/// is found within a second, a slow drift is followed, and one late request does not move the beat. A sample is heard
-/// the device's own latency after the line's instant, a constant, so that the beat heard keeps to the beat the window
-/// shows.
+/// anchored on the lower envelope of the requests: one that comes more than [`MOST_EARLY`] before the line moves it to
+/// that request at once, which takes the device's first requests, asked for back to back to fill its buffer, out of
+/// it, and keeps the line on the envelope as the device's thread is woken late. After the device's opening, its first
+/// [`OPENING`] requests, one more than [`HOLD_EARLY`] before the line is held, and the line, the frame and the instant
+/// it counts from, stays at the request before: when the next comes more than [`HOLD_EARLY`] before the line too, and
+/// on the line through the held one or after it, the step was real, and the line is anchored on that next one;
+/// otherwise the held one was a stray, a look the timeline took for a request, and is passed over, and the next is
+/// held in its place or followed. When every request of [`STEP_SPAN`] comes more than [`STEP_LATE`] after the line,
+/// the device's requests stepped later, as after a gap it did not make up, and the line steps later at once by the
+/// least lateness of them, its rate as it is. Otherwise each request corrects it towards itself, by at most
+/// [`MOST_STEP`]: by a least-squares fit of the requests since it was anchored, or since it last stepped, while they
+/// are few, and then smoothed over [`SMOOTHING`] seconds, so that the rate is found within a second, a slow drift is
+/// followed, and one late request does not move the beat. A sample is heard the device's own latency after the line's
+/// instant, a constant, so that the beat heard keeps to the beat the window shows. Each anchoring of the opening, each
+/// step and each stray is told to the caller ([`Moved`]), for the log; an anchoring after the opening, by no more than
+/// [`HOLD_EARLY`], is the line's own course, as each correction is, and is not told.
 #[derive(Debug, Clone)]
 struct Line {
     /// The seconds a sample at the device's rate.
@@ -2008,8 +2064,75 @@ struct Line {
     secs: f64,
     /// The line's seconds a frame.
     per_frame: f64,
-    /// How many requests it has fitted since its first, which set the gains of its fit while they are few.
+    /// How many requests it has fitted since its first, or since it last stepped, which set the gains of its fit while
+    /// they are few.
     fitted: u64,
+    /// How many requests it has taken, its first among them, which tells the device's opening ([`OPENING`]).
+    taken: u64,
+    /// A request after the opening that came more than [`HOLD_EARLY`] before the line, held for the next to confirm:
+    /// what the log says of it, should it be a stray, and its instant, in seconds since `origin`.
+    held: Option<(Moved, f64)>,
+    /// The run of requests that came more than [`STEP_LATE`] after the line, up to the last: the line's seconds its
+    /// first was asked at, and the least lateness of them, in seconds.
+    late: Option<(f64, f64)>,
+}
+
+/// What moved a device's line, or what it passed over (canvas #55), as [`Line::observe`] tells it: small and with no
+/// allocation, so that the device's own callback can hand it on for the log.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Moved {
+    /// What it was.
+    kind: MoveKind,
+    /// How far the line moved, or how early the stray came, in seconds: below 0 earlier, above 0 later.
+    secs: f64,
+    /// The frame of the request.
+    frame: u64,
+    /// How many frames after the request before it the request came.
+    after: u64,
+}
+
+/// What moved a device's line, or what it passed over ([`Moved`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoveKind {
+    /// A request more than [`MOST_EARLY`] early anchored the line as the device opened.
+    Opening,
+    /// A request more than [`HOLD_EARLY`] early, on the line through the one held before it or after it, anchored the
+    /// line: the step was real.
+    Confirmed,
+    /// A request more than [`HOLD_EARLY`] early, held, was a stray: the next came on the line, or less early, or
+    /// earlier than the line through the held one, and it was passed over.
+    Stray,
+    /// Every request of [`STEP_SPAN`] came more than [`STEP_LATE`] late, and the line stepped later.
+    LateStep,
+}
+
+impl fmt::Display for Moved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = self.secs.abs() * 1000.0;
+        let (frame, after) = (self.frame, self.after);
+        match self.kind {
+            MoveKind::Opening => write!(
+                f,
+                "the sound device's line is anchored as it opens, {ms:.2} ms earlier"
+            ),
+            MoveKind::Confirmed => write!(
+                f,
+                "the sound device's line steps {ms:.2} ms earlier, as two requests in a row came early"
+            ),
+            MoveKind::Stray => write!(
+                f,
+                "a request {ms:.2} ms before the sound device's line was a stray, and is passed over"
+            ),
+            MoveKind::LateStep => write!(
+                f,
+                "the sound device's line steps {ms:.2} ms later, as every request of {STEP_SPAN} s came late"
+            ),
+        }?;
+        write!(
+            f,
+            ", at frame {frame}, {after} frames after the request before it"
+        )
+    }
 }
 
 impl Line {
@@ -2023,6 +2146,9 @@ impl Line {
             secs: 0.0,
             per_frame: nominal,
             fitted: 0,
+            taken: 0,
+            held: None,
+            late: None,
         }
     }
 
@@ -2035,29 +2161,97 @@ impl Line {
         }
     }
 
-    /// Follows a request of the device that asked for the frame `frame` at `at`.
-    fn observe(&mut self, frame: u64, at: Instant) {
+    /// Follows a request of the device that asked for the frame `frame` at `at`, or holds it for the next to confirm
+    /// ([`Line::holds`]); what moved the line, or was passed over, when the line stepped or a held request was a stray.
+    fn observe(&mut self, frame: u64, at: Instant) -> Option<Moved> {
         let Some(origin) = self.origin else {
             self.origin = Some(at);
             self.frame = frame;
             self.secs = 0.0;
             self.fitted = 1;
-            return;
+            self.taken = 1;
+            return None;
         };
         if frame <= self.frame {
-            return;
+            return None;
         }
         #[allow(clippy::cast_precision_loss)]
         let (frames, fitted) = ((frame - self.frame) as f64, self.fitted as f64);
         let predicted = self.secs + frames * self.per_frame;
         let asked = Self::secs_of(origin, at);
-        self.frame = frame;
-        if asked - predicted < -MOST_EARLY {
-            // A request is never early: the line is late, and is anchored on this request.
-            self.secs = asked;
-            return;
+        let after = frame - self.frame;
+        let moved = move |kind, secs| Moved {
+            kind,
+            secs,
+            frame,
+            after,
+        };
+        let held = self.held.take();
+        let off = asked - predicted;
+        if off < -HOLD_EARLY && self.taken >= OPENING {
+            // A request is never early: the line is late, or this look was no request. A run of late requests ends
+            // at a held look, so that no stray is told with a step later.
+            self.late = None;
+            if let Some((stray, held_asked)) = held {
+                #[allow(clippy::cast_precision_loss)]
+                let on_held = asked - (held_asked + (frame - stray.frame) as f64 * self.per_frame);
+                if on_held >= -MOST_EARLY {
+                    // The second early in a row, on the line through the first: the step was real, and the line is
+                    // anchored on this request. Its fit starts again from here, so that a rate bent by requests that
+                    // came off a line it no longer keeps is found again.
+                    self.frame = frame;
+                    self.taken += 1;
+                    self.secs = asked;
+                    self.fitted = 1;
+                    // The held one was a request, the one before this one.
+                    return Some(Moved {
+                        after: frame - stray.frame,
+                        ..moved(MoveKind::Confirmed, off)
+                    });
+                }
+                // Earlier than the line through the held one, so that the two lie on no one line, as two pauses within
+                // one request do not: the held one was a stray, and this one is held in its place.
+                self.held = Some((moved(MoveKind::Stray, off), asked));
+                return Some(stray);
+            }
+            // Held for the next request to confirm: the line, its frame and its instant, stays at the request before.
+            self.held = Some((moved(MoveKind::Stray, off), asked));
+            return None;
         }
-        let error = (asked - predicted).clamp(-MOST_STEP, MOST_STEP);
+        // A request: one held before it was a stray, passed over, as this one came on the line, or less early.
+        let stray = held.map(|(stray, _)| stray);
+        self.frame = frame;
+        self.taken += 1;
+        if off < -MOST_EARLY {
+            // A request is never early: the line is late, and is anchored on this request, as the device opens and
+            // after it. Only the anchorings of the opening are told: after it, one is the line's own course.
+            self.late = None;
+            self.secs = asked;
+            if self.taken <= OPENING {
+                return Some(moved(MoveKind::Opening, off));
+            }
+            return stray;
+        }
+        if off > STEP_LATE {
+            let (since, least) = self
+                .late
+                .map_or((asked, off), |(since, least)| (since, least.min(off)));
+            if asked - since >= STEP_SPAN {
+                // Every request of the span came late: the line steps later by the least of them, its rate as it is.
+                // A held request ends a run, so that no stray is told here. The fit starts again from the step, so
+                // that a rate bent by the requests before it, as by a gap in the device's first second, which the
+                // fit's high gains then take for a rate, is found again within a second rather than sawed out of
+                // over seconds.
+                self.late = None;
+                self.secs = predicted + least;
+                self.fitted = 1;
+                return Some(moved(MoveKind::LateStep, least));
+            }
+            self.late = Some((since, least));
+        } else {
+            self.late = None;
+        }
+        let error = off.clamp(-MOST_STEP, MOST_STEP);
         let smooth = 1.0 - (-(frames * self.per_frame) / SMOOTHING).exp();
         // While the requests are few, the gains of a least-squares fit of a line through them, which find the rate
         // within a second; then those of the smoothing, as they fall below them.
@@ -2069,6 +2263,13 @@ impl Line {
             self.nominal * (1.0 + MOST_STRAY),
         );
         self.fitted += 1;
+        stray
+    }
+
+    /// Whether the line holds the look at `frame` for the next request to confirm ([`Line::observe`]): a look held
+    /// starts no request ([`Timeline::look`]).
+    fn holds(&self, frame: u64) -> bool {
+        self.held.is_some_and(|(held, _)| held.frame == frame)
     }
 
     /// The frame the line gives the instant `at`, rounded, before the first when negative; the frame last looked at
@@ -2147,16 +2348,17 @@ type ReadClock = Arc<dyn Fn() -> Instant + Send + Sync>;
 /// The device's own source in its mixer (canvas #55), which plays the placed sounds, each from its own sample: it
 /// counts the frames it has given, ties them to the system's clock by the instants the device asks for them
 /// ([`Line`]), looking at the clock every [`LOOK_EVERY`] frames, a request's first look being the one that comes after
-/// a pause of more than half of that; publishes the frames it has given and its line ([`Published`]); takes each placed
-/// sound as it comes, and starts it at the frame of its instant, mixed with the others at the gain its handle gives,
-/// ending there the sound of its item it follows. A sound placed in time, no more than [`LATE_START`] after its instant,
-/// is never dropped: one whose frame the timeline has computed already as it reaches it starts at the first frame of
-/// the device's next request. One exception, as the device opens: of the sounds whose instants passed while it
-/// opened, only those of the newest instant start, at once, and the older are dropped, counted in `late`, so that a slow
-/// open never sums several beats into one; and one placed more than [`LATE_START`] after its instant, which the engine
-/// leaves to its cue's frame and never sends, is dropped and counted alike. It gives silence while nothing plays, and
-/// never ends: the device ends it as it closes. It allocates nothing it can avoid as it plays, its queues reserved as it is made, and it hands each sound
-/// it has done with back to the device's thread to drop ([`Files`]).
+/// a pause of more than [`REQUEST_PAUSE`] of the request before; publishes the frames it has given and its line
+/// ([`Published`]); takes each placed sound as it comes, and starts it at the frame of its instant, mixed with the
+/// others at the gain its handle gives, ending there the sound of its item it follows. A sound placed in time, no more
+/// than [`LATE_START`] after its instant, is never dropped: one whose frame the timeline has computed already as it
+/// reaches it starts at the first frame of the device's next request. One exception, as the device opens: of the
+/// sounds whose instants passed while it opened, only those of the newest instant start, at once, and the older are
+/// dropped, counted in `late`, so that a slow open never sums several beats into one; and one placed more than
+/// [`LATE_START`] after its instant, which the engine leaves to its cue's frame and never sends, is dropped and counted
+/// alike. It gives silence while nothing plays, and never ends: the device ends it as it closes. It allocates nothing
+/// it can avoid as it plays, its queues reserved as it is made, and it hands each sound it has done with back to the
+/// device's thread to drop ([`Files`]), and each move of its line to that thread to log ([`Moved`]).
 struct Timeline {
     channels: rodio::ChannelCount,
     rate: rodio::SampleRate,
@@ -2184,12 +2386,14 @@ struct Timeline {
     published: Arc<Published>,
     /// Where it hands the sounds it has done with, for the device's thread to drop.
     spend: mpsc::SyncSender<Converted>,
+    /// Where it hands each move of its line, for the device's thread to log; none when nothing logs them.
+    moved: Option<mpsc::SyncSender<Moved>>,
 }
 
 impl Timeline {
     /// The timeline of a device that plays `format`, its channels and its sample rate, which takes the sounds placed
-    /// for it from `incoming`, reads the system's time with `clock`, counts those it drops in `late`, publishes what the
-    /// engine reads in `published`, and hands the sounds it has done with to `spend`.
+    /// for it from `incoming`, reads the system's time with `clock`, counts those it drops in `late`, publishes what
+    /// the engine reads in `published`, and hands the sounds it has done with to `spend`.
     fn new(
         (channels, rate): (rodio::ChannelCount, rodio::SampleRate),
         incoming: mpsc::Receiver<Cued>,
@@ -2214,6 +2418,15 @@ impl Timeline {
             late,
             published,
             spend,
+            moved: None,
+        }
+    }
+
+    /// The timeline, which hands each move of its line to `moved`, for the log, and drops it when `moved` is full.
+    fn telling(self, moved: mpsc::SyncSender<Moved>) -> Self {
+        Self {
+            moved: Some(moved),
+            ..self
         }
     }
 
@@ -2236,24 +2449,46 @@ impl Timeline {
         self.playing.push(cued.source);
     }
 
-    /// Looks at the clock; at the first look of a request, follows the request and publishes the line; takes the
-    /// placed sounds that have come; at the first look of a request, starts the sounds that wait for it and drops those
-    /// taken back; and publishes the frames given.
+    /// Looks at the clock; at the first look of a request, after a pause ([`REQUEST_PAUSE`]), follows the request,
+    /// hands on what moved its line, and publishes the line; takes the placed sounds that have come; at the first look
+    /// of a request, starts the sounds that wait for it and drops those taken back; and publishes the frames given. A
+    /// look the line holds for the next request to confirm ([`Line::holds`]) starts no request: the request it counts
+    /// the next pause and the frames given from stays the one before, and the sounds that wait for the next request
+    /// wait on.
     fn look(&mut self) {
         let now = (self.clock)();
         let first = self.line.origin.is_none();
+        // A pause of a part of the request before ([`REQUEST_PAUSE`]); within the device's first request, which has
+        // none before it, of half a look's frames, as before, so that its first requests are taken as they were.
         #[allow(clippy::cast_precision_loss)]
-        let half = LOOK_EVERY as f64 * self.line.nominal / 2.0;
-        let requested = self
+        let pause = (LOOK_EVERY as f64 / 2.0).max(self.request.1 as f64 * REQUEST_PAUSE)
+            * self.line.nominal;
+        let mut requested = self
             .last_look
-            .is_none_or(|last| now.saturating_duration_since(last).as_secs_f64() > half);
+            .is_none_or(|last| now.saturating_duration_since(last).as_secs_f64() > pause);
         if requested {
-            self.line.observe(self.frame, now);
-            if let Ok(mut line) = self.published.line.try_lock() {
-                *line = Some(self.line.clone());
+            let held = self.line.held.map(|(held, _)| held.frame);
+            let moved = self.line.observe(self.frame, now);
+            if let Some(moved) = moved
+                && let Some(log) = &self.moved
+            {
+                // INTENTIONAL: a full queue, or a thread gone, drops the move; the log is not worth a wait here.
+                let _ = log.try_send(moved);
             }
-            let (start, _) = self.request;
-            self.request = (self.frame, self.frame - start);
+            if self.line.holds(self.frame) {
+                // Held: no request, until the next confirms it.
+                requested = false;
+            } else {
+                if let Ok(mut line) = self.published.line.try_lock() {
+                    *line = Some(self.line.clone());
+                }
+                // A request that confirms the one held before it: that one was a request, and gave the frames since.
+                let start = match (moved, held) {
+                    (Some(moved), Some(held)) if moved.kind == MoveKind::Confirmed => held,
+                    _ => self.request.0,
+                };
+                self.request = (self.frame, self.frame - start);
+            }
         }
         self.last_look = Some(now);
         while let Ok(cued) = self.incoming.try_recv() {
@@ -4068,6 +4303,18 @@ mod tests {
         mpsc::Sender<Cued>,
         Arc<AtomicU64>,
     ) {
+        timeline_at(48_000)
+    }
+
+    /// A timeline of one channel at `rate` frames a second, as [`timeline`] gives it.
+    fn timeline_at(
+        rate: u32,
+    ) -> (
+        Timeline,
+        Arc<Mutex<Instant>>,
+        mpsc::Sender<Cued>,
+        Arc<AtomicU64>,
+    ) {
         let now = Arc::new(Mutex::new(Instant::now()));
         let clock: ReadClock = {
             let now = Arc::clone(&now);
@@ -4077,7 +4324,7 @@ mod tests {
         let late = Arc::new(AtomicU64::new(0));
         let (spend, _) = mpsc::sync_channel(1);
         let line = Timeline::new(
-            (NonZero::<u16>::MIN, NonZero::new(48_000).unwrap()),
+            (NonZero::<u16>::MIN, NonZero::new(rate).unwrap()),
             cued,
             clock,
             (Arc::clone(&late), Arc::default()),
@@ -4477,6 +4724,416 @@ mod tests {
                     error * 1000.0
                 );
             }
+        }
+    }
+
+    /// The seconds of a request of 2,048 frames at 48 kHz, as rodio's default output asks the owner's device.
+    const PERIOD: f64 = 2048.0 / 48_000.0;
+
+    /// The instant `secs` seconds after `origin`.
+    fn after(origin: Instant, secs: f64) -> Instant {
+        origin + Duration::from_secs_f64(secs)
+    }
+
+    #[test]
+    fn a_pause_shorter_than_a_quarter_request_within_a_request_is_not_taken_for_a_request() {
+        let (mut line, now, _, _) = timeline();
+        let origin = *now.lock().unwrap();
+        pull(&mut line, &now, (origin, PERIOD), (20, 2048));
+        // Request 20, its thread paused for 10 ms half way, less than a quarter of the request, 10.67 ms.
+        *now.lock().unwrap() = after(origin, 20.0 * PERIOD);
+        line.by_ref().take(1024).for_each(drop);
+        *now.lock().unwrap() = after(origin, 20.0 * PERIOD + 0.010);
+        line.by_ref().take(1024).for_each(drop);
+        assert_eq!(line.line.frame, 20 * 2048, "the pause is no request");
+        assert_eq!(line.request, (20 * 2048, 2048));
+        // The next request is one.
+        pull(
+            &mut line,
+            &now,
+            (after(origin, 21.0 * PERIOD), PERIOD),
+            (1, 2048),
+        );
+        assert_eq!(line.line.frame, 21 * 2048);
+        assert_eq!(line.request, (21 * 2048, 2048));
+    }
+
+    #[test]
+    fn a_stray_early_look_in_mid_run_moves_the_line_no_more_than_its_smoothing_and_plays_land_on_their_frames()
+     {
+        let (mut line, now, cue, _) = timeline();
+        let (tell, told) = mpsc::sync_channel(MOST_MOVES);
+        line = line.telling(tell);
+        let origin = *now.lock().unwrap();
+        pull(&mut line, &now, (origin, PERIOD), (20, 2048));
+        let before = line.line.instant_of(30 * 2048).unwrap();
+        // Request 20, its thread paused for 12 ms, more than a quarter of the request, with 1,904 frames of it
+        // computed: the look after the pause is taken for a request 27.7 ms before the line.
+        *now.lock().unwrap() = after(origin, 20.0 * PERIOD);
+        line.by_ref().take(1904).for_each(drop);
+        *now.lock().unwrap() = after(origin, 20.0 * PERIOD + 0.012);
+        line.by_ref().take(144).for_each(drop);
+        assert!(
+            line.line.holds(20 * 2048 + 1904),
+            "taken for a request, and held"
+        );
+        assert_eq!(
+            line.line.frame,
+            20 * 2048,
+            "the line stays at the request before"
+        );
+        assert_eq!(
+            line.request,
+            (20 * 2048, 2048),
+            "a held look starts no request"
+        );
+        assert_eq!(
+            line.published.given.load(Ordering::Acquire),
+            21 * 2048,
+            "the frames given to the end of the request, as the line tells it"
+        );
+        // A play placed after it, for frame 25 * 2048 + 1000.
+        let frame = 25 * 2048 + 1000;
+        #[allow(clippy::cast_precision_loss)]
+        let (play, _) = halves(10, after(origin, frame as f64 / 48_000.0));
+        cue.send(play).unwrap();
+        let samples = pull(
+            &mut line,
+            &now,
+            (after(origin, 21.0 * PERIOD), PERIOD),
+            (6, 2048),
+        );
+        let moved = Line::secs_of(before, line.line.instant_of(30 * 2048).unwrap()).abs();
+        assert!(moved < 0.000_1, "the line moved {:.4} ms", moved * 1000.0);
+        let first = samples.iter().position(|sample| *sample > 0.0).unwrap();
+        assert_eq!(
+            first,
+            usize::try_from(frame - 21 * 2048).unwrap(),
+            "on its frame"
+        );
+        let told: Vec<Moved> = told.try_iter().collect();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(
+            (told[0].kind, told[0].frame, told[0].after),
+            (MoveKind::Stray, 20 * 2048 + 1904, 1904)
+        );
+        assert!((told[0].secs + 0.027_667).abs() < 0.000_01, "{told:?}");
+    }
+
+    #[test]
+    fn two_pauses_within_one_request_do_not_confirm_each_other() {
+        let (mut line, now, _, _) = timeline();
+        let (tell, told) = mpsc::sync_channel(MOST_MOVES);
+        line = line.telling(tell);
+        let origin = *now.lock().unwrap();
+        pull(&mut line, &now, (origin, PERIOD), (20, 2048));
+        let before = line.line.instant_of(30 * 2048).unwrap();
+        // Request 20: paused 11.5 ms after 1,000 frames (more than a quarter request, 10.67 ms: taken, 9.5 ms early,
+        // held), and again 6 ms after 1,800 (more than a quarter of the 1,008 frames a held "request" would give,
+        // 5.25 ms: taken were it one, early).
+        *now.lock().unwrap() = after(origin, 20.0 * PERIOD);
+        line.by_ref().take(1000).for_each(drop);
+        *now.lock().unwrap() = after(origin, 20.0 * PERIOD + 0.0115);
+        line.by_ref().take(800).for_each(drop);
+        *now.lock().unwrap() = after(origin, 20.0 * PERIOD + 0.0175);
+        line.by_ref().take(248).for_each(drop);
+        pull(
+            &mut line,
+            &now,
+            (after(origin, 21.0 * PERIOD), PERIOD),
+            (2, 2048),
+        );
+        let moved = Line::secs_of(before, line.line.instant_of(30 * 2048).unwrap()).abs();
+        let told: Vec<Moved> = told.try_iter().collect();
+        assert!(
+            moved < 0.000_1,
+            "the line moved {:.3} ms: {told:?}",
+            moved * 1000.0
+        );
+        assert!(
+            told.iter().all(|moved| moved.kind == MoveKind::Stray),
+            "{told:?}"
+        );
+    }
+
+    /// A line of a device whose requests of 2,048 frames came on its clock, 48 kHz, `requests` of them, from a second
+    /// after `origin` on, and the instant the device asks for `frame` at, `shift` seconds off that clock.
+    fn steady(origin: Instant, requests: u64) -> (Line, impl Fn(u64, f64) -> Instant) {
+        #[allow(clippy::cast_precision_loss)]
+        let asks =
+            move |frame: u64, shift: f64| after(origin, 1.0 + frame as f64 / 48_000.0 + shift);
+        let mut line = Line::new(48_000);
+        for request in 0..requests {
+            assert_eq!(
+                line.observe(request * 2048, asks(request * 2048, 0.0)),
+                None
+            );
+        }
+        (line, asks)
+    }
+
+    #[test]
+    fn an_earlier_step_of_the_devices_requests_is_held_and_followed_one_request_later() {
+        let (mut line, asks) = steady(Instant::now(), 40);
+        let before = line.instant_of(42 * 2048).unwrap();
+        // From request 40 on, the device asks 5 ms earlier.
+        assert_eq!(
+            line.observe(40 * 2048, asks(40 * 2048, -0.005)),
+            None,
+            "held"
+        );
+        assert_eq!(
+            line.instant_of(42 * 2048),
+            Some(before),
+            "the line stays as it is"
+        );
+        let moved = line.observe(41 * 2048, asks(41 * 2048, -0.005)).unwrap();
+        assert_eq!(
+            (moved.kind, moved.frame, moved.after),
+            (MoveKind::Confirmed, 41 * 2048, 2048)
+        );
+        let off = Line::secs_of(asks(42 * 2048, -0.005), line.instant_of(42 * 2048).unwrap());
+        assert!(off.abs() < 0.000_001, "{:.4} ms", off * 1000.0);
+    }
+
+    #[test]
+    fn a_later_step_of_the_devices_requests_is_followed_within_the_span_and_a_request() {
+        let (mut line, asks) = steady(Instant::now(), 200);
+        // From request 200 on, the device asks 30 ms later, a gap it does not make up.
+        let late = |frame: u64| asks(frame, 0.030);
+        let by = late(200 * 2048) + Duration::from_secs_f64(STEP_SPAN + PERIOD);
+        let mut steps = Vec::new();
+        let mut worst_after: f64 = 0.0;
+        for request in 200..300 {
+            let frame = request * 2048;
+            steps.extend(line.observe(frame, late(frame)));
+            let off = Line::secs_of(late(frame + 2048), line.instant_of(frame + 2048).unwrap());
+            if late(frame) >= by {
+                worst_after = worst_after.max(off.abs());
+            }
+        }
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0].kind, MoveKind::LateStep);
+        let stepped = asks(steps[0].frame, 0.030);
+        assert!(
+            stepped <= by,
+            "{:?} after the gap",
+            stepped - late(200 * 2048)
+        );
+        assert!(
+            worst_after < MOST_EARLY,
+            "the line within {:.3} ms of the requests after it",
+            worst_after * 1000.0
+        );
+    }
+
+    #[test]
+    fn as_the_device_opens_an_early_request_anchors_the_line_at_once_as_before() {
+        let origin = Instant::now();
+        // A buffer of three periods filled back to back, a tenth of a millisecond apart, then a request a period on.
+        let mut line = Line::new(48_000);
+        assert_eq!(line.observe(0, origin), None);
+        for (request, gap) in [(1, 0.000_1), (2, 0.000_2)] {
+            let moved = line.observe(request * 2048, after(origin, gap)).unwrap();
+            assert_eq!(moved.kind, MoveKind::Opening);
+            assert_eq!(
+                line.instant_of(request * 2048),
+                Some(after(origin, gap)),
+                "at once"
+            );
+        }
+        assert_eq!(
+            line.observe(3 * 2048, after(origin, 0.000_2 + PERIOD)),
+            None
+        );
+        let off = Line::secs_of(
+            after(origin, 0.000_2 + 2.0 * PERIOD),
+            line.instant_of(4 * 2048).unwrap(),
+        );
+        assert!(off.abs() < 0.000_001, "{:.4} ms", off * 1000.0);
+    }
+
+    #[test]
+    fn a_second_early_look_off_the_line_through_the_held_one_confirms_nothing() {
+        let (mut line, asks) = steady(Instant::now(), 40);
+        let before = line.instant_of(42 * 2048).unwrap();
+        // Request 39, its thread paused for 12 ms after 1,000 frames and again after 1,800: two looks taken for
+        // requests, 8.8 ms and then 13.5 ms before the line, the second 4.7 ms before the line through the first.
+        let first = 39 * 2048 + 1000;
+        assert_eq!(line.observe(first, asks(39 * 2048, 0.012)), None, "held");
+        let second = line.observe(39 * 2048 + 1800, asks(39 * 2048, 0.024));
+        assert_eq!(
+            second.map(|moved| (moved.kind, moved.frame)),
+            Some((MoveKind::Stray, first)),
+            "{second:?}"
+        );
+        assert!(line.holds(39 * 2048 + 1800), "held in its place");
+        let third = line.observe(40 * 2048, asks(40 * 2048, 0.0));
+        assert_eq!(
+            third.map(|moved| (moved.kind, moved.frame)),
+            Some((MoveKind::Stray, 39 * 2048 + 1800)),
+            "{third:?}"
+        );
+        let moved = Line::secs_of(before, line.instant_of(42 * 2048).unwrap()).abs();
+        assert!(moved < 0.000_01, "the line moved {:.4} ms", moved * 1000.0);
+    }
+
+    #[test]
+    fn after_the_opening_a_request_a_little_early_anchors_the_line_at_once() {
+        let (mut line, asks) = steady(Instant::now(), 40);
+        // Request 40 comes 3 ms early, less than a stray look would: the line is anchored on it, and nothing is told.
+        assert_eq!(line.observe(40 * 2048, asks(40 * 2048, -0.003)), None);
+        assert!(!line.holds(40 * 2048));
+        let off = Line::secs_of(asks(41 * 2048, -0.003), line.instant_of(41 * 2048).unwrap());
+        assert!(off.abs() < 0.000_001, "{:.4} ms", off * 1000.0);
+        // A held look and a request a little early after it: the held one was a stray, and the request anchors.
+        let held = 40 * 2048 + 1500;
+        assert_eq!(line.observe(held, asks(40 * 2048, -0.003)), None);
+        assert!(line.holds(held));
+        let moved = line.observe(41 * 2048, asks(41 * 2048, -0.005)).unwrap();
+        assert_eq!((moved.kind, moved.frame), (MoveKind::Stray, held));
+        let off = Line::secs_of(asks(42 * 2048, -0.005), line.instant_of(42 * 2048).unwrap());
+        assert!(off.abs() < 0.000_001, "{:.4} ms", off * 1000.0);
+    }
+
+    /// How far the line of a device at 44.1 kHz, its requests of 2,048 frames up to 0.3 ms late, puts the next request
+    /// from 2 s on, at most, in seconds, and how far its rate is off at the end, as a fraction, over 300 requests of
+    /// which those from the count `from` to before `to` come `late` seconds later; with what moved the line.
+    fn early_lateness_error((from, to, late): (u64, u64, f64)) -> (f64, f64, Vec<MoveKind>) {
+        let origin = Instant::now();
+        let period = 2048.0 / 44_100.0;
+        #[allow(clippy::cast_precision_loss)]
+        let truth = |request: u64| {
+            request as f64 * period
+                + if (from..to).contains(&request) {
+                    late
+                } else {
+                    0.0
+                }
+        };
+        let mut line = Line::new(44_100);
+        let mut seed = 5;
+        let mut moves = Vec::new();
+        let mut worst: f64 = 0.0;
+        for request in 0..300u64 {
+            let asked = truth(request) + 0.0003 * next_fraction(&mut seed);
+            moves.extend(
+                line.observe(request * 2048, after(origin, asked))
+                    .map(|moved| moved.kind),
+            );
+            if truth(request) >= 2.0 {
+                let given = Line::secs_of(origin, line.instant_of((request + 1) * 2048).unwrap());
+                // Its requests come 0.15 ms late on average, a constant the line keeps.
+                worst = worst.max((given - truth(request + 1) - 0.000_15).abs());
+            }
+        }
+        (worst, (line.per_frame / line.nominal - 1.0).abs(), moves)
+    }
+
+    #[test]
+    fn a_gap_or_a_few_late_requests_in_the_devices_first_second_leave_no_rate_bent() {
+        // From its tenth request on, the device asks 30 ms later, as after an underrun: the line steps later within
+        // the span; or its requests 5 to 8 come 20 ms late, as its thread is woken late, and the next come early on
+        // the line those bent: the second of them confirms the first. Either way, the rate is found again.
+        for (name, lateness, moved) in [
+            ("a gap", (10, u64::MAX, 0.030), MoveKind::LateStep),
+            ("four late requests", (5, 9, 0.020), MoveKind::Confirmed),
+        ] {
+            let (worst, bent, moves) = early_lateness_error(lateness);
+            eprintln!(
+                "after {name} in the first second: the line within {:.3} ms from 2 s on, its rate {:.4} % off",
+                worst * 1000.0,
+                bent * 100.0
+            );
+            assert_eq!(moves, [moved], "{name}");
+            assert!(worst < 0.000_2, "{name}: {:.3} ms", worst * 1000.0);
+            assert!(bent < 0.000_1, "{name}: {:.4} %", bent * 100.0);
+        }
+    }
+
+    /// How far the line of a timeline at 44.1 kHz strays from the device's true requests of 2,048 frames, over a
+    /// minute: the share of requests, from 3 s on, for whose next the line is more than 4 ms off, and the most it is
+    /// off, in seconds. The device fills two periods back to back as it opens, then asks for one a period after the
+    /// one before, its thread woken at the instant `wake` gives for the ideal instant and the request's count, from
+    /// the numbers of `seed`, and never before it finished the request before; it computes each in 4 ms, looking at
+    /// the clock every [`LOOK_EVERY`] frames as it goes.
+    fn jitter_error(wake: impl Fn(f64, u64, &mut u64) -> f64, mut seed: u64) -> (f64, f64) {
+        const FRAMES: usize = 2048;
+        const COMPUTE: f64 = 0.004;
+        let (mut line, now, _, _) = timeline_at(44_100);
+        let origin = *now.lock().unwrap();
+        #[allow(clippy::cast_precision_loss)]
+        let period = FRAMES as f64 / 44_100.0;
+        let compute = |line: &mut Timeline, from: f64| {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            for look in (0..FRAMES).step_by(LOOK_EVERY as usize) {
+                *now.lock().unwrap() = after(origin, from + COMPUTE * look as f64 / FRAMES as f64);
+                line.by_ref().take(LOOK_EVERY as usize).for_each(drop);
+            }
+            from + COMPUTE
+        };
+        let mut end = compute(&mut line, 0.0);
+        end = compute(&mut line, end);
+        let start = end;
+        let (mut off, mut worst, mut counted) = (0u32, 0.0f64, 0u32);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let requests = (60.0 / period) as u64;
+        for request in 2..requests {
+            #[allow(clippy::cast_precision_loss)]
+            let ideal = start + (request - 1) as f64 * period;
+            let woken = wake(ideal, request, &mut seed).max(end);
+            end = compute(&mut line, woken);
+            #[allow(clippy::cast_precision_loss)]
+            let next = start + request as f64 * period;
+            let given = Line::secs_of(origin, line.line.instant_of((request + 1) * 2048).unwrap());
+            if ideal > 3.0 {
+                counted += 1;
+                off += u32::from((given - next).abs() > 0.004);
+                worst = worst.max((given - next).abs());
+            }
+        }
+        (f64::from(off) / f64::from(counted), worst)
+    }
+
+    /// The bounds are those of the rule before canvas #55's fix round of 2026-12-13, which anchored the line on every
+    /// request more than [`MOST_EARLY`] early, with a little room: it measured 10.7 % and 5.27 ms on a graph's cycles,
+    /// 25.6 % and 7.07 ms woken 2 to 8 ms late; holding every such request for the next to confirm measured about 64 %
+    /// and 52 % in a simulation of it.
+    #[test]
+    fn the_line_keeps_to_the_lower_envelope_of_requests_woken_late_at_random_or_on_a_graphs_cycles()
+    {
+        let quantum = 512.0 / 48_000.0;
+        let on_cycles = |ideal: f64, _: u64, seed: &mut u64| {
+            (ideal / quantum).ceil() * quantum + 0.0003 * next_fraction(seed)
+        };
+        let loaded = |ideal: f64, request: u64, seed: &mut u64| {
+            if request > 215 {
+                ideal + 0.002 + 0.006 * next_fraction(seed)
+            } else {
+                ideal + 0.0003 * next_fraction(seed)
+            }
+        };
+        for (name, wake, (most_share, most_off)) in [
+            (
+                "on a graph's cycles of 10.67 ms",
+                &on_cycles as &dyn Fn(f64, u64, &mut u64) -> f64,
+                (0.12, 0.0055),
+            ),
+            ("2 to 8 ms late at random", &loaded, (0.28, 0.0075)),
+        ] {
+            let (mut share, mut worst) = (0.0, 0.0f64);
+            for seed in 1..=4 {
+                let (off, most) = jitter_error(wake, seed);
+                share += off / 4.0;
+                worst = worst.max(most);
+            }
+            eprintln!(
+                "woken {name}: {:.1} % of requests more than 4 ms off the line, at most {:.2} ms",
+                share * 100.0,
+                worst * 1000.0
+            );
+            assert!(share <= most_share, "{name}: {:.1} %", share * 100.0);
+            assert!(worst <= most_off, "{name}: {:.2} ms", worst * 1000.0);
         }
     }
 

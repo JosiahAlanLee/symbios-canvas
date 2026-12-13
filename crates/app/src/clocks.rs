@@ -22,7 +22,6 @@
 //! back as the clock's timing changes, unless the device has committed it, and cut as the clock is played, paused or
 //! sought ([`Marks`]). Placing stops at a cue whose actions move its own clock, as a frame runs no cue after it.
 
-use std::thread;
 use std::time::{Duration, Instant};
 
 use bevy::log::{debug, warn};
@@ -33,6 +32,7 @@ use symbios_canvas_protocol::clock::{Clock, ClockNow, Cue, CueAt, Transport};
 use symbios_canvas_protocol::{Action, Id, SoundTransport};
 
 use crate::actions::{self, Budget, Run as Actions, Trigger};
+use crate::alarm::Alarm;
 use crate::boards::{Boards, Source};
 use crate::control::Waker;
 use crate::events::EventLog;
@@ -559,10 +559,18 @@ fn ahead(cues: &[Cue], at: f64, base: f64, looped: Option<(f64, f64)>) -> Option
     first_from(from, to).map(|cue| (to - here) + (cue - from))
 }
 
-/// The time the thread that wakes the canvas for the next cue waits for, so that one waits at a time.
-#[derive(Resource, Debug, Default)]
+/// The alarm that wakes the canvas for the next cue: one thread, named `cue-due` ([`Alarm`]).
+#[derive(Resource, Debug)]
 pub struct Cueing {
-    waking: Option<Instant>,
+    alarm: Alarm,
+}
+
+impl Default for Cueing {
+    fn default() -> Self {
+        Self {
+            alarm: Alarm::new("cue-due"),
+        }
+    }
 }
 
 /// Runs, at the start of each frame, the cues each playing clock of every board passed since they last ran
@@ -714,33 +722,15 @@ pub fn place_cues(mut boards: ResMut<Boards>) {
 
 /// Wakes the canvas, at the end of each frame, through `waker`, at the next cue of every playing clock of every
 /// board, or [`LOOK_AHEAD`] before the next whose plays are to be placed on the sound device, whichever comes first,
-/// as an idle canvas draws no frame of its own: a thread sleeps until then, and at least [`SOONEST_WAKE`].
-/// One at a time: none starts while one that wakes the canvas by then still sleeps, and the frame it wakes looks
-/// again.
+/// as an idle canvas draws no frame of its own: its alarm sleeps until then, and at least [`SOONEST_WAKE`]
+/// ([`Cueing`]). An earlier wake armed already stands, and the frame it wakes looks again.
 pub fn wake_for_cues(boards: Res<Boards>, mut cueing: ResMut<Cueing>, waker: Res<Waker>) {
     let Some(at) = boards.next_cue() else {
         return;
     };
-    let now = Instant::now();
-    let at = at.max(now + SOONEST_WAKE);
-    if cueing
-        .waking
-        .is_some_and(|waking| waking > now && waking <= at)
-    {
-        return;
-    }
-    let wake = waker.clone();
-    let spawned = thread::Builder::new()
-        .name("cue-due".into())
-        .spawn(move || {
-            thread::sleep(at.saturating_duration_since(Instant::now()));
-            wake.wake();
-        });
-    match spawned {
-        Ok(_) => cueing.waking = Some(at),
-        Err(error) => {
-            warn!("nothing wakes the canvas for the next cue; the next call or input does: {error}")
-        }
+    let at = at.max(Instant::now() + SOONEST_WAKE);
+    if let Err(error) = cueing.alarm.arm(at, &waker) {
+        warn!("nothing wakes the canvas for the next cue; the next call or input does: {error}");
     }
 }
 
