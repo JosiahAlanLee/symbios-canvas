@@ -1,27 +1,39 @@
 //! `canvas guitar progression`: a board that plays a song's chords at a tempo the person sets ([`super::song`] reads
 //! the song).
 //!
-//! The canvas keeps the time and draws shapes; the board is made of them, with no helper and no change to the canvas:
-//! a clock, [`CLOCK`], whose tempo follows the value `bpm` and which loops over the whole song; a transport, a button
-//! and a slider for it; a strip of chord boxes, [`STRIP`], which a track eases one box on as each chord ends, so that
-//! the next lands in the frame on the beat; and the song's lines of bars as on a chord chart, [`CHART`], whose bar
-//! being played a step track lights and which a playhead crosses at the tempo. A song of two parts or more can loop a
-//! part: the value `part` holds the beat the part starts at, or -1 for the whole song, a cue at each part's end seeks
-//! back by its length while it is the part picked, a strip of the part's own chords shows while it is, a `when` on
-//! `part` seeks to the part's start as the person picks it, and the arrows wrap round it. A `part` that starts none of
-//! the song's parts, as one an older song left, or an agent set, picks none: it loops nothing and moves nothing.
+//! The canvas keeps the time and draws shapes; the board is made of them, with no helper and no change to the canvas: a
+//! clock, [`CLOCK`], whose tempo follows the value `bpm` and which loops over the whole song; a transport, a button and
+//! a slider for it; a metronome, a click on each beat as cues on the clock and the beat light of [`super::metronome`];
+//! a strip of chord boxes, [`STRIP`], which a track eases one box on as each chord ends, so that the next lands in the
+//! frame on the beat; and the song's lines of bars as on a chord chart, [`CHART`], with the words sung over them under
+//! their chords, the bars as wide as the words need, whose bar being played a step track lights and which a playhead
+//! crosses at the tempo. A chart of more than [`WINDOW`] lines shows that many, the line being played at the top, and a
+//! step track moves its lines on as each ends, so that a whole song reads at the size of a short one. A song of two
+//! parts or more can loop a part: the value `part` holds the beat the part starts at, or -1 for the whole song, a cue
+//! at each part's end seeks back by its length while it is the part picked, a strip of the part's own chords shows
+//! while it is, a `when` on `part` seeks to the part's start as the person picks it, and the arrows wrap round it. A
+//! `part` that starts none of the song's parts, as one an older song left, or an agent set, picks none: it loops
+//! nothing and moves nothing.
 //!
-//! The strips draw a compact box ([`ChordBox`] without the notes under the strings). A song at every limit, 20 lines
-//! of 8 bars and 100 changes of chord, keeps within the shapes and the points the drawings of one document share, and
-//! its chart is drawn at its full size (`a_song_at_every_limit_reads_within_the_shapes_one_document_carries`).
+//! The strips draw a compact box ([`ChordBox`] without the notes under the strings): each part's own strip while all
+//! the board's drawings fit within the shapes and the points one document carries, and past that the song's strip
+//! alone, which shows while a part loops as well. A song at every limit keeps within them: 20 lines of 8 bars, 100
+//! changes of chord and 20 parts, with each part's strip
+//! (`a_song_at_every_limit_reads_within_the_shapes_one_document_carries`), and 64 lines, 200 changes and 1,000 runs of
+//! words, with the song's strip alone (`a_whole_song_at_every_limit_reads_within_the_shapes_one_document_carries`).
 
 use serde_json::{Map, Value, json};
-use symbios_canvas_protocol::{Code, Failure};
+use symbios_canvas_protocol::track::MAX_TRACK_KEYS;
+use symbios_canvas_protocol::{Code, Failure, MAX_DRAW_POINTS, MAX_DRAW_SHAPES};
 
 use super::PROGRESSION_TAKES;
 use super::chord::strings;
+use super::counted;
+use super::metronome::{self, ACCENT, ACCENT_HZ, SPACING, TICK_HZ};
 use super::picture::{BOX_WIDTH, ChordBox, LINES, NOTE, ROOT, SCALE, at};
-use super::song::{LEAST_TEMPO, MOST_SONG_BYTES, MOST_TEMPO, Said, Song, Sound, Source, Span};
+use super::song::{
+    LEAST_TEMPO, MOST_PER_LINE, MOST_SONG_BYTES, MOST_TEMPO, Said, Song, Sound, Source, Span,
+};
 use crate::Env;
 use crate::content;
 use crate::kit::Written;
@@ -88,6 +100,27 @@ const TICK: f64 = 5.0;
 /// A number past the most a seek takes, which so seeks nothing: what a cue or a `when` seeks to when it is not to
 /// move the clock.
 const NOWHERE: f64 = 1e9;
+
+/// The most lines a chart shows at once: a longer song's shows this many, the line being played at the top.
+const WINDOW: usize = 6;
+
+/// A row of words' height on the chart.
+const WORDS_ROW: f64 = 17.0;
+
+/// The words' size on the chart.
+const WORDS_SIZE: f64 = 12.0;
+
+/// About how wide a character of the words is, in their size: enough to keep two runs of words apart.
+const WORD_WIDTH: f64 = 0.55;
+
+/// The least room between two runs of words on a row.
+const WORDS_GAP: f64 = 6.0;
+
+/// The room left of the bars for the numbers of a line's verses.
+const NUMBER_ROOM: f64 = 14.0;
+
+/// The room under a line's last row of words, which keeps the beats' ticks clear of them.
+const WORDS_ROOM: f64 = 6.0;
 
 /// What `canvas guitar progression` writes from its words, with the song file they name read in `env`: the board of
 /// the song, its tab brought to the front with `--show`, and what an agent needs to follow it added to the answer:
@@ -214,7 +247,12 @@ fn board(song: &Song, title: &str, left_handed: bool) -> (Value, Map<String, Val
     } else {
         json!(-f64::from(bpb))
     };
-    let top = json!([{"clock": CLOCK, "seek": top_seek, "transport": "play"}]);
+    // The press plays the count-in's first accent itself, as the metronome's Start does: a press whose actions play a
+    // sound allows sound on the board, and a clock started at a cue's place does not pass that cue.
+    let top = json!([
+        {"clock": CLOCK, "seek": top_seek, "transport": "play"},
+        {"sound": ACCENT, "transport": "play"}
+    ]);
     items.push(
         json!({"id": "top", "content": {"kind": "button", "label": "From the top"}, "do": top}),
     );
@@ -239,37 +277,99 @@ fn board(song: &Song, title: &str, left_handed: bool) -> (Value, Map<String, Val
         layout.push(json!({"item": "loop"}));
     }
 
-    // The strip of every chord, shown while no part's strip is.
-    let mut strip_item = json!({"id": STRIP, "content": strip(&spans, bpb, left_handed)});
-    if looped {
+    // The metronome's beat light, from the bar that counts in: its lit dot on the beat the clock is in, in the accent's
+    // colour on a bar's first, while the keys of its tracks, a beat each, fit in a track; the clicks are cues (below).
+    let first_bars = -1..bars as i64;
+    let lit: Vec<Value> = first_bars
+        .clone()
+        .flat_map(|bar| {
+            (0..bpb).map(move |beat| {
+                json!([
+                    bar * i64::from(bpb) + i64::from(beat),
+                    [at(SPACING * f64::from(beat)), 0]
+                ])
+            })
+        })
+        .collect();
+    if lit.len() <= MAX_TRACK_KEYS {
+        items.push(json!({"id": metronome::LIGHT, "content": metronome::light(bpb, true)}));
+        layout.insert(1, json!({"item": metronome::LIGHT}));
+        tracks.push(json!({
+            "clock": CLOCK, "item": metronome::LIGHT, "shape": "lit", "property": "move", "keys": lit, "ease": "step"
+        }));
+        if bpb > 1 {
+            let fill: Vec<Value> = first_bars
+                .flat_map(|bar| {
+                    let start = bar * i64::from(bpb);
+                    [json!([start, ROOT]), json!([start + 1, NOTE])]
+                })
+                .collect();
+            tracks.push(json!({
+                "clock": CLOCK, "item": metronome::LIGHT, "shape": "lit-dot", "property": "fill", "keys": fill,
+                "ease": "step"
+            }));
+        }
+    }
+    items.push(metronome::click(metronome::TICK, TICK_HZ, "Tick"));
+    items.push(metronome::click(ACCENT, ACCENT_HZ, "Accent"));
+
+    // The strip of every chord, and each part's own, shown while it loops, when all the board's drawings fit within
+    // the shapes and the points one document carries; past them, the song's strip alone, which shows while a part
+    // loops as well, the boxes after the part's last those of the chords after it in the song.
+    let song_strip = strip(&spans, bpb, left_handed);
+    let own: Vec<(String, u32, Value, Value)> = parts
+        .iter()
+        .filter(|_| looped)
+        .map(|(_, from, _, bars)| {
+            let spans = song.spans(bars.clone());
+            let id = format!("{STRIP}-{from}");
+            let track = strip_track(&id, &spans, *from);
+            (id, *from, strip(&spans, bpb, left_handed), track)
+        })
+        .collect();
+    let drawn = chart(song);
+    let (shapes, points) = items
+        .iter()
+        .map(|item| &item["content"])
+        .chain([&song_strip, &drawn.content])
+        .chain(own.iter().map(|(_, _, content, _)| content))
+        .filter_map(|content| content["shapes"].as_array())
+        .map(|shapes| counted(shapes))
+        .fold((0, 0), |(shapes, points), (more, more_points)| {
+            (shapes + more, points + more_points)
+        });
+    let own_strips = looped && shapes <= MAX_DRAW_SHAPES && points <= MAX_DRAW_POINTS;
+    let mut strip_item = json!({"id": STRIP, "content": song_strip});
+    if own_strips {
         strip_item["live"] = json!({"shown": {"not": picked}});
     }
     items.push(strip_item);
     layout.push(json!({"item": STRIP}));
     tracks.push(strip_track(STRIP, &spans, 0));
-    if looped {
-        for (_, from, _, bars) in &parts {
-            let own = song.spans(bars.clone());
-            let id = format!("{STRIP}-{from}");
-            items.push(json!({
-                "id": id,
-                "content": strip(&own, bpb, left_handed),
-                "live": {"shown": {"eq": [part(), from]}}
-            }));
+    if own_strips {
+        for (id, from, content, track) in own {
+            items.push(
+                json!({"id": id, "content": content, "live": {"shown": {"eq": [part(), from]}}}),
+            );
             layout.push(json!({"item": id}));
-            tracks.push(strip_track(&id, &own, *from));
+            tracks.push(track);
         }
     }
 
-    let (drawn, light, playhead) = chart(song);
-    items.push(json!({"id": CHART, "content": drawn}));
+    items.push(json!({"id": CHART, "content": drawn.content}));
     layout.push(json!({"item": CHART}));
     tracks.push(json!({
-        "clock": CLOCK, "item": CHART, "shape": "light", "property": "move", "keys": light, "ease": "step"
+        "clock": CLOCK, "item": CHART, "shape": "light", "property": "move", "keys": drawn.light, "ease": "step"
     }));
     tracks.push(json!({
-        "clock": CLOCK, "item": CHART, "shape": "playhead", "property": "move", "keys": playhead, "ease": "linear"
+        "clock": CLOCK, "item": CHART, "shape": "playhead", "property": "move", "keys": drawn.playhead,
+        "ease": "linear"
     }));
+    if !drawn.sheet.is_empty() {
+        tracks.push(json!({
+            "clock": CLOCK, "item": CHART, "shape": "sheet", "property": "move", "keys": drawn.sheet, "ease": "step"
+        }));
+    }
 
     // The cues that loop a part: at its end, back by its length while it is the part picked; for the part that ends
     // where the song does, at the song's start, which the clock's wrap runs, on by the part's start.
@@ -285,10 +385,18 @@ fn board(song: &Song, title: &str, left_handed: bool) -> (Value, Map<String, Val
             cues.push(json!({"at": beat, "do": [{"clock": CLOCK, "seek": {"choose": [picked, moved, NOWHERE]}}]}));
         }
     }
-    let mut song_clock = json!({"tempo": {"value": BPM}, "loop": [0, beats]});
-    if !cues.is_empty() {
-        song_clock["cues"] = json!(cues);
+    // The metronome's clicks, from the bar that counts in, so that they follow play, pause, a bar stepped, a part
+    // looped and the tempo: the accent on each bar's first beat, the tick on each of its others.
+    let every = i64::from(bpb);
+    cues.push(
+        json!({"every": bpb, "from": -every, "do": [{"sound": ACCENT, "transport": "play"}]}),
+    );
+    for beat in 1..every {
+        cues.push(json!({
+            "every": bpb, "from": beat - every, "do": [{"sound": metronome::TICK, "transport": "play"}]
+        }));
     }
+    let song_clock = json!({"tempo": {"value": BPM}, "loop": [0, beats], "cues": cues});
     // The bar the clock is in starts where its position less the part past the bar's start is. The arrows go to the
     // bar after it, a seek past the loop's end wrapping as the clock does, and to the bar before it, no lower than 0;
     // with a part picked, they wrap round the part: its start, and the bars from it, modulo its length.
@@ -420,28 +528,68 @@ fn strip_track(item: &str, spans: &[Span], start: u32) -> Value {
     json!({"clock": CLOCK, "item": item, "shape": "strip", "property": "move", "keys": keys, "ease": "in_out"})
 }
 
-/// The chart of `song`'s lines of bars, and the keys of the tracks that light the bar being played and move the
-/// playhead: each bar with its chords at their beats, their numerals under them when the song has a key, a tick a
-/// beat, and a part's name over its first line.
-fn chart(song: &Song) -> (Value, Vec<Value>, Vec<Value>) {
+/// A chart of a song's lines of bars, and the keys of its tracks.
+struct Chart {
+    /// The drawing.
+    content: Value,
+    /// The keys of the track that moves the light to the bar being played.
+    light: Vec<Value>,
+    /// The keys of the track that moves the playhead across the line being played.
+    playhead: Vec<Value>,
+    /// The keys of the track that moves the lines on, the line being played at the top, on a chart of more than
+    /// [`WINDOW`] lines; none on a shorter one, which shows them all.
+    sheet: Vec<Value>,
+}
+
+/// The chart of `song`'s lines of bars and the keys of its tracks: each bar with its chords at their beats, their
+/// numerals under them when the song has a key, a tick a beat, and a part's name over its first line; under the chords,
+/// the words sung over the line, each run at the beat it is sung from and clear of the run before it, the bars as wide
+/// as the words need for that ([`widened`]), a pickup ending where the line begins, and each verse numbered on a line
+/// of more than one. A chart of more than [`WINDOW`] lines
+/// shows that many: its lines are the group `sheet`, which moves up a line as each ends, while the light and the
+/// playhead keep to the top line.
+fn chart(song: &Song) -> Chart {
     let bpb = song.time.beats;
-    let beat = BAR / f64::from(bpb);
     let widest = song.lines.iter().map(|line| line.count).max().unwrap_or(1);
-    let mut shapes = vec![json!({"id": "light", "group": [
-        {"rect": [MARGIN, TOP + BARS_TOP, BAR, BARS_HEIGHT], "fill": NOTE, "opacity": 0.4}
-    ]})];
-    let (mut light, mut playhead) = (Vec::new(), Vec::new());
+    let bar_width = widened(song, widest);
+    let beat = bar_width / f64::from(bpb);
+    // The rows of words take the numerals' place on a song with no key, and go under them on one with a key, with
+    // room under the last for the beats' ticks; each line is as high as the one with the most rows, so that the light
+    // and the playhead fit every line.
+    let rows = song.sung.iter().map(Vec::len).max().unwrap_or(0);
+    let numerals = usize::from(song.key.is_some());
+    let more = if rows == 0 {
+        0.0
+    } else {
+        WORDS_ROW * (rows - 1 + numerals) as f64 + WORDS_ROOM
+    };
+    let (height, pitch) = (BARS_HEIGHT + more, LINE + more);
+    let words_at = NUMERAL_AT + WORDS_ROW * numerals as f64;
+    // Room left of the bars for the verses' numbers, and for the pickups, which end where their line begins.
+    let numbered = song.sung.iter().any(|verses| verses.len() > 1);
+    let pickup = song
+        .sung
+        .iter()
+        .flatten()
+        .map(|sung| wide(&sung.pickup))
+        .fold(0.0, f64::max);
+    let left = MARGIN
+        + if numbered { NUMBER_ROOM } else { 0.0 }
+        + if pickup > 0.0 { pickup + 4.0 } else { 0.0 };
+    let scrolls = song.lines.len() > WINDOW;
+    let mut lines = Vec::new();
+    let (mut light, mut playhead, mut sheet) = (Vec::new(), Vec::new(), Vec::new());
     for (row, line) in song.lines.iter().enumerate() {
-        let y = TOP + LINE * row as f64;
-        let (top, bottom) = (y + BARS_TOP, y + BARS_TOP + BARS_HEIGHT);
-        let right = MARGIN + BAR * line.count as f64;
-        shapes.push(json!({
-            "rect": [MARGIN, top, BAR * line.count as f64, BARS_HEIGHT], "stroke": LINES
+        let y = TOP + pitch * row as f64;
+        let (top, bottom) = (at(y + BARS_TOP), at(y + BARS_TOP + height));
+        let right = at(left + bar_width * line.count as f64);
+        lines.push(json!({
+            "rect": [at(left), top, at(bar_width * line.count as f64), at(height)], "stroke": LINES
         }));
         if line.count > 1 {
             let bar_lines: Vec<[f64; 2]> = (1..line.count)
                 .flat_map(|bar| {
-                    let x = MARGIN + BAR * bar as f64;
+                    let x = at(left + bar_width * bar as f64);
                     if bar % 2 == 1 {
                         [[x, top], [x, bottom]]
                     } else {
@@ -449,38 +597,40 @@ fn chart(song: &Song) -> (Value, Vec<Value>, Vec<Value>) {
                     }
                 })
                 .collect();
-            shapes.push(json!({"polyline": bar_lines, "stroke": LINES}));
+            lines.push(json!({"polyline": bar_lines, "stroke": LINES}));
         }
         if bpb > 1 {
-            let mut ticks = vec![[MARGIN, bottom]];
+            let mut ticks = vec![[at(left), bottom]];
             for bar in 0..line.count {
                 for tick in 1..bpb {
-                    let x = at(MARGIN + BAR * bar as f64 + beat * f64::from(tick));
-                    ticks.extend([[x, bottom], [x, bottom - TICK], [x, bottom]]);
+                    let x = at(left + bar_width * bar as f64 + beat * f64::from(tick));
+                    ticks.extend([[x, bottom], [x, at(bottom - TICK)], [x, bottom]]);
                 }
             }
             ticks.push([right, bottom]);
-            shapes.push(json!({"polyline": ticks, "stroke": LINES}));
+            lines.push(json!({"polyline": ticks, "stroke": LINES}));
         }
         if let Some(part) = song.parts.iter().find(|part| part.first == line.first) {
-            shapes.push(json!({
-                "text": part.name, "at": [MARGIN, y + 9.0], "size": 11, "align": "left"
+            lines.push(json!({
+                "text": part.name, "at": [at(left), at(y + 9.0)], "size": 11, "align": "left"
             }));
         }
         let (start, end) = (
             line.first as u32 * bpb,
             (line.first + line.count) as u32 * bpb,
         );
-        playhead.push(json!([start, [0, at(LINE * row as f64)]]));
-        playhead.push(json!([
-            end,
-            [at(BAR * line.count as f64), at(LINE * row as f64)]
-        ]));
+        // On a chart that moves its lines on, the line being played is the top one.
+        let down = if scrolls { 0.0 } else { at(pitch * row as f64) };
+        if scrolls {
+            sheet.push(json!([start, [0, at(-pitch * row as f64)]]));
+        }
+        playhead.push(json!([start, [0, down]]));
+        playhead.push(json!([end, [at(bar_width * line.count as f64), down]]));
         for column in 0..line.count {
             let index = line.first + column;
             light.push(json!([
                 index as u32 * bpb,
-                [at(BAR * column as f64), at(LINE * row as f64)]
+                [at(bar_width * column as f64), down]
             ]));
             // A name at the beat of each word of the bar that changes the chord, and at its first word's always, so
             // that a bar names what it starts with, even the chord held on from the bar before; a bar that begins
@@ -498,36 +648,112 @@ fn chart(song: &Song) -> (Value, Vec<Value>, Vec<Value>) {
                 let room = beat * f64::from(next - from) - 6.0;
                 let name = sound.name();
                 let size = (room / (0.62 * name.chars().count().max(1) as f64)).clamp(7.0, 13.0);
-                let x = at(MARGIN + BAR * column as f64 + beat * f64::from(*from) + 5.0);
-                shapes.push(json!({
+                let x = at(left + bar_width * column as f64 + beat * f64::from(*from) + 5.0);
+                lines.push(json!({
                     "text": name, "at": [x, at(y + NAME_AT)], "size": at(size), "align": "left"
                 }));
                 if let (Some(key), Sound::Chord(named)) = (&song.key, sound)
                     && let Some(chord) = &named.chord
                 {
-                    shapes.push(json!({
+                    lines.push(json!({
                         "text": key.numeral_of(chord), "at": [x, at(y + NUMERAL_AT)], "size": at(size.min(10.0)),
                         "align": "left", "fill": LINES, "opacity": 0.65
                     }));
                 }
             }
         }
+        let verses = &song.sung[row];
+        for (verse, sung) in verses.iter().enumerate() {
+            let middle = at(y + words_at + WORDS_ROW * verse as f64);
+            if verses.len() > 1 {
+                lines.push(json!({
+                    "text": (verse + 1).to_string(), "at": [MARGIN, middle], "size": 10, "align": "left",
+                    "fill": LINES
+                }));
+            }
+            if !sung.pickup.is_empty() {
+                lines.push(json!({
+                    "text": sung.pickup, "at": [at(left - 4.0), middle], "size": WORDS_SIZE, "align": "right"
+                }));
+            }
+            // Each run at its beat, or after the run before it where that one runs on past its beat.
+            let mut end = f64::NEG_INFINITY;
+            for (from, words) in &sung.words {
+                let x = (left + beat * f64::from(*from) + 5.0).max(end + WORDS_GAP);
+                lines.push(json!({
+                    "text": words, "at": [at(x), middle], "size": WORDS_SIZE, "align": "left"
+                }));
+                end = x + wide(words);
+            }
+        }
+    }
+    let mut shapes = vec![json!({"id": "light", "group": [
+        {"rect": [at(left), TOP + BARS_TOP, at(bar_width), at(height)], "fill": NOTE, "opacity": 0.4}
+    ]})];
+    if scrolls {
+        shapes.push(json!({"id": "sheet", "group": lines}));
+    } else {
+        shapes.extend(lines);
     }
     shapes.push(json!({"id": "playhead", "group": [
-        {"line": [MARGIN, TOP + BARS_TOP - 5.0, MARGIN, TOP + BARS_TOP + BARS_HEIGHT + 5.0], "stroke": ROOT,
+        {"line": [at(left), TOP + BARS_TOP - 5.0, at(left), at(TOP + BARS_TOP + height + 5.0)], "stroke": ROOT,
          "stroke_width": 2.5}
     ]}));
+    let shown = song.lines.len().min(WINDOW);
     let (width, height) = (
-        2.0 * MARGIN + BAR * widest as f64,
-        TOP + LINE * song.lines.len() as f64 + 2.0,
+        left + bar_width * widest as f64 + MARGIN,
+        TOP + pitch * shown as f64 + 2.0,
     );
     let content = json!({
         "kind": "draw",
-        "view": [0, 0, width, at(height)],
+        "view": [0, 0, at(width), at(height)],
         "size": [at(width * SCALE), at(height * SCALE)],
         "shapes": shapes,
     });
-    (content, light, playhead)
+    Chart {
+        content,
+        light,
+        playhead,
+        sheet,
+    }
+}
+
+/// A bar's width on `song`'s chart, whose widest line holds `widest` bars: [`BAR`], or as much wider, to a whole unit,
+/// as its words need for each run to start at its beat clear of the run before it and for a line's last run to end
+/// within the line, as a lead sheet spreads its bars under words sung fast. At most a line of [`MOST_PER_LINE`] bars of
+/// [`BAR`] is as wide as the widest line grows, so that the chart keeps to the width of the widest a song may have; past
+/// that a run starts after the run before it instead, off its beat.
+fn widened(song: &Song, widest: usize) -> f64 {
+    let bpb = f64::from(song.time.beats);
+    let most = BAR * MOST_PER_LINE as f64 / widest.max(1) as f64;
+    let needed = song
+        .lines
+        .iter()
+        .zip(&song.sung)
+        .flat_map(|(line, verses)| {
+            let end = bpb * line.count as f64;
+            verses.iter().flat_map(move |sung| {
+                sung.words
+                    .iter()
+                    .enumerate()
+                    .map(move |(run, (from, words))| {
+                        let (to, room) = sung
+                            .words
+                            .get(run + 1)
+                            .map_or((end, wide(words) + 5.0), |(next, _)| {
+                                (f64::from(*next), wide(words) + WORDS_GAP)
+                            });
+                        bpb * room / (to - f64::from(*from))
+                    })
+            })
+        })
+        .fold(BAR, f64::max);
+    needed.min(most).max(BAR).ceil()
+}
+
+/// About how wide `words` are drawn on the chart, at [`WORDS_SIZE`].
+fn wide(words: &str) -> f64 {
+    words.chars().count() as f64 * WORD_WIDTH * WORDS_SIZE
 }
 
 #[cfg(test)]
@@ -539,7 +765,7 @@ mod tests {
         MAX_DRAW_SHAPES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES,
     };
 
-    use super::super::song::{MOST_CHANGES, MOST_LINES, MOST_PER_LINE};
+    use super::super::song::{MOST_CHANGES, MOST_LINES, MOST_PARTS};
 
     use super::super::counted;
     use super::*;
@@ -696,11 +922,17 @@ mod tests {
             .iter()
             .map(|item| &item["id"])
             .collect();
-        assert_eq!(ids, ["play", "top", "tempo", "chords", "bars"]);
+        assert_eq!(
+            ids,
+            [
+                "play", "top", "tempo", "light", "tick", "accent", "chords", "bars"
+            ]
+        );
         assert_eq!(
             document["layout"],
             json!({"column": [
                 {"row": [{"item": "play", "weight": 2}, {"item": "top"}, {"item": "tempo", "weight": 2}]},
+                {"item": "light"},
                 {"item": "chords"},
                 {"item": "bars"}
             ]})
@@ -717,7 +949,12 @@ mod tests {
         assert_eq!(document["state"], json!({"bpm": 90, "part": -1}));
         assert_eq!(
             document["clocks"],
-            json!({"song": {"tempo": {"value": "bpm"}, "loop": [0, 48]}})
+            json!({"song": {"tempo": {"value": "bpm"}, "loop": [0, 48], "cues": [
+                {"every": 4, "from": -4, "do": [{"sound": "accent", "transport": "play"}]},
+                {"every": 4, "from": -3, "do": [{"sound": "tick", "transport": "play"}]},
+                {"every": 4, "from": -2, "do": [{"sound": "tick", "transport": "play"}]},
+                {"every": 4, "from": -1, "do": [{"sound": "tick", "transport": "play"}]}
+            ]}})
         );
         assert!(document.get("when").is_none());
         assert!(item(document, "chords").get("live").is_none());
@@ -726,6 +963,7 @@ mod tests {
         // back, no lower than 0, or a bar on, or change the tempo by 5 within the slider's range.
         let top = &item(document, "top")["do"];
         assert_eq!(top[0]["transport"], "play");
+        assert_eq!(top[1], json!({"sound": "accent", "transport": "play"}));
         assert_eq!(seeks(&top[0], -1.0, 30.0), Some(-4.0));
         let bound = &document["keys"];
         assert_eq!(bound["Enter"], *top);
@@ -930,6 +1168,9 @@ mod tests {
                 "top",
                 "tempo",
                 "loop",
+                "light",
+                "tick",
+                "accent",
                 "chords",
                 "chords-0",
                 "chords-32",
@@ -981,9 +1222,10 @@ mod tests {
         );
 
         // The cues: at the verse's end, back by its 32 beats while it is picked; at the song's start, which the
-        // clock's wrap runs, on to the turnaround's start while it is picked, the overshoot kept; else no seek.
+        // clock's wrap runs, on to the turnaround's start while it is picked, the overshoot kept; else no seek. The
+        // metronome's 4 follow them.
         let cues = document["clocks"]["song"]["cues"].as_array().unwrap();
-        assert_eq!(cues.len(), 2);
+        assert_eq!(cues.len(), 2 + 4);
         assert_eq!((&cues[0]["at"], &cues[1]["at"]), (&json!(32), &json!(0)));
         let verse = &cues[0]["do"][0];
         assert_eq!(seeks(verse, 0.0, 32.25), Some(0.25));
@@ -1025,7 +1267,8 @@ mod tests {
             assert_eq!(seeks(left, stale, 2.0), Some(0.0), "{stale}");
             assert_eq!(seeks(left, stale, 13.5), Some(8.0), "{stale}");
             assert!(shown("chords", stale), "{stale}");
-            for cue in cues {
+            // The parts' cues; the metronome's play a click and seek nothing.
+            for cue in &cues[..2] {
                 assert_eq!(seeks(&cue["do"][0], stale, 32.25), None, "{stale}");
             }
         }
@@ -1171,20 +1414,26 @@ mod tests {
     fn the_light_and_the_playhead_follow_lines_of_one_bar_and_of_eight() {
         let nine = "A | D | E | A | D | E | A | D | E";
         let one = written(&["song", nine, "--per-line", "1"]);
+        // Nine lines are past the window of 6: the light and the playhead keep to the top line, and the lines move
+        // up one as each ends.
         let lit: Vec<(f64, [f64; 2])> = (0..9)
-            .map(|bar| (4.0 * f64::from(bar), [0.0, 66.0 * f64::from(bar)]))
+            .map(|bar| (4.0 * f64::from(bar), [0.0, 0.0]))
             .collect();
         assert_eq!(keys(track(&one.document, "bars", "light")), lit);
         let crossed: Vec<(f64, [f64; 2])> = (0..9)
             .flat_map(|bar| {
-                let (from, y) = (4.0 * f64::from(bar), 66.0 * f64::from(bar));
-                [(from, [0.0, y]), (from + 4.0, [144.0, y])]
+                let from = 4.0 * f64::from(bar);
+                [(from, [0.0, 0.0]), (from + 4.0, [144.0, 0.0])]
             })
             .collect();
         assert_eq!(keys(track(&one.document, "bars", "playhead")), crossed);
+        let moved: Vec<(f64, [f64; 2])> = (0..9)
+            .map(|bar| (4.0 * f64::from(bar), [0.0, -66.0 * f64::from(bar)]))
+            .collect();
+        assert_eq!(keys(track(&one.document, "bars", "sheet")), moved);
         assert_eq!(
             item(&one.document, "bars")["content"]["view"],
-            json!([0, 0, 164.0, 600.0])
+            json!([0, 0, 164.0, 402.0])
         );
 
         let eight = written(&["song", nine, "--per-line", "8"]);
@@ -1242,6 +1491,9 @@ mod tests {
 
     #[test]
     fn a_song_at_every_limit_reads_within_the_shapes_one_document_carries() {
+        // The most a song holds with each part's own strip.
+        const LINES: usize = 20;
+        const CHANGES: usize = 100;
         // 20 lines of 8 bars of 16 beats; 100 changes of chord, each in a bar's middle so that the chart names it,
         // none at a part's start, so that each part's strip begins with a chord held from before; six chords whose
         // boxes fret all six strings under a barre, the most a box draws. With an intro line before the first part,
@@ -1251,13 +1503,13 @@ mod tests {
         for intro in [true, false] {
             let mut text = String::from("key: F\ntime: 16/16\n");
             let (mut changes, mut now) = (0, 0);
-            for line in 0..MOST_LINES {
+            for line in 0..LINES {
                 if line > 0 || !intro {
                     text.push_str(&format!("[Part {}]\n", line + 1));
                 }
                 for _ in 0..MOST_PER_LINE {
                     let here = chords[now];
-                    if (line > 0 || !intro) && changes < MOST_CHANGES - 1 {
+                    if (line > 0 || !intro) && changes < CHANGES - 1 {
                         now = (now + 1) % chords.len();
                         changes += 1;
                         text.push_str(&format!("| {here} . {} . ", chords[now]));
@@ -1273,10 +1525,7 @@ mod tests {
             let parts = if intro { 19 } else { 20 };
 
             assert_eq!(written.adds["bars"], 160);
-            assert_eq!(
-                written.adds["chords"].as_array().unwrap().len(),
-                MOST_CHANGES
-            );
+            assert_eq!(written.adds["chords"].as_array().unwrap().len(), CHANGES);
             assert_eq!(written.adds["parts"].as_array().unwrap().len(), parts);
             let items = document["items"].as_array().unwrap();
             assert!(items.len() <= MAX_BOARD_ITEMS);
@@ -1308,12 +1557,12 @@ mod tests {
                 shapes <= MAX_DRAW_SHAPES && points <= MAX_DRAW_POINTS,
                 "{shapes} {points}"
             );
-            // The chart at its full size: its view at 1.5 points a unit, within the 2,048 a drawing is held to.
+            // The chart shows 6 of its 20 lines, at 1.5 points a unit, within the 2,048 a drawing is held to.
             let chart = &item(document, "bars")["content"];
             let drawn = counted(chart["shapes"].as_array().unwrap());
             let (view, size) = (&chart["view"], &chart["size"]);
-            assert_eq!(view, &json!([0, 0, 1172.0, 1326.0]));
-            assert_eq!(size, &json!([1758.0, 1989.0]));
+            assert_eq!(view, &json!([0, 0, 1172.0, 402.0]));
+            assert_eq!(size, &json!([1758.0, 603.0]));
             assert!(size[0].as_f64().unwrap().max(size[1].as_f64().unwrap()) <= 2048.0);
 
             // Every other cap: the tracks and their keys, the cues, and the expressions, each and together.
@@ -1327,7 +1576,8 @@ mod tests {
             let all_keys: usize = track_keys.iter().sum();
             assert!(all_keys <= MAX_BOARD_TRACK_KEYS);
             let cues = document["clocks"]["song"]["cues"].as_array().unwrap().len();
-            assert_eq!(cues, parts);
+            // A cue for each part, and the metronome's: the accent and the 15 ticks of a bar of 16 beats.
+            assert_eq!(cues, parts + 16);
             assert!(cues <= MAX_CUES);
             let (mut nodes, mut most, mut deepest) = (0, 0, 0);
             for expression in expressions(document) {
@@ -1429,5 +1679,219 @@ mod tests {
         // No chord is a box of its own words.
         let rest = &item(&right.document, "chords")["content"]["shapes"][0]["group"][1]["group"];
         assert_eq!(rest[0]["text"], "N.C.");
+    }
+
+    #[test]
+    fn a_song_with_words_draws_them_under_their_chords_its_pickup_before_the_line_and_its_verses_numbered()
+     {
+        let dir = TestDir::new("progression-words");
+        let text = "[Verse]\n| G C | D |\n> Oh | the river / runs to | sea\n> | / / / and | home\n";
+        let written = from_file(&dir, text, &[]);
+        let chart = &item(&written.document, "bars")["content"];
+        let shapes = chart["shapes"].as_array().unwrap();
+        let text_at = |words: &str| {
+            let shape = shapes
+                .iter()
+                .find(|shape| shape["text"] == words)
+                .unwrap_or_else(|| panic!("no `{words}`"));
+            (shape["at"].clone(), shape["align"].clone())
+        };
+        // Two verses: their numbers, then room for the pickup, which ends 4 before the bars; each run 5 past its beat,
+        // under the chords' names, the second verse a row lower.
+        let left = 10.0 + 14.0 + 2.0 * 0.55 * 12.0 + 4.0;
+        let place = |x: f64, y: f64, align: &str| (json!([at(x), y]), json!(align));
+        assert_eq!(text_at("1"), place(10.0, 53.0, "left"));
+        assert_eq!(text_at("2"), place(10.0, 70.0, "left"));
+        assert_eq!(text_at("Oh"), place(left - 4.0, 53.0, "right"));
+        assert_eq!(text_at("G"), place(left + 5.0, 35.0, "left"));
+        assert_eq!(text_at("C"), place(left + 77.0, 35.0, "left"));
+        assert_eq!(text_at("the river"), place(left + 5.0, 53.0, "left"));
+        assert_eq!(text_at("runs to"), place(left + 77.0, 53.0, "left"));
+        assert_eq!(text_at("sea"), place(left + 149.0, 53.0, "left"));
+        assert_eq!(text_at("and"), place(left + 113.0, 70.0, "left"));
+        assert_eq!(text_at("home"), place(left + 149.0, 70.0, "left"));
+        // The line is a row taller for its second verse, with room under it that keeps the beats' ticks clear of the
+        // words, and the chart shows it whole.
+        assert_eq!(shapes[1]["rect"], json!([at(left), 22.0, 288.0, 65.0]));
+        assert_eq!(chart["view"], json!([0, 0, at(left + 298.0), 95.0]));
+        let tracks = written.document["tracks"].as_array().unwrap();
+        assert!(!tracks.iter().any(|track| track["shape"] == "sheet"));
+
+        // A run that would run on past the next beat widens the bars, to a whole unit, so that the next starts at its
+        // beat: 19 characters and the gap over half a bar make a bar 263 wide, the light, the playhead and the view
+        // with it.
+        let long = from_file(&dir, "| G C |\n> | a long run of words / on |\n", &[]);
+        let chart = &item(&long.document, "bars")["content"];
+        let x_of = |chart: &Value, words: &str| {
+            let shapes = chart["shapes"].as_array().unwrap();
+            shapes.iter().find(|shape| shape["text"] == words).unwrap()["at"][0]
+                .as_f64()
+                .unwrap()
+        };
+        assert_eq!(x_of(chart, "a long run of words"), 15.0);
+        assert_eq!(x_of(chart, "on"), 10.0 + 263.0 / 2.0 + 5.0);
+        assert_eq!(x_of(chart, "C"), 10.0 + 263.0 / 2.0 + 5.0);
+        assert_eq!(chart["shapes"][0]["group"][0]["rect"][2], 263.0);
+        assert_eq!(chart["view"], json!([0, 0, 283.0, 78.0]));
+        assert_eq!(
+            keys(track(&long.document, "bars", "playhead")),
+            [(0.0, [0.0, 0.0]), (4.0, [263.0, 0.0])]
+        );
+
+        // A line of 8 bars is as wide as a line may be: its bars keep their width, and such a run pushes the next run
+        // on, clear of it, past its beat.
+        let widest = from_file(
+            &dir,
+            "| G C | D | D | D | D | D | D | D |\n> | a long run of words / on |\n",
+            &[],
+        );
+        let chart = &item(&widest.document, "bars")["content"];
+        assert_eq!(x_of(chart, "a long run of words"), 15.0);
+        assert_eq!(x_of(chart, "on"), at(15.0 + 19.0 * 0.55 * 12.0 + 6.0));
+        assert_eq!(chart["view"][2], 10.0 + 8.0 * 144.0 + 10.0);
+    }
+
+    #[test]
+    fn the_metronome_clicks_on_the_songs_clock_from_the_count_in_and_lights_the_beat() {
+        let written = written(&["song", "A | D", "--time", "3/4"]);
+        let document = &written.document;
+        assert_eq!(
+            document["clocks"]["song"]["cues"],
+            json!([
+                {"every": 3, "from": -3, "do": [{"sound": "accent", "transport": "play"}]},
+                {"every": 3, "from": -2, "do": [{"sound": "tick", "transport": "play"}]},
+                {"every": 3, "from": -1, "do": [{"sound": "tick", "transport": "play"}]}
+            ])
+        );
+        assert_eq!(
+            item(document, "tick")["content"]["tone"],
+            json!({"shape": "click", "hz": 2000.0})
+        );
+        assert_eq!(item(document, "accent")["live"], json!({"shown": false}));
+        // The lit dot steps a beat at a time from the bar that counts in, in the accent's colour on each bar's first.
+        let stepped: Vec<(f64, [f64; 2])> = (-3..6)
+            .map(|beat: i32| (f64::from(beat), [40.0 * f64::from(beat.rem_euclid(3)), 0.0]))
+            .collect();
+        assert_eq!(keys(track(document, "light", "lit")), stepped);
+        assert_eq!(
+            track(document, "light", "lit-dot")["keys"],
+            json!([
+                [-3, ROOT],
+                [-2, NOTE],
+                [0, ROOT],
+                [1, NOTE],
+                [3, ROOT],
+                [4, NOTE]
+            ])
+        );
+        // From the top and Enter play the count-in's first accent, which allows sound on the board.
+        assert_eq!(
+            item(document, "top")["do"][1],
+            json!({"sound": "accent", "transport": "play"})
+        );
+        assert_eq!(document["keys"]["Enter"], item(document, "top")["do"]);
+    }
+
+    #[test]
+    fn a_whole_song_at_every_limit_reads_within_the_shapes_one_document_carries() {
+        // 64 lines of 8 bars of 16 beats in 20 parts, 200 changes of chord whose boxes fret all six strings under a
+        // barre, and 1,000 runs of words, two a bar: each part's own strip would pass the shapes, so that the song's
+        // shows alone, and the beat light's keys a track's, so that the clicks go without it.
+        let chords = ["F", "F#", "G#", "Fm", "F#m", "G#m"];
+        let mut text = String::from("key: F\ntime: 16/16\n");
+        let (mut changes, mut now) = (0, 0);
+        for line in 0..MOST_LINES {
+            if line % 3 == 0 && line / 3 < MOST_PARTS {
+                text.push_str(&format!("[Part {}]\n", line / 3 + 1));
+            }
+            for _ in 0..MOST_PER_LINE {
+                let here = chords[now];
+                if changes < MOST_CHANGES - 1 {
+                    now = (now + 1) % chords.len();
+                    changes += 1;
+                    text.push_str(&format!("| {here} . {} . ", chords[now]));
+                } else {
+                    text.push_str(&format!("| {here} "));
+                }
+            }
+            text.push_str("|\n");
+            let sung = match line {
+                0..62 => 8,
+                62 => 4,
+                _ => 0,
+            };
+            if sung > 0 {
+                text.push_str(&format!(">{}\n", " | la la / la la".repeat(sung)));
+            }
+        }
+        let dir = TestDir::new("progression-whole-song");
+        let written = from_file(&dir, &text, &[]);
+        let document = &written.document;
+        assert_eq!(written.adds["bars"], 512);
+        assert_eq!(
+            written.adds["chords"].as_array().unwrap().len(),
+            MOST_CHANGES
+        );
+        assert_eq!(written.adds["parts"].as_array().unwrap().len(), MOST_PARTS);
+        let items = document["items"].as_array().unwrap();
+        assert!(items.len() <= MAX_BOARD_ITEMS);
+        let ids: Vec<&str> = items
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect();
+        assert!(!ids.iter().any(|id| id.starts_with("chords-")), "{ids:?}");
+        assert!(!ids.contains(&"light"), "{ids:?}");
+        assert!(ids.contains(&"tick") && ids.contains(&"accent"), "{ids:?}");
+        assert!(item(document, "chords").get("live").is_none());
+        let (shapes, points) = items
+            .iter()
+            .filter(|item| item["content"]["kind"] == "draw")
+            .map(|item| counted(item["content"]["shapes"].as_array().unwrap()))
+            .fold((0, 0), |(shapes, points), (more, more_points)| {
+                (shapes + more, points + more_points)
+            });
+        assert!(
+            shapes <= MAX_DRAW_SHAPES && points <= MAX_DRAW_POINTS,
+            "{shapes} {points}"
+        );
+        // The chart shows 6 of its 64 lines, each a row taller for its words under the numerals, and the room under
+        // them.
+        let chart = &item(document, "bars")["content"];
+        assert_eq!(chart["view"], json!([0, 0, 1172.0, 540.0]));
+        assert_eq!(chart["size"], json!([1758.0, 810.0]));
+        assert_eq!(
+            track(document, "bars", "sheet")["keys"]
+                .as_array()
+                .unwrap()
+                .len(),
+            MOST_LINES
+        );
+
+        let tracks = document["tracks"].as_array().unwrap();
+        let track_keys: Vec<usize> = tracks
+            .iter()
+            .map(|track| track["keys"].as_array().unwrap().len())
+            .collect();
+        assert!(tracks.len() <= MAX_TRACKS);
+        assert!(track_keys.iter().all(|keys| *keys <= MAX_TRACK_KEYS));
+        let all_keys: usize = track_keys.iter().sum();
+        assert!(all_keys <= MAX_BOARD_TRACK_KEYS);
+        let cues = document["clocks"]["song"]["cues"].as_array().unwrap().len();
+        assert_eq!(cues, MOST_PARTS + 16);
+        let (mut nodes, mut most, mut deepest) = (0, 0, 0);
+        for expression in expressions(document) {
+            let read: Expression = serde_json::from_value(expression.clone()).unwrap();
+            nodes += read.nodes();
+            most = most.max(read.nodes());
+            deepest = deepest.max(read.depth());
+        }
+        assert!(most <= MAX_EXPRESSION_NODES && deepest <= MAX_EXPRESSION_DEPTH);
+        assert!(nodes <= MAX_BOARD_EXPRESSION_NODES);
+        eprintln!(
+            "the whole song: {shapes} shapes and {points} points; {} tracks of {all_keys} keys; {cues} cues; the \
+             largest expression {most} nodes, {nodes} in all; {} items",
+            tracks.len(),
+            items.len()
+        );
     }
 }

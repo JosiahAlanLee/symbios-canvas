@@ -595,20 +595,42 @@ holding the chord before (`| C . . G |`), or as many chords as divide it evenly 
 before and `N.C.` is no chord. With a key, a numeral stands for a chord, uppercase major and lowercase minor, with `b`
 or `#` before it and the quality after it, so that I7 IV7 V7 in A are A7 D7 E7; in a minor key III, VI and VII are the
 natural minor's, with a `b` or without (C, F and G in A minor), and vii° stands on the raised seventh (G#dim). After a
-numeral, a bass is a degree of the key, IV/6 being D/F# in A, so that `--key` moves the whole song. A board shows at
-most 20 lines of up to 8 bars, and 100 changes of chord.
+numeral, a bass is a degree of the key, IV/6 being D/F# in A, so that `--key` moves the whole song.
+
+Under a line of bars, a `>` line gives the words sung over it, its bars between `|` as the line's are:
+
+```text
+[Verse]
+| Am | C | Am | C |
+> Here we | sing a / line of | words / on the | beat |
+> And the | second / verse goes | under / the | first |
+```
+
+A bar's words are divided with `/` into as many places as divide the bar evenly, so that each place starts on a beat:
+two in 4/4 start on beats 1 and 3, and an empty place sings nothing new. The words before the first `|` are sung before
+the line's first beat and drawn left of it. Up to 4 `>` lines under one line of bars are the verses sung over it,
+numbered, one under another. The chart draws each run of words under its beat, and widens its bars where words sung fast
+need the room, up to the width of a line of 8 bars; past that, a run too long for its place pushes the next one right. A
+song's lyrics belong to its writers: keep them in the person's own files, never in a repo. A song holds at most 64 lines
+of up to 8 bars, 200 changes of chord, 20 parts and 1,000 runs of words.
 
 The person plays and pauses it with the transport or Space, goes from the top with one bar to count in with its button
 or Enter, sets the tempo with the slider or ArrowUp and ArrowDown, steps a bar with ArrowLeft and ArrowRight, and, on a
-song of two parts or more, loops one with the `loop` choice, round which the arrows then wrap. A strip shows the chord
-being played in a frame and the next three, and eases on as each change comes; the chart below lights the bar being
-played, and a playhead crosses it. The board's clock is `song`, and its state holds `bpm`, the tempo, and `part`: -1 for
-the whole song, or the beat the part looped starts at. `canvas state get blues` shows both and where the clock stands;
-`canvas state set blues bpm=100` sets the tempo, and `part=32` loops the part that starts at beat 32, as the person's
-pick does. The answer gives `beats_per_bar`, the `parts` with the beats each goes `from` and `to`, and the `chords` with
-theirs, so that `canvas snapshot blues --out bars.png --at 0 --at 16 --at 32` shows the board at bars 1, 5 and 9 without
-moving what the person sees. The same command again keeps the person's tempo, part and clock: `--tempo` gives a new
-board its tempo, and `state set` changes it on a board in use.
+song of two parts or more, loops one with the `loop` choice, round which the arrows then wrap. A metronome clicks each
+beat on the song's clock from the bar that counts in, the bar's first higher, so that it follows all of these, and a
+light under the transport steps onto the beat, on a song of at most 1,000 beats with that bar. From the top sounds the
+first click itself, and so allows sound on the board; Space plays silently until sound is allowed there, so tell the
+person to press From the top. A strip shows the chord being played in a frame and the next three, and eases on as each
+change comes, and while a part loops, a strip of that part's own chords, if all the board's drawings fit within what one
+document carries. The chart below lights the bar being played, and a playhead crosses it; a chart of more than 6 lines
+shows 6, the line being played at the top, and moves on a line as each ends. The board's clock is `song`, and its state
+holds `bpm`, the tempo, and `part`: -1 for the whole song, or the beat the part looped starts at.
+`canvas state get blues` shows both and where the clock stands; `canvas state set blues bpm=100` sets the tempo, and
+`part=32` loops the part that starts at beat 32, as the person's pick does. The answer gives `beats_per_bar`, the
+`parts` with the beats each goes `from` and `to`, and the `chords` with theirs, so that
+`canvas snapshot blues --out bars.png --at 0 --at 16 --at 32` shows the board at bars 1, 5 and 9 without moving what the
+person sees. The same command again keeps the person's tempo, part and clock: `--tempo` gives a new board its tempo, and
+`state set` changes it on a board in use.
 
 `canvas guitar metronome --tempo 90 --beats 4 --show` writes a metronome on the board `metronome`, or the one `--board`
 names: a dot for each beat of the bar, the bar's first ringed in orange, and a light that steps onto the beat the clock

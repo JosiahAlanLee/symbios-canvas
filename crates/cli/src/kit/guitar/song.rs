@@ -5,24 +5,38 @@
 //! many chords as divide the bar evenly, two in 4/4; `%` repeats the bar before, and `N.C.` is no chord. A chord is
 //! written by its name, as `canvas guitar chord` reads one, or, with a key, by its Roman numeral ([`Numeral`]). Every
 //! word is read before anything is written, and a word the kit cannot read, a bar that does not divide, and a song past
-//! a limit ([`MOST_LINES`] of at most [`MOST_PER_LINE`] bars, [`MOST_CHANGES`]) are refused with
-//! [`Code::BadArguments`] at that word or that line, with a hint.
+//! a limit ([`MOST_LINES`] of at most [`MOST_PER_LINE`] bars, [`MOST_CHANGES`], [`MOST_PARTS`], [`MOST_ROWS`],
+//! [`MOST_WORDS`]) are refused with [`Code::BadArguments`] at that word or that line, with a hint.
+//!
+//! A song file may give the words sung over a line of bars: a `>` line under it, its bars between `|` as the line's
+//! are, each bar's words divided with `/` into as many places as divide the bar evenly, so that each place starts on a
+//! beat, and the words before its first `|` sung before the line's first beat ([`Sung`]). More `>` lines under one line
+//! of bars are the verses sung over it, one under another.
 
 use std::ops::Range;
 
-use symbios_canvas_protocol::{Code, Failure};
+use symbios_canvas_protocol::{Code, Failure, MAX_LABEL_BYTES};
 
 use super::chord::{self, Named};
 use super::circle::too_many_accidentals;
 use super::theory::{Key, Numeral};
 
-/// The most lines of bars a song holds, so that the board's chart is drawn at its full size: 20 lines are 1,989
-/// points high, under the 2,048 a drawing is held to. A part starts a line, so that a song holds at most as many
-/// parts, and its bars are at most this many lines of [`MOST_PER_LINE`].
-pub const MOST_LINES: usize = 20;
+/// The most lines of bars a song holds, 512 bars of [`MOST_PER_LINE`]: a chart of more lines than its window shows
+/// moves on a line as each ends ([`super::progression`]), so that a whole song's lines need not fit one drawing.
+pub const MOST_LINES: usize = 64;
 
 /// The most changes of chord a song holds, over all its bars: the boxes of its strip.
-pub const MOST_CHANGES: usize = 100;
+pub const MOST_CHANGES: usize = 200;
+
+/// The most parts a song holds, so that the expressions that loop a part, which name each part, keep within their
+/// nodes.
+pub const MOST_PARTS: usize = 20;
+
+/// The most rows of words a line of bars holds: the verses sung over the same bars, one under another.
+pub const MOST_ROWS: usize = 4;
+
+/// The most runs of words a song holds, its pickups among them: each is a text on the board's chart.
+pub const MOST_WORDS: usize = 1_000;
 
 /// The most bars a line of the board holds, so that the chart is drawn at its full size: 8 bars are 1,758 points
 /// wide.
@@ -59,8 +73,13 @@ const NUMERAL_HINT: &str = "with a key, a numeral stands for a chord: I to VII, 
 
 /// How to write a song file, as a hint says it.
 const FILE_HINT: &str = "a song file holds a head of `title:`, `key:`, `tempo:` and `time:` lines, `[Name]` lines that \
-                         start a part, `#` lines of comments, and lines of bars between |, such as | A7 | D7 | A7 | \
-                         A7 |";
+                         start a part, `#` lines of comments, lines of bars between |, such as | A7 | D7 | A7 | A7 |, \
+                         and under a line of bars `>` lines of the words sung over it, | between their bars";
+
+/// How to write a line of words, as a hint says it.
+const WORDS_HINT: &str = "write a line's words as its bars, | between them, each bar's divided with / into as many \
+                          places as divide it evenly, such as > Here we | sing a / line of words | in 4/4; the \
+                          words before the first | are sung before the line's first beat";
 
 /// A song's time: beats a bar, and the note a beat is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +153,15 @@ pub struct Line {
     pub count: usize,
 }
 
+/// A row of words sung over a line of bars, as a `>` line under it gives them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sung {
+    /// The words sung just before the line's first beat, at the end of the line before; empty for none.
+    pub pickup: String,
+    /// Its runs of words, each with the beat it is sung from, counted from the line's first beat, in order.
+    pub words: Vec<(u32, String)>,
+}
+
 /// A part of a song, `[Name]` in its file: its name and its bars, which start a line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
@@ -171,6 +199,9 @@ pub struct Song {
     pub bars: Vec<Bar>,
     /// The board's lines of bars, in order, every bar in one.
     pub lines: Vec<Line>,
+    /// The words sung over each of its lines, in the lines' order: the rows the `>` lines under it give, none for a
+    /// line without.
+    pub sung: Vec<Vec<Sung>>,
     /// Its parts, in order; none when its bars come as one argument or its file names none.
     pub parts: Vec<Part>,
 }
@@ -264,8 +295,7 @@ fn too_long(lines: usize, bars: usize, given: bool) -> Failure {
     };
     wrong(
         format!(
-            "a progression holds at most {MOST_LINES} lines of bars, so that its chart is drawn at its full size, \
-             and this song takes {lines}"
+            "a progression holds at most {MOST_LINES} lines of bars, and this song takes {lines}"
         ),
         hint,
     )
@@ -331,6 +361,8 @@ impl Song {
         // Each line's bars, as indices into `written`, and the parts, each with its first line.
         let mut lines: Vec<Range<usize>> = Vec::new();
         let mut parts: Vec<(String, usize, String)> = Vec::new();
+        // Each `>` line: the line of bars it is under, its words after its `>`, and its place.
+        let mut said_words: Vec<(usize, &str, String)> = Vec::new();
         match source {
             Source::Bars(text) => {
                 for (index, bar) in text
@@ -373,6 +405,8 @@ impl Song {
                         "leave out --per-line, or break the file's lines where the board's should break",
                     ));
                 }
+                // The line of bars a `>` line here would be under: the last one, until a part or a head comes.
+                let mut under = None;
                 for (number, line) in text
                     .lines()
                     .enumerate()
@@ -381,6 +415,19 @@ impl Song {
                     let trimmed = line.trim().trim_start_matches('\u{feff}').trim();
                     let place = format!("{path}, line {number}");
                     if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    if let Some(words) = trimmed.strip_prefix('>') {
+                        let Some(line) = under else {
+                            return Err(wrong(
+                                format!(
+                                    "{place}: a `>` line gives the words sung over the line of bars above it, and \
+                                     none is"
+                                ),
+                                "put a line's words right under its line of bars, after its other `>` lines",
+                            ));
+                        };
+                        said_words.push((line, words, place));
                         continue;
                     }
                     if let Some(name) = trimmed.strip_prefix('[') {
@@ -410,6 +457,7 @@ impl Song {
                             ));
                         };
                         parts.push((name.to_owned(), lines.len(), place));
+                        under = None;
                         continue;
                     }
                     if !trimmed.contains('|') {
@@ -441,6 +489,7 @@ impl Song {
                             ));
                         }
                         head[which] = Some((value.trim().to_owned(), place));
+                        under = None;
                         continue;
                     }
                     let first = written.len();
@@ -466,6 +515,9 @@ impl Song {
                     }
                     if written.len() > first {
                         lines.push(first..written.len());
+                        under = Some(lines.len() - 1);
+                    } else {
+                        under = None;
                     }
                 }
             }
@@ -485,6 +537,9 @@ impl Song {
                 written.len(),
                 matches!(source, Source::Bars(_)),
             ));
+        }
+        if parts.len() > MOST_PARTS {
+            return Err(too_much("parts", MOST_PARTS, parts.len()));
         }
         let [title, head_key, head_tempo, head_time] = head;
         let key = match (said.key, &head_key) {
@@ -517,6 +572,29 @@ impl Song {
             }
             bars.push(read);
         }
+        let mut sung: Vec<Vec<Sung>> = vec![Vec::new(); lines.len()];
+        let mut runs = 0;
+        for (line, words, place) in &said_words {
+            if sung[*line].len() == MOST_ROWS {
+                return Err(wrong(
+                    format!(
+                        "{place}: the line of bars above it has {MOST_ROWS} rows of words already, the most a line \
+                         holds"
+                    ),
+                    format!(
+                        "give a line at most {MOST_ROWS} rows of words, or write its other verses out as lines of \
+                         their own"
+                    ),
+                ));
+            }
+            let row = self::sung(words, lines[*line].len(), time)
+                .map_err(|failure| at(place, failure))?;
+            runs += row.words.len() + usize::from(!row.pickup.is_empty());
+            sung[*line].push(row);
+        }
+        if runs > MOST_WORDS {
+            return Err(too_much("runs of words", MOST_WORDS, runs));
+        }
         let mut song = Self {
             title: title.map(|(title, _)| title),
             key,
@@ -530,6 +608,7 @@ impl Song {
                     count: line.len(),
                 })
                 .collect(),
+            sung,
             parts: Vec::new(),
         };
         for (index, (name, line, place)) in parts.iter().enumerate() {
@@ -641,6 +720,68 @@ fn bar(text: &str, time: Time, key: Option<&Key>, before: Option<&Bar>) -> Resul
         })
         .collect();
     Ok(Bar { slots })
+}
+
+/// The row of words `text` gives, a `>` line's after its `>`, over a line of `bars` bars in `time`; or why it is
+/// none.
+fn sung(text: &str, bars: usize, time: Time) -> Result<Sung, Failure> {
+    let mut pieces = text.split('|');
+    let pickup = tidy(pieces.next().unwrap_or_default());
+    let mut pieces: Vec<&str> = pieces.collect();
+    // A closing `|` leaves nothing after it.
+    if pieces.last().is_some_and(|piece| piece.trim().is_empty()) {
+        pieces.pop();
+    }
+    if pieces.len() > bars {
+        return Err(wrong(
+            format!(
+                "its words take {} bars, and the line of bars above it holds {bars}",
+                pieces.len()
+            ),
+            WORDS_HINT,
+        ));
+    }
+    let mut words = Vec::new();
+    for (bar, piece) in pieces.iter().enumerate() {
+        let places: Vec<&str> = piece.split('/').collect();
+        let count = places.len() as u32;
+        if !time.beats.is_multiple_of(count) {
+            return Err(wrong(
+                format!(
+                    "bar {} of its words, `{}`, takes {count} places, which do not divide the bar's {} beats evenly",
+                    bar + 1,
+                    piece.trim(),
+                    time.beats
+                ),
+                WORDS_HINT,
+            ));
+        }
+        let step = time.beats / count;
+        for (place, run) in places.iter().enumerate() {
+            let run = tidy(run);
+            if !run.is_empty() {
+                words.push((bar as u32 * time.beats + place as u32 * step, run));
+            }
+        }
+    }
+    if let Some(long) = std::iter::once(&pickup)
+        .chain(words.iter().map(|(_, run)| run))
+        .find(|run| run.len() > MAX_LABEL_BYTES)
+    {
+        return Err(wrong(
+            format!(
+                "a run of its words holds {} bytes, and a text on the board at most {MAX_LABEL_BYTES}",
+                long.len()
+            ),
+            WORDS_HINT,
+        ));
+    }
+    Ok(Sung { pickup, words })
+}
+
+/// `text` with each run of white space one space, and none at its ends.
+fn tidy(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// What `word` of a bar is, its numerals spelled in `key`; or why the kit cannot read it.
@@ -1215,23 +1356,22 @@ mod tests {
             per_line: Some(count),
             ..Said::default()
         };
-        // 20 lines of 8 bars, the most a song holds; a bar more takes 21 lines.
+        // 64 lines of 8 bars, the most a song holds; a bar more takes 65 lines.
         let most = MOST_LINES * MOST_PER_LINE;
         let at_most = bars(&bars_of(most, "A"), per_line("8"));
-        assert_eq!((at_most.bars.len(), at_most.lines.len()), (160, 20));
+        assert_eq!((at_most.bars.len(), at_most.lines.len()), (512, 64));
         let more = refused(&bars_of(most + 1, "A"), per_line("8"));
         assert!(
             more.message
-                .contains("at most 20 lines of bars, so that its chart is drawn at its full size, and this song \
-                           takes 21"),
+                .contains("at most 64 lines of bars, and this song takes 65"),
             "{}",
             more.message
         );
         assert!(more.hint.contains("boards of their own"), "{}", more.hint);
-        // 81 bars at 4 a line take 21 lines, and fit at 5.
-        let more = refused(&bars_of(81, "A"), Said::default());
+        // 257 bars at 4 a line take 65 lines, and fit at 5.
+        let more = refused(&bars_of(257, "A"), Said::default());
         assert!(
-            more.message.contains("this song takes 21"),
+            more.message.contains("this song takes 65"),
             "{}",
             more.message
         );
@@ -1240,8 +1380,8 @@ mod tests {
             "{}",
             more.hint
         );
-        assert_eq!(bars(&bars_of(81, "A"), per_line("5")).lines.len(), 17);
-        let one = refused(&bars_of(21, "A"), per_line("1"));
+        assert_eq!(bars(&bars_of(257, "A"), per_line("5")).lines.len(), 52);
+        let one = refused(&bars_of(65, "A"), per_line("1"));
         assert!(one.hint.contains("--per-line 2 or more"), "{}", one.hint);
 
         let changes: Vec<&str> = ["A", "D"]
@@ -1263,12 +1403,13 @@ mod tests {
         let more = refused(&more.join(" | "), per_line("8"));
         assert!(
             more.message
-                .contains("at most 100 changes of chord, and this song has 101"),
+                .contains("at most 200 changes of chord, and this song has 201"),
             "{}",
             more.message
         );
 
-        // A part starts a line: 20 parts read, and 21 take a line too many.
+        // 20 parts read, and 21 are refused: the expressions that loop a part name each; a file's 65 lines are a
+        // line too many, its bars 8 a line at most.
         let parts = |count: usize| {
             (0..count)
                 .map(|part| format!("[Part {part}]\n| A |\n"))
@@ -1283,10 +1424,19 @@ mod tests {
                 Said::default(),
             )
         };
-        assert_eq!(file(&parts(MOST_LINES)).unwrap().parts.len(), 20);
-        let more = file(&parts(MOST_LINES + 1)).unwrap_err();
+        assert_eq!(file(&parts(MOST_PARTS)).unwrap().parts.len(), 20);
+        let more = file(&parts(MOST_PARTS + 1)).unwrap_err();
         assert!(
-            more.message.contains("this song takes 21"),
+            more.message
+                .contains("at most 20 parts, and this song has 21"),
+            "{}",
+            more.message
+        );
+        assert!(more.hint.contains("boards of their own"), "{}", more.hint);
+        let lines = "| A |\n".repeat(MOST_LINES + 1);
+        let more = file(&lines).unwrap_err();
+        assert!(
+            more.message.contains("this song takes 65"),
             "{}",
             more.message
         );
@@ -1294,6 +1444,114 @@ mod tests {
             more.hint.contains("up to 8 bars on a line of the file"),
             "{}",
             more.hint
+        );
+    }
+
+    #[test]
+    fn a_line_of_bars_takes_the_words_sung_over_it_each_at_its_beat_with_a_pickup_and_its_verses() {
+        let text = "time: 4/4\n[Verse]\n| Am Em | C F |\n> Oh the | river / runs down | to the / / sea / and |\n\
+                    # the second verse\n>  |  rain  falls  /  over | / / / the |\n| Dm | F E7 |\n";
+        let song = Song::read(
+            Source::File {
+                path: "song.txt",
+                text,
+            },
+            Said::default(),
+        )
+        .unwrap();
+        let run = |beat: u32, words: &str| (beat, words.to_owned());
+        assert_eq!(
+            song.sung,
+            [
+                vec![
+                    Sung {
+                        pickup: "Oh the".to_owned(),
+                        words: vec![
+                            run(0, "river"),
+                            run(2, "runs down"),
+                            run(4, "to the"),
+                            run(6, "sea"),
+                            run(7, "and")
+                        ]
+                    },
+                    Sung {
+                        pickup: String::new(),
+                        words: vec![run(0, "rain falls"), run(2, "over"), run(7, "the")]
+                    }
+                ],
+                vec![]
+            ]
+        );
+    }
+
+    #[test]
+    fn words_with_no_line_of_bars_above_them_or_that_do_not_fit_it_are_refused_where_they_are() {
+        let read = |text: &str| {
+            Song::read(
+                Source::File {
+                    path: "song.txt",
+                    text,
+                },
+                Said::default(),
+            )
+        };
+        // Before the first bars, after a part's name, and after a head, a `>` line is under no line of bars.
+        for text in [
+            "> la |\n| A |\n",
+            "| A |\n[Chorus]\n> la |\n| D |\n",
+            "| A |\ntempo: 90\n> la |\n",
+        ] {
+            let failure = read(text).unwrap_err();
+            assert!(
+                failure.message.contains("above it, and none is"),
+                "{}",
+                failure.message
+            );
+        }
+        let wider = read("| A | D |\n> | la | la | la |\n").unwrap_err();
+        assert!(
+            wider.message.contains(
+                "song.txt, line 2: its words take 3 bars, and the line of bars above it holds 2"
+            ),
+            "{}",
+            wider.message
+        );
+        let uneven = read("| A |\n> | la / la / la |\n").unwrap_err();
+        assert!(
+            uneven.message.contains(
+                "song.txt, line 2: bar 1 of its words, `la / la / la`, takes 3 places, which do not divide the \
+                 bar's 4 beats evenly"
+            ),
+            "{}",
+            uneven.message
+        );
+        assert!(
+            uneven.hint.contains("/ into as many places"),
+            "{}",
+            uneven.hint
+        );
+        let five = read(&format!("| A |\n{}", "> la\n".repeat(MOST_ROWS + 1))).unwrap_err();
+        assert!(
+            five.message.contains(
+                "song.txt, line 6: the line of bars above it has 4 rows of words already"
+            ),
+            "{}",
+            five.message
+        );
+        // 1,000 runs read, the most a song holds, and a pickup more is refused.
+        let runs = |last: &str| {
+            format!(
+                "{}| A | A | A | A |\n> {last}\n",
+                "| A | A | A | A |\n> | a/b/c/d | a/b/c/d | a/b/c/d | a/b/c/d |\n".repeat(62)
+            )
+        };
+        assert!(read(&runs("| a/b/c/d | a/b/c/d |")).is_ok());
+        let more = read(&runs("x | a/b/c/d | a/b/c/d |")).unwrap_err();
+        assert!(
+            more.message
+                .contains("at most 1000 runs of words, and this song has 1001"),
+            "{}",
+            more.message
         );
     }
 }

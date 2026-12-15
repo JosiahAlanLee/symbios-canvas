@@ -57,16 +57,16 @@ const BEATS: u32 = 4;
 const MOST_BEATS: u32 = 16;
 
 /// The pitch of the tick, in hertz: the canvas's click.
-const TICK_HZ: f64 = 2_000.0;
+pub(super) const TICK_HZ: f64 = 2_000.0;
 
 /// The pitch of the accent, in hertz: half as high again as the tick, a fifth above it, heard apart at once.
-const ACCENT_HZ: f64 = 3_000.0;
+pub(super) const ACCENT_HZ: f64 = 3_000.0;
 
 /// A dot's radius, in the drawing's units.
 const DOT: f64 = 13.0;
 
 /// From one dot's centre to the next's.
-const SPACING: f64 = 40.0;
+pub(super) const SPACING: f64 = 40.0;
 
 /// Around the dots.
 const MARGIN: f64 = 8.0;
@@ -127,11 +127,6 @@ fn number(
 /// and what the answer adds.
 fn board(tempo: u32, beats: u32, accent: bool, title: &str) -> (Value, Map<String, Value>) {
     let first = if accent { ACCENT } else { TICK };
-    let click = |name: &str, hz: f64, label: &str| {
-        json!({"id": name, "content": {
-            "kind": "sound", "tone": {"shape": "click", "hz": hz}, "label": label
-        }, "live": {"shown": false}})
-    };
     let mut items = vec![json!({"id": LIGHT, "content": light(beats, accent)})];
     items.push(json!({
         "id": "start",
@@ -218,10 +213,17 @@ fn board(tempo: u32, beats: u32, accent: bool, title: &str) -> (Value, Map<Strin
     (document, adds)
 }
 
+/// The sound item `name`, a click at `hz` labelled `label`, which no layout shows: a cue plays it.
+pub(super) fn click(name: &str, hz: f64, label: &str) -> Value {
+    json!({"id": name, "content": {
+        "kind": "sound", "tone": {"shape": "click", "hz": hz}, "label": label
+    }, "live": {"shown": false}})
+}
+
 /// The beat light: a dim dot for each of `beats`, the first ringed in the accent's colour when `accent`, and the light,
 /// the group `lit`, over the first, which a track moves to the beat the clock is in; its dot, `lit-dot`, is in the
 /// accent's colour on the bar's first beat when `accent`, which another track changes.
-fn light(beats: u32, accent: bool) -> Value {
+pub(super) fn light(beats: u32, accent: bool) -> Value {
     let y = MARGIN + DOT;
     let x = |beat: u32| at(MARGIN + DOT + SPACING * f64::from(beat));
     let mut shapes: Vec<Value> = (0..beats)

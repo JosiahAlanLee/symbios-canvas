@@ -142,9 +142,10 @@ pub const PROGRESSION_TAKES: Takes = Takes {
 };
 
 /// What `canvas guitar progression` does, as `canvas help` says it.
-pub const PROGRESSION_DOES: &str = "write a board that plays a song's chords at a tempo the person sets. The song is \
-                                    its bars, as one argument with | between them, such as \"A7 | D7 | A7 | E7\", laid \
-                                    out 4 bars a line or --per-line <n>, up to 8; or a song file, --file <path>, of \
+pub const PROGRESSION_DOES: &str = "write a board that plays a song's chords at a tempo the person sets, with a \
+                                    metronome on its clock and the words sung over the chords. The song is its bars, \
+                                    as one argument with | between them, such as \"A7 | D7 | A7 | E7\", laid out 4 \
+                                    bars a line or --per-line <n>, up to 8; or a song file, --file <path>, of \
                                     `title:`, `key:`, `tempo:` and `time:` lines, `[Name]` lines that start a part, \
                                     `#` lines of comments, and lines of bars between |, each a line of the board of up \
                                     to 8 bars. A bar holds one chord, one word a beat with . holding the chord before \
@@ -157,33 +158,48 @@ pub const PROGRESSION_DOES: &str = "write a board that plays a song's chords at 
                                     C, as bIII is, bVI and bVII are VI and VII, and vii°, vii°7 and viiø7 stand on its \
                                     raised seventh, G#dim, G#dim7 and G#m7b5 in A minor. A slash chord's bass after a \
                                     numeral is a degree of the key, 1 to 7 with b or # before it, so that the song \
-                                    moves with --key: IV/6 in A is D/F#, and i/3 in A minor Am/C. A song holds at most \
-                                    20 lines of bars, 160 bars, so that its chart is drawn at its full size, and 100 \
-                                    changes of chord; a part starts a line. --key, --tempo (30 to 240, 90 when not \
+                                    moves with --key: IV/6 in A is D/F#, and i/3 in A minor Am/C. Under a line of \
+                                    bars, a `>` line gives the words sung over it, its bars between | as the line's \
+                                    are, each bar's words divided with / into as many places as divide the bar evenly, \
+                                    so that each starts on a beat, such as > Here we | sing a / line of words | in \
+                                    4/4, where the words before the first | are sung before the line's first beat; up \
+                                    to 4 `>` lines under one line of bars are the verses sung over it, numbered. A \
+                                    song holds at most 64 lines of bars, 512 bars, 200 changes of chord, 20 parts and \
+                                    1,000 runs of words; a part starts a line. --key, --tempo (30 to 240, 90 when not \
                                     given) and --time (4/4 when not given, up to 16 beats a bar) win over the file's \
                                     head. The board: `play`, a transport for the clock `song`, which loops over the \
                                     whole song; `top`, a button that seeks one bar before the song, or before the part \
-                                    looped, and plays; `tempo`, a slider of the value `bpm`, which the clock's tempo \
-                                    follows; with two parts or more `loop`, a choice of the value `part`, -1 for the \
-                                    whole song or the beat a part starts at, which loops that part, a `part` that \
-                                    starts none of the song's parts looping none; `chords`, a strip of the chords, the \
-                                    one being played in a frame and the next three to its right, each box with how \
-                                    long it lasts, which eases on to the next as each change comes, and \
-                                    `chords-<beat>`, the strip of each part's chords, shown while that part loops; and \
-                                    `bars`, the song's lines of bars with their chords, their numerals under them when \
-                                    the key is known, the bar being played lit and a playhead crossing it. Keys: Space \
-                                    plays and pauses, Enter goes from the top, Home to the start of the part looped or \
-                                    of the song, ArrowLeft and ArrowRight to the bar before and after, round the part \
-                                    looped, ArrowUp and ArrowDown change the tempo by 5. The same command again keeps \
-                                    the person's `bpm` and `part`, as any board keeps its values: an agent sets the \
-                                    tempo with `canvas state set <board> bpm=100`, follows the clock with `canvas \
-                                    state get`, and draws a moment with `canvas snapshot <board> --out <path> --at \
-                                    <beats>`. --left-handed mirrors the boxes; the board is titled --title, or the \
-                                    file's title, or \"Progression\"; --show brings its tab to the front inside the \
-                                    canvas, and with --snapshot <path> the board is drawn to that file once it is \
-                                    applied. The answer adds `clock`, `beats`, `bars`, `beats_per_bar`, `parts`, each \
-                                    its label and the beats it goes `from` and `to`, and `chords`, each change of \
-                                    chord with its beats";
+                                    looped, and plays, its press sounding the first click of the bar that counts in, \
+                                    which allows sound on the board; `tempo`, a slider of the value `bpm`, which the \
+                                    clock's tempo follows; with two parts or more `loop`, a choice of the value \
+                                    `part`, -1 for the whole song or the beat a part starts at, which loops that part, \
+                                    a `part` that starts none of the song's parts looping none; `light`, the \
+                                    metronome's light, which steps onto the beat the clock is in, a bar's first in the \
+                                    accent's colour, on a song of at most 1,000 beats with the bar that counts in; \
+                                    `tick` and `accent`, the metronome's clicks, which cues on the clock sound on each \
+                                    beat from the bar that counts in, the accent on a bar's first, so that they follow \
+                                    play, pause, a bar stepped, a part looped and the tempo; `chords`, a strip of the \
+                                    chords, the one being played in a frame and the next three to its right, each box \
+                                    with how long it lasts, which eases on to the next as each change comes, and \
+                                    `chords-<beat>`, the strip of each part's chords, shown while that part loops, as \
+                                    long as all the board's drawings fit within the shapes and the points one document \
+                                    carries; and `bars`, the song's lines of bars with their chords, their numerals \
+                                    under them when the key is known and their words under them, its bars widened \
+                                    where the words need the room, up to the width of a line of 8 bars, the bar being \
+                                    played lit and a playhead crossing it, which past 6 lines shows 6, the line being \
+                                    played at the top, and moves on a line as each ends. Keys: Space plays and pauses, \
+                                    silent until sound is allowed on the board, Enter goes from the top as `top` does, \
+                                    Home to the start of the part looped or of the song, ArrowLeft and ArrowRight to \
+                                    the bar before and after, round the part looped, ArrowUp and ArrowDown change the \
+                                    tempo by 5. The same command again keeps the person's `bpm` and `part`, as any \
+                                    board keeps its values: an agent sets the tempo with `canvas state set <board> \
+                                    bpm=100`, follows the clock with `canvas state get`, and draws a moment with \
+                                    `canvas snapshot <board> --out <path> --at <beats>`. --left-handed mirrors the \
+                                    boxes; the board is titled --title, or the file's title, or \"Progression\"; \
+                                    --show brings its tab to the front inside the canvas, and with --snapshot <path> \
+                                    the board is drawn to that file once it is applied. The answer adds `clock`, \
+                                    `beats`, `bars`, `beats_per_bar`, `parts`, each its label and the beats it goes \
+                                    `from` and `to`, and `chords`, each change of chord with its beats";
 
 /// An example of `canvas guitar progression`, as a shell takes it.
 pub const PROGRESSION_EXAMPLE: &str = "canvas guitar progression blues \"I7 | IV7 | I7 | I7 | IV7 | IV7 | I7 | I7 | \
@@ -303,7 +319,6 @@ fn row_lengths(count: usize, most: usize) -> Vec<usize> {
 
 /// The shapes and the points of `shapes`, counted as the protocol counts them: a group and the shapes it holds each a
 /// shape; a line 2 points, a polyline, a polygon and a curve their points, a group none, any other 1.
-#[cfg(test)]
 fn counted(shapes: &[serde_json::Value]) -> (usize, usize) {
     shapes.iter().fold((0, 0), |(count, points), shape| {
         let (held, held_points) = shape["group"]
