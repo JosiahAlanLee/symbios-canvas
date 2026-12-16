@@ -2750,9 +2750,9 @@ pub fn description_when(for_tests: bool) -> Description {
 /// texture (M6, canvas #26 to #29).
 fn grown_nodes() -> String {
     use crate::grown::{
-        BUILDING_LOT, BUILDING_START, MAX_GROWN_TRIANGLES, MAX_PLANT_STEPS, MAX_SCENE_GROWN,
-        MAX_SCENE_GROWN_TRIANGLES, MAX_SCENE_TEXTURES, MAX_TERRAIN_SIDE, MAX_TEXTURE_SIDE,
-        MIN_TEXTURE_SIDE, PLANT_STEPS, TERRAIN_SIDE, TEXTURE_SIDE,
+        BUILDING_LOT, BUILDING_START, MAX_GROWN_TRIANGLES, MAX_PLANT_PROPS, MAX_PLANT_STEPS,
+        MAX_SCENE_GROWN, MAX_SCENE_GROWN_TRIANGLES, MAX_SCENE_TEXTURES, MAX_TERRAIN_SIDE,
+        MAX_TEXTURE_SIDE, MIN_TEXTURE_SIDE, PLANT_STEPS, TERRAIN_SIDE, TEXTURE_SIDE,
     };
     format!(
         "Since 0.1.0 (M6), where the canvas was built with its feature, a node may instead be one it grows in the \
@@ -2768,8 +2768,12 @@ fn grown_nodes() -> String {
          own that draws nothing, \"steps\": 0 to {MAX_PLANT_STEPS}, {PLANT_STEPS} when left out, \"seed\", \
          \"define\": {{name: number}} over its `#define`s, \"angle\" in degrees, \"step\" and \"width\" in metres \
          over the turtle's own, \"colors\": a colour for each material its `,` names, a bark and leaf palette when \
-         left out}}, each segment of the material in force where it starts, a branch's first at its `[`, so that \
-         `,(1) f(0)` in a branch starts a tube of material 1, and a prop, `~`, not drawn; a `building`, a CGA shape grammar's statements, one a line, derived on a lot centred on its \
+         left out, \"props\": {{number: shape}}, the shape of each prop number its `~` gives, `leaf`, `twig`, \
+         `sphere`, `cone`, `cylinder` or `cube`, at most {MAX_PLANT_PROPS}, a leaf when left out, as an Overlands \
+         L-system's `prop_mappings` gives them, \"prop_scale\": 0 to 1,000 over the size each `~` gives, 1}}, each \
+         segment of the material in force where it starts, a branch's first at its `[`, so that `,(1) f(0)` in a \
+         branch starts a tube of material 1, and a prop, `~(n, s)`, drawn where the turtle stands, turned as it is, \
+         a leaf a card 0.8 m long up its heading, `s` times its size, of the material in force there; a `building`, a CGA shape grammar's statements, one a line, derived on a lot centred on its \
          origin, {{\"rules\", \"lot\": [w, d] in metres, [{}, {}] when left out, \"start\", the rule it \
          starts from, `{BUILDING_START}` when left out, \"seed\", \"attr\": {{name: number}} over its `attr`s}}; or \
          a `terrain`, a grid of heights centred on its origin, {{\"heights\": rows along z, each of numbers along \

@@ -51,6 +51,9 @@ pub const MAX_PLANT_MODULES: usize = 250_000;
 /// The most colours a plant gives, one for each material its L-system names.
 pub const MAX_PLANT_COLORS: usize = 16;
 
+/// The most entries of a plant's `props`, a shape for each prop number its L-system names.
+pub const MAX_PLANT_PROPS: usize = 16;
+
 /// The most terminals a building's derivation emits: one past it fails.
 pub const MAX_BUILDING_TERMINALS: usize = 20_000;
 
@@ -147,6 +150,9 @@ const TEXTURE_SEED: Rule = Rule::Whole(0.0, MAX_TEXTURE_SEED);
 /// The rule of how many times a texture repeats along a face's side.
 const REPEAT: Rule = Rule::Within(0.001, 1000.0);
 
+/// The rule of a plant's `prop_scale`.
+const PROP_SCALE: Rule = Rule::Within(0.0, 1000.0);
+
 /// A body's plan when it is rolled from a seed: a person, a beast on four legs, or a body with wings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -203,11 +209,15 @@ pub struct AvatarPose {
 /// rules, grown `steps` times from a `seed`, drawn by a 3D turtle as tubes, `F` drawing a step; its `define`s set over
 /// the source's own, and the turtle's angle, step and width over its defaults. A module's name is a word: `F F` is two
 /// steps, and `FF` a module of its own, which draws nothing. Each segment is of the material in force where it starts,
-/// a branch's first segment of the one at its `[`, so that `,(1) f(0)` in a branch starts a tube of material 1; a prop,
-/// `~`, is not drawn.
+/// a branch's first segment of the one at its `[`, so that `,(1) f(0)` in a branch starts a tube of material 1. A prop,
+/// `~`, draws a shape where the turtle stands, turned as it is turned (canvas #67): its `props` entry of the prop's
+/// number, the first number the `~` gives, 0 when it gives none, and a leaf where `props` gives none, as in Overlands;
+/// `~(n, s)` scales it by `s`, `~(n, x, y, z)` along each axis, and `prop_scale` all of them. It is of the material in
+/// force where it stands.
 ///
 /// ```json
 /// {"source": "#define a 25\nomega: X\nX -> F[+(a)X][-(a)X]F X\nF -> F F", "steps": "growth", "define": {"a": "bend"}}
+/// {"source": "omega: F A\nA -> [+F ~] [-F ~(1)] F A", "props": {"1": "sphere"}, "prop_scale": 0.8}
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -237,6 +247,39 @@ pub struct PlantGiven {
     /// A colour for each material its modules name, the first for material 0; a bark and leaf palette when not given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colors: Vec<String>,
+    /// The shape of each prop number its `~`s give, at most [`MAX_PLANT_PROPS`], by the number written as JSON keys
+    /// are, `"1"`: as an Overlands L-system's `prop_mappings` gives them; a leaf for a number it does not give.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub props: BTreeMap<u16, PropShape>,
+    /// How large its props are drawn, a factor over the size each `~` gives, 0 to 1,000, or a name; 1 when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prop_scale: Option<CameraValue>,
+}
+
+/// The shape a plant's prop draws (canvas #67): Overlands' six, of its sizes, at the prop's origin, where the turtle
+/// stood: a card stands up its y axis from there, and the other four are centred on it. The names Overlands writes,
+/// capitalised, are read too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PropShape {
+    /// A flat card, 0.5 m wide and 0.8 m long.
+    #[serde(alias = "Leaf")]
+    Leaf,
+    /// A flat card, 0.7 m wide and 1 m long.
+    #[serde(alias = "Twig")]
+    Twig,
+    /// A ball of 0.2 m radius.
+    #[serde(alias = "Sphere")]
+    Sphere,
+    /// A cone of 0.15 m radius and 0.4 m height, its tip up its y axis.
+    #[serde(alias = "Cone")]
+    Cone,
+    /// A cylinder of 0.1 m radius and 0.5 m height along its y axis.
+    #[serde(alias = "Cylinder")]
+    Cylinder,
+    /// A cube of 0.3 m sides.
+    #[serde(alias = "Cube")]
+    Cube,
 }
 
 /// A building, `building` on the wire (canvas #28): a CGA shape grammar's `rules`, as symbios-shape reads them, one
@@ -393,7 +436,7 @@ pub struct AvatarAt {
 }
 
 /// A plant as a pass reads it, every name read: how many steps it grows, its seed, its `define`s that hold a number,
-/// and the turtle's numbers it gives.
+/// the turtle's numbers it gives, and how large its props are drawn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlantAt {
     /// How many times its rules apply.
@@ -408,6 +451,8 @@ pub struct PlantAt {
     pub step: Option<f64>,
     /// The turtle's first width, in metres.
     pub width: Option<f64>,
+    /// The factor its props are drawn at, over the size each `~` gives.
+    pub prop_scale: f64,
 }
 
 /// A building as a pass reads it, every name read.
@@ -579,6 +624,7 @@ impl SceneNode {
                     ("angle", &plant.angle, Rule::Within(-360.0, 360.0)),
                     ("step", &plant.step, Rule::Within(0.0001, 1000.0)),
                     ("width", &plant.width, Rule::Within(0.0, 1000.0)),
+                    ("prop_scale", &plant.prop_scale, PROP_SCALE),
                 ] {
                     push(&mut found, format!("plant.{field}"), value.as_ref(), rule);
                 }
@@ -680,6 +726,7 @@ impl SceneNode {
                 angle: read(plant.angle.as_ref(), Rule::Within(-360.0, 360.0)),
                 step: read(plant.step.as_ref(), Rule::Within(0.0001, 1000.0)),
                 width: read(plant.width.as_ref(), Rule::Within(0.0, 1000.0)),
+                prop_scale: read(plant.prop_scale.as_ref(), PROP_SCALE).unwrap_or(1.0),
             }),
             NodeGeometry::Building(building) => GrownAt::Building(BuildingAt {
                 lot: match &building.lot {
@@ -797,6 +844,15 @@ pub(crate) fn check_grown(node: &SceneNode, place: &str) -> Result<(), Failure> 
                         "name a colour the canvas shades for its theme, such as `green`, or give #rrggbb",
                     ));
                 }
+            }
+            if plant.props.len() > MAX_PLANT_PROPS {
+                return Err(bad(
+                    format!(
+                        "`{at}.props` gives {} shapes, and a plant gives at most {MAX_PLANT_PROPS}",
+                        plant.props.len()
+                    ),
+                    "give a shape for each prop number the L-system's `~` names; a number left out draws a leaf",
+                ));
             }
         }
         NodeGeometry::Building(building) => {

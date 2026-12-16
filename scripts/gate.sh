@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # This workspace's gate: every check, one after another.
 #
-#   scripts/gate.sh        fmt, clippy, the tests, rustdoc twice and cargo deny
+#   scripts/gate.sh        fmt, clippy with every feature and with none, the tests, rustdoc
+#                          twice and cargo deny
 #
 # Each step runs under scripts/memguard.sh with its jobs capped, and one at a time: builds
 # here run on a desktop someone is working at, and one build at a time is its rule. Every
@@ -111,6 +112,10 @@ step() {
 
 step fmt cargo fmt --all -- --check
 step clippy cargo clippy --offline --workspace --all-targets -- -D warnings
+# The app without its features, which each bring an engine (canvas #68): the code a feature
+# hides must not hide a warning in what stays. Its first run builds Bevy once more, without
+# the bevy_mikktspace the texture feature turns on.
+step clippy-bare cargo clippy --offline -p symbios-canvas --no-default-features --all-targets -- -D warnings
 # `--no-fail-fast`, so that one failure does not hide the next.
 step tests cargo test --offline --workspace --no-fail-fast
 # Rustdoc merges each run into target/doc and grows without limit, so each run starts from

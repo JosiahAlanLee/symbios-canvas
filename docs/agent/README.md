@@ -498,12 +498,16 @@ gesture round and round on a clock of the board: a humanoid's gestures are `Gree
 `Sitting_Idle` and `Sleeping`, and a refusal names those a body has. A plant, `{"source": "...", "steps": 5}`, grows
 upward from its origin. Its module names are words, so `F F` is two steps, while `FF` is a module of its own that draws
 nothing. Each segment takes the material in force where it starts, a branch's first segment the one at its `[`, so
-`[,(1) f(0) F]` starts a leaf of material 1, green unless `colors` says otherwise. A prop, `~`, is not drawn, so the
-plants of Overlands, whose leaves are props, show bare. A building, `{"rules": "...", "lot": [12, 8]}`, is derived on
-its lot, a statement a line, and each terminal takes a colour from its name. A terrain is `{"size": 129, "height": 4,
-"noise": "fbm", "seed": 3}`, or `{"heights": [[...], ...]}`, rows along z, 0.25 m apart unless `spacing` says. A
-texture is `{"config": {"$type": "Brick"}, "size": 512, "repeat": 4}`. A refusal of one names the generators, or the
-fields of the one you gave.
+`[,(1) f(0) F]` starts a leaf of material 1, green unless `colors` says otherwise. A prop, `~`, draws a leaf where the
+turtle stands, a card 0.8 m long up its heading, of the material in force there: `[,(1) ~]` adds a green one. `props`,
+`{"1": "sphere"}`, draws `~(1)` as a ball instead, and the shapes are `leaf`, `twig`, `sphere`, `cone`, `cylinder` and
+`cube`; `~(1, 0.5)` draws one at half its size, and `prop_scale` sizes them all. An Overlands L-system's `prop_mappings`
+go in as they are, and its `prop_scale` divided by 10,000, as its record writes that number 10,000 times over; it has no
+`finalization_code`, tropism or elasticity here, so a plant that places its leaves in its finalization shows without
+them. A building, `{"rules": "...", "lot": [12, 8]}`, is derived on its lot, a statement a line, and each terminal takes
+a colour from its name. A terrain is `{"size": 129, "height": 4, "noise": "fbm", "seed": 3}`, or `{"heights": [[...],
+...]}`, rows along z, 0.25 m apart unless `spacing` says. A texture is `{"config": {"$type": "Brick"}, "size": 512,
+"repeat": 4}`. A refusal of one names the generators, or the fields of the one you gave.
 
 Every number of these nodes but a texture's `size` may name a value of the board's state, as a node's place can: a
 slider of `steps`, `{"plant": {"source": "...", "steps": "growth"}}`, grows the plant again as the person moves it.

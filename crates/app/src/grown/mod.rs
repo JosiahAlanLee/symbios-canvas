@@ -888,6 +888,49 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lsystem")]
+    #[test]
+    fn a_plant_gives_at_most_16_prop_shapes_and_its_prop_scale_reads_a_name_held_to_its_range() {
+        let with_shapes = |count: u16| {
+            let shapes: serde_json::Map<String, serde_json::Value> = (0..count)
+                .map(|number| (number.to_string(), json!("leaf")))
+                .collect();
+            scene(json!([{"plant": {"source": "omega: ~", "props": shapes}}]))
+        };
+        let full = with_shapes(16);
+        full.check().unwrap();
+        check_scene(&full).unwrap();
+        let failure = with_shapes(17).check().unwrap_err();
+        assert_eq!(failure.code, Code::BadContent);
+        assert!(
+            failure.message.contains(".plant.props` gives 17 shapes"),
+            "{}",
+            failure.message
+        );
+        let too_large = scene(json!([{"plant": {"source": "omega: ~", "prop_scale": 2000}}]));
+        let failure = too_large.check().unwrap_err();
+        assert!(
+            failure.message.contains("plant.prop_scale"),
+            "{}",
+            failure.message
+        );
+        let named = scene(json!([{"plant": {"source": "omega: ~", "prop_scale": "size"}}]));
+        named.check().unwrap();
+        let names: Vec<&str> = named.nodes[0]
+            .grown_names()
+            .into_iter()
+            .map(|name| name.as_str())
+            .collect();
+        assert_eq!(names, ["size"], "a name the board's state declares");
+        let read = |value: Option<f64>| match named.nodes[0].grown_at(&|_| value) {
+            Some(GrownAt::Plant(at)) => at.prop_scale,
+            _ => panic!("a plant reads as one"),
+        };
+        assert_eq!(read(Some(0.5)), 0.5);
+        assert_eq!(read(Some(5000.0)), 1000.0, "held to its range");
+        assert_eq!(read(None), 1.0, "1 where the name holds no number");
+    }
+
     #[cfg(feature = "texture")]
     #[test]
     fn a_texture_lays_its_fields_over_its_generators_defaults_and_refuses_one_it_lacks() {

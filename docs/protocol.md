@@ -685,8 +685,16 @@ through an orbit camera and drawn in a panel of its own. Each node is an object 
   takes `seed`, `define`, numbers over its `#define`s by their names, `angle` in degrees, `step` and `width` in metres
   over the turtle's own, and `colors`, one for each material its `,` names, a bark and leaf palette when not given.
   Each segment is of the material in force where it starts, a branch's first segment of the one at its `[`, so that
-  `,(1) f(0)` in a branch starts a tube of material 1. A prop, `~`, is not drawn: the plants of Overlands, whose leaves
-  are props, show bare.
+  `,(1) f(0)` in a branch starts a tube of material 1. A prop, `~`, draws a shape where the turtle stands, turned as it
+  is turned and of the material in force there (canvas #67): `props`, `{"1": "sphere"}`, gives the shape of each prop
+  number, the first number a `~` gives, 0 when it gives none, at most 16; `leaf`, a card 0.5 m wide and 0.8 m long up
+  the turtle's heading, `twig`, one 0.7 by 1, `sphere`, of 0.2 m radius, `cone`, `cylinder` or `cube`, Overlands' six
+  of Overlands' sizes, and a leaf for a number it does not give. `~(n, s)` scales it `s` times, `~(n, x, y, z)` along
+  each axis, a negative number mirroring it, and `prop_scale`, 0 to 1,000, 1 when not given, all of them. The names
+  Overlands writes, `Leaf` or `Sphere`, are read too, so an Overlands L-system's `prop_mappings` go in as `props`, and
+  its `prop_scale` as `prop_scale` divided by 10,000, as its record writes that number 10,000 times over. Its
+  `finalization_code`, tropism and elasticity have no field here: a plant that places its props in its finalization
+  shows without them.
 - `building`: since 0.1.0 (canvas #28), a CGA shape grammar as symbios-shape reads it, a statement a line, derived on a
   lot centred on the node's origin: `{"rules": "Lot --> Extrude(9) Comp(Faces) { Top: Roof | Side: Wall }", "lot": [12,
   8]}`, with `start`, the rule it starts from, `Lot` when not given, `seed`, and `attr`, numbers over its `attr`s.
