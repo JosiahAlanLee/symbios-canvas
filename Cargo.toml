@@ -102,6 +102,20 @@ symbios-audio = "0.2"
 # fans out with rayon, never takes every core of the desktop; already in the family's tree.
 rayon = "1.12"
 
+# The avatar's engine, and the texture and noise crates it builds a body with, at full optimisation even in a debug
+# build, as bevy_symbios_avatar has them (canvas #71). Unoptimised, each body of the lifecycle test of grown content
+# took 14 s to build on a core of the owner's desktop: on one core the test's snapshot of them ran past the 20 s a
+# snapshot is given, and the test failed on CI's runner (2026-12-16). Optimised, that snapshot takes 4 s on four cores
+# and 6 s on one, with the same pixels. Named crates, not `"*"`, which would build the whole of Bevy optimised. glam,
+# which that crate also names, is left out: naming it rebuilds all of Bevy, and the rest of those 4 s is Bevy's own
+# code, such as its shaders compiled as they are first used, which glam's level does not speed up.
+[profile.dev.package.symbios-avatar]
+opt-level = 3
+[profile.dev.package.symbios-texture]
+opt-level = 3
+[profile.dev.package.noise]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"
