@@ -109,6 +109,7 @@ use bevy::render::{Render, RenderApp, RenderSystems};
 use bevy::transform::TransformSystems;
 use bevy::world_serialization::{WorldAsset, WorldAssetRoot, WorldInstance, WorldInstanceSpawner};
 use bevy_egui::{EguiPostUpdateSet, EguiTextureHandle, EguiUserTextures, egui};
+use symbios_canvas_protocol::grown::MAX_NODE_NAMES;
 use symbios_canvas_protocol::scene::{self, Pose, Triple};
 use symbios_canvas_protocol::{
     CameraAt, CameraField, CameraValue, Ground, HeldContent, Id, ImageFormat, LightKind,
@@ -116,6 +117,7 @@ use symbios_canvas_protocol::{
 };
 
 use crate::boards::Boards;
+use crate::grown::{self, GrownNode};
 use crate::picks::{self, PickMesh, Picking, Sides, Surface};
 use crate::store::Store;
 
@@ -159,10 +161,10 @@ pub const NEUTRAL_LAMP_LUMENS: f32 = NEUTRAL_SUN_LUX * 4.0 * std::f32::consts::P
 pub const NEUTRAL_AMBIENT: f32 = 250.0;
 
 /// A solid's colour when it gives none, in sRGB: a light grey.
-const SOLID_COLOR: [u8; 3] = [200, 200, 200];
+pub(crate) const SOLID_COLOR: [u8; 3] = [200, 200, 200];
 
 /// A solid's roughness when it gives none.
-const SOLID_ROUGHNESS: f64 = 0.5;
+pub(crate) const SOLID_ROUGHNESS: f64 = 0.5;
 
 /// The ground's colour when it gives none, in sRGB: a quiet grey, lit by the scene's lights.
 const QUIET_GROUND: [u8; 3] = [140, 140, 140];
@@ -258,6 +260,9 @@ pub fn plugin(app: &mut App) {
         .add_systems(Startup, cluster_by_layer)
         .add_systems(PostUpdate, in_order(sync))
         .add_systems(PostUpdate, copy_meshes.after(AssetEventSystems));
+    // An avatar's pose written onto its joints as it changes (canvas #27).
+    #[cfg(feature = "avatar")]
+    grown::avatar_plugin(app);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
             .insert_resource(RenderedNote(note))
@@ -379,6 +384,9 @@ enum NodeField {
     Scale(usize),
     /// A light's `strength`.
     Strength,
+    /// A number of a grown node's or a texture's fields (M6), by the place of its name among the node's
+    /// ([`SceneNode::grown_names`]).
+    Value(usize),
 }
 
 impl NodeField {
@@ -390,6 +398,11 @@ impl NodeField {
             Self::Turn(axis) => moved.turn[axis] = scene::held_number(number, 0.0),
             Self::Scale(axis) => moved.scale[axis] = scene::held_scale(number),
             Self::Strength => moved.strength = scene::held_strength(number),
+            Self::Value(index) => {
+                if let Some(value) = moved.values.get_mut(index) {
+                    *value = Some(number);
+                }
+            }
         }
     }
 }
@@ -433,6 +446,9 @@ fn node_follows(nodes: &[SceneNode]) -> Vec<(usize, NodeField, Id)> {
         }
         if let Some(strength) = &node.strength {
             name(NodeField::Strength, strength);
+        }
+        for (index, grown) in node.grown_names().into_iter().enumerate() {
+            found.push((place, NodeField::Value(index), grown.clone()));
         }
         place += 1;
     });
@@ -675,6 +691,10 @@ struct Progress {
     settle: u32,
     rendered: Option<u32>,
     picture: Picture,
+    /// Whether a grown node of the stage grows (M6): what it shows is not the scene as it is yet.
+    growing: bool,
+    /// Why a grown node's last growth failed, which the stage shows as a model's failure.
+    grown_failed: Option<String>,
 }
 
 impl Progress {
@@ -685,6 +705,8 @@ impl Progress {
             settle: SETTLE_FRAMES,
             rendered: None,
             picture: Picture::Blank,
+            growing: false,
+            grown_failed: None,
         }
     }
 
@@ -756,19 +778,27 @@ impl Progress {
     }
 
     /// What the stage has ready for a pass, its image `texture`: its picture once it is whole, the one it kept while it
-    /// is rebuilt, or why a model failed.
+    /// is rebuilt or while a grown node grows, or why a model or a growth failed.
     fn showing(&self, texture: egui::TextureId) -> Showing {
+        if let Some(why) = &self.grown_failed {
+            return Showing::Failed(why.clone());
+        }
         match (&self.loading, self.picture) {
             (Loading::Failed(why), _) => Showing::Failed(why.clone()),
+            (_, Picture::Whole) if self.growing => Showing::Kept(texture),
             (_, Picture::Whole) => Showing::Ready(texture),
             (_, Picture::Kept) => Showing::Kept(texture),
             (_, Picture::Blank) => Showing::Loading,
         }
     }
 
-    /// Whether the stage keeps the views busy: its models load, or they are there and it settles or waits for the
-    /// render world to say it rendered them whole. Pipelines that wait for another stage leave one at rest at rest.
+    /// Whether the stage keeps the views busy: its models load, a grown node grows, or they are there and it settles
+    /// or waits for the render world to say it rendered them whole. Pipelines that wait for another stage leave one at
+    /// rest at rest.
     fn busy(&self) -> bool {
+        if self.growing {
+            return true;
+        }
         match self.loading {
             Loading::Models => true,
             Loading::Rendered(_) => self.settle > 0 || self.picture != Picture::Whole,
@@ -814,6 +844,8 @@ struct Stage {
     moves: Option<Arc<Moves>>,
     /// The animations its models' instances play (canvas #56).
     playing: Vec<Playing>,
+    /// Its grown nodes and its textured solids (M6), each with its entity, in the stage's order.
+    grown: Vec<GrownNode>,
     /// When its context's pass drew it last.
     drawn: Instant,
     /// Whether its context's pass drew it in this frame: a stage of the window that it did not draw is out of sight,
@@ -1191,7 +1223,7 @@ fn background(content: &HeldContent, behind: [u8; 3], dark: bool) -> Color {
 }
 
 /// The red, green and blue of `color` for the theme, dark when `dark`: a name's shade, or `#rrggbb` as given.
-fn shaded(color: symbios_canvas_protocol::Color, dark: bool) -> [u8; 3] {
+pub(crate) fn shaded(color: symbios_canvas_protocol::Color, dark: bool) -> [u8; 3] {
     let [red, green, blue, _] = crate::styled::shade(color, dark).to_array();
     [red, green, blue]
 }
@@ -1414,6 +1446,7 @@ fn new_stage(
         parents: Vec::new(),
         moves: None,
         playing: Vec::new(),
+        grown: Vec::new(),
         drawn: Instant::now(),
         in_sight: true,
     };
@@ -1580,6 +1613,9 @@ pub struct NodeMove {
     pub color: Option<[u8; 3]>,
     /// The time of a model's animation, in seconds: its clock's position in beats; none for a node that plays none.
     pub seconds: Option<f64>,
+    /// The numbers the names of a grown node's or a texture's fields hold (M6), in the order of
+    /// [`SceneNode::grown_names`], none for a name that holds none, which reads as the field's default.
+    pub values: [Option<f64>; MAX_NODE_NAMES],
 }
 
 impl NodeMove {
@@ -1592,6 +1628,7 @@ impl NodeMove {
             strength: node.strength_with(&|_| None),
             color: None,
             seconds: None,
+            values: [None; MAX_NODE_NAMES],
         }
     }
 }
@@ -1675,6 +1712,8 @@ fn rebuild(world: &mut World, solids: &mut Solids, stage: &mut Stage, content: &
     stage.parents.clear();
     stage.moves = None;
     stage.playing.clear();
+    stage.grown.clear();
+    stage.progress.grown_failed = None;
     stage.nodes.clear();
     stage.models.clear();
     stage.suns.clear();
@@ -1819,11 +1858,19 @@ impl Builder<'_> {
                 NodeGeometry::Plane(two) => {
                     self.solid(world, node, MeshKey::Plane(bits(*two)), placed)
                 }
+                // What it grows hangs under it, once it has grown ([`GrownNode::step`]).
+                NodeGeometry::Avatar(_)
+                | NodeGeometry::Plant(_)
+                | NodeGeometry::Building(_)
+                | NodeGeometry::Terrain(_) => world.spawn((placed, Visibility::default())).id(),
             };
             name_node(world, entity, node);
             self.stage.nodes.push(entity);
             self.stage.parents.push(of);
             let index = self.stage.nodes.len() - 1;
+            if grown::grows(node) {
+                self.stage.grown.push(GrownNode::new(index, entity));
+            }
             self.spawn(world, node.held(), (entity, Some(index)));
         }
     }
@@ -1989,7 +2036,39 @@ fn advance(
     if loading {
         show_models(world, stage);
     }
-    let loaded = loading.then(|| models_loading(world, stage));
+    // Its grown nodes, what came of their jobs spawned and new ones started (M6): a node's first growth counts as a
+    // model's load.
+    let stepped = match &*stage.content {
+        HeldContent::Scene { nodes, .. } if !stage.grown.is_empty() => {
+            let mut walked = Vec::new();
+            scene::walk_nodes(nodes, &mut |node| walked.push(node));
+            GrownNode::step(
+                world,
+                &mut stage.grown,
+                &walked,
+                stage.moves.as_deref(),
+                stage.dark,
+            )
+        }
+        _ => grown::Stepped::default(),
+    };
+    stage.progress.growing = stepped.growing;
+    stage.progress.grown_failed = stepped.failed;
+    let loaded = loading.then(|| {
+        if stepped.first {
+            Loading::Models
+        } else {
+            models_loading(world, stage)
+        }
+    });
+    if stepped.came && matches!(stage.progress.loading, Loading::Rendered(_)) {
+        // A node grew anew in this frame: the camera renders it, and the picking is found again from what it holds,
+        // its meshes in the main world still.
+        let (picking, anchors) = picking_of(world, stage, copies);
+        stage.picking = Some(Arc::new(picking));
+        stage.anchors = anchors;
+        stage.progress.changed();
+    }
     if loaded == Some(Loading::Rendered(0)) {
         // The models came in this frame, and the camera renders them first in it: their lights as their nodes say,
         // what a click on the view can hit, at rest, and the animations they play, at their clocks' positions.
@@ -2475,6 +2554,9 @@ fn apply_moves(
             && (was.strength, was.color) != (now.strength, now.color)
         {
             light_as(world, entity, node, &now);
+        }
+        if was.seconds != now.seconds {
+            grown::moved_at(world, entity, node, now.seconds);
         }
     });
 }

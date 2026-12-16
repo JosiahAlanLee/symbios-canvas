@@ -28,7 +28,7 @@ base64 = "0.23"
 blake3 = "1.8"
 # Reading the images items show, PNG and JPEG; the version bevy_image builds with.
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
-# The versions symbios-overlands builds with, so the family's plugins can join later (milestone M4).
+# The versions symbios-overlands builds with, so that the family's plugins join (milestone M6).
 bevy = { version = "0.20.1", default-features = false, features = [
     # The app frame.
     "async_executor",
@@ -84,6 +84,23 @@ bevy = { version = "0.20.1", default-features = false, features = [
 ] }
 # No default features: its `bevy_ui` default would pull Bevy UI in, as symbios-overlands found (#1576 there).
 bevy_egui = { version = "0.43.1", default-features = false, features = ["default_fonts", "render"] }
+# The Symbios family's content (milestone M6), each behind its feature of the app: the published releases, pinned as
+# symbios-overlands pins them and moved on by a deliberate bump, never the local checkouts (owner, 2026-12-15). Each
+# without its editor or its physics, which the canvas does not use.
+bevy_symbios_avatar = { version = "0.29", default-features = false }
+symbios-avatar = "0.26"
+bevy_symbios = "0.12"
+symbios = "1.5"
+bevy_symbios_shape = "0.11"
+symbios-shape = "0.5"
+bevy_symbios_ground = "0.8"
+bevy_symbios_texture = "0.14"
+# The engine of bevy_symbios_audio, without its plugin: that one turns on Bevy's `bevy_audio`, whose plugin opens the
+# sound device as the app starts, which the canvas avoids (#30). 0.2.3 is the release symbios-overlands' lock builds.
+symbios-audio = "0.2"
+# The pool the canvas grows its Symbios content on, a few threads of its own, so that a texture's generator, which
+# fans out with rayon, never takes every core of the desktop; already in the family's tree.
+rayon = "1.12"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

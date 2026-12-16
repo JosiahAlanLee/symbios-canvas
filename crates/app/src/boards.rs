@@ -1041,12 +1041,12 @@ impl Boards {
 
     /// Places on the sound device, as of `now`, the plays of the cues that every playing clock of every board where
     /// sound is allowed passes within [`LOOK_AHEAD`], each at the instant of its beat ([`Run::ahead`],
-    /// [`Sounds::place`]): a cue's actions that play a sound, or flip one that neither plays nor waits to, whose item
-    /// is a sound item of the board (canvas #55). On a board that holds a play placed, or a pass whose play started,
-    /// what its clocks' timing no longer holds is taken back first ([`Sounds::settle`]), and the passes the frames have
-    /// run are forgotten. A board the person has not allowed sound on places nothing: its cues' plays run in their
-    /// frames, and are refused there, as before. A board whose placed plays a stop or a changed item took back places
-    /// its clocks' passes again from where they stand ([`Sounds::take_again`]).
+    /// [`Sounds::place_in`]): a cue's actions that play a sound, or flip one that neither plays nor waits to, whose
+    /// item is a sound item of the board (canvas #55). On a board that holds a play placed, or a pass whose play
+    /// started, what its clocks' timing no longer holds is taken back first ([`Sounds::settle`]), and the passes the
+    /// frames have run are forgotten. A board the person has not allowed sound on places nothing: its cues' plays run
+    /// in their frames, and are refused there, as before. A board whose placed plays a stop or a changed item took back
+    /// places its clocks' passes again from where they stand ([`Sounds::take_again`]).
     pub fn place_ahead(&mut self, now: Instant) {
         for (session, id) in self.sounds.take_again() {
             if let Some(board) = self
@@ -1109,7 +1109,12 @@ impl Boards {
                             travel,
                             action,
                         };
-                        let placing = self.sounds.place((key, ahead.marks), held, at, now);
+                        let placing = self.sounds.place_in(
+                            (key, ahead.marks),
+                            (held, &board.values),
+                            at,
+                            now,
+                        );
                         if placing == Placing::Placed {
                             debug!(
                                 "board {session}/{id}: the cue at beat {beat} of the clock `{name}` places `{item}` \
@@ -1895,9 +1900,24 @@ impl Boards {
         next.feeds = std::mem::take(&mut self.boards[index].feeds);
         self.boards[index] = next;
         self.settle_sounds(index, now);
+        let kept = &self.boards[index];
+        self.sounds.keep_board(session, board, &kept.items, now);
         self.sounds
-            .keep_board(session, board, &self.boards[index].items, now);
+            .follow_synths((session, board), kept.revision, &kept.items, &kept.values);
         Ok((revision, true))
+    }
+
+    /// Follows the synths of every board (canvas #65): each board whose revision, or a number its synths name, changed
+    /// since it was last followed bakes their notes as they ask for them now ([`Sounds::follow_synths`]).
+    pub fn follow_synths(&mut self) {
+        for board in &self.boards {
+            self.sounds.follow_synths(
+                (&board.session, &board.id),
+                board.revision,
+                &board.items,
+                &board.values,
+            );
+        }
     }
 
     /// How many sessions have boards.
@@ -3063,11 +3083,14 @@ fn named_by(what: &str, used: &Use<'_>, given: Option<StateType>) -> Failure {
     Failure::new(Code::BadDocument, message, hint)
 }
 
-/// The values of the board's state the camera and the nodes of `content` name, when it is a scene, each with the place
-/// of the field that names it in its item, such as `content.camera.yaw` (canvas #22) or `content.nodes[0].move[1]`
-/// (canvas #56).
+/// The values of the board's state the camera and the nodes of `content` name, when it is a scene, or its synth's
+/// numbers, when it is a sound (canvas #65), each with the place of the field that names it in its item, such as
+/// `content.camera.yaw` (canvas #22), `content.nodes[0].move[1]` (canvas #56) or `content.synth.note`.
 fn scene_shows(content: &HeldContent) -> Vec<(String, Shows<'_>)> {
     match content {
+        HeldContent::Sound {
+            synth: Some(synth), ..
+        } => symbios_canvas_protocol::synth_shows(synth),
         HeldContent::Scene {
             camera: Some(camera),
             nodes,
@@ -3095,6 +3118,12 @@ fn shown_by(item: &Id, shows: Shows<'_>, given: Option<StateType>) -> Failure {
         )
     } else if kind == "node" {
         (format!("a node of the scene `{item}`"), "follows", "scene")
+    } else if kind == "sound" {
+        (
+            format!("the synth of the sound `{item}`"),
+            "follows",
+            "sound",
+        )
     } else {
         (format!("the {kind} control `{item}`"), "shows", "control")
     };

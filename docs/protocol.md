@@ -314,7 +314,7 @@ view and a drawing must read and keep to their rules and caps. A hash the store 
 | `styled` | `spans`: runs of words drawn as one wrapped flow, each a span, an object of `text`, its words, with optional `color`, `background`, `strong`, `italic`, `mono`, `size` and `link`, the name of one of the item's `links` ([Styled text and code](#styled-text-and-code)). `hash`, optional: in place of `spans`, a styled text the store holds. |
 | `code` | `lines`: 1 to 20,000 lines, each a string, an array of spans, or an object of `text` or `spans` with, in a diff, `change`, `old` and `new` ([Styled text and code](#styled-text-and-code)). `first`, optional: the first line's number, 1 when not given. `diff`, optional: `true` for a diff, whose lines have the old file's number and the new one's. `marks`, optional: at most 100 marked lines, each `{"line": n}` or `{"lines": [from, to]}`, with an optional `label`. `hash`, optional: in place of `lines`, `first`, `diff` and `marks`, a code view the store holds. |
 | `draw` | `view`: the drawing's own units, as an SVG viewBox: `[x, y, w, h]`, its top left corner, then its width and height, both at least 0.000001; y grows downward ([Drawings](#drawings)). `size`, optional: the size it is drawn at, `[w, h]` in points, the view's width and height taken as points when not given, held to 2,048 points on its longer side and narrowed to the board, keeping its shape; a view of another shape is fitted into it and centred. `shapes`: the shapes, drawn in their order, each over the ones before it, each an object of exactly one geometry key and the fields every shape takes. `hash`, optional: in place of `view`, `size` and `shapes`, a drawing the store holds. |
-| `sound` | Since 0.1.0. `tone`: a tone the canvas makes, such as `{"shape": "sine", "hz": 440, "secs": 0.5}`, its shape `sine`, `square`, `triangle` or `click`, its pitch from 20 to 20,000 Hz and its length from 0.01 to 60 seconds, which a click may leave out, for 2,000 Hz and 0.03 seconds. `hash`, optional: in place of `tone`, a WAV or an OGG Vorbis file the store holds; a sound gives one of the two. `label`, optional: words beside its button. `loop`, optional: `true` to play it again from its start each time it ends, until it is stopped; `false` when not given. `volume`, optional: its gain, from 0, silent, to 1, the sound as it is; 1 when not given. It shows a button that plays it and stops it, its label and its length ([Sound](#sound)), and takes no `do` and no `marks`. |
+| `sound` | Since 0.1.0. `tone`: a tone the canvas makes, such as `{"shape": "sine", "hz": 440, "secs": 0.5}`, its shape `sine`, `square`, `triangle` or `click`, its pitch from 20 to 20,000 Hz and its length from 0.01 to 60 seconds, which a click may leave out, for 2,000 Hz and 0.03 seconds. `hash`, optional: in place of `tone`, a WAV or an OGG Vorbis file the store holds. `synth`, optional: since 0.1.0 (canvas #65), in place of `tone`, a symbios-audio patch played as a note, `{"patch": {...}, "note": 64, "secs": 0.5, "release": 0.3, "velocity": 0.8}`, each number of it a number or the name of a number of the board's state ([Sound](#sound)); a sound gives one of the three. `label`, optional: words beside its button. `loop`, optional: `true` to play it again from its start each time it ends, until it is stopped; `false` when not given. `volume`, optional: its gain, from 0, silent, to 1, the sound as it is; 1 when not given. It shows a button that plays it and stops it, its label and its length ([Sound](#sound)), and takes no `do` and no `marks`. |
 | `scene` | Since 0.1.0 (canvas #22, in the making). `nodes`: 1 to 1,000 nodes, groups and what they hold counted, each exactly one of a `model`, the hash of a GLB, or of a glTF whose buffers and images are inside it as `data:` URIs or are files the store holds, named by their store names, that the store holds (its images PNG or JPEG, and no extension required but those the canvas reads, which `describe` lists); a solid, `box`, `sphere`, `cylinder`, `cone` or `plane`; a `light`, `sun`, `point` or `spot`; or a `group` of nodes; each with its `id`, `move`, `turn` and `scale`, and the fields its geometry takes ([3D views](#3d-views)). `camera`, optional: the orbit camera, its `yaw` and `pitch` in degrees, its `distance` from its `target` [x, y, z], and its vertical `fov` in degrees, each optional; what it leaves out frames the scene's bounds. Each of `yaw`, `pitch`, `distance` and each element of `target` is a number or the name of a number of the board's state, which the camera follows both ways ([3D views](#3d-views)). `size`, optional: the size it is drawn at, `[w, h]` in points, 640 by 400 when not given. `background`, optional: the colour behind it, a name or `#rrggbb`. `ground`, optional: `false` for none, or the ground's `color`, `y` and `radius`. `ambient`, optional: the ambient light, a factor of the neutral one, 0 for none. `tonemapping`, optional: `false` draws each colour exactly as given. `orbit`, optional: `false` keeps the person's hand off the camera. Its item's `do` runs as the person clicks it, and its `send` carries the point of the scene the click hit ([3D views](#3d-views)); it takes no `marks`. |
 | `feed` | `chat`, optional: `true` for a field under the entries, in which the person writes a line and sends it to the board's session ([Chat](#chat)); `false` when not given. A feed holds no content of its own: its entries come from [say](#say) and from its field, and it takes no `do` and no `marks`. |
 | `button` | `label`: the words on the button. `value`, optional: the name of a number in the board's state, to which each press adds 1. Each press is a `press` event as well ([Events](#events)), unless the item has a `do`, which runs in its place; a button has `value`, a `do` or both. |
@@ -359,7 +359,7 @@ board survives its source changing or going away.
 | `styled` | `hash`, `size`, `spans`: how many spans it has, and `links`, when its spans name any: the names of the links they name, sorted, each once. |
 | `code` | `hash`, `size`, `lines`: how many lines it has, and `diff`: whether it is a diff. |
 | `draw` | `hash`, `size`, `shapes`: how many shapes it holds, its groups and the shapes they hold counted, `view` as it was put, and `drawn`, the `size` it was put with, when it gives one. |
-| `sound` | For a file: `hash`, `size`, `format` (`wav` or `ogg`), `rate`, its samples a second, and `channels`; for a tone, `tone` as it was put. For both, `secs`, how long it plays once, and `label`, `loop` and `volume` when it has them. |
+| `sound` | For a file: `hash`, `size`, `format` (`wav` or `ogg`), `rate`, its samples a second, and `channels`; for a tone, `tone` as it was put; for a synth, `synth` as it was put. For each, `secs`, how long it plays once, a synth's at its fields' defaults, and `label`, `loop` and `volume` when it has them. |
 | `scene` | The fields it was put with, and `models`: each model's facts by its hash, `format` (`glb` or `gltf`), `size`, `scene`, the glTF scene it shows, `triangles`, `entities`, the nodes and primitives that scene spawns, `images`, `pixels`, those its images hold together, `decoded`, the bytes its accessors take as the canvas reads them, `animations`, `animation_names`, the name of each, in the file's order, left out for a model of none, `bounds`, and `suns`, `point_lights` and `spot_lights`, its own lights that scene shows; and `bounds`, what its models and solids show together, `[[x, y, z], [x, y, z]]`, left out for a scene of lights alone. |
 | `feed` | `chat` when it is `true`, as it was put, and `entries`: how many entries the feed holds now. |
 | `button` | The fields it was put with: `label`, and `value` when it has one. |
@@ -538,6 +538,20 @@ seconds, a day, is `bad_content`. It decodes the rest as it plays, from the byte
 `volume` of 1, is half of full scale, and it fades in and out over 5 ms; a click is a sine that rises in half a
 millisecond and dies away, with no fade at its end.
 
+A sound may instead be a synth's note (canvas #65), where the canvas was built with its `audio` feature: `synth`, a
+symbios-audio patch, `{"patch": {"seed": 0, "graph": {"nodes": [...], "output": 0}}}`, as that crate writes an
+`AudioPatch`, at most 65,536 bytes, played at `note`, a MIDI note number from 0 to 127, 60 for the patch's own pitch;
+held for `secs`, 0.01 to 30, 1 when not given; let go to ring for `release`, 0 to 10, 0 when not given; at `velocity`, 0
+to 1, 1 when not given. The canvas reads the patch as the item is put, bounded as symbios-audio bounds a patch from
+elsewhere, and a patch that is no graph to bake is `bad_content`. It bakes the note in the background, on the threads
+that grow a scene's Symbios content, retuned so that its length stays whatever its pitch, its last 5 ms faded out, at 48
+kHz in one channel, and plays it as it plays a file. Each of its numbers may be the name of a number of the board's
+state, held to its range: a play takes the note its values ask for as it plays, waiting for the bake if it is not done,
+a change of a value bakes the note again, and a sound that plays goes on as it was baked. A play a clock's cue places
+ahead of its beat takes the values as it is placed. Its item shows the length of the note its values ask for as they
+stand, where [board_get](#board_get)'s `secs` gives it at its fields' defaults. In a document, `file` in place of
+`patch` names a file the command line reads.
+
 Nothing sounds on a board before the person allows sound there, by their own direct press: of a sound's button, of a
 button or another item whose `do` or link plays a sound, of a key the board binds to actions that play one, or of
 "Allow sound here". On a canvas started for tests the [stand_in](#stand_in) counts as the person. Nothing else allows
@@ -659,6 +673,39 @@ through an orbit camera and drawn in a panel of its own. Each node is an object 
 - `light`: `sun`, a light from far away, its rays all one way; `point`, a light from a point every way; or `spot`, a
   light from a point in a cone. Lights show nothing themselves.
 - `group`: nodes, placed by the group's `move`, `turn` and `scale`, inside it. Groups go at most 16 deep.
+- `avatar`: since 0.1.0 (M6, canvas #27), a body of symbios-avatar standing on the node's origin, facing +z:
+  `{"seed": 7, "archetype": "humanoid"}`, rolled from a seed as a `humanoid`, a `quadruped` or a `winged` body, or
+  `{"record": {...}}`, a record as symbios-avatar writes it; with `face`, the expression it rests in, `neutral`,
+  `happy`, `sad`, `angry` or `surprised`, and `pose`, `{"name": "Greeting", "at": 0.5}`, a gesture of its body held at a
+  point from 0 to 1. Its `animation` plays `idle`, `walk` (on the spot), `talk` or a gesture of its body, round and
+  round on a clock of the board.
+- `plant`: since 0.1.0 (canvas #28), an L-system as symbios reads it, grown on the node's origin, y up, and drawn by a
+  3D turtle as tubes, `F` a step long: `{"source": "#define a 25\nomega: X\nX -> F[+(a)X][-(a)X]F X\nF -> F F",
+  "steps": 4}`. A module's name is a word: `F F` is two steps, and `FF` a module of its own, which draws nothing. It
+  takes `seed`, `define`, numbers over its `#define`s by their names, `angle` in degrees, `step` and `width` in metres
+  over the turtle's own, and `colors`, one for each material its `,` names, a bark and leaf palette when not given.
+  Each segment is of the material in force where it starts, a branch's first segment of the one at its `[`, so that
+  `,(1) f(0)` in a branch starts a tube of material 1. A prop, `~`, is not drawn: the plants of Overlands, whose leaves
+  are props, show bare.
+- `building`: since 0.1.0 (canvas #28), a CGA shape grammar as symbios-shape reads it, a statement a line, derived on a
+  lot centred on the node's origin: `{"rules": "Lot --> Extrude(9) Comp(Faces) { Top: Roof | Side: Wall }", "lot": [12,
+  8]}`, with `start`, the rule it starts from, `Lot` when not given, `seed`, and `attr`, numbers over its `attr`s.
+- `terrain`: since 0.1.0 (canvas #29), a grid of heights centred on the node's origin: `{"heights": [[0, 1], [1,
+  2]]}`, rows along z of heights in metres, or generated, `{"size": 129, "height": 4, "noise": "fbm", "seed": 3}`,
+  its noise `fbm`, `diamond` or `voronoi`, with `erosion`, drops of rain, and `thermal`, passes of loose ground; and
+  `spacing`, the metres between its samples, 0.25 when not given.
+
+A grown node, its avatar, plant, building or terrain, is made in the background by its Symbios engine, at most 16 a
+scene, where the canvas was built with the engine's feature: one it lacks is `bad_content`, and `describe`'s `lacks`
+names what it lacks. A grammar or a record is read as the item is put, and one that does not read is `bad_content` at
+its place. A view shows "loading" until its grown nodes first grow, and a failure, an engine's refusal or past
+1,000,000 triangles for a node or 4,000,000 for a scene's grown nodes together, as a model's failure to load shows. A
+plant, a building, a terrain and a solid take `texture` (canvas #29), a symbios-texture generator's maps on their
+surface, white under the node's `color`: `{"config": {"$type": "Brick"}, "seed": 7, "size": 512, "repeat": 4}`, the
+generator's own fields over its defaults, at most 16 textures a scene. Each number of a grown node and of a texture but
+a `size` is a number or the name of a number of the board's state: a change of it grows the node again in the
+background, and the old one shows until the new one is there. In a document, `file` in place of a plant's `source`, a
+building's `rules`, an avatar's `record` or a texture's `config` names a file the command line reads into it.
 
 Every node takes `id`, unique in the item, groups included; `move`, `[x, y, z]`; `turn`, degrees, a number about y or
 `[x, y, z]` applied about the parent's x, then y, then z; and `scale`, a number or `[sx, sy, sz]`. A solid takes

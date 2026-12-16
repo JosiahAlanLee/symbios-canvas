@@ -69,7 +69,7 @@ use symbios_canvas_protocol::control::{
     Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, TransportControl, shown,
 };
 use symbios_canvas_protocol::scene::{self, CAMERA_FIELDS, Pose};
-use symbios_canvas_protocol::sound::SoundTransport;
+use symbios_canvas_protocol::sound::{SoundTransport, Synth};
 use symbios_canvas_protocol::track::{KeyValue, Sample, Track, Transition};
 use symbios_canvas_protocol::{
     Action, CameraAt, CameraField, CameraValue, Control, Expression, HeldContent, HeldItem, Id,
@@ -766,10 +766,18 @@ impl<'v> Controls<'v> {
     }
 
     /// A sound item (canvas #30): one button that plays it, "Play", or stops it while it plays, "Stop", then
-    /// `label`, then its length, `secs` as m:ss.s, quieter. A press runs a `sound` action that flips it, as the item's
-    /// own, which allows sound on the board when the person or the stand-in pressed it ([`crate::sound`]). It is noted
-    /// where it was drawn, as a control is, so that the stand-in presses it as the person would.
-    pub fn sound(&mut self, ui: &mut egui::Ui, item: &HeldItem, label: Option<&str>, secs: f64) {
+    /// `label`, then its length as m:ss.s, quieter: `secs`, or a synth's note as the values it names stand in the pass
+    /// ([`Controls::sound_secs`]). A press runs a `sound` action that flips it, as the item's own, which allows sound
+    /// on the board when the person or the stand-in pressed it ([`crate::sound`]). It is noted where it was drawn, as a
+    /// control is, so that the stand-in presses it as the person would.
+    pub fn sound(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &HeldItem,
+        label: Option<&str>,
+        (secs, synth): (f64, Option<&Synth>),
+    ) {
+        let secs = self.sound_secs(secs, synth);
         let playing = self.sounding.contains(&item.id);
         let response = ui
             .horizontal(|ui| {
@@ -803,6 +811,15 @@ impl<'v> Controls<'v> {
         if reaches(&response) {
             self.pointed.insert(item.id.clone());
         }
+    }
+
+    /// How long a sound item plays once, as it shows it: `secs`, its length as it was put, or the note of its synth,
+    /// `synth`, as the values its numbers name stand in the pass (canvas #65), which a play bakes it with; a name the
+    /// state does not hold reads as the field's default, as a play reads it.
+    fn sound_secs(&self, secs: f64, synth: Option<&Synth>) -> f64 {
+        synth.map_or(secs, |synth| {
+            synth.at(&|name| self.number_of(name)).length()
+        })
     }
 
     /// Whether the page takes input: the window's and the stand-in's, not a snapshot's.
@@ -1260,6 +1277,7 @@ impl<'v> Controls<'v> {
                 strength: node.strength_with(&number),
                 color: None,
                 seconds: None,
+                values: crate::grown::values_of(node, &number),
             };
             any |= !node.follows().is_empty();
             if let (Some(id), Some(tracks)) = (&node.id, tracks) {
@@ -2543,6 +2561,32 @@ mod tests {
             None,
             "a place of no size"
         );
+    }
+
+    #[test]
+    fn a_synths_length_beside_its_button_is_its_note_as_the_values_it_names_stand_in_the_pass() {
+        let values: State =
+            serde_json::from_value(serde_json::json!({"held": 0.4, "ring": 0.25})).unwrap();
+        let mut controls = Controls::live(&values, egui::Id::new("synth-length"));
+        let synth = |json: serde_json::Value| serde_json::from_value::<Synth>(json).unwrap();
+        let near = |got: f64, wanted: f64| (got - wanted).abs() < 1e-9;
+        let named = synth(serde_json::json!({"patch": {}, "secs": "held", "release": "ring"}));
+        // As put, the item holds the note at its fields' defaults, a second held: the view shows the board's values.
+        let got = controls.sound_secs(1.0, Some(&named));
+        assert!(near(got, 0.65), "{got}");
+        // A slider the person moves in the pass counts at once.
+        controls.set(&Id::new("held").unwrap(), StateValue::Number(1.5));
+        let got = controls.sound_secs(1.0, Some(&named));
+        assert!(near(got, 1.75), "{got}");
+        // A name the state does not hold reads as its field's default, held a second, as a play bakes it.
+        let missing = synth(serde_json::json!({"patch": {}, "secs": "gone"}));
+        let got = controls.sound_secs(9.0, Some(&missing));
+        assert!(near(got, 1.0), "{got}");
+        // Numbers given are the note's own; a file's or a tone's length is the one it was put with.
+        let given = synth(serde_json::json!({"patch": {}, "secs": 0.3, "release": 0.2}));
+        let got = controls.sound_secs(9.0, Some(&given));
+        assert!(near(got, 0.5), "{got}");
+        assert!(near(controls.sound_secs(2.5, None), 2.5));
     }
 
     #[test]

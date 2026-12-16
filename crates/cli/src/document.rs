@@ -1213,15 +1213,18 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
         .and_then(|glance| glance.content.as_ref())
         .and_then(|content| content.file.as_ref());
     let Some(file) = file else {
-        let is_scene = glance
+        let kind = glance
             .and_then(|glance| glance.content.as_ref())
-            .and_then(|content| content.kind.as_ref())
-            .is_some_and(|kind| kind == "scene");
-        let (item, files): (Item, _) = if is_scene {
-            // A scene's words and nodes checked first, as the canvas checks them, with a stand-in for each node's
-            // model file; then each distinct file read once, and named by its hash in its node (canvas #22).
+            .and_then(|content| content.kind.as_ref());
+        let (item, files): (Item, _) = if kind.is_some_and(|kind| kind == "scene") {
+            // The files of its grown content read into it first (M6). A scene's words and nodes are checked then, as
+            // the canvas checks them, with a stand-in for each node's model file; then each distinct model file read
+            // once, and named by its hash in its node (canvas #22).
             let mut written: serde_json::Value =
                 serde_json::from_str(text).map_err(|error| unread(&error))?;
+            if let Some(content) = written.get_mut("content") {
+                content::inline_files(content, env)?;
+            }
             let mut stood_in = written.clone();
             if let Some(content) = stood_in.get_mut("content") {
                 content::stand_in_files(content)?;
@@ -1245,6 +1248,17 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
                 })
                 .collect();
             (item, files)
+        } else if kind.is_some_and(|kind| kind == "sound") {
+            // A synth's patch read into it from its file first (canvas #65).
+            let mut written: serde_json::Value =
+                serde_json::from_str(text).map_err(|error| unread(&error))?;
+            if let Some(content) = written.get_mut("content") {
+                content::inline_files(content, env)?;
+            }
+            (
+                serde_json::from_value(written).map_err(|error| unread(&error))?,
+                Vec::new(),
+            )
         } else {
             (
                 serde_json::from_str(text).map_err(|error| unread(&error))?,

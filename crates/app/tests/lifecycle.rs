@@ -3048,6 +3048,111 @@ fn snapshots_of_3d_views_a_lit_model_on_its_ground_and_two_linked_views_hold_the
     assert!(drifted.is_empty(), "{}", drifted.join("\n"));
 }
 
+/// The goldens of what the Symbios family's engines grow (M6), held on this machine only, as every golden is: two
+/// avatars side by side, one rolled as it rests and one happy in the middle of a greeting (canvas #27); a plant and a
+/// building, each from its grammar (#28); and a generated terrain beside a textured plane and sphere (#29). Each view
+/// waits for its nodes to grow before its picture is taken, as it waits for a model to load.
+#[cfg(all(
+    feature = "avatar",
+    feature = "lsystem",
+    feature = "shape",
+    feature = "ground",
+    feature = "texture"
+))]
+#[test]
+fn snapshots_of_grown_content_avatars_a_plant_a_building_a_terrain_and_textures_hold_their_goldens()
+{
+    let place = Place::rendering("grown-goldens");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let camera = |yaw: i32, pitch: i32, distance: f64, y: f64| json!({"yaw": yaw, "pitch": pitch, "distance": distance, "target": [0, y, 0]});
+    // A tree of the turtle's own symbols, its trunk and branches thinner as they go, a leaf pair at each branch's step,
+    // each leaf a tube of its own in the leaf material, which `f(0)` starts;
+    // and the building of symbios-shape's own README, its facade in storeys.
+    let tree = "#define a 50\n#define r 137.5\nomega: A(0.1)\n\
+        A(w) -> !(w) F(0.35) [&(a) B(w * 0.5)] /(r) [&(a) B(w * 0.5)] /(r) A(w * 0.8)\n\
+        B(w) -> !(w) F(0.22) [-(a) ,(1) !(0.1) f(0) F(0.08)] [+(a) ,(1) !(0.1) f(0) F(0.08)] /(r) B(w * 0.8)";
+    let house = "attr Floors = 4\n\
+        Lot --> Extrude(Floors * 3.2) Split(Y) { 3: Ground | ~1: Body | 2: Roof }\n\
+        Body --> Comp(Faces) { Side: Facade }\n\
+        Facade --> Repeat(Y, 3.2) { Storey }\n\
+        Storey --> Split(X) { 1: Corner | { 0.6: Pier | ~1: Bay }* | 1: Corner }\n\
+        Bay --> when(scope.x < 1.1): Wall | else: Pick(\"win\") { 70% WinA | 30% WinB }\n\
+        Roof --> Roof(Gable, height=2.5, ridge=X) { Slope: Tiles | GableEnd: Wall }";
+    let document = json!({
+        "title": "Grown goldens",
+        "items": [
+            {"id": "avatars", "content": {"kind": "scene", "size": [320, 240], "camera": camera(20, 15, 4.5, 0.9),
+                "nodes": [
+                    {"avatar": {"seed": 7}, "move": [-0.6, 0, 0]},
+                    {"avatar": {"seed": 11, "face": "happy", "pose": {"name": "Greeting", "at": 0.5}},
+                     "move": [0.6, 0, 0], "turn": -20}
+                ]}},
+            {"id": "plant", "content": {"kind": "scene", "size": [240, 240], "camera": camera(30, 10, 4.5, 1.1),
+                "nodes": [{"plant": {"source": tree, "steps": 6}}]}},
+            {"id": "building", "content": {"kind": "scene", "size": [240, 240], "camera": camera(35, 12, 34.0, 6.5),
+                "nodes": [{"building": {"rules": house, "lot": [12, 8], "seed": 2}}]}},
+            {"id": "ground", "content": {"kind": "scene", "size": [320, 240], "camera": camera(30, 30, 13.0, 0.0),
+                "ground": false,
+                "nodes": [
+                    {"terrain": {"size": 33, "height": 1.5, "noise": "fbm", "seed": 3}, "move": [-2.5, 0, 0],
+                     "texture": {"config": {"$type": "Ground"}, "seed": 4, "size": 64, "repeat": 3}},
+                    {"plane": [3, 3], "move": [2.5, 0, 0],
+                     "texture": {"config": {"$type": "Brick"}, "seed": 5, "size": 64, "repeat": 2}},
+                    {"sphere": 0.8, "move": [2.5, 1, 0],
+                     "texture": {"config": {"$type": "Marble"}, "seed": 9, "size": 64}}
+                ]}}
+        ]
+    });
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    fs::write(file("grown.json"), document.to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "grown",
+        "--file",
+        &path("grown.json"),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+    let mut drifted = Vec::new();
+    for (item, (width, height)) in [
+        ("avatars", (320, 240)),
+        ("plant", (240, 240)),
+        ("building", (240, 240)),
+        ("ground", (320, 240)),
+    ] {
+        let out = format!("{item}.png");
+        let shot = place.run(&[
+            "snapshot",
+            "grown",
+            "--item",
+            item,
+            "--out",
+            &path(&out),
+            "--size",
+            &format!("{width}x{height}"),
+            "--session",
+            "s1",
+        ]);
+        assert_eq!(result(&shot)["width"], width, "{item}: {:?}", shot.answer());
+        let shot = picture(&file(&out), width, height);
+        // With no golden, as on CI, each picture still has to show what grew: many colours, not a blank panel.
+        let colours: std::collections::HashSet<[u8; 3]> =
+            shot.pixels().map(|pixel| pixel.0).collect();
+        assert!(
+            colours.len() > 100,
+            "{item} shows {} colours",
+            colours.len()
+        );
+        if let Some(drift) = against_golden(&format!("grown-{item}-{width}x{height}"), &shot) {
+            drifted.push(drift);
+        }
+    }
+    assert!(drifted.is_empty(), "{}", drifted.join("\n"));
+}
+
 /// A click on a scene, and a note at a point of one (canvas #23): the stand-in's click at the middle of a view of a box
 /// runs the item's `do`, whose `send` carries the point hit, its node, the point in the node's space and the normal;
 /// and the note the agent writes there is a pin over the box in a snapshot, and none in a snapshot from behind the box.
@@ -10950,9 +11055,12 @@ fn a_sound_plays_only_once_the_person_allowed_it_on_its_board_and_a_restart_forg
     );
 }
 
-/// The plays the silent output of the canvas of `place` was asked for, as its log says them, oldest first: what each
-/// plays, whether it was placed ahead at a beat, and when it starts, in seconds since the output was made.
-fn silent_plays(place: &Place) -> Vec<(String, bool, f64)> {
+/// A play the silent output was asked for: what it plays, whether it was placed ahead at a beat, and when it starts, in
+/// seconds since the output was made.
+type Play = (String, bool, f64);
+
+/// The plays the silent output of the canvas of `place` was asked for, as its log says them, oldest first.
+fn silent_plays(place: &Place) -> Vec<Play> {
     let log = fs::read_to_string(place.state().join("canvas.log")).unwrap_or_default();
     log.lines()
         .filter_map(|line| {
@@ -10970,6 +11078,83 @@ fn silent_plays(place: &Place) -> Vec<(String, bool, f64)> {
             ))
         })
         .collect()
+}
+
+/// A synth's note (canvas #65): the stand-in's press of its button plays it at once as the board's values ask for it;
+/// a value it names changes, and the next press plays the note baked again; and a clock's cue places it on its beats.
+#[cfg(feature = "audio")]
+#[test]
+fn a_synths_note_plays_from_a_press_and_on_a_clocks_beats_and_a_value_it_names_bakes_it_again() {
+    let place = Place::new("synth");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    let patch = json!({"seed": 1, "graph": {"nodes": [
+        {"id": 0, "kind": {"kind": "Sine", "freq_hz": 440.0, "amplitude": 0.5}}], "output": 0}});
+    let document = place.dir.join("synth.json");
+    fs::write(
+        &document,
+        json!({"title": "Synth", "state": {"pitch": 60}, "items": [
+            {"id": "note", "content": {"kind": "sound", "label": "A",
+                "synth": {"patch": patch, "note": "pitch", "secs": 0.1}}}
+        ], "clocks": {"beat": {"tempo": 240, "cues": [
+            {"every": 1, "do": [{"sound": "note", "transport": "play"}]}
+        ]}}})
+        .to_string(),
+    )
+    .unwrap();
+    let applied = s1(&[
+        "board",
+        "apply",
+        "synth",
+        "--file",
+        document.to_str().unwrap(),
+    ]);
+    assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+    let got = result(&s1(&["board", "get", "synth"])).clone();
+    let held = &got["items"][0]["content"];
+    assert_eq!(held["secs"], json!(0.1), "{held}");
+    assert_eq!(held["synth"]["note"], "pitch", "{held}");
+    // The log is written off the frame: each wait is for the plays it expects to reach it.
+    let plays_until = |enough: &dyn Fn(&[Play]) -> bool| {
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut plays = silent_plays(&place);
+        while !enough(&plays) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+            plays = silent_plays(&place);
+        }
+        plays
+    };
+
+    // The stand-in's press of its button plays it at once, at the pitch the board's value asks for.
+    stand_in(&place, "synth", json!([{"click": "note"}]));
+    let plays = plays_until(&|plays| !plays.is_empty());
+    assert!(
+        plays[0].0.starts_with("the synth's note `synth-") && !plays[0].1,
+        "{plays:?}"
+    );
+    // The value it names changes: the next press plays the note baked again.
+    assert!(s1(&["state", "set", "synth", "pitch=72"]).is_ok());
+    thread::sleep(Duration::from_millis(200));
+    stand_in(&place, "synth", json!([{"click": "note"}]));
+    let plays = plays_until(&|plays| plays.len() >= 2);
+    assert!(!plays[1].1, "{plays:?}");
+    assert_ne!(plays[1].0, plays[0].0, "baked again at the new pitch");
+
+    // The clock's cue places it on each beat, as the values ask for it now.
+    assert!(s1(&["clock", "synth", "beat", "play"]).is_ok());
+    let plays = plays_until(&|plays| plays.iter().filter(|(_, placed, _)| *placed).count() >= 2);
+    assert!(s1(&["clock", "synth", "beat", "pause"]).is_ok());
+    eprintln!("the plays: {plays:?}");
+    let placed: Vec<_> = plays.iter().filter(|(_, placed, _)| *placed).collect();
+    assert!(placed.len() >= 2, "{plays:?}");
+    assert!(
+        placed.iter().all(|(what, _, _)| *what == plays[1].0),
+        "the cues play the note as the values ask: {plays:?}"
+    );
 }
 
 #[test]

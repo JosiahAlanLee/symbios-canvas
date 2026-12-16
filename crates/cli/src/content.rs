@@ -176,7 +176,9 @@ pub fn kinds(described: &Described) -> Value {
                   item's `live` and each kind's `live` properties are worked out by; since 0.1.0, `tracks` the \
                   fields of a document's track, `transitions` those of its transition, `targets` what each moves \
                   with the properties it takes, and `eases` the eases; `chimes` the kinds of chime the person may turn \
-                  on in the window, each with what sets it off; `limits` are its caps by name. `from` says \
+                  on in the window, each with what sets it off; `limits` are its caps by name; `lacks`, \
+                  when there, the Symbios family's content the running canvas was built without, each with its \
+                  Cargo feature. `from` says \
                   what the command line reads a kind from, and `options` what `canvas item put` takes for it; a \
                   control has no `options`, as only a document or a patch puts one, and a kind with neither is one \
                   this command line cannot put. A kind or a field is in a canvas \
@@ -206,6 +208,9 @@ pub fn kinds(described: &Described) -> Value {
     match note {
         None => printed["only_command_line_knows"] = json!(known::known_only_here(&description)),
         Some(note) => printed["note"] = json!(note),
+    }
+    if !description.lacks.is_empty() {
+        printed["lacks"] = json!(description.lacks);
     }
     printed
 }
@@ -959,10 +964,135 @@ fn node_files(
     Ok(())
 }
 
-/// A scene's content read from the file at `path` or from stdin: the JSON object of its fields, checked as the canvas
-/// checks a scene but for its models, which the canvas reads from its store, before any model file is read
-/// ([`stand_in_files`]), and then its nodes' model files read and named by their hashes ([`scene_files`]); with the
-/// model files, which the store must hold before the scene is put.
+/// Where a file may stand in for a field of grown content (M6): the object it is given in, the field it fills, and
+/// whether it fills it with the file's text, or with the JSON the file holds.
+const FILED: [(&str, &str, bool); 5] = [
+    ("plant", "source", true),
+    ("building", "rules", true),
+    ("avatar", "record", false),
+    ("texture", "config", false),
+    ("synth", "patch", false),
+];
+
+/// The most files a content's grown fields name: as many as a scene grows nodes and holds textures.
+const MOST_FILED: usize = symbios_canvas_protocol::grown::MAX_SCENE_GROWN
+    + symbios_canvas_protocol::grown::MAX_SCENE_TEXTURES;
+
+/// Reads into the content `content`, its JSON, each file a field of grown content names (M6): a `file` in a scene
+/// node's `plant` or `building` fills its `source` or its `rules` with the file's text, one in its `avatar` or its
+/// `texture` its `record` or its `config` with the JSON the file holds, its groups' nodes among them; and one in a
+/// sound's `synth` its `patch`. Each file is read once, however many fields name it, and at most
+/// [`MAX_GROWN_TEXT`](symbios_canvas_protocol::grown::MAX_GROWN_TEXT) of it; a field that gives both `file` and what it
+/// fills, a `file` that is no string, a file that does not read, past that size, and one whose JSON does not read are
+/// refused, at its place, and so are more than [`MOST_FILED`] files. A relative path starts in the directory the
+/// command runs in.
+pub fn inline_files(content: &mut Value, env: &Env) -> Result<(), Failure> {
+    let mut read: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut named = 0;
+    let mut fill = |given: &mut Map<String, Value>, at: &str, (field, text): (&str, bool)| {
+        let Some(file) = given.remove("file") else {
+            return Ok(());
+        };
+        let Value::String(path) = file else {
+            return Err(Failure::new(
+                Code::BadDocument,
+                format!("`{at}.file` is a path, as a string, not {file}"),
+                format!("give the path of the file that holds its `{field}`"),
+            ));
+        };
+        if given.contains_key(field) {
+            return Err(Failure::new(
+                Code::BadDocument,
+                format!("`{at}` gives both `file` and `{field}`"),
+                format!("give `{field}` or `file`, the path of a file that holds it, not both"),
+            ));
+        }
+        named += 1;
+        if named > MOST_FILED {
+            return Err(Failure::new(
+                Code::TooLarge,
+                format!("the content names more than {MOST_FILED} files of grown content"),
+                "grow fewer nodes, and texture fewer, in one scene, or split them over several items",
+            ));
+        }
+        let bytes = match read.get(&path) {
+            Some(bytes) => bytes.clone(),
+            None => {
+                let most = symbios_canvas_protocol::grown::MAX_GROWN_TEXT;
+                let bytes = read_within(Some(&path), u64::try_from(most).unwrap_or(u64::MAX), env)
+                    .map_err(|failure| Failure {
+                        message: format!("`{at}.file`, {path}: {}", failure.message),
+                        ..failure
+                    })?;
+                read.insert(path.clone(), bytes.clone());
+                bytes
+            }
+        };
+        let filled = if text {
+            String::from_utf8(bytes).map(Value::String).map_err(|_| {
+                Failure::new(
+                    Code::BadContent,
+                    format!("`{at}.file`, {path}: the file is not UTF-8 text"),
+                    format!("give its `{field}` as text in UTF-8"),
+                )
+            })?
+        } else {
+            serde_json::from_slice(without_bom(&bytes)).map_err(|error| {
+                Failure::new(
+                    Code::BadContent,
+                    format!("`{at}.file`, {path}: the file is not JSON: {error}"),
+                    format!("give its `{field}` as JSON, as its crate writes it"),
+                )
+            })?
+        };
+        given.insert(field.to_owned(), filled);
+        Ok(())
+    };
+    let Some(fields) = content.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(Value::Object(synth)) = fields.get_mut("synth") {
+        fill(synth, "content.synth", ("patch", false))?;
+    }
+    if let Some(Value::Array(nodes)) = fields.get_mut("nodes") {
+        filed_nodes(nodes, "content.nodes", 0, &mut fill)?;
+    }
+    Ok(())
+}
+
+/// Fills the grown fields of `nodes`, at `place`, inside `depth` groups, as [`inline_files`] does, with `fill`, which
+/// takes the object, its place and what it fills. Groups deeper than a scene's nodes go are left for the scene's own
+/// check to refuse.
+fn filed_nodes(
+    nodes: &mut [Value],
+    place: &str,
+    depth: usize,
+    fill: &mut impl FnMut(&mut Map<String, Value>, &str, (&str, bool)) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    for (index, node) in nodes.iter_mut().enumerate() {
+        let Some(node) = node.as_object_mut() else {
+            continue;
+        };
+        let here = format!("{place}[{index}]");
+        for (key, field, text) in FILED {
+            if let Some(Value::Object(given)) = node.get_mut(key) {
+                fill(given, &format!("{here}.{key}"), (field, text))?;
+            }
+        }
+        if depth < MAX_GROUP_DEPTH
+            && let Some(held) = node.get_mut("group").and_then(Value::as_array_mut)
+        {
+            filed_nodes(held, &format!("{here}.group"), depth + 1, fill)?;
+        }
+    }
+    Ok(())
+}
+
+/// A scene's content read from the file at `path` or from stdin: the JSON object of its fields, its grown content's
+/// files read into it first ([`inline_files`]), checked as the canvas checks a scene but for its models, which the
+/// canvas reads from its store, before any model file is read ([`stand_in_files`]), and then its nodes' model files
+/// read and named by their hashes ([`scene_files`]); with the model files, which the store must hold before the scene
+/// is put.
 pub fn load_scene(path: Option<&str>, env: &Env) -> Result<(Content, Vec<NodeFile>), Failure> {
     let bytes = read(path, env)?;
     let mut fields: Value = serde_json::from_slice(without_bom(&bytes))
@@ -987,6 +1117,7 @@ pub fn load_scene(path: Option<&str>, env: &Env) -> Result<(Content, Vec<NodeFil
         content.check()?;
         Ok(content)
     };
+    inline_files(&mut fields, env)?;
     let mut stood_in = fields.clone();
     stand_in_files(&mut stood_in)?;
     scene(stood_in)?;
@@ -1615,6 +1746,75 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .code,
             Code::BadArguments
+        );
+    }
+
+    #[test]
+    fn grown_content_and_a_synths_patch_are_read_from_their_files_each_once_and_refused_at_their_place()
+     {
+        let dir = TestDir::new("content-grown");
+        let tree = dir.join("tree.lsys");
+        std::fs::write(&tree, "omega: F\nF -> F F").unwrap();
+        let config = dir.join("brick.json");
+        std::fs::write(&config, r#"{"$type": "Brick", "seed": 7}"#).unwrap();
+        let broken = dir.join("broken.json");
+        std::fs::write(&broken, "{not json").unwrap();
+        let env = Env::default();
+        let (tree, config, broken) = (
+            tree.to_str().unwrap(),
+            config.to_str().unwrap(),
+            broken.to_str().unwrap(),
+        );
+
+        let mut scene = json!({"nodes": [
+            {"plant": {"file": tree, "steps": 2}, "texture": {"file": config}},
+            {"group": [{"plant": {"file": tree}}]}
+        ]});
+        inline_files(&mut scene, &env).unwrap();
+        assert_eq!(
+            scene,
+            json!({"nodes": [
+                {"plant": {"source": "omega: F\nF -> F F", "steps": 2}, "texture": {"config": {"$type": "Brick", "seed": 7}}},
+                {"group": [{"plant": {"source": "omega: F\nF -> F F"}}]}
+            ]})
+        );
+        let mut sound = json!({"kind": "sound", "synth": {"file": config, "note": 64}});
+        inline_files(&mut sound, &env).unwrap();
+        assert_eq!(sound["synth"]["patch"]["seed"], 7);
+
+        for (mut content, at, says) in [
+            (
+                json!({"nodes": [{"building": {"file": tree, "rules": "Lot --> Extrude(3)"}}]}),
+                "content.nodes[0].building",
+                "gives both `file` and `rules`",
+            ),
+            (
+                json!({"nodes": [{"avatar": {"file": 7}}]}),
+                "content.nodes[0].avatar.file",
+                "is a path, as a string",
+            ),
+            (
+                json!({"synth": {"file": broken}}),
+                "content.synth.file",
+                "the file is not JSON",
+            ),
+            (
+                json!({"nodes": [{"plant": {"file": dir.join("gone.lsys").to_str().unwrap()}}]}),
+                "content.nodes[0].plant.file",
+                "could not read",
+            ),
+        ] {
+            let failure = inline_files(&mut content, &env).unwrap_err();
+            assert!(
+                failure.message.contains(&format!("`{at}")) && failure.message.contains(says),
+                "{}",
+                failure.message
+            );
+        }
+        let mut many = json!({"nodes": vec![json!({"plant": {"file": tree}}); MOST_FILED + 1]});
+        assert_eq!(
+            inline_files(&mut many, &env).unwrap_err().code,
+            Code::TooLarge
         );
     }
 

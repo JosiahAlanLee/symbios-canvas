@@ -104,6 +104,7 @@ pub mod draw;
 mod event;
 pub mod expression;
 mod feed;
+pub mod grown;
 mod hash;
 mod id;
 mod item;
@@ -128,7 +129,7 @@ pub use bytes::Bytes;
 pub use clock::{
     Clock, ClockNow, Clocks, Cue, CueAt, Transport, clock_problems, clock_use_problems,
 };
-pub use control::{Control, Shows, TransportControl, control_problems};
+pub use control::{Control, Shows, TransportControl, control_problems, synth_shows};
 pub use document::document_problems;
 pub use draw::{Drawing, Geometry, Shape, read_draw};
 pub use event::{By, Event, EventKind, Point};
@@ -162,8 +163,8 @@ pub use scene::{
     board_scenes_problem, check_model_size, no_files, read_model,
 };
 pub use sound::{
-    ChimeKind, Sound, SoundFacts, SoundFormat, SoundSource, SoundTransport, Tone, ToneShape,
-    read_sound, sound_use_problems,
+    ChimeKind, Sound, SoundFacts, SoundFormat, SoundSource, SoundTransport, Synth, SynthAt, Tone,
+    ToneShape, read_sound, sound_use_problems,
 };
 pub use span::{
     CodeLine, CodeMark, CodeView, Color, ColorName, LineChange, LineWords, Span, check_span_links,

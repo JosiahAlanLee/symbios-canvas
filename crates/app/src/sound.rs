@@ -28,7 +28,7 @@
 //! ends ([`check_decodes`]).
 //!
 //! A clock's cue plays its sound on its beat (canvas #55): its play is placed ahead, at its beat's instant
-//! ([`Sounds::place`], [`crate::clocks::LOOK_AHEAD`]), and the device starts it at its own sample, from a source of
+//! ([`Sounds::place_in`], [`crate::clocks::LOOK_AHEAD`]), and the device starts it at its own sample, from a source of
 //! its own in the device's mixer that counts the samples it gives ([`Timeline`]), tied to the system's clock by the
 //! instants the device asks for them ([`Line`]). A placed play counts as the clock's: it is placed only on a board
 //! where sound is allowed, and its `sounding` turns true at its instant, when the engine starts it as a sound that
@@ -40,6 +40,12 @@
 //!
 //! A chime (canvas #31) plays through the same output, at the end of the frame whose agents' requests asked for it
 //! ([`Sounds::ring`], [`crate::chimes`]): it is the person's, no board's, and needs no consent.
+//!
+//! A synth's note (canvas #65) is baked on the canvas's pool into a WAV held in memory ([`Bake`], [`Synths`]), and
+//! plays as a file does from then on. Its bake starts as its item is kept on its board, and again as a value of the
+//! board's state it names changes, at the start of the next frame; a play takes the bake its values ask for as it
+//! plays, and one that comes before that bake is done waits for it on a reading thread, as a play waits for a file's
+//! bytes. A sound that plays goes on as it was baked.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::f64::consts::TAU;
@@ -50,7 +56,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,8 +64,9 @@ use bevy::log::{debug, info, warn};
 use bevy::prelude::{Local, Res, ResMut};
 use symbios_canvas_protocol::sound::{SoundTransport, Tone, ToneShape};
 use symbios_canvas_protocol::{
-    BoardSound, ChimeKind, Code, Failure, HeldContent, HeldItem, Id, MAX_SOUNDS, SoundDevice,
-    SoundFacts, SoundFormat, SoundSettings, SoundStatus,
+    BoardSound, ChimeKind, Code, ContentHasher, Failure, HeldContent, HeldItem, Id, MAX_SOUNDS,
+    SoundDevice, SoundFacts, SoundFormat, SoundSettings, SoundStatus, State, StateValue, Synth,
+    SynthAt,
 };
 
 use crate::alarm::Alarm;
@@ -67,6 +74,7 @@ use crate::boards::{Boards, Source};
 use crate::chimes::{CHIME_VOLUME, ChimeSource, Chimes};
 use crate::clocks::Marks;
 use crate::control::Waker;
+use crate::grown::Grower;
 use crate::store::Store;
 
 /// How long the device stays open with nothing playing before it is closed: a minute, so that sounds a little apart
@@ -154,6 +162,13 @@ pub enum Played {
     Tone(Tone),
     /// A chime the canvas makes of its own (canvas #31): its notes ([`crate::chimes::ChimeSource`]).
     Chime(ChimeKind),
+    /// A synth's note (canvas #65), by the key of what it bakes, and its bake, a WAV once it is there ([`Bake`]).
+    Baked {
+        /// The key of its patch and its numbers ([`Synths`]).
+        key: String,
+        /// Its bake.
+        bake: Arc<Bake>,
+    },
 }
 
 impl fmt::Display for Played {
@@ -173,6 +188,7 @@ impl fmt::Display for Played {
                 kind.name(),
                 crate::chimes::described(*kind)
             ),
+            Self::Baked { key, .. } => write!(f, "the synth's note `{key}`"),
         }
     }
 }
@@ -218,21 +234,31 @@ fn gain_of(volume: Option<f64>) -> f32 {
     gain
 }
 
-/// Whether two sound items play the same: the same file or tone, looping alike. A change of anything else of a sound
-/// item, its volume among them, keeps it playing.
+/// Whether two sound items play the same: the same file, tone or synth, looping alike. A change of anything else of a
+/// sound item, its volume among them, keeps it playing.
 fn plays_alike(before: &HeldItem, after: &HeldItem) -> bool {
     match (&before.content, &after.content) {
         (
             HeldContent::Sound {
-                hash, tone, looped, ..
+                hash,
+                tone,
+                synth,
+                looped,
+                ..
             },
             HeldContent::Sound {
                 hash: hash_after,
                 tone: tone_after,
+                synth: synth_after,
                 looped: looped_after,
                 ..
             },
-        ) => hash == hash_after && tone == tone_after && looped == looped_after,
+        ) => {
+            hash == hash_after
+                && tone == tone_after
+                && synth == synth_after
+                && looped == looped_after
+        }
         _ => false,
     }
 }
@@ -547,7 +573,7 @@ struct Placed {
     handle: Handle,
 }
 
-/// How placing a cue's play went ([`Sounds::place`]).
+/// How placing a cue's play went ([`Sounds::place_in`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placing {
     /// It is placed, to start at its instant.
@@ -600,6 +626,8 @@ pub struct Sounds {
     /// The chimes (canvas #31): the kinds the person turned on, what agents' requests asked for in the frame, and the
     /// counts `status` reports. A chime plays through the output, and is no sound of a board's ([`Sounds::ring`]).
     pub chimes: Chimes,
+    /// The synths' bakes (canvas #65), and what each board's synths ask for ([`Synths`]).
+    pub synths: Synths,
 }
 
 impl fmt::Debug for Sounds {
@@ -615,6 +643,7 @@ impl fmt::Debug for Sounds {
             .field("lingering", &self.lingering)
             .field("quiet_since", &self.quiet_since)
             .field("chimes", &self.chimes)
+            .field("synths", &self.synths)
             .finish()
     }
 }
@@ -642,6 +671,7 @@ impl Sounds {
             lingering: Vec::new(),
             quiet_since: None,
             chimes: Chimes::default(),
+            synths: Synths::default(),
         }
     }
 
@@ -734,7 +764,8 @@ impl Sounds {
         }
     }
 
-    /// Asks as [`Sounds::ask_at`] does, for a list of actions no cue ran: a test's.
+    /// Asks as [`Sounds::ask_at`] does, for a list of actions no cue ran, on a board whose state holds no value: a
+    /// test's.
     #[cfg(test)]
     pub fn ask(
         &mut self,
@@ -744,11 +775,59 @@ impl Sounds {
         transport: SoundTransport,
         now: Instant,
     ) -> Asked {
-        self.ask_at((who, direct), (session, board), item, transport, now, None)
+        self.ask_at(
+            (who, direct),
+            (session, board),
+            (item, &State::new()),
+            transport,
+            now,
+            None,
+        )
     }
 
-    /// Plays, stops or flips the sound item `item` of the session's board, as `transport` says, at `now`, for `who`,
-    /// `direct` when it comes from a direct press rather than from a `when`: a play from the person's or the
+    /// What the session's board's sound item `item` plays, with how long it plays once, in seconds: a synth's note
+    /// as the board's `values` ask for it now, its bake started when it has not been ([`Synths::wanted`]); none for an
+    /// item that is no sound.
+    fn playable(
+        &mut self,
+        (session, board): (&Id, &Id),
+        item: &HeldItem,
+        values: &State,
+    ) -> Option<(Playable, f64)> {
+        if let HeldContent::Sound {
+            synth: Some(synth),
+            looped,
+            volume,
+            ..
+        } = &item.content
+        {
+            let (key, bake, at) = self
+                .synths
+                .wanted((session, board, &item.id), synth, values);
+            return Some((
+                Playable {
+                    what: Played::Baked { key, bake },
+                    looped: *looped,
+                    volume: gain_of(*volume),
+                },
+                at.length(),
+            ));
+        }
+        Playable::of(item)
+    }
+
+    /// When a play of `playable`, `secs` long, that starts at `from` ends: none while it loops, and none for a synth's
+    /// note on the sound device, which may wait for its bake, plays whole however late that makes it, and ends as its
+    /// source runs out ([`Stoppable`]). The silent output plays nothing, and keeps every sound's time, a note's too.
+    fn ends_of(&self, playable: &Playable, from: Instant, secs: f64) -> Option<Instant> {
+        let runs_out = matches!(playable.what, Played::Baked { .. })
+            && self.output.device() != SoundDevice::Silent;
+        (!playable.looped && !runs_out).then(|| ends_after(from, secs))
+    }
+
+    /// Plays, stops or flips the sound item `item` of the session's board, whose state holds `values`, as `transport`
+    /// says, at `now`, for `who`, `direct` when it comes from a direct press rather than from a `when`: a synth's note
+    /// plays as those values ask for it ([`Sounds::playable`]). A play from the person's or the
     /// stand-in's direct press allows sound on the board first, and any other play is refused on a board the person
     /// has not allowed it on, a `when`'s whatever set it off. A sound that plays starts again from the start; one past
     /// the cap of [`MAX_SOUNDS`] stops the one that started first. An item that is no sound does nothing. A length that
@@ -760,14 +839,14 @@ impl Sounds {
         &mut self,
         (who, direct): (Source, bool),
         (session, board): (&Id, &Id),
-        item: &HeldItem,
+        (item, values): (&HeldItem, &State),
         transport: SoundTransport,
         now: Instant,
         beat: Option<Instant>,
     ) -> Asked {
-        let Some((playable, secs)) = Playable::of(item) else {
+        if !matches!(item.content, HeldContent::Sound { .. }) {
             return Asked::Nothing;
-        };
+        }
         let at = self.voices.iter().position(|voice| {
             voice.session == *session && voice.board == *board && voice.item.id == item.id
         });
@@ -793,6 +872,9 @@ impl Sounds {
             }
             return Asked::Refused;
         }
+        let Some((playable, secs)) = self.playable((session, board), item, values) else {
+            return Asked::Nothing;
+        };
         if let Some(at) = at {
             let voice = self.voices.remove(at);
             voice.handle.stop();
@@ -805,7 +887,7 @@ impl Sounds {
                 first.session, first.board, first.item.id
             );
         }
-        let ends = (!playable.looped).then(|| ends_after(now, secs));
+        let ends = self.ends_of(&playable, now, secs);
         let handle = Handle::new(playable.volume, ends);
         self.output.play(playable, handle.clone(), now);
         self.voices.push(Voice {
@@ -893,20 +975,21 @@ impl Sounds {
     /// first beat plays it, is that play ([`Placing::Same`]); one that a play of the clock's earlier epoch, committed
     /// on the device, covers is that play ([`Placing::Committed`]). One whose instant has passed by more than
     /// [`LATE_START`], or past [`MAX_PLACED`] that wait, is left to the frame that runs its cue. The play carries the
-    /// handle of the sound of its item before it, which the device ends at the play's own sample.
-    pub fn place(
+    /// handle of the sound of its item before it, which the device ends at the play's own sample. A synth's note plays
+    /// as the board's `values` ask for it as it is placed ([`Sounds::playable`]).
+    pub fn place_in(
         &mut self,
         (key, marks): (PlayKey, Marks),
-        item: &HeldItem,
+        (item, values): (&HeldItem, &State),
         at: Instant,
         now: Instant,
     ) -> Placing {
         if self.started.contains(&key) || self.placed.iter().any(|placed| placed.key == key) {
             return Placing::Already;
         }
-        let Some((playable, secs)) = Playable::of(item) else {
+        if !matches!(item.content, HeldContent::Sound { .. }) {
             return Placing::Nothing;
-        };
+        }
         if !self.allowed(&key.session, &key.board) {
             return Placing::Nothing;
         }
@@ -965,7 +1048,10 @@ impl Sounds {
             .filter(|(start, _)| *start <= at)
             .max_by_key(|(start, _)| *start)
             .map(|(_, handle)| handle.clone());
-        let ends = (!playable.looped).then(|| ends_after(at, secs));
+        let Some((playable, secs)) = self.playable((&key.session, &key.board), item, values) else {
+            return Placing::Nothing;
+        };
+        let ends = self.ends_of(&playable, at, secs);
         let handle = Handle::new(playable.volume, ends);
         self.output.place(
             playable,
@@ -990,6 +1076,18 @@ impl Sounds {
         );
         self.quiet_since = None;
         Placing::Placed
+    }
+
+    /// Places as [`Sounds::place_in`] does, on a board whose state holds no value: a test's.
+    #[cfg(test)]
+    pub fn place(
+        &mut self,
+        (key, marks): (PlayKey, Marks),
+        item: &HeldItem,
+        at: Instant,
+        now: Instant,
+    ) -> Placing {
+        self.place_in((key, marks), (item, &State::new()), at, now)
     }
 
     /// Whether the play `key` of a cue's pass was placed ahead, as the frame that runs the pass asks, which then
@@ -1193,6 +1291,21 @@ impl Sounds {
         let key = (session.clone(), board.clone());
         self.allowed.remove(&key);
         self.tried.remove(&key);
+        self.synths.forget_board(session, board);
+    }
+
+    /// Follows the synths of the session's board at its `revision`, whose items are `items` and whose state holds
+    /// `values` (canvas #65): when either changed since it last did, each synth's note is baked as they ask for it, if
+    /// it is not, and the bakes no synth asks for any longer are let go ([`Synths::follow`]).
+    pub fn follow_synths(
+        &mut self,
+        (session, board): (&Id, &Id),
+        revision: u64,
+        items: &[HeldItem],
+        values: &State,
+    ) {
+        self.synths
+            .follow((session, board), revision, items, values);
     }
 
     /// Starts, as sounds that play, the plays placed ahead whose instant has come by `now`, each stopping the sound of
@@ -1320,8 +1433,10 @@ impl Sounds {
 }
 
 /// Ends the sounds whose time has come, and closes the device after the quiet minute, at the start of a frame, so
-/// that the frame shows them as they are ([`Sounds::tick`]).
+/// that the frame shows them as they are ([`Sounds::tick`]); and bakes the synths' notes whose values changed in the
+/// frames before (canvas #65, [`Boards::follow_synths`]).
 pub fn tick(mut boards: ResMut<Boards>) {
+    boards.follow_synths();
     boards.sounds.tick(Instant::now());
 }
 
@@ -1671,6 +1786,13 @@ impl Serving {
                     );
                 }
                 self.set(DeviceState::Failed);
+                // The plays sent to it end at once, as nothing sounds: a synth's note among them, which ends only as
+                // its source runs out.
+                for command in asked.try_iter() {
+                    if let Command::Play(_, handle) | Command::Place(_, handle, _) = &command {
+                        self.not_played(handle);
+                    }
+                }
                 return;
             }
         };
@@ -1769,8 +1891,10 @@ impl Serving {
         let (Command::Play(sound, handle) | Command::Place(sound, handle, _)) = &command else {
             return Some((command, None));
         };
-        let Played::File { hash, .. } = &sound.what else {
-            return Some((command, None));
+        let (hash, bake) = match &sound.what {
+            Played::File { hash, .. } => (hash, None),
+            Played::Baked { key, bake } => (key, Some(Arc::clone(bake))),
+            Played::Tone(_) | Played::Chime(_) => return Some((command, None)),
         };
         if handle.over(Instant::now()) {
             return Some((command, None));
@@ -1778,23 +1902,41 @@ impl Serving {
         if let Some(bytes) = files.held(hash) {
             return Some((command, Some(bytes)));
         }
+        // A synth's note baked by now plays at once, without a thread to wait on.
+        if let Some(Ok(bytes)) = bake.as_ref().and_then(|bake| bake.ready()) {
+            files.keep(hash, &bytes);
+            return Some((command, Some(bytes)));
+        }
         if let Some((_, waiting)) = files.reading.get_mut(hash) {
             waiting.push(command);
             return None;
         }
         let hash = hash.clone();
-        match self.read_apart(&hash) {
+        match self.read_apart(&hash, bake) {
             Ok(()) => {
                 files.reading.insert(hash, (Instant::now(), vec![command]));
             }
-            Err(why) => warn!("a sound does not play: {why}"),
+            Err(why) => {
+                warn!("a sound does not play: {why}");
+                self.not_played(handle);
+            }
         }
         None
     }
 
+    /// Ends the sound of `handle`, which does not play: marks it run out, so that the engine ends it in the frame this
+    /// wakes, a synth's note among them, which has no end of its own on the device ([`Sounds::ends_of`]).
+    fn not_played(&self, handle: &Handle) {
+        handle.run_out();
+        if let Some(wake) = &self.wake {
+            wake.wake();
+        }
+    }
+
     /// Reads the file `hash` on a thread of its own, which sends its bytes, or why they could not be read, back to
-    /// this device's thread as a command ([`Command::Read`]), whose plays wait for them meanwhile.
-    fn read_apart(&self, hash: &str) -> Result<(), String> {
+    /// this device's thread as a command ([`Command::Read`]), whose plays wait for them meanwhile; or, for a synth's
+    /// note, waits there for its `bake` ([`Bake::wait`]).
+    fn read_apart(&self, hash: &str, bake: Option<Arc<Bake>>) -> Result<(), String> {
         let Some(back) = self.back.upgrade().map(|back| (*back).clone()) else {
             return Err(format!(
                 "the sound `{hash}` is not read, as the sound device closes"
@@ -1805,7 +1947,12 @@ impl Serving {
         thread::Builder::new()
             .name("sound-read".into())
             .spawn(move || {
-                let bytes = read(&hash).map(FileBytes::from);
+                let bytes = match bake {
+                    Some(bake) => bake
+                        .wait()
+                        .map_err(|why| format!("the synth's note `{hash}` did not bake: {why}")),
+                    None => read(&hash).map(FileBytes::from),
+                };
                 // INTENTIONAL: a device's thread that has ended plays nothing more, and drops the bytes here.
                 let _ = back.send(Command::Read(hash, bytes));
             })
@@ -1836,6 +1983,11 @@ impl Serving {
             Err(why) => {
                 if !waiting.is_empty() {
                     warn!("{} plays of a sound do not play: {why}", waiting.len());
+                }
+                for command in &waiting {
+                    if let Command::Play(_, handle) | Command::Place(_, handle, _) = command {
+                        self.not_played(handle);
+                    }
                 }
                 return;
             }
@@ -1899,11 +2051,14 @@ impl Serving {
         // A chime's end changes nothing the window shows: it wakes no frame (canvas #31).
         let wake = match sound.what {
             Played::Chime(_) => None,
-            Played::File { .. } | Played::Tone(_) => self.wake.clone(),
+            Played::File { .. } | Played::Tone(_) | Played::Baked { .. } => self.wake.clone(),
         };
         match source(bytes, sound) {
             Ok(source) => mixer.add(Stoppable::new(source, handle, wake)),
-            Err(why) => warn!("a sound does not play: {why}"),
+            Err(why) => {
+                warn!("a sound does not play: {why}");
+                self.not_played(&handle);
+            }
         }
     }
 }
@@ -1938,9 +2093,247 @@ impl Serving {
                     placement,
                 });
             }
-            Err(why) => warn!("a sound does not play: {why}"),
+            Err(why) => {
+                warn!("a sound does not play: {why}");
+                self.not_played(&handle);
+            }
         }
     }
+}
+
+/// The longest a play waits for its synth's bake on its reading thread: past it, the plays that waited do not play,
+/// and the log says why.
+const MOST_BAKE: Duration = Duration::from_secs(60);
+
+/// A synth's note as it is baked on the canvas's pool, or was (canvas #65): its samples written as a WAV in memory,
+/// once they are there, or why they could not be. A play that comes before them waits for them on a reading thread of
+/// its own, as a play waits for a file's bytes, while every other play goes on ([`Files`]); the plays share its bytes,
+/// never copied.
+#[derive(Default)]
+pub struct Bake {
+    done: Mutex<Option<Result<FileBytes, String>>>,
+    ready: Condvar,
+}
+
+impl Bake {
+    /// Keeps `answer`, the job's, and wakes the plays that wait for it.
+    fn finish(&self, answer: Result<Vec<u8>, String>) {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(answer.map(FileBytes::from));
+        self.ready.notify_all();
+    }
+
+    /// Its bytes, or why there are none, once the bake is done; none while it runs.
+    fn ready(&self) -> Option<Result<FileBytes, String>> {
+        self.done
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Its bytes, or why there are none, waiting for the bake at most [`MOST_BAKE`].
+    fn wait(&self) -> Result<FileBytes, String> {
+        let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let (done, _) = self
+            .ready
+            .wait_timeout_while(done, MOST_BAKE, |done| done.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        done.clone()
+            .unwrap_or_else(|| Err(format!("its bake took more than {} s", MOST_BAKE.as_secs())))
+    }
+
+    /// Whether it is done, its bytes there or why they are not: a test's.
+    #[cfg(all(test, feature = "audio"))]
+    pub fn done(&self) -> bool {
+        self.ready().is_some()
+    }
+}
+
+impl fmt::Debug for Bake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match self.ready() {
+            None => "baking".to_owned(),
+            Some(Ok(bytes)) => format!("{} bytes", bytes.0.len()),
+            Some(Err(why)) => format!("failed: {why}"),
+        };
+        f.debug_tuple("Bake").field(&state).finish()
+    }
+}
+
+/// Two bakes are the same when they are one.
+impl PartialEq for Bake {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+/// The revision of a board its synths were last followed at, and the numbers their names read then, in their order.
+type Followed = (u64, Vec<Option<f64>>);
+
+/// The synths' bakes (canvas #65), on the canvas's pool ([`Grower`]): each by its key, a hash of the patch and the
+/// numbers it bakes at, so that the items and the plays that ask for one bake share it; for each board, the revision
+/// and the numbers its synths were last followed at; and the key each synth item asks for now. A bake no synth item
+/// asks for any longer is let go as the boards are followed: a play that holds it plays on.
+#[derive(Default)]
+pub struct Synths {
+    /// The pool, the canvas's, given as it starts; one of its own, made at the first bake, for a test's sounds.
+    grower: Option<Grower>,
+    /// The bakes, by their keys.
+    bakes: HashMap<String, Arc<Bake>>,
+    /// For each board, by session and board: the revision and the numbers its synths were last followed at.
+    followed: HashMap<(Id, Id), Followed>,
+    /// The key each synth item asks for now, by session, board and item.
+    wanted: HashMap<(Id, Id, Id), String>,
+}
+
+impl fmt::Debug for Synths {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Synths")
+            .field("bakes", &self.bakes)
+            .field("wanted", &self.wanted)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Synths {
+    /// Bakes on `grower`, the canvas's pool, which grows its scenes' content as well.
+    pub fn use_grower(&mut self, grower: Grower) {
+        self.grower = Some(grower);
+    }
+
+    /// The bakes it holds, by their keys: a test's.
+    #[cfg(all(test, feature = "audio"))]
+    pub fn held(&self) -> Vec<(&String, &Arc<Bake>)> {
+        let mut held: Vec<_> = self.bakes.iter().collect();
+        held.sort_by_key(|(key, _)| *key);
+        held
+    }
+
+    /// The bake of `synth`, the session's board's item `item`'s, at the numbers `values` gives its names, which the
+    /// item asks for from then on, with its key and its numbers: the bake held already of that patch at those numbers,
+    /// or one started now.
+    pub fn wanted(
+        &mut self,
+        (session, board, item): (&Id, &Id, &Id),
+        synth: &Synth,
+        values: &State,
+    ) -> (String, Arc<Bake>, SynthAt) {
+        let at = synth.at(&|name| number_in(values, name));
+        let key = key_of(synth, at);
+        let bake = self.bake(&key, synth, at);
+        self.wanted
+            .insert((session.clone(), board.clone(), item.clone()), key.clone());
+        (key, bake, at)
+    }
+
+    /// The bake `key`, of `synth` at `at`: the one held, or one started now on the pool, under `catch_unwind`, whose
+    /// failure the log says once. The job holds its bake weakly: one that nothing holds by the time the pool comes to
+    /// it, no item asking for it and no play waiting on it, is not baked, as a slider dragged asks for a note at each
+    /// number it passes, and the jobs of those it passed would hold up the last.
+    fn bake(&mut self, key: &str, synth: &Synth, at: SynthAt) -> Arc<Bake> {
+        if let Some(bake) = self.bakes.get(key) {
+            return Arc::clone(bake);
+        }
+        let bake = Arc::new(Bake::default());
+        self.bakes.insert(key.to_owned(), Arc::clone(&bake));
+        let baking = Arc::downgrade(&bake);
+        let patch = synth.patch.clone();
+        let named = key.to_owned();
+        let grower = self.grower.get_or_insert_with(Grower::default);
+        // INTENTIONAL: the answer is the bake's own, which the plays that want it wait on: the ticket goes unread.
+        drop(grower.start(move || {
+            let Some(baking) = baking.upgrade() else {
+                return Ok(());
+            };
+            let answer = catch_unwind(AssertUnwindSafe(|| crate::grown::synth::bake(&patch, at)))
+                .unwrap_or_else(|panic| Err(crate::grown::panic_words(panic.as_ref())));
+            if let Err(why) = &answer {
+                warn!("the synth's note `{named}` does not bake: {why}");
+            }
+            baking.finish(answer);
+            Ok(())
+        }));
+        bake
+    }
+
+    /// Follows the synths of the session's board at its `revision`, whose items are `items` and whose state holds
+    /// `values`: when the revision, or a number its synths name, changed since it last did, each synth item asks for
+    /// its note at the numbers now, baked if it is not, and the bakes no item asks for are let go.
+    pub fn follow(
+        &mut self,
+        (session, board): (&Id, &Id),
+        revision: u64,
+        items: &[HeldItem],
+        values: &State,
+    ) {
+        let synths: Vec<(&Id, &Synth)> = items
+            .iter()
+            .filter_map(|item| match &item.content {
+                HeldContent::Sound {
+                    synth: Some(synth), ..
+                } => Some((&item.id, &**synth)),
+                _ => None,
+            })
+            .collect();
+        let place = (session.clone(), board.clone());
+        if synths.is_empty() {
+            if self.followed.contains_key(&place) {
+                self.forget_board(session, board);
+            }
+            return;
+        }
+        let numbers: Vec<Option<f64>> = synths
+            .iter()
+            .flat_map(|(_, synth)| synth.follows())
+            .map(|(_, name)| number_in(values, name))
+            .collect();
+        if self
+            .followed
+            .get(&place)
+            .is_some_and(|(followed, held)| *followed == revision && *held == numbers)
+        {
+            return;
+        }
+        self.followed.insert(place, (revision, numbers));
+        self.wanted
+            .retain(|(of, on, _), _| of != session || on != board);
+        for (item, synth) in synths {
+            self.wanted((session, board, item), synth, values);
+        }
+        self.let_go();
+    }
+
+    /// Forgets the session's board, which is removed or holds no synth, and lets go of the bakes its synths asked for.
+    fn forget_board(&mut self, session: &Id, board: &Id) {
+        self.followed.remove(&(session.clone(), board.clone()));
+        self.wanted
+            .retain(|(of, on, _), _| of != session || on != board);
+        self.let_go();
+    }
+
+    /// Lets go of the bakes no synth item asks for: a play that holds one plays on.
+    fn let_go(&mut self) {
+        let asked: HashSet<&String> = self.wanted.values().collect();
+        self.bakes.retain(|key, _| asked.contains(key));
+    }
+}
+
+/// The number `name` holds in `values`; none when it holds no number.
+fn number_in(values: &State, name: &Id) -> Option<f64> {
+    match values.get(name)? {
+        StateValue::Number(number) => Some(*number),
+        _ => None,
+    }
+}
+
+/// The key of `synth`'s bake at `at`: `synth-` and a hash of its patch, written as JSON, and its numbers.
+fn key_of(synth: &Synth, at: SynthAt) -> String {
+    let mut hasher = ContentHasher::new();
+    hasher.update(&serde_json::to_vec(&synth.patch).unwrap_or_default());
+    for number in [at.note, at.secs, at.release, at.velocity] {
+        hasher.update(&number.to_bits().to_le_bytes());
+    }
+    format!("synth-{}", hasher.finish())
 }
 
 /// A sound's file as the sounds that play it share it: the one buffer its reading thread read it into, which every
@@ -2008,8 +2401,8 @@ impl Files {
 }
 
 /// The source that plays `sound`, made as it plays, at a gain of 1, as its handle gives the gain
-/// ([`Stoppable`]): a file's `bytes`, decoded as it plays, from the start again each time it ends while it loops
-/// ([`decoder`]); a tone ([`ToneSource`]); or a chime's notes ([`ChimeSource`]).
+/// ([`Stoppable`]): a file's `bytes`, or a synth's baked note's, decoded as it plays, from the start again each time it
+/// ends while it loops ([`decoder`]); a tone ([`ToneSource`]); or a chime's notes ([`ChimeSource`]).
 fn source(
     bytes: Option<FileBytes>,
     sound: &Playable,
@@ -2021,6 +2414,12 @@ fn source(
             let bytes = bytes.ok_or_else(|| format!("the sound `{hash}` came without its file"))?;
             decoder(bytes, *format, sound.looped)
                 .map_err(|why| format!("the sound `{hash}` does not decode: {why}"))?
+        }
+        Played::Baked { key, .. } => {
+            let bytes = bytes
+                .ok_or_else(|| format!("the synth's note `{key}` came without its samples"))?;
+            decoder(bytes, SoundFormat::Wav, sound.looped)
+                .map_err(|why| format!("the synth's note `{key}` does not decode: {why}"))?
         }
     })
 }
@@ -4250,6 +4649,208 @@ mod tests {
         assert_eq!(reads.load(Ordering::Relaxed), 2);
         device.close();
         assert_eq!(next_seen(&saw), Seen::Closed);
+    }
+
+    #[test]
+    fn a_synths_note_waits_for_its_bake_apart_and_plays_once_it_is_there_while_a_click_goes_on() {
+        let (opener, _, _, saw, _) = fake(false);
+        let no_file: ReadFile = Arc::new(|hash: &str| Err(format!("no file `{hash}`")));
+        let mut device = Device::with_opener(no_file, Arc::new(opener), None);
+        let far = Instant::now() + Duration::from_secs(3600);
+        let bake = Arc::new(Bake::default());
+        let note = Playable {
+            what: Played::Baked {
+                key: "synth-test".to_owned(),
+                bake: Arc::clone(&bake),
+            },
+            looped: false,
+            volume: 1.0,
+        };
+
+        device.play(note.clone(), Handle::new(0.5, Some(far)), Instant::now());
+        device.play(click(), Handle::new(0.25, Some(far)), Instant::now());
+        assert_eq!(next_seen(&saw), Seen::Added(0.25), "the click goes on");
+        bake.finish(Ok(wav(1, 48_000, 16, 480)));
+        assert_eq!(next_seen(&saw), Seen::Added(0.5), "the note, once baked");
+        device.play(note, Handle::new(0.75, Some(far)), Instant::now());
+        assert_eq!(
+            next_seen(&saw),
+            Seen::Added(0.75),
+            "baked, it plays at once"
+        );
+        // A note whose bake fails does not play, and ends at once, as it has no end of its own on the device.
+        let failing = Arc::new(Bake::default());
+        let handle = Handle::new(1.0, None);
+        device.play(
+            Playable {
+                what: Played::Baked {
+                    key: "synth-fails".to_owned(),
+                    bake: Arc::clone(&failing),
+                },
+                looped: false,
+                volume: 1.0,
+            },
+            handle.clone(),
+            Instant::now(),
+        );
+        failing.finish(Err("the patch has no output".to_owned()));
+        let began = Instant::now();
+        while !handle.ran_out() && began.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(handle.ran_out(), "a note whose bake failed ends");
+        device.close();
+        assert_eq!(next_seen(&saw), Seen::Closed);
+    }
+
+    #[test]
+    fn a_synths_note_on_the_device_ends_as_it_runs_out_however_late_it_starts_and_in_silence_at_its_length()
+     {
+        let note = Playable {
+            what: Played::Baked {
+                key: "synth-test".to_owned(),
+                bake: Arc::new(Bake::default()),
+            },
+            looped: false,
+            volume: 1.0,
+        };
+        let now = Instant::now();
+        let (opener, ..) = fake(false);
+        let no_file: ReadFile = Arc::new(|hash: &str| Err(format!("no file `{hash}`")));
+        let device = Device::with_opener(no_file, Arc::new(opener), None);
+        let on_device = Sounds::new(Box::new(device), SoundSettings::Allowed);
+        assert_eq!(on_device.ends_of(&note, now, 1.0), None);
+        assert_eq!(
+            on_device.ends_of(&click(), now, 1.0),
+            Some(now + Duration::from_secs(1)),
+            "any other sound keeps its time"
+        );
+        let silent = Sounds::new(Box::new(Silent::default()), SoundSettings::Allowed);
+        assert_eq!(
+            silent.ends_of(&note, now, 1.0),
+            Some(now + Duration::from_secs(1))
+        );
+    }
+
+    /// A sine of 440 Hz, half of full scale, as symbios-audio writes a patch.
+    #[cfg(feature = "audio")]
+    fn sine() -> serde_json::Value {
+        json!({
+            "seed": 1,
+            "graph": {"nodes": [{"id": 0, "kind": {"kind": "Sine", "freq_hz": 440.0, "amplitude": 0.5}}], "output": 0}
+        })
+    }
+
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_bake_let_go_before_the_pool_comes_to_it_is_held_by_nothing_and_its_job_bakes_nothing() {
+        // Each of the pool's threads busy, and known to be: the note's job waits behind them.
+        let grower = Grower::default();
+        let (started, running) = mpsc::channel();
+        let gate = Arc::new(std::sync::Barrier::new(crate::grown::POOL_THREADS + 1));
+        let busy: Vec<_> = (0..crate::grown::POOL_THREADS)
+            .map(|_| {
+                let (started, gate) = (started.clone(), Arc::clone(&gate));
+                grower.start(move || {
+                    started.send(()).unwrap();
+                    gate.wait();
+                    Ok(())
+                })
+            })
+            .collect();
+        for _ in 0..crate::grown::POOL_THREADS {
+            running.recv_timeout(Duration::from_secs(30)).unwrap();
+        }
+        let mut synths = Synths::default();
+        synths.use_grower(grower);
+        let synth: Synth =
+            serde_json::from_value(json!({"patch": sine(), "note": "pitch"})).unwrap();
+        let (s1, plan, note) = (id("s1"), id("plan"), id("note"));
+        let (_, bake, _) = synths.wanted((&s1, &plan, &note), &synth, &State::new());
+        let held = Arc::downgrade(&bake);
+        drop(bake);
+        synths.forget_board(&s1, &plan);
+        assert!(
+            held.upgrade().is_none(),
+            "a bake no item asks for and no play waits on is gone, its job still queued"
+        );
+        gate.wait();
+        for ticket in busy {
+            let began = Instant::now();
+            while ticket.take().is_none() && began.elapsed() < Duration::from_secs(30) {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[cfg(feature = "audio")]
+    #[test]
+    fn a_synths_note_bakes_as_its_board_is_followed_again_as_a_value_it_names_changes_and_plays_as_they_ask()
+     {
+        let dir = TestDir::new("sound-synth");
+        let store = store(&dir);
+        let (s1, plan) = (id("s1"), id("plan"));
+        let note = held(
+            &store,
+            "note",
+            json!({"kind": "sound", "synth": {"patch": sine(), "note": "pitch", "secs": 0.05}}),
+        );
+        let values = |pitch: f64| State::from([(id("pitch"), StateValue::Number(pitch))]);
+        let output = Silent::default();
+        let mut sounds = Sounds::new(Box::new(output.clone()), SoundSettings::Allowed);
+        let keys = |sounds: &Sounds| -> Vec<String> {
+            sounds
+                .synths
+                .held()
+                .into_iter()
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+
+        sounds.follow_synths((&s1, &plan), 1, std::slice::from_ref(&note), &values(60.0));
+        let first = keys(&sounds);
+        assert_eq!(first.len(), 1);
+        sounds.follow_synths((&s1, &plan), 1, std::slice::from_ref(&note), &values(60.0));
+        assert_eq!(keys(&sounds), first, "nothing changed, nothing bakes");
+
+        // A value it names changes: it bakes again, and the bake no item asks for is let go.
+        sounds.follow_synths((&s1, &plan), 1, std::slice::from_ref(&note), &values(72.0));
+        let second = keys(&sounds);
+        assert_eq!(second.len(), 1);
+        assert_ne!(second, first);
+        let bake = Arc::clone(sounds.synths.held()[0].1);
+        let began = Instant::now();
+        while !bake.done() && began.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(bake.ready(), Some(Ok(_))), "{bake:?}");
+
+        // A play takes the note its values ask for as it plays, and lasts its length.
+        let asked = sounds.ask_at(
+            (Source::Person, true),
+            (&s1, &plan),
+            (&note, &values(72.0)),
+            SoundTransport::Play,
+            Instant::now(),
+            None,
+        );
+        assert_eq!(asked, Asked::Played);
+        let heard = output.heard();
+        let Played::Baked { key, bake: played } = &heard[0].what else {
+            panic!("a synth's note plays as baked: {:?}", heard[0].what);
+        };
+        assert_eq!((key, Arc::ptr_eq(played, &bake)), (&second[0], true));
+
+        // Another patch plays something else; a board with no synth lets its bakes go.
+        let other = held(
+            &store,
+            "note",
+            json!({"kind": "sound", "synth": {"patch": sine(), "note": 61}}),
+        );
+        assert!(!plays_alike(&note, &other));
+        assert!(plays_alike(&note, &note.clone()));
+        sounds.follow_synths((&s1, &plan), 2, &[], &values(72.0));
+        assert!(sounds.synths.held().is_empty());
     }
 
     #[test]

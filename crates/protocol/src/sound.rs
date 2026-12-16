@@ -8,6 +8,10 @@
 //! so that a file the canvas could not play is refused then, and the board says how long each sound is without
 //! decoding one. The canvas decodes a sound as it plays, from the file's bytes.
 //!
+//! A synth's note (canvas #65, [`Synth`]) is a symbios-audio patch with a note, a length, a release and a velocity,
+//! each of them a number or the name of one of the board's state. The canvas reads the patch as the item is put, bakes
+//! it into samples in the background, and plays them as it plays a file; a change of a value it names bakes it again.
+//!
 //! An action and an expression name a sound item of their board. A document's are checked as a whole
 //! ([`sound_use_problems`]), and an item put on a board against the items it holds ([`item_sound_failure`]); the canvas
 //! refuses a change that takes a sound item away, or puts an item of another kind under its id, while anything of the
@@ -24,6 +28,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::control::write_some_number;
+use crate::grown::Rule;
+use crate::scene::CameraValue;
 use crate::{
     Action, Clocks, Code, ContentHash, Expression, Failure, Id, Keys, Lists, Live, MAX_CLOCKS,
     MAX_CUES, MAX_KEYS, MAX_LAYOUT_NODES, MAX_SOUND_SECS, MAX_WHENS, Node, Problem, When,
@@ -152,23 +158,187 @@ impl Tone {
     }
 }
 
-/// What a sound plays: a file the canvas's store holds, by its hash, or a tone the canvas makes.
+/// A synth's `note` when it gives none: the pitch its patch plays at as it is, which counts as middle C.
+pub const SYNTH_NOTE: f64 = 60.0;
+
+/// How long a synth holds its note when it gives no `secs`: a second.
+pub const SYNTH_SECS: f64 = 1.0;
+
+/// The longest a synth holds its note.
+pub const MAX_SYNTH_SECS: f64 = 30.0;
+
+/// The longest a synth's note rings after it is let go.
+pub const MAX_SYNTH_RELEASE: f64 = 10.0;
+
+/// The most bytes a synth's patch takes, written as JSON.
+pub const MAX_SYNTH_PATCH: usize = 64 * 1024;
+
+/// A synth's note (canvas #65): a symbios-audio patch, as its JSON, held at `note` for `secs` seconds and let go to ring
+/// for `release` seconds more, at `velocity`. The canvas bakes it into samples in the background, at 48 kHz in one
+/// channel, and plays them as it plays a file. Each number may be the name of a number of the board's state, held to
+/// its field's range: a change of it bakes the sound again, and the sound baked before plays until the new one is
+/// ready. As the item is put, and in what `board_get` says of its length, a name reads as its field's default.
+///
+/// ```json
+/// {"patch": {"seed": 1, "graph": {"nodes": [{"id": 0, "kind": {"kind": "sine", "freq_hz": 261.63, "amplitude": 0.5}}], "output": 0}}, "note": 64, "secs": 0.5, "release": "ring"}
+/// ```
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Synth {
+    /// The patch, as symbios-audio writes an `AudioPatch`: its `seed` and its `graph`, at most [`MAX_SYNTH_PATCH`]
+    /// bytes. The canvas reads it as it is put, and bounds it as symbios-audio's envelope does.
+    pub patch: serde_json::Value,
+    /// The note it plays, a MIDI note number from 0 to 127, a fraction a part of a semitone, or a name;
+    /// [`SYNTH_NOTE`], the patch as it is, when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<CameraValue>,
+    /// How long it holds the note, in seconds, from [`MIN_TONE_SECS`] to [`MAX_SYNTH_SECS`], or a name;
+    /// [`SYNTH_SECS`] when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secs: Option<CameraValue>,
+    /// How long it rings after the note is let go, in seconds, from 0 to [`MAX_SYNTH_RELEASE`], or a name; 0 when not
+    /// given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<CameraValue>,
+    /// How hard the note is played, from 0 to 1, or a name; 1 when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub velocity: Option<CameraValue>,
+}
+
+/// A synth's numbers, each name read and held to its field's range ([`Synth::at`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SynthAt {
+    /// The note, a MIDI note number.
+    pub note: f64,
+    /// How long it holds the note, in seconds.
+    pub secs: f64,
+    /// How long it rings after, in seconds.
+    pub release: f64,
+    /// How hard the note is played, from 0 to 1.
+    pub velocity: f64,
+}
+
+impl SynthAt {
+    /// How long it plays once, in seconds: its note held, and let go.
+    pub fn length(&self) -> f64 {
+        self.secs + self.release
+    }
+
+    /// What its note multiplies its patch's pitch by: an octave up for each 12 above [`SYNTH_NOTE`].
+    pub fn pitch(&self) -> f64 {
+        ((self.note - SYNTH_NOTE) / 12.0).exp2()
+    }
+}
+
+/// Each of a synth's numbers: its field, its default and its range.
+const SYNTH_FIELDS: [(&str, f64, Rule); 4] = [
+    ("note", SYNTH_NOTE, Rule::Within(0.0, 127.0)),
+    (
+        "secs",
+        SYNTH_SECS,
+        Rule::Within(MIN_TONE_SECS, MAX_SYNTH_SECS),
+    ),
+    ("release", 0.0, Rule::Within(0.0, MAX_SYNTH_RELEASE)),
+    ("velocity", 1.0, Rule::Within(0.0, 1.0)),
+];
+
+impl Synth {
+    /// Its numbers, in [`SYNTH_FIELDS`]' order, each as given.
+    fn fields(&self) -> [Option<&CameraValue>; 4] {
+        [
+            self.note.as_ref(),
+            self.secs.as_ref(),
+            self.release.as_ref(),
+            self.velocity.as_ref(),
+        ]
+    }
+
+    /// The names its numbers follow, each with its field.
+    pub fn follows(&self) -> Vec<(&'static str, &Id)> {
+        SYNTH_FIELDS
+            .iter()
+            .zip(self.fields())
+            .filter_map(|((field, ..), value)| Some((*field, value?.name()?)))
+            .collect()
+    }
+
+    /// Its numbers, each name read with `number`, which gives the number a value of the board's state holds, and held
+    /// to its field's range; a field not given, or whose name holds no number, is its default.
+    pub fn at(&self, number: &dyn Fn(&Id) -> Option<f64>) -> SynthAt {
+        let mut read = [0.0; 4];
+        for (((_, default, rule), value), read) in
+            SYNTH_FIELDS.iter().zip(self.fields()).zip(read.iter_mut())
+        {
+            *read = match value {
+                Some(CameraValue::Number(given)) => *given,
+                Some(CameraValue::Named(name)) => number(name)
+                    .and_then(|held| rule.hold(held))
+                    .unwrap_or(*default),
+                None => *default,
+            };
+        }
+        let [note, secs, release, velocity] = read;
+        SynthAt {
+            note,
+            secs,
+            release,
+            velocity,
+        }
+    }
+
+    /// Whether it keeps its rules, [`Code::BadContent`] otherwise: its patch a JSON object of at most
+    /// [`MAX_SYNTH_PATCH`] bytes, and each number given within its field's range. Whether the patch reads as one, the
+    /// canvas says as it is put.
+    pub fn check(&self) -> Result<(), Failure> {
+        let hint = "give `synth` as {\"patch\": {\"seed\": 0, \"graph\": {\"nodes\": [...], \"output\": 0}}, \"note\": \
+                    60, \"secs\": 1}, the patch as symbios-audio writes an `AudioPatch`";
+        if !self.patch.is_object() {
+            return Err(Failure::new(
+                Code::BadContent,
+                "a synth's `patch` is a JSON object, symbios-audio's `AudioPatch`",
+                hint,
+            ));
+        }
+        let size = serde_json::to_string(&self.patch).map_or(usize::MAX, |written| written.len());
+        if size > MAX_SYNTH_PATCH {
+            return Err(Failure::new(
+                Code::BadContent,
+                format!(
+                    "a synth's `patch` is at most {MAX_SYNTH_PATCH} bytes written as JSON, and this one is {size}"
+                ),
+                hint,
+            ));
+        }
+        for ((field, _, rule), value) in SYNTH_FIELDS.iter().zip(self.fields()) {
+            if let Some(CameraValue::Number(given)) = value {
+                rule.check(&format!("synth.{field}"), *given)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a sound plays: a file the canvas's store holds, by its hash, a tone the canvas makes, or a synth's note the
+/// canvas bakes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SoundSource {
     /// A WAV or an OGG Vorbis the store holds, as `content_put` keeps it.
     Stored(ContentHash),
     /// A tone.
     Tone(Tone),
+    /// A synth's note (canvas #65), boxed, as its patch is the largest part of a sound.
+    Synth(Box<Synth>),
 }
 
 /// A sound item's content as an agent puts it: what it plays, with the words beside its button, whether it loops,
-/// and its volume. On the wire, beside `kind`, exactly one of `hash` and `tone`, and `label`, `loop` and `volume`,
-/// each optional.
+/// and its volume. On the wire, beside `kind`, exactly one of `hash`, `tone` and `synth`, and `label`, `loop` and
+/// `volume`, each optional.
 ///
 /// ```json
 /// {"kind": "sound", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788", "label": "The take"}
 /// {"kind": "sound", "tone": {"shape": "sine", "hz": 440, "secs": 0.5}, "label": "A", "volume": 0.5}
 /// {"kind": "sound", "tone": {"shape": "click"}}
+/// {"kind": "sound", "synth": {"patch": {"seed": 1, "graph": {"nodes": [], "output": 0}}, "note": "pitch"}}
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sound {
@@ -189,12 +359,15 @@ impl Sound {
         self.volume.unwrap_or(1.0)
     }
 
-    /// Whether it keeps its rules, whatever the store holds: its tone as [`Tone::check`] checks it, and its volume
-    /// from 0 to 1, [`Code::BadContent`] otherwise. Its label [`Item::check_labels`](crate::Item::check_labels)
-    /// checks, and a file named by its hash the canvas checks as it reads it from its store ([`read_sound`]).
+    /// Whether it keeps its rules, whatever the store holds: its tone as [`Tone::check`] checks it, its synth as
+    /// [`Synth::check`] does, and its volume from 0 to 1, [`Code::BadContent`] otherwise. Its label
+    /// [`Item::check_labels`](crate::Item::check_labels) checks, a file named by its hash the canvas checks as it reads
+    /// it from its store ([`read_sound`]), and a synth's patch as it reads it.
     pub fn check(&self) -> Result<(), Failure> {
-        if let SoundSource::Tone(tone) = &self.source {
-            tone.check()?;
+        match &self.source {
+            SoundSource::Tone(tone) => tone.check()?,
+            SoundSource::Synth(synth) => synth.check()?,
+            SoundSource::Stored(_) => {}
         }
         if let Some(volume) = self.volume
             && !(0.0..=1.0).contains(&volume)
@@ -865,19 +1038,28 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_sound_with_both_or_neither_of_hash_and_tone_or_a_field_of_another_kind_does_not_read() {
+    fn a_sound_with_more_or_none_of_hash_tone_and_synth_or_a_field_of_another_kind_does_not_read() {
+        let synth = json!({"patch": {"seed": 1}});
         for (wire, says) in [
             (
                 json!({"kind": "sound"}),
-                "a sound item needs `hash`, a WAV or an OGG the canvas's store holds, or `tone`",
+                "a sound item needs `hash`, a WAV or an OGG the canvas's store holds, `tone`",
             ),
             (
                 json!({"kind": "sound", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788", "tone": {"shape": "click"}}),
-                "gives `hash`, a file the canvas's store holds, or `tone`, not both",
+                "gives one of `hash`, a file the canvas's store holds, `tone` and `synth`, not more",
+            ),
+            (
+                json!({"kind": "sound", "tone": {"shape": "click"}, "synth": synth}),
+                "gives one of `hash`, a file the canvas's store holds, `tone` and `synth`, not more",
             ),
             (
                 json!({"kind": "sound", "tone": {"shape": "click"}, "text": "hi"}),
-                "a sound item has no `text`; its fields are tone, hash, label, loop, volume",
+                "a sound item has no `text`; its fields are tone, hash, synth, label, loop, volume",
+            ),
+            (
+                json!({"kind": "sound", "synth": {"patch": {}, "pitch": 3}}),
+                "unknown field `pitch`",
             ),
             (
                 json!({"kind": "sound", "tone": {"shape": "saw"}}),
@@ -895,6 +1077,95 @@ pub(crate) mod tests {
             let error = content(wire.clone()).unwrap_err();
             assert!(error.contains(says), "{wire}: {error}");
         }
+    }
+
+    #[test]
+    fn a_synth_reads_back_as_it_was_put_and_its_names_read_held_to_their_ranges() {
+        let wire = json!({
+            "kind": "sound",
+            "synth": {
+                "patch": {"seed": 3, "graph": {"nodes": [], "output": 0}},
+                "note": 72,
+                "secs": "hold",
+                "velocity": "loud"
+            },
+            "label": "C5",
+            "loop": true
+        });
+        let read = content(wire.clone()).unwrap();
+        assert_eq!(read.check(), Ok(()));
+        assert_eq!(serde_json::to_value(&read).unwrap(), wire);
+        let Content::Sound(sound) = read else {
+            panic!("a sound reads as a sound");
+        };
+        let SoundSource::Synth(synth) = sound.source else {
+            panic!("a synth is a synth");
+        };
+        let names: Vec<(&str, &str)> = synth
+            .follows()
+            .into_iter()
+            .map(|(field, name)| (field, name.as_str()))
+            .collect();
+        assert_eq!(names, [("secs", "hold"), ("velocity", "loud")]);
+        // Each name as its field's default where it holds no number, and held to its range where it holds one.
+        let at = synth.at(&|_| None);
+        assert_eq!(
+            (at.note, at.secs, at.release, at.velocity),
+            (72.0, SYNTH_SECS, 0.0, 1.0)
+        );
+        assert!((at.pitch() - 2.0).abs() < 1e-12, "{}", at.pitch());
+        let at = synth.at(&|name| match name.as_str() {
+            "hold" => Some(100.0),
+            _ => Some(0.25),
+        });
+        assert_eq!((at.secs, at.velocity), (MAX_SYNTH_SECS, 0.25));
+        assert_eq!(at.length(), MAX_SYNTH_SECS);
+    }
+
+    #[test]
+    fn a_synth_keeps_its_patch_an_object_within_its_size_and_its_numbers_within_their_ranges() {
+        let synth =
+            |fields: serde_json::Value| -> Synth { serde_json::from_value(fields).unwrap() };
+        let big = "x".repeat(MAX_SYNTH_PATCH);
+        for (given, says) in [
+            (
+                json!({"patch": [1, 2]}),
+                "a synth's `patch` is a JSON object",
+            ),
+            (
+                json!({"patch": {"note": big}}),
+                "a synth's `patch` is at most 65536 bytes written as JSON",
+            ),
+            (
+                json!({"patch": {}, "note": 128}),
+                "`synth.note` is 128, and it is a number from 0 to 127",
+            ),
+            (
+                json!({"patch": {}, "secs": 0}),
+                "`synth.secs` is 0, and it is a number from 0.01 to 30",
+            ),
+            (
+                json!({"patch": {}, "release": 11}),
+                "`synth.release` is 11, and it is a number from 0 to 10",
+            ),
+            (
+                json!({"patch": {}, "velocity": -0.5}),
+                "`synth.velocity` is -0.5, and it is a number from 0 to 1",
+            ),
+        ] {
+            let failure = synth(given.clone()).check().unwrap_err();
+            assert_eq!(failure.code, Code::BadContent, "{given}");
+            assert!(
+                failure.message.contains(says),
+                "{given}: {}",
+                failure.message
+            );
+        }
+        assert_eq!(
+            synth(json!({"patch": {}, "note": 0.5, "secs": 30, "release": 10, "velocity": 0}))
+                .check(),
+            Ok(())
+        );
     }
 
     #[test]

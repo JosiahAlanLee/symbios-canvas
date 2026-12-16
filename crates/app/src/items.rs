@@ -218,7 +218,8 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
             (HeldContent::Control(control.clone()), Vec::new())
         }
         // A sound's file is read back and checked once for the call, as a content named by its hash is, and the item's
-        // own fields go beside its facts; a tone is held as it was put (canvas #30).
+        // own fields go beside its facts; a tone is held as it was put (canvas #30), and a synth's note once its patch
+        // reads (canvas #65).
         Content::Sound(sound) => {
             sound.check()?;
             let (label, looped, volume) = (sound.label.clone(), sound.looped, sound.volume);
@@ -246,6 +247,7 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
                         size,
                         format,
                         tone: None,
+                        synth: None,
                         secs,
                         rate,
                         channels,
@@ -259,6 +261,7 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
                     size: None,
                     format: None,
                     tone: Some(*tone),
+                    synth: None,
                     secs: tone.secs(),
                     rate: None,
                     channels: None,
@@ -266,19 +269,45 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
                     looped,
                     volume,
                 },
+                // A synth's patch is read by its engine, where this build has it, and its length is its note's at
+                // its fields' defaults, as a name reads as the item is put (canvas #65).
+                SoundSource::Synth(synth) => {
+                    crate::grown::synth::check(synth)?;
+                    HeldContent::Sound {
+                        hash: None,
+                        size: None,
+                        format: None,
+                        tone: None,
+                        synth: Some(synth.clone()),
+                        secs: synth.at(&|_| None).length(),
+                        rate: None,
+                        channels: None,
+                        label,
+                        looped,
+                        volume,
+                    }
+                }
             };
             (content, Vec::new())
         }
         // A scene is held as it was put, with the facts of each model it shows, each read back from the store and read
         // as a model once for the call, and the bounds of what its nodes show together, every number of them finite,
-        // and its models' entities together within their cap (canvas #22).
+        // and its models' entities together within their cap (canvas #22). Its grown nodes and its textures are read
+        // by their engines first, where this build has them, and each grown node's bounds at rest join the scene's
+        // (M6), as a model's do.
         Content::Scene(scene) => {
             scene.check()?;
+            let grown = crate::grown::check_scene(scene)?;
             let mut models = BTreeMap::new();
             for hash in scene.models() {
                 models.insert(hash.to_string(), read.model(store, hash)?);
             }
-            let bounds = scene.check_models(&models)?;
+            let bounds = scene.check_models_with(&models, &|node| {
+                grown
+                    .iter()
+                    .find(|(found, _)| std::ptr::eq(*found, node))
+                    .map(|(_, bounds)| *bounds)
+            })?;
             (
                 HeldContent::Scene {
                     nodes: scene.nodes.clone(),
@@ -824,6 +853,7 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Fa
                 size: Some(size),
                 format: Some(facts.format),
                 tone: None,
+                synth: None,
                 secs: facts.secs,
                 rate: Some(facts.rate),
                 channels: Some(facts.channels),

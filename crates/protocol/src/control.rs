@@ -623,8 +623,8 @@ pub fn shown(value: &StateValue) -> String {
 /// ([`SceneCamera::shows`](crate::SceneCamera::shows)), and is checked alike, its kind `scene`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shows<'a> {
-    /// The control's kind, `scene` for a scene's camera, or `node` for a scene's node (canvas #56), for what a failure
-    /// says.
+    /// The control's kind, `scene` for a scene's camera, `node` for a scene's node (canvas #56), or `sound` for a
+    /// sound's synth (canvas #65), for what a failure says.
     pub kind: &'static str,
     /// The name of the value, which the board's state must declare.
     pub name: &'a Id,
@@ -665,13 +665,15 @@ impl Shows<'_> {
         }
     }
 
-    /// What shows the value, as a failure says it: `the slider control shows`, `the scene's camera follows`, or `a
-    /// node of the scene follows`.
+    /// What shows the value, as a failure says it: `the slider control shows`, `the scene's camera follows`, `a
+    /// node of the scene follows`, or `the sound's synth follows`.
     pub fn what(&self) -> String {
         if self.kind == "scene" {
             "the scene's camera follows".to_owned()
         } else if self.kind == "node" {
             "a node of the scene follows".to_owned()
+        } else if self.kind == "sound" {
+            "the sound's synth follows".to_owned()
         } else {
             format!("the {} control shows", self.kind)
         }
@@ -683,6 +685,8 @@ impl Shows<'_> {
             format!("a scene's camera follows {}", self.needs.a_value())
         } else if self.kind == "node" {
             format!("a scene's node follows {}", self.needs.a_value())
+        } else if self.kind == "sound" {
+            format!("a sound's synth follows {}", self.needs.a_value())
         } else if self.kind == "choice" {
             format!(
                 "this choice shows {}, as its options are",
@@ -694,9 +698,28 @@ impl Shows<'_> {
     }
 }
 
+/// The values of the board's state a synth's numbers name (canvas #65), each a number, at its field's place in its
+/// item, such as `content.synth.note`; its kind `sound`.
+pub fn synth_shows(synth: &crate::sound::Synth) -> Vec<(String, Shows<'_>)> {
+    synth
+        .follows()
+        .into_iter()
+        .map(|(field, name)| {
+            (
+                format!("content.synth.{field}"),
+                Shows {
+                    kind: "sound",
+                    name,
+                    needs: StateType::Number,
+                },
+            )
+        })
+        .collect()
+}
+
 /// The problems of a document's controls with its state: each control's `value` must name a value the document's
 /// `state` declares, of the type the control shows ([`Shows::check`]), and so must each field of a scene's camera that
-/// names one, a number. `items` are the document's items that have no problem of their own, each with its place among
+/// names one, a number, and each of a node's, and of a synth's. `items` are the document's items that have no problem of their own, each with its place among
 /// the document's items; `declared` gives the type of a name's starting value, `None` for a name the state does not
 /// declare, and `Some(None)` for one it declares with a starting value that does not read, which is a problem of its
 /// own already. Each problem is at `items[<index>].content.value`, or at the camera's field, such as
@@ -724,6 +747,10 @@ pub fn control_problems<'a>(
                     shown.extend(crate::scene::nodes_shows(&scene.nodes));
                     shown
                 }
+                crate::Content::Sound(crate::Sound {
+                    source: crate::SoundSource::Synth(synth),
+                    ..
+                }) => synth_shows(synth),
                 _ => Vec::new(),
             };
             let declared = &declared;

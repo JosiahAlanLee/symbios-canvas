@@ -38,6 +38,10 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::draw::MAX_GROUP_DEPTH;
+use crate::grown::{
+    AvatarGiven, BuildingGiven, MAX_SCENE_GROWN, MAX_SCENE_TEXTURES, PlantGiven, TerrainGiven,
+    TextureGiven,
+};
 use crate::span::Color;
 use crate::{
     Action, Code, ContentHash, Failure, Id, ImageFormat, MAX_CONTENT_BYTES, MAX_IMAGE_PIXELS,
@@ -281,13 +285,15 @@ pub const SPOT_ANGLE: f64 = 30.0;
 /// How many times the radius of the scene's bounds the ground's radius is when it gives none.
 pub const GROUND_REACH: f64 = 4.0;
 
-/// The geometry keys of a node, in the order the protocol lists them: a model, the solids, a light and a group.
-pub const NODE_GEOMETRIES: [&str; 8] = [
-    "model", "box", "sphere", "cylinder", "cone", "plane", "light", "group",
+/// The geometry keys of a node, in the order the protocol lists them: a model, the solids, a light, a group, and what
+/// the Symbios family grows (M6, [`crate::grown`]).
+pub const NODE_GEOMETRIES: [&str; 12] = [
+    "model", "box", "sphere", "cylinder", "cone", "plane", "light", "group", "avatar", "plant",
+    "building", "terrain",
 ];
 
 /// Every field a node reads, its geometry keys first, as a message lists them.
-pub const NODE_FIELDS: [&str; 25] = [
+pub const NODE_FIELDS: [&str; 30] = [
     "model",
     "box",
     "sphere",
@@ -296,6 +302,10 @@ pub const NODE_FIELDS: [&str; 25] = [
     "plane",
     "light",
     "group",
+    "avatar",
+    "plant",
+    "building",
+    "terrain",
     "id",
     "move",
     "turn",
@@ -313,6 +323,7 @@ pub const NODE_FIELDS: [&str; 25] = [
     "do",
     "drag",
     "animation",
+    "texture",
 ];
 
 /// A 3D view: its nodes, its camera, its size, its background, its ground, its ambient light, its tonemapping and
@@ -533,6 +544,14 @@ pub enum NodeGeometry {
     Light(LightKind),
     /// `group`: nodes placed by the group's `move`, `turn` and `scale`, inside it.
     Group(Vec<SceneNode>),
+    /// `avatar`: a body rolled from a seed, or a symbios-avatar record (canvas #27), standing on the node's origin.
+    Avatar(Box<AvatarGiven>),
+    /// `plant`: an L-system grown and drawn by a 3D turtle (canvas #28), from the node's origin up.
+    Plant(Box<PlantGiven>),
+    /// `building`: a CGA shape grammar derived on a lot centred on the node's origin (canvas #28).
+    Building(Box<BuildingGiven>),
+    /// `terrain`: a grid of heights, given or generated, centred on the node's origin (canvas #29).
+    Terrain(Box<TerrainGiven>),
 }
 
 impl NodeGeometry {
@@ -547,7 +566,19 @@ impl NodeGeometry {
             Self::Plane(_) => "plane",
             Self::Light(_) => "light",
             Self::Group(_) => "group",
+            Self::Avatar(_) => "avatar",
+            Self::Plant(_) => "plant",
+            Self::Building(_) => "building",
+            Self::Terrain(_) => "terrain",
         }
+    }
+
+    /// Whether the canvas grows it with a Symbios engine: an avatar, a plant, a building or a terrain (M6).
+    pub fn is_grown(&self) -> bool {
+        matches!(
+            self,
+            Self::Avatar(_) | Self::Plant(_) | Self::Building(_) | Self::Terrain(_)
+        )
     }
 
     /// Whether it is a solid: a box, a sphere, a cylinder, a cone or a plane.
@@ -573,9 +604,23 @@ impl NodeGeometry {
         match self {
             Self::Model(_) => &["lights", "do", "drag", "animation"],
             Self::Group(_) => &["do", "drag"],
-            Self::Box(_) | Self::Sphere(_) | Self::Cylinder(_) | Self::Cone(_) | Self::Plane(_) => {
-                &["color", "roughness", "metallic", "unlit", "do", "drag"]
-            }
+            Self::Box(_)
+            | Self::Sphere(_)
+            | Self::Cylinder(_)
+            | Self::Cone(_)
+            | Self::Plane(_)
+            | Self::Plant(_)
+            | Self::Building(_)
+            | Self::Terrain(_) => &[
+                "color",
+                "roughness",
+                "metallic",
+                "unlit",
+                "do",
+                "drag",
+                "texture",
+            ],
+            Self::Avatar(_) => &["do", "drag", "animation"],
             Self::Light(LightKind::Sun) => &["color", "strength", "aim", "shadows"],
             Self::Light(LightKind::Point) => &["color", "strength", "range", "shadows"],
             Self::Light(LightKind::Spot) => {
@@ -645,8 +690,10 @@ pub struct SceneNode {
     /// Whether a drag on it moves it, writing its `move`, three names of the board's state (canvas #56); false when not
     /// given.
     pub drag: Option<bool>,
-    /// A model's animation it plays on a clock of the board (canvas #56).
+    /// A model's animation it plays on a clock of the board (canvas #56), or an avatar's motion (canvas #27).
     pub animation: Option<NodeAnimation>,
+    /// The generated texture of a solid's, a plant's, a building's or a terrain's surface (canvas #29).
+    pub texture: Option<Box<TextureGiven>>,
 }
 
 /// An animation of a model a model node plays (canvas #56): its name, one the model's file gives an animation, and the
@@ -687,6 +734,7 @@ impl SceneNode {
             actions: Vec::new(),
             drag: None,
             animation: None,
+            texture: None,
         }
     }
 
@@ -748,7 +796,8 @@ impl SceneNode {
     }
 
     /// The values of the board's state its fields name, each with the place of the field in the node, such as
-    /// `move[1]`, `turn`, `scale[2]` or `strength`, in that order.
+    /// `move[1]`, `turn`, `scale[2]` or `strength`, in that order, then those of what it grows and of its texture, such
+    /// as `plant.steps` ([`SceneNode::grown_numbers`]).
     pub fn follows<'s>(&'s self) -> Vec<(String, &'s Id)> {
         let mut found = Vec::new();
         let mut three = |field: &str, values: &'s [CameraValue], one: bool| {
@@ -775,6 +824,11 @@ impl SceneNode {
         }
         if let Some(strength) = &self.strength {
             three("strength", std::slice::from_ref(strength), true);
+        }
+        for number in self.grown_numbers() {
+            if let Some(name) = number.value.name() {
+                found.push((number.place, name));
+            }
         }
         found
     }
@@ -852,7 +906,7 @@ impl SceneNode {
 
     /// Its fields as they are written, with whether each is given, but its geometry: those every node takes, then
     /// those some take.
-    fn fields(&self) -> [(&'static str, bool); 17] {
+    fn fields(&self) -> [(&'static str, bool); 18] {
         [
             ("id", self.id.is_some()),
             ("move", self.at.is_some()),
@@ -871,6 +925,7 @@ impl SceneNode {
             ("do", !self.actions.is_empty()),
             ("drag", self.drag.is_some()),
             ("animation", self.animation.is_some()),
+            ("texture", self.texture.is_some()),
         ]
     }
 }
@@ -1036,6 +1091,10 @@ impl Serialize for SceneNode {
             }
             NodeGeometry::Light(kind) => map.serialize_entry(key, kind)?,
             NodeGeometry::Group(nodes) => map.serialize_entry(key, nodes)?,
+            NodeGeometry::Avatar(avatar) => map.serialize_entry(key, avatar)?,
+            NodeGeometry::Plant(plant) => map.serialize_entry(key, plant)?,
+            NodeGeometry::Building(building) => map.serialize_entry(key, building)?,
+            NodeGeometry::Terrain(terrain) => map.serialize_entry(key, terrain)?,
         }
         if let Some(id) = &self.id {
             map.serialize_entry("id", id)?;
@@ -1087,6 +1146,9 @@ impl Serialize for SceneNode {
         }
         if let Some(animation) = &self.animation {
             map.serialize_entry("animation", animation)?;
+        }
+        if let Some(texture) = &self.texture {
+            map.serialize_entry("texture", texture)?;
         }
         map.end()
     }
@@ -1163,6 +1225,10 @@ impl<'de> Deserialize<'de> for SceneNode {
                         "plane" => geometry = Some(NodeGeometry::Plane(map.next_value()?)),
                         "light" => geometry = Some(NodeGeometry::Light(map.next_value()?)),
                         "group" => geometry = Some(NodeGeometry::Group(map.next_value()?)),
+                        "avatar" => geometry = Some(NodeGeometry::Avatar(map.next_value()?)),
+                        "plant" => geometry = Some(NodeGeometry::Plant(map.next_value()?)),
+                        "building" => geometry = Some(NodeGeometry::Building(map.next_value()?)),
+                        "terrain" => geometry = Some(NodeGeometry::Terrain(map.next_value()?)),
                         "id" => node.id = Some(map.next_value()?),
                         "move" => node.at = Some(map.next_value()?),
                         "turn" => node.turn = Some(map.next_value()?),
@@ -1179,7 +1245,8 @@ impl<'de> Deserialize<'de> for SceneNode {
                         "lights" => node.lights = Some(map.next_value()?),
                         "do" => node.actions = map.next_value()?,
                         "drag" => node.drag = Some(map.next_value()?),
-                        _ => node.animation = Some(map.next_value()?),
+                        "animation" => node.animation = Some(map.next_value()?),
+                        _ => node.texture = Some(map.next_value()?),
                     }
                 }
                 node.geometry = geometry.ok_or_else(|| {
@@ -1665,6 +1732,34 @@ impl Scene {
                 "show fewer nodes, or join models into one GLB",
             ));
         }
+        let mut grown = 0;
+        walk_nodes(&self.nodes, &mut |node| {
+            grown += usize::from(node.geometry.is_grown())
+        });
+        if grown > MAX_SCENE_GROWN {
+            return Err(Failure::new(
+                Code::TooLarge,
+                format!(
+                    "the scene holds {grown} avatars, plants, buildings and terrains, its groups' counted, and a \
+                     scene holds at most {MAX_SCENE_GROWN}"
+                ),
+                "grow fewer nodes in one scene, or split them over several items",
+            ));
+        }
+        let mut textured = 0;
+        walk_nodes(&self.nodes, &mut |node| {
+            textured += usize::from(node.texture.is_some());
+        });
+        if textured > MAX_SCENE_TEXTURES {
+            return Err(Failure::new(
+                Code::TooLarge,
+                format!(
+                    "the scene holds {textured} textures, its groups' counted, and a scene holds at most \
+                     {MAX_SCENE_TEXTURES}"
+                ),
+                "texture fewer nodes in one scene, or split them over several items",
+            ));
+        }
         let models = self.models().len();
         if models > MAX_SCENE_MODELS {
             return Err(Failure::new(
@@ -1769,6 +1864,17 @@ impl Scene {
         &self,
         models: &BTreeMap<String, ModelFacts>,
     ) -> Result<Option<Bounds>, Failure> {
+        self.check_models_with(models, &|_| None)
+    }
+
+    /// The bounds of what its nodes show, as [`Scene::check_models`] checks them, with the bounds `grown` gives of each
+    /// node the canvas grows, at rest, round its node's origin ([`nodes_bounds_with`]): those of an avatar, a plant, a
+    /// building or a terrain, which the canvas knows from its engine as the scene is put (M6).
+    pub fn check_models_with(
+        &self,
+        models: &BTreeMap<String, ModelFacts>,
+        grown: &dyn Fn(&SceneNode) -> Option<Bounds>,
+    ) -> Result<Option<Bounds>, Failure> {
         let mut entities = 0_u64;
         walk_nodes(&self.nodes, &mut |node| {
             if let Some(facts) = node.model().and_then(|hash| models.get(hash.as_str())) {
@@ -1845,7 +1951,7 @@ impl Scene {
                 ));
             }
         }
-        let bounds = self.bounds(models);
+        let bounds = nodes_bounds_with(&self.nodes, models, grown);
         if bounds.is_some_and(|bounds| {
             bounds
                 .as_flattened()
@@ -2037,10 +2143,21 @@ pub fn board_costs_past<'a, K>(
 
 /// What `nodes` show together, as [`Scene::bounds`] says.
 pub fn nodes_bounds(nodes: &[SceneNode], models: &BTreeMap<String, ModelFacts>) -> Option<Bounds> {
+    nodes_bounds_with(nodes, models, &|_| None)
+}
+
+/// What `nodes` show together, as [`nodes_bounds`] says, with the bounds `grown` gives of each node the canvas grows,
+/// round its node's origin, at rest (M6): none for one it gives none of, which then counts for none.
+pub fn nodes_bounds_with(
+    nodes: &[SceneNode],
+    models: &BTreeMap<String, ModelFacts>,
+    grown_bounds: &dyn Fn(&SceneNode) -> Option<Bounds>,
+) -> Option<Bounds> {
     let mut together: Option<Bounds> = None;
     walk_placed(nodes, &IDENTITY, &mut |node, matrix| {
         let shows = match &node.geometry {
             NodeGeometry::Model(hash) => models.get(hash.as_str()).map(|facts| facts.bounds),
+            geometry if geometry.is_grown() => grown_bounds(node),
             geometry => solid_bounds(geometry),
         };
         if let Some(shows) = shows {
@@ -2196,6 +2313,7 @@ fn check_node(
         }
     }
     check_moving(node, place)?;
+    crate::grown::check_grown(node, place)?;
     let at = format!("{place}.{}", node.geometry.key());
     let positive = |numbers: &[f64], what: &str, hint: &str| -> Result<(), Failure> {
         check_numbers(&at, numbers)?;
@@ -2208,7 +2326,11 @@ fn check_node(
         Ok(())
     };
     match &node.geometry {
-        NodeGeometry::Model(_) => {}
+        NodeGeometry::Model(_)
+        | NodeGeometry::Avatar(_)
+        | NodeGeometry::Plant(_)
+        | NodeGeometry::Building(_)
+        | NodeGeometry::Terrain(_) => {}
         NodeGeometry::Box(sides) => positive(
             sides,
             "a box's sides are",
@@ -2330,10 +2452,19 @@ fn node_field_hint(field: &str) -> &'static str {
         "do" | "drag" => {
             "`do` and `drag` are a model's, a solid's or a group's, which a click reaches: leave them out of a light"
         }
-        "animation" => "`animation` plays a model's own animation: leave it out of other nodes",
-        "color" => "`color` is a solid's or a light's: leave it out of a model or a group",
+        "animation" => {
+            "`animation` plays a model's own animation or an avatar's motion: leave it out of other nodes"
+        }
+        "color" => {
+            "`color` is a solid's, a light's, a plant's, a building's or a terrain's: leave it out of a model, an \
+             avatar or a group"
+        }
         "roughness" | "metallic" | "unlit" => {
-            "`roughness`, `metallic` and `unlit` are a solid's surface: leave them out of other nodes"
+            "`roughness`, `metallic` and `unlit` are the surface of a solid, a plant, a building or a terrain: leave \
+             them out of other nodes"
+        }
+        "texture" => {
+            "`texture` is the surface of a solid, a plant, a building or a terrain: leave it out of other nodes"
         }
         "strength" => "`strength` is a light's: leave it out of other nodes",
         "shadows" => {

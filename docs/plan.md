@@ -15,7 +15,7 @@ partner. It is two-way: the person answers on the canvas (presses a button, move
 at a spot, writes) and the agent reads that back. One canvas serves every agent session on the machine.
 
 The app is meant to settle. It knows a small set of general building blocks, and from M6 the Symbios family's own
-kinds, and performs what a board describes. What keeps growing is on the CLI's side: the kit, commands that turn an
+content as nodes of its scenes, and performs what a board describes. What keeps growing is on the CLI's side: the kit, commands that turn an
 intent (a chord chart, a question, a deck of slides) into a board. A new kit command needs no new canvas, so the
 canvas runs on while its kit is written.
 
@@ -117,7 +117,7 @@ the canvas performs it.
   block is added to the canvas only when the kit cannot do without it, and then as general as it can be made: a
   drawing kind, not a chord-chart kind. Knowledge of a subject (music theory, a chart's axes, the colours of code)
   lives in the kit; the canvas knows shapes, values and time. The one exception is the Symbios family's content,
-  which gets kinds of its own in the app (M6, the owner's decision of 2026-12-11).
+  which goes into the app, as nodes of the scene kind (M6, the owner's decisions of 2026-12-11 and 2026-12-15).
 - **One command per intent.** A whole board goes up in one call and a small change is a small call, because every
   command is one more round of an agent's turn.
 - **One JSON object per command** on stdout: `{"ok": true, "result": ...}` or `{"ok": false, "error": ...}`, exit
@@ -307,7 +307,8 @@ person's work.
 - **M5 3D**: scenes of models and solids in views, points and notes on a surface, nodes and cameras that move on
   tracks, linked views for before | after. Use 3 works in 3D.
 - **M6 Symbios content**: avatars, L-system plants, shapes, terrain, textures and synth patches from the family's
-  crates, each a kind of the app's own behind its Cargo feature (#26), by the owner's decision of 2026-12-11.
+  crates, each in the app behind its Cargo feature (#26), as nodes of the scene kind and a sound a board plays, by
+  the owner's decisions of 2026-12-11 and 2026-12-15.
 - **M7 Curation and reach**: history, pinning, archiving and retention; a later session finds and continues its
   boards; decks and animations exported; an MCP server for agents without a shell.
 
@@ -448,9 +449,29 @@ the same day. Answered in the chat at the test:
    background patch (#24); a node's `do` and `drag` need an `id`, and an animation's time is the clock's beats taken
    as seconds (#56); a sound's file is read on a thread of its own as it first plays (#60).
 
+## Owner decisions (2026-12-15)
+
+Asked before M6's design, each with a recommendation (`exports/m6/questions.md`); the owner chose every
+recommendation the same day ("We go ahead with the decisions we already made and your recommendations above").
+
+1. **Symbios content is nodes of the `scene` kind.** An avatar, a plant, a building and a terrain are nodes beside
+   models and solids, and a generated texture is a node's material, so that each takes the scene's cameras, tracks,
+   points on its surface and linked views, and they combine in one scene. A plugin that cannot share a scene would
+   get a view of its own, said so when found. Not chosen: kinds of their own, each in its own view.
+2. **Their parameters may name the board's values**, as a node's place can since #56, so that the person's controls
+   regrow them, in the background, the old one shown until the new one is ready. Not chosen: shown as the agent gives
+   them only.
+3. **Synth patches are part of M6** (#65): a symbios-audio patch baked into a sound the board plays.
+4. **The order:** #26 (a feature per crate, the build's weight measured) first, then the avatar (#27), plants and
+   buildings (#28), terrain and texture (#29), and the patches (#65).
+5. **The published releases**, pinned as symbios-overlands pins them, moved on by a deliberate bump; not the local
+   checkouts by path.
+
+The owner will commit M6's issues together at the end, as with M5.
+
 ## Open decisions (the owner's)
 
-None open (2026-12-13).
+None open (2026-12-15).
 
 ## Not planned, noted
 

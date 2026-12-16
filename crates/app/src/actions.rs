@@ -390,7 +390,7 @@ pub fn perform(
                             let asked = boards.sounds.ask_at(
                                 (source, direct),
                                 (session, board),
-                                &held,
+                                (&held, &values),
                                 *transport,
                                 now,
                                 beat,

@@ -11,7 +11,7 @@
 [graph]
 # Linux first (docs/plan.md, owner decisions on the architecture, 3).
 targets = [{ triple = "x86_64-unknown-linux-gnu" }]
-# Every feature, so that the Symbios adapters, which come behind features (milestone M4),
+# Every feature, so that the Symbios adapters, which come behind features (milestone M6),
 # are checked from the day they land.
 all-features = true
 

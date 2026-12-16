@@ -26,6 +26,7 @@ mod draw;
 mod events;
 mod feeds;
 mod full;
+mod grown;
 mod heard;
 mod items;
 mod markdown;
@@ -146,6 +147,10 @@ fn main() -> AppExit {
     };
     boards.sounds = sound::Sounds::new(output, settings);
     boards.sounds.chimes = chimes::Chimes::new(&chimes_on, settings_file);
+    // One pool grows the scenes' Symbios content and bakes the synths' notes (M6), made here so that both share it.
+    let grower = grown::Grower::default();
+    boards.sounds.synths.use_grower(grower.clone());
+    app.insert_resource(grower);
     let events = events.unwrap_or_else(|| {
         warn!(
             "there is no place for the events: neither XDG_STATE_HOME nor HOME is set to an absolute path; they are \

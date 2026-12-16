@@ -1486,10 +1486,10 @@ impl Shown {
                 }
             }
             HeldContent::Control(control) => controls.draw(ui, item, control),
-            // A sound shows its button, its label and its length (canvas #30).
-            HeldContent::Sound { label, secs, .. } => {
-                controls.sound(ui, item, label.as_deref(), *secs)
-            }
+            // A sound shows its button, its label and its length (canvas #30), a synth's as the board's values stand.
+            HeldContent::Sound {
+                label, secs, synth, ..
+            } => controls.sound(ui, item, label.as_deref(), (*secs, synth.as_deref())),
             // A feed takes the room its layout gives the item, what its title left of it.
             HeldContent::Feed { chat, .. } => {
                 let left = room.map(|room| within(ui, room) - (ui.cursor().min.y - top));

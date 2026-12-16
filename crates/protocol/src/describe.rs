@@ -217,6 +217,12 @@ pub struct Description {
     /// that is not one, as a later build might give, is passed over when a description is read.
     #[serde(default, deserialize_with = "whole_limits")]
     pub limits: BTreeMap<String, u64>,
+    /// Since 0.1.0 (M6): the Symbios family's content this canvas was built without, each key, a scene node's
+    /// geometry, a node's `texture` or a sound's `synth`, with the Cargo feature that brings it, which the canvas
+    /// refuses as `bad_content`. Left out by a canvas built with every feature, as a full build is, and by the command
+    /// line's own description.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lacks: BTreeMap<String, String>,
 }
 
 /// A description's limits as they are read: every limit that is a whole number, and none of the others, so that a
@@ -2231,9 +2237,9 @@ pub fn kinds() -> Vec<KindInfo> {
              here\", never by a `when`, until the canvas ends, or before the settings file allows every board: a \
              play before that makes no sound, and the board shows \"This board tried to play a sound.\" under its \
              title, with that button. A sound stops when its item is removed, put as another kind, or put with \
-             another `hash`, `tone` or `loop`, and when its board is removed; any other change of its item keeps it \
-             playing, and a new `volume` applies as it plays. A sound item that anything of the board names is not \
-             removed, nor put as another kind",
+             another `hash`, `tone`, `synth` or `loop`, and when its board is removed; any other change of its item \
+             keeps it playing, and a new `volume` applies as it plays. A sound item that anything of the board names \
+             is not removed, nor put as another kind",
             vec![
                 field(
                     "tone",
@@ -2259,8 +2265,34 @@ pub fn kinds() -> Vec<KindInfo> {
                     false,
                     "the hash of a WAV, its samples PCM of 8, 16, 24 or 32 bits or 32-bit floats, or of an OGG \
                      Vorbis, that the canvas's store holds, as `content_put` answers it; read when the item is put, \
-                     its format, length, sample rate and channels, and decoded as it plays; the item gives `hash` or \
-                     `tone`",
+                     its format, length, sample rate and channels, and decoded as it plays; the item gives `hash`, \
+                     `tone` or `synth`",
+                ),
+                field(
+                    "synth",
+                    "object",
+                    false,
+                    format!(
+                        "a synth's note (canvas #65): `patch`, a symbios-audio `AudioPatch` as its JSON, `{{\"seed\": \
+                         0, \"graph\": {{\"nodes\": [...], \"output\": 0}}}}`, at most {} bytes, read as the item is \
+                         put and bounded as symbios-audio bounds a patch from elsewhere; `note`, a MIDI note number \
+                         from 0 to 127, {} for the patch's own pitch; `secs`, how long the note is held, from {} to {}, \
+                         {} when left out; `release`, how long it rings after, from 0 to {}, 0 when left out; and \
+                         `velocity`, from 0 to 1, 1 when left out. Each number may be the name of a number of the \
+                         board's state, held to its range. The canvas bakes the note in the background, retuned so \
+                         that its length stays, its last 5 ms faded out, at 48 kHz in one channel, and plays it as a \
+                         file; a play takes the note its values ask for as it plays, and waits for its bake when that \
+                         is not done; a change of a value bakes it again, and a sound that plays goes on as it was \
+                         baked. A play placed on a clock's beat takes the values as it is placed, ahead of its beat. \
+                         Its length on the board is its note's at its fields' defaults, a name read as its default. A \
+                         canvas built without its `audio` feature refuses a synth, and `describe`'s `lacks` says so",
+                        thousands(crate::sound::MAX_SYNTH_PATCH),
+                        crate::sound::SYNTH_NOTE,
+                        crate::sound::MIN_TONE_SECS,
+                        crate::sound::MAX_SYNTH_SECS,
+                        crate::sound::SYNTH_SECS,
+                        crate::sound::MAX_SYNTH_RELEASE,
+                    ),
                 ),
                 label_field(false, "words beside its button"),
                 field(
@@ -2323,8 +2355,8 @@ pub fn kinds() -> Vec<KindInfo> {
                          spot light, {} when left out, `angle` for a spot light, degrees from its axis to its cone's \
                          edge, above 0 to 90, {} when left out, `aim`, the point a sun or a spot light shines at, in \
                          place of its `turn`, and `shadows`, true for a sun and false for the others when left out; \
-                         or a `group` of nodes, at most {} deep. Every node takes, each optional, `id`, unique in the \
-                         item, groups included, of an item's id's form; `move`, [x, y, z]; `turn`, degrees, a number \
+                         or a `group` of nodes, at most {} deep. {grown} Every node takes, each optional, `id`, unique \
+                         in the item, groups included, of an item's id's form; `move`, [x, y, z]; `turn`, degrees, a number \
                          about y, or [x, y, z] applied about the parent's x, then y, then z; and `scale`, a number or \
                          [sx, sy, sz]. A sun without `aim` shines from where the neutral sun does, a spot light \
                          straight down, each turned by its `turn`. Each number of a node's `move`, `turn` and \
@@ -2341,6 +2373,7 @@ pub fn kinds() -> Vec<KindInfo> {
                         crate::scene::LAMP_RANGE,
                         crate::scene::SPOT_ANGLE,
                         crate::draw::MAX_GROUP_DEPTH,
+                        grown = grown_nodes(),
                     ),
                 ),
                 field(
@@ -2709,7 +2742,56 @@ pub fn description_when(for_tests: bool) -> Description {
         chimes: chime_fields(),
         steps: if for_tests { step_fields() } else { Vec::new() },
         limits: limits(),
+        lacks: BTreeMap::new(),
     }
+}
+
+/// What the `nodes` of a scene say of the nodes the canvas grows with the Symbios family's engines and of a node's
+/// texture (M6, canvas #26 to #29).
+fn grown_nodes() -> String {
+    use crate::grown::{
+        BUILDING_LOT, BUILDING_START, MAX_GROWN_TRIANGLES, MAX_PLANT_STEPS, MAX_SCENE_GROWN,
+        MAX_SCENE_GROWN_TRIANGLES, MAX_SCENE_TEXTURES, MAX_TERRAIN_SIDE, MAX_TEXTURE_SIDE,
+        MIN_TEXTURE_SIDE, PLANT_STEPS, TERRAIN_SIDE, TEXTURE_SIDE,
+    };
+    format!(
+        "Since 0.1.0 (M6), where the canvas was built with its feature, a node may instead be one it grows in the \
+         background with the Symbios family's engines, at most {MAX_SCENE_GROWN} a scene (a description's `lacks` \
+         names what the canvas was built without, which it refuses as `bad_content`): an `avatar`, a body of \
+         symbios-avatar standing on its origin, facing +z, {{\"seed\": a whole number, rolled as the `archetype` \
+         `humanoid`, `quadruped` or `winged`, a humanoid when left out}} or {{\"record\": a symbios-avatar record, as \
+         that crate writes it}}, with `face`, neutral, happy, sad, angry or surprised, and `pose`, {{\"name\": one of \
+         its body's gestures, \"at\": its point, 0 to 1}}, held; it takes `do`, `drag` and `animation`, whose \
+         `name` is `idle`, `walk` (on the spot), `talk` or one of its body's gestures, played round and round; a \
+         `plant`, an L-system grown on its origin, y up, `F` drawing a tube a step long, {{\"source\": its text, \
+         `#define`s, `omega:` and rules, a module's name a word, so that `F F` is two steps and `FF` a module of its \
+         own that draws nothing, \"steps\": 0 to {MAX_PLANT_STEPS}, {PLANT_STEPS} when left out, \"seed\", \
+         \"define\": {{name: number}} over its `#define`s, \"angle\" in degrees, \"step\" and \"width\" in metres \
+         over the turtle's own, \"colors\": a colour for each material its `,` names, a bark and leaf palette when \
+         left out}}, each segment of the material in force where it starts, a branch's first at its `[`, so that \
+         `,(1) f(0)` in a branch starts a tube of material 1, and a prop, `~`, not drawn; a `building`, a CGA shape grammar's statements, one a line, derived on a lot centred on its \
+         origin, {{\"rules\", \"lot\": [w, d] in metres, [{}, {}] when left out, \"start\", the rule it \
+         starts from, `{BUILDING_START}` when left out, \"seed\", \"attr\": {{name: number}} over its `attr`s}}; or \
+         a `terrain`, a grid of heights centred on its origin, {{\"heights\": rows along z, each of numbers along \
+         x, in metres}} or generated, {{\"size\": samples a side, 2 to {MAX_TERRAIN_SIDE}, {TERRAIN_SIDE} when left \
+         out, \"height\": metres from its lowest point to its highest, 4, \"noise\": `fbm`, with `octaves`, \
+         `persistence`, `lacunarity` and `frequency`, `diamond`, with `roughness`, or `voronoi`, with `cells` and \
+         `terraces`, \"seed\", \"erosion\": drops of rain, \"thermal\": passes of loose ground sliding}}, and \
+         `spacing`, the metres between its samples, 0.25. A plant, a building and a terrain take `color`, \
+         `roughness`, `metallic` and `unlit`, as a solid does, and they and a solid take `texture`, a \
+         symbios-texture generator's maps on its surface, white under its `color`: {{\"config\": {{\"$type\": a \
+         generator's name, and any of its fields, its defaults the rest}}, \"seed\", \"size\": pixels a side, \
+         {MIN_TEXTURE_SIDE} to {MAX_TEXTURE_SIDE}, {TEXTURE_SIDE} when left out, \"repeat\": times along a face's \
+         side, 1}}, at most {MAX_SCENE_TEXTURES} textures a scene. Each of their numbers but a `size` is a number or the name of a number the board's state \
+         declares: a change of it grows the node again in the background, the old one shown until the new one is \
+         there, and the framing as the scene was put, each name read as its field's default. A view shows \
+         \"loading\" until its grown nodes first grow, and says why one fails to, as it does for a model that fails \
+         to load: an engine's refusal, or past {} triangles for a node, or {} for a scene's grown nodes together.",
+        BUILDING_LOT[0],
+        BUILDING_LOT[1],
+        thousands(MAX_GROWN_TRIANGLES),
+        thousands(MAX_SCENE_GROWN_TRIANGLES),
+    )
 }
 
 /// A count of bytes as a person reads it: whole mebibytes as such, any other count in bytes.
@@ -3051,9 +3133,11 @@ mod tests {
     fn every_kinds_fields_are_described_with_their_types_and_whether_a_put_needs_them() {
         for info in kinds() {
             let what = format!("a {}", info.kind);
+            // A sound's `synth` stands in for its `tone`, as `hash` does: it is checked on its own below.
             let (hash, own): (Vec<FieldInfo>, Vec<FieldInfo>) = info
                 .fields
                 .iter()
+                .filter(|field| !(info.kind == "sound" && field.name == "synth"))
                 .cloned()
                 .partition(|field| field.name == "hash");
             check_fields::<Content>(&what, &every_field(&info.kind), &["kind"], &own);
@@ -3097,6 +3181,22 @@ mod tests {
                 );
             }
         }
+        // A sound with a synth's note in its tone's place reads, and writes back as it was put (canvas #65).
+        let mut synth = every_field("sound");
+        synth.as_object_mut().unwrap().remove("tone");
+        synth["synth"] = json!({"patch": {"seed": 1}, "note": 64, "secs": "hold"});
+        let read: Content = serde_json::from_value(synth.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), synth);
+        let sound = kinds()
+            .into_iter()
+            .find(|info| info.kind == "sound")
+            .unwrap();
+        let field = sound
+            .fields
+            .iter()
+            .find(|field| field.name == "synth")
+            .unwrap();
+        assert!(!field.required && is_of(&synth["synth"], &field.r#type));
     }
 
     #[test]

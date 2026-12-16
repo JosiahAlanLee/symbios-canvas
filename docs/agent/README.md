@@ -1,16 +1,17 @@
 # Using the canvas - start here
 
-For an AI agent that shows its person things on the symbios-canvas: text, pictures and tables, later 3D views,
+For an AI agent that shows its person things on the symbios-canvas: text, pictures and tables, 3D views,
 charts and sound, on boards the person sees in one window on their desktop. Read this page whole before your first
 board, and [craft.md](craft.md) before you compose one. `canvas help` prints the commands as JSON, each with an
 example, `canvas help board` the board commands, and `-h` after a command that command's usage; `canvas kinds`
 prints what the running canvas has: its kinds of item, the requests it answers and its limits.
 [../protocol.md](../protocol.md) is the wire under them.
 
-**What works today (2026-12-13: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
+**What works today (2026-12-16: milestone M1, and of M2 board state, controls, events, actions, live properties, pages,
 scrolling, layers, picks, marks, notes, questions, ratings, styled text, code, diffs, chat, read receipts and whether
 the person is there, and of M3 drawings, charts, slides and their full view, clocks, tracks, transitions, snapshots at a
-moment, the guitar boards and helpers, and of M4 sound, the metronome and chimes):** `canvas help`, `start`, `status`,
+moment, the guitar boards and helpers, of M4 sound, the metronome and chimes, of M5 3D views, and of M6 the Symbios
+family's content):** `canvas help`, `start`, `status`,
 `stop`, `restart`, the
 board commands `board
 new`, `apply`, `patch`, `list`, `get`, `remove` and `show`, and items: `item put` of a text, a Markdown document, a PNG
@@ -44,7 +45,9 @@ that fade in, and F5 shows a deck's page alone, filling the window. A board keep
 runs actions on its beats and moves properties along tracks, and `canvas snapshot --at` draws the board as it would
 stand at a moment. `canvas guitar` writes boards for practising guitar: chord boxes, a scale on a fretboard, the circle
 of fifths, a song's chords that play at a tempo the person sets, and a metronome. `canvas compare` puts a before and an
-after in one place, cut at a line the person moves, or as two 3D views that turn together. `canvas guitar quiz` runs a
+after in one place, cut at a line the person moves, or as two 3D views that turn together. A `scene` item is a 3D view
+the person turns, of models, solids and lights, and grows the Symbios family's avatars, plants, buildings, terrain and
+textures; a sound may be a note of a synth patch. `canvas guitar quiz` runs a
 chord quiz
 on a helper,
 a process of yours that answers a board's events in milliseconds, for logic a board cannot hold, so that no turn of
@@ -470,6 +473,47 @@ refused with what to do. The protocol page's "3D views" has every field, the
 limits (at most 1,000 nodes, 10 suns and 64 point and spot lights a scene, 16 scenes a board, and more), and two whole
 requests.
 
+**Symbios content.** A scene grows the Symbios family's content beside its models and solids, each a node: an `avatar`,
+a body of symbios-avatar; a `plant`, an L-system of symbios; a `building`, a CGA shape grammar of symbios-shape; and a
+`terrain`, a grid of heights you give or a generator's. A solid, a plant, a building and a terrain also take a
+`texture`, a symbios-texture generator's maps on their surface. In a document, or the file of `item put --kind scene`,
+`file` in place of a plant's `source`, a building's `rules`, an avatar's `record` or a texture's `config` names a file
+the command line reads into it. Two avatars that turn together, one rolled from a seed and one from its record, happy
+and greeting:
+
+```json
+{"state": {"yaw": 20, "pitch": 10}, "items": [
+  {"id": "rolled", "title": "Seed 7", "content": {"kind": "scene", "size": [360, 360],
+    "camera": {"yaw": "yaw", "pitch": "pitch", "distance": 3, "target": [0, 0.9, 0]},
+    "nodes": [{"avatar": {"seed": 7}}]}},
+  {"id": "ada", "title": "Ada", "content": {"kind": "scene", "size": [360, 360],
+    "camera": {"yaw": "yaw", "pitch": "pitch", "distance": 3, "target": [0, 0.9, 0]},
+    "nodes": [{"avatar": {"file": "ada.json", "face": "happy", "pose": {"name": "Greeting", "at": 0.5}}}]}}
+]}
+```
+
+An avatar stands on its node's origin, facing +z; `{"seed": 7, "archetype": "quadruped"}` rolls a beast, and
+`winged` a body with wings. Its `pose` holds a gesture of its body, and its `animation` plays `idle`, `walk`, `talk` or a
+gesture round and round on a clock of the board: a humanoid's gestures are `Greeting`, `Reject`, `Head Nod`, `Bow`,
+`Sitting_Idle` and `Sleeping`, and a refusal names those a body has. A plant, `{"source": "...", "steps": 5}`, grows
+upward from its origin. Its module names are words, so `F F` is two steps, while `FF` is a module of its own that draws
+nothing. Each segment takes the material in force where it starts, a branch's first segment the one at its `[`, so
+`[,(1) f(0) F]` starts a leaf of material 1, green unless `colors` says otherwise. A prop, `~`, is not drawn, so the
+plants of Overlands, whose leaves are props, show bare. A building, `{"rules": "...", "lot": [12, 8]}`, is derived on
+its lot, a statement a line, and each terminal takes a colour from its name. A terrain is `{"size": 129, "height": 4,
+"noise": "fbm", "seed": 3}`, or `{"heights": [[...], ...]}`, rows along z, 0.25 m apart unless `spacing` says. A
+texture is `{"config": {"$type": "Brick"}, "size": 512, "repeat": 4}`. A refusal of one names the generators, or the
+fields of the one you gave.
+
+Every number of these nodes but a texture's `size` may name a value of the board's state, as a node's place can: a
+slider of `steps`, `{"plant": {"source": "...", "steps": "growth"}}`, grows the plant again as the person moves it.
+The canvas grows each one in the background, and the view shows the old one until the new one is ready, and "loading"
+until the first is. A snapshot waits for them. A grammar or a record is read as you put it, and one that does not read
+is refused at its place; a growth past the triangles' cap fails in the view, as a model's failure to load shows. A
+canvas built without an engine's feature refuses its node: `canvas kinds` says in `lacks` what it lacks. An avatar, like
+an animated model, is picked as it stands at rest. At most 16 grown nodes and 16 textures a scene; the protocol page's
+"3D views" has every field.
+
 ## Time: clocks, tracks and moments
 
 A board keeps time by itself, with you away: a song's beat, a slide show's pace, a timer. Its document declares
@@ -551,6 +595,18 @@ so prefer an OGG to a long WAV. A clock's cue that plays a sound is placed on th
 beat's own sample, so that it sounds on the beat whatever the frames do, with the window minimized too; a pause, a seek
 or a new tempo takes back what was placed past it. Any other play, a press's, a key's, a `when`'s or yours, starts in
 the frame it runs. The protocol page's "Sound" has every field and limit.
+
+**Synth patches.** A sound may be a note of a symbios-audio patch, which the canvas bakes for you: `{"kind": "sound",
+"synth": {"file": "pad.json", "note": "pitch", "secs": 0.5, "release": 0.3}, "label": "Pad"}` in a document, where the
+command line reads the patch, the JSON symbios-audio writes, into `patch`, at most 64 KiB. `note` is a MIDI note number,
+60 for the patch's own pitch and 72 an octave up; `secs` how long it is held, 1 when not given, up to 30; `release` how
+long it rings after, 0 to 10; and `velocity`, 0 to 1. Each may name a number of the board's state: a slider of `pitch`
+retunes it, and a change bakes the note again in the background, while a note that plays goes on as it was baked. A play
+takes the note as its values stand when it plays, and waits for the bake if it is not done, sounding late by that much;
+a clock's cue, placed a quarter second ahead, takes them as they stand then. Its button shows the length its values
+give. The patch is read as you put it, and one that is no graph to bake is refused; a node kind the crate does not know
+bakes as silence. Consent is the same as for any sound. A canvas built without its `audio` feature refuses a synth, and
+`canvas kinds` says so in `lacks`.
 
 **Chimes.** The person can have the canvas chime when you make a board (two notes), bring one to them, with `board show`
 or a `--show` (three), or say a line in a chat (one). Each kind is off until they turn it on in the window's Chimes

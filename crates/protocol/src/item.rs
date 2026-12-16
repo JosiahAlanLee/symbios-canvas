@@ -13,7 +13,7 @@ use crate::control::{
 };
 use crate::draw::{self, Drawing, Shape, capped_shapes};
 use crate::scene::{Ground, ModelFacts, Scene, SceneCamera, SceneNode};
-use crate::sound::{Sound, SoundFormat, SoundSource, Tone};
+use crate::sound::{Sound, SoundFormat, SoundSource, Synth, Tone};
 use crate::span::{
     self, CodeLine, CodeMark, CodeView, Span, StoredStyled, WireLines, capped_marks, capped_spans,
     check_styled, wire_lines,
@@ -641,6 +641,7 @@ impl Serialize for Content {
                 match &sound.source {
                     SoundSource::Stored(hash) => flat.hash = Some(hash),
                     SoundSource::Tone(tone) => flat.tone = Some(tone),
+                    SoundSource::Synth(synth) => flat.synth = Some(synth),
                 }
                 flat.label = sound.label.as_deref();
                 flat.looped = sound.looped.then_some(true);
@@ -705,6 +706,8 @@ struct ContentOut<'a> {
     chat: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tone: Option<&'a Tone>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synth: Option<&'a Synth>,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<&'a str>,
     #[serde(rename = "loop", skip_serializing_if = "Option::is_none")]
@@ -1234,6 +1237,8 @@ struct ContentWire {
     range: Option<[f64; 2]>,
     #[serde(default)]
     tone: Option<Tone>,
+    #[serde(default)]
+    synth: Option<Synth>,
     #[serde(default, rename = "loop")]
     looped: Option<bool>,
     #[serde(default)]
@@ -1287,6 +1292,7 @@ impl TryFrom<ContentWire> for Content {
             ("clock", wire.clock.is_some()),
             ("range", wire.range.is_some()),
             ("tone", wire.tone.is_some()),
+            ("synth", wire.synth.is_some()),
             ("loop", wire.looped.is_some()),
             ("volume", wire.volume.is_some()),
             ("nodes", wire.nodes.is_some()),
@@ -1319,7 +1325,7 @@ impl TryFrom<ContentWire> for Content {
             Kind::Field => (&[], &["label", "value", "lines", "placeholder"]),
             Kind::Feed => (&[], &["chat"]),
             Kind::Transport => (&[], &["label", "clock", "range"]),
-            Kind::Sound => (&[], &["tone", "hash", "label", "loop", "volume"]),
+            Kind::Sound => (&[], &["tone", "hash", "synth", "label", "loop", "volume"]),
             Kind::Scene => (
                 &[],
                 &[
@@ -1369,18 +1375,21 @@ impl TryFrom<ContentWire> for Content {
             })));
         }
         if wire.kind == Kind::Sound {
-            let source = match (wire.hash, wire.tone) {
-                (Some(hash), None) => SoundSource::Stored(hash),
-                (None, Some(tone)) => SoundSource::Tone(tone),
-                (Some(_), Some(_)) => {
+            let source = match (wire.hash, wire.tone, wire.synth) {
+                (Some(hash), None, None) => SoundSource::Stored(hash),
+                (None, Some(tone), None) => SoundSource::Tone(tone),
+                (None, None, Some(synth)) => SoundSource::Synth(Box::new(synth)),
+                (None, None, None) => {
                     return Err(format!(
-                        "a {name} item gives `hash`, a file the canvas's store holds, or `tone`, not both"
+                        "a {name} item needs `hash`, a WAV or an OGG the canvas's store holds, `tone`, such as \
+                         {{\"shape\": \"sine\", \"hz\": 440, \"secs\": 0.5}}, or `synth`, a symbios-audio \
+                         patch with a note"
                     ));
                 }
-                (None, None) => {
+                _ => {
                     return Err(format!(
-                        "a {name} item needs `hash`, a WAV or an OGG the canvas's store holds, or `tone`, such as \
-                         {{\"shape\": \"sine\", \"hz\": 440, \"secs\": 0.5}}"
+                        "a {name} item gives one of `hash`, a file the canvas's store holds, `tone` and `synth`, \
+                         not more"
                     ));
                 }
             };
@@ -1875,8 +1884,8 @@ pub enum HeldContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drawn: Option<[f64; 2]>,
     },
-    /// A sound (canvas #30): its file's hash, size and facts, read when it was put, or its tone; its length; and its
-    /// label, whether it loops and its volume, as it was put.
+    /// A sound (canvas #30): its file's hash, size and facts, read when it was put, its tone, or its synth's note; its
+    /// length; and its label, whether it loops and its volume, as it was put.
     Sound {
         /// The hash of its file in the canvas's store; none for a tone.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1890,7 +1899,12 @@ pub enum HeldContent {
         /// The tone, as it was put; none for a file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tone: Option<Tone>,
-        /// How long it plays once, in seconds: a file's, as its header says, or a tone's.
+        /// The synth's note, as it was put (canvas #65); none for a file and a tone. Boxed, as an item held is kept
+        /// small.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        synth: Option<Box<Synth>>,
+        /// How long it plays once, in seconds: a file's, as its header says, a tone's, or a synth's, its note held and
+        /// let go, each name read as its field's default.
         secs: f64,
         /// The file's sample rate, in samples a second for each channel; none for a tone.
         #[serde(default, skip_serializing_if = "Option::is_none")]

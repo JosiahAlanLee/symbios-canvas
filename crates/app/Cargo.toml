@@ -18,6 +18,36 @@ serde_json.workspace = true
 # Sound (M4, #30): the sound device, WAV and OGG; opened by the canvas itself when a sound first plays, not by
 # Bevy's audio plugin, which opens it at start.
 rodio = { version = "0.22", default-features = false, features = ["playback", "hound", "lewton"] }
+# The Symbios family's content (M6), each behind its feature below.
+bevy_symbios_avatar = { workspace = true, optional = true }
+symbios-avatar = { workspace = true, optional = true }
+bevy_symbios = { workspace = true, optional = true }
+symbios = { workspace = true, optional = true }
+bevy_symbios_shape = { workspace = true, optional = true }
+symbios-shape = { workspace = true, optional = true }
+bevy_symbios_ground = { workspace = true, optional = true }
+bevy_symbios_texture = { workspace = true, optional = true }
+symbios-audio = { workspace = true, optional = true }
+rayon = { workspace = true, optional = true }
+
+# One feature for each of the Symbios family's adapters (#26), every one on in a full build. A canvas built without
+# one refuses the content it shows, in its own words, and leaves it out of what it describes.
+[features]
+default = ["avatar", "lsystem", "shape", "ground", "texture", "audio"]
+# A body from a symbios-avatar record or a seed, a scene's node (#27).
+avatar = ["grow", "dep:bevy_symbios_avatar", "dep:symbios-avatar"]
+# A plant grown from an L-system, a scene's node (#28).
+lsystem = ["grow", "dep:bevy_symbios", "dep:symbios"]
+# A building derived from a CGA shape grammar, a scene's node (#28).
+shape = ["grow", "dep:bevy_symbios_shape", "dep:symbios-shape"]
+# A terrain from a heightmap or a generator's parameters, a scene's node (#29).
+ground = ["grow", "dep:bevy_symbios_ground"]
+# A generated texture, the material of a scene's node (#29), with Bevy's tangents, which its relief needs on a mesh.
+texture = ["grow", "dep:bevy_symbios_texture", "bevy/bevy_mikktspace"]
+# A synth patch baked into a sound the board plays (#65).
+audio = ["grow", "dep:symbios-audio"]
+# What every adapter grows its content with, in the background: turned on by each of them, never on its own.
+grow = ["dep:rayon"]
 
 [dev-dependencies]
 # The command line's library, which the end-to-end tests drive as the `canvas` binary does.

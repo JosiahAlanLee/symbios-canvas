@@ -171,9 +171,15 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
     Ok(match &call.request {
         Request::Status => Answer::done(status(world)),
         // A canvas started for tests lists the requests for tests among those it answers.
-        Request::Describe => Answer::done(describe::description_when(
-            world.contains_resource::<StandIn>(),
-        )),
+        Request::Describe => {
+            let mut described = describe::description_when(world.contains_resource::<StandIn>());
+            // What this build was built without, of the Symbios family's content (M6).
+            described.lacks = crate::grown::lacked()
+                .into_iter()
+                .map(|(key, feature)| (key.to_owned(), feature.to_owned()))
+                .collect();
+            Answer::done(described)
+        }
         Request::Stop => {
             info!("stopping at a client's request");
             world.write_message(AppExit::Success);
