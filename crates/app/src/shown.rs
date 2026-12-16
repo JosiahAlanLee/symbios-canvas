@@ -56,7 +56,7 @@
 //! a numbered pin over its picture, over its marks ([`draw_pins`]), a note at a point of a scene a pin over its view
 //! where the point shows, unless something stands in front of it (canvas #23, [`draw_scene_pins`]), and an item's
 //! other notes are a badge with their count beside the top right of what it draws, or over that corner where its place
-//! leaves no room ([`draw_badge`]). The pointer over one shows its notes' words, and in the window a click on one opens
+//! leaves no room ([`badge_of`]). The pointer over one shows its notes' words, and in the window a click on one opens
 //! the panel of notes there ([`Shown::draw_placed`]).
 
 use std::borrow::Cow;
@@ -471,6 +471,9 @@ pub struct Shown {
     /// The words of the item being drawn whose content cannot be shown, whole, where its place cut them, with the
     /// place ([`draw_image`]): what the pointer over the place shows, over the item's click ([`Shown::draw_whole`]).
     cut_words: Option<(egui::Rect, String)>,
+    /// While a layers node is drawn, the badges of the notes of the items in its layers, held until its last layer is
+    /// drawn, so that no layer drawn later covers one ([`Shown::draw_layers`], canvas #62); none otherwise.
+    laid: Option<Vec<LaidBadge>>,
 }
 
 impl Shown {
@@ -954,6 +957,12 @@ impl Shown {
         if scale < 1.0 {
             self.narrowed = Some(outer.unwrap_or(1.0) * scale);
         }
+        // The outermost layers node holds the badges of what every layer in it holds, nested layers' too, and draws
+        // them once its last layer is drawn, over all of them (canvas #62).
+        let outermost = self.laid.is_none();
+        if outermost {
+            self.laid = Some(Vec::new());
+        }
         for (index, child) in children.iter().enumerate() {
             if !shown[index] {
                 // A node its `shown` hides takes no place, even one with a size of its own.
@@ -996,6 +1005,10 @@ impl Shown {
             }
         }
         self.narrowed = outer;
+        if outermost {
+            let laid = self.laid.take().unwrap_or_default();
+            place_badges(ui, laid, laying.controls);
+        }
         ui.advance_cursor_after_rect(egui::Rect::from_min_max(
             top_left,
             egui::pos2(right, lowest),
@@ -1072,10 +1085,11 @@ impl Shown {
     /// view's line its marks' words; and a styled text's links each take a click of their own, which runs the link's
     /// actions in place of the `do` ([`Controls::links`]). While the person picks a spot for a note, a click anywhere
     /// on the item picks it in place of all that ([`Controls::pickable`]). Over everything else go its notes' pins and
-    /// badge ([`draw_notes`]), and last, on a page that shows how the board stands with its agent, the mark of its
-    /// latest send ([`crate::heard::draw_mark`]): just before the first line of its title, which keeps room for it
-    /// there ([`keeps_mark_room`]), and at the top right corner of its control, or, for an item without a title, of the
-    /// place a click reaches, or of its own.
+    /// badge ([`draw_notes`]), the badge of an item in layers once their last layer is drawn ([`place_badges`]), and,
+    /// on a page that shows how the board stands with its agent, the mark of its latest send
+    /// ([`crate::heard::draw_mark`]), which the badge keeps clear of: just before the first line of its title, which
+    /// keeps room for it there ([`keeps_mark_room`]), and at the top right corner of its control, or, for an item
+    /// without a title, of the picture, the drawing or the view a click reaches, or of what it drew (canvas #63).
     fn draw_placed(
         &mut self,
         ui: &mut egui::Ui,
@@ -1177,6 +1191,7 @@ impl Shown {
             .ctx()
             .graphics(|graphics| graphics.get(layer).map_or(0, |shapes| shapes.next_idx().0));
         let outside = ui.clip_rect();
+        let held = self.laid.as_ref().map_or(0, Vec::len);
         let bounds = ui
             .scope(|ui| {
                 if let Some(before) = before {
@@ -1186,6 +1201,12 @@ impl Shown {
             })
             .inner;
         let cut = clip.of(bounds);
+        // A badge the item's layers hold to draw later is cut at its edges as what it drew now is.
+        if let Some(laid) = &mut self.laid {
+            for badge in laid.iter_mut().skip(held) {
+                badge.clip = badge.clip.intersect(cut);
+            }
+        }
         ui.ctx().graphics_mut(|graphics| {
             let shapes = graphics.entry(layer);
             for index in first..shapes.next_idx().0 {
@@ -1205,7 +1226,7 @@ impl Shown {
     /// title, its content or control and its caption, across no more than the room it was drawn in. `clipped` says
     /// that it is drawn within its clip edges ([`Shown::draw_clipped`]), which cut what it draws at fractions of that
     /// box: its notes' badge then goes over the box's corner, where it stays as the edges move, rather than beside it,
-    /// where an edge would cut it away ([`draw_badge`]).
+    /// where an edge would cut it away ([`badge_of`]).
     fn draw_whole(
         &mut self,
         ui: &mut egui::Ui,
@@ -1310,18 +1331,44 @@ impl Shown {
             )
             .on_hover_text(egui::RichText::from(cut(&words, SHOWN_LABEL_CHARS)));
         }
-        if !controls.notes_on(&item.id).is_empty() {
-            let badge = Badge {
-                drawn: bounds,
-                place: rect,
-                beside: !clipped,
+        if !controls.notes_on(&item.id).is_empty()
+            && let Some((count, words)) = draw_notes(ui, item, (image.as_ref(), viewed), controls)
+        {
+            let badge = LaidBadge {
+                at: Badge {
+                    drawn: bounds,
+                    place: rect,
+                    beside: !clipped,
+                    // An item without a title shows the mark of its latest send on that corner: a control, and one
+                    // that sends.
+                    mark: title_line.is_none()
+                        && (keeps_mark_room(item)
+                            || matches!(item.content, HeldContent::Control(_))),
+                },
+                count,
+                words,
+                item: item.id.clone(),
+                clip: ui.clip_rect(),
+                opacity: ui.opacity(),
+                live: controls.takes_input(),
             };
-            draw_notes(ui, item, badge, (image.as_ref(), viewed), controls);
+            // In layers, the badge waits for the last layer to be drawn, so that none drawn later covers it.
+            match &mut self.laid {
+                Some(laid) => laid.push(badge),
+                None => place_badges(ui, vec![badge], controls),
+            }
         }
         if let Some(mark) = controls.mark_of(&item.id) {
+            // Without a title, on the corner of its control, or of the picture, the drawing or the view a click
+            // reaches; else of what it drew, not of its whole place, which a wide column stretches far past its words,
+            // as a click on such an item takes its whole place (canvas #63).
+            let corner = controls
+                .control_rect(&item.id)
+                .filter(|place| *place != rect)
+                .unwrap_or(bounds);
             let centre = match title_line {
                 Some(line) => crate::heard::at_line_start(line),
-                None => crate::heard::on_corner(controls.control_rect(&item.id).unwrap_or(rect)),
+                None => crate::heard::on_corner(corner),
             };
             crate::heard::draw_mark(ui.painter(), centre, mark, ui.visuals());
         }
@@ -2194,60 +2241,81 @@ fn draw_scene_pins(ui: &egui::Ui, notes: &[&Note], view: &View, salt: egui::Id) 
         .collect()
 }
 
-/// Where an item's notes' badge goes ([`draw_badge`]): by `drawn`, what the item drew, from the top of its place, the
+/// Where an item's notes' badge goes ([`badge_of`]): by `drawn`, what the item drew, from the top of its place, the
 /// box its mark frames (canvas #59), and within `place`, the item's place; beside that box only where `beside` holds,
-/// which it does not for an item drawn within its clip edges, as they cut what it draws at fractions of the box.
+/// which it does not for an item drawn within its clip edges, as they cut what it draws at fractions of the box; and
+/// clear of the box's top right corner where `mark` holds, as the mark of the latest send of an item without a title
+/// goes there (canvas #63).
 #[derive(Debug, Clone, Copy)]
 struct Badge {
     drawn: egui::Rect,
     place: egui::Rect,
     beside: bool,
+    mark: bool,
 }
 
 /// The room a badge beside an item leaves between it and the line of a mark's frame round the item, in points.
 const BADGE_CLEAR: f32 = 2.0;
 
-/// How far a badge beside an item stands off what the item drew, in points ([`draw_badge`]): clear of a mark's frame
+/// How far a badge beside an item stands off what the item drew, in points ([`badge_of`]): clear of a mark's frame
 /// round it, whose line runs [`FRAME_OFF`] off it, half its width to each side ([`frame_width`]), by [`BADGE_CLEAR`].
 fn badge_gap(visuals: &egui::Visuals) -> f32 {
     FRAME_OFF.x + frame_width(visuals) / 2.0 + BADGE_CLEAR
 }
 
-/// Draws the badge of `count` notes of an item where `at` says: beside the top right of what the item drew, clear of
-/// its mark's frame, so that it sits by the item and covers none of it, where the item's place leaves the room and
-/// its clip edges do not forbid it; over that corner otherwise, as on an item that fills its place; and never further
-/// left than the place begins. Their count, "1 note" or "3 notes", on a rounded patch of the accent colour with the
-/// theme's rim round it, in the room above the item's title, cut where the item is cut. Gives back its rect.
-fn draw_badge(ui: &egui::Ui, at: Badge, count: usize) -> egui::Rect {
-    let accent = ui.visuals().selection.stroke.color;
+/// Where the badge of `count` notes of an item goes, as `at` says, and its words, laid out: beside the top right of
+/// what the item drew, clear of its mark's frame, so that it sits by the item and covers none of it, where the item's
+/// place leaves the room and its clip edges do not forbid it; over that corner otherwise, as on an item that fills its
+/// place, the room a mark takes left of it where the item's mark goes there ([`crate::heard::MARK_ROOM`]), whether a
+/// mark shows or not, so that the badge never moves as one comes and goes; and never further left than the place
+/// begins. Their count, "1 note" or "3 notes", in the room above the item's title ([`paint_badge`]), cut where the
+/// item is cut.
+fn badge_of(ui: &egui::Ui, at: Badge, count: usize) -> (egui::Rect, Arc<egui::Galley>) {
     let rim = ui.visuals().extreme_bg_color;
     let words = if count == 1 {
         "1 note".to_owned()
     } else {
         format!("{count} notes")
     };
-    let painter = ui.painter();
-    let galley = painter.layout_no_wrap(words, egui::TextStyle::Small.resolve(ui.style()), rim);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(words, egui::TextStyle::Small.resolve(ui.style()), rim);
     let size = galley.size() + 2.0 * BADGE_PAD;
     let beside = at.drawn.right() + badge_gap(ui.visuals());
     let left = if at.beside && beside + size.x + 1.0 <= at.place.right() {
         beside
     } else {
-        at.drawn.right() - size.x - 1.0
+        let mark = if at.mark {
+            crate::heard::MARK_ROOM
+        } else {
+            0.0
+        };
+        at.drawn.right() - size.x - 1.0 - mark
     };
     let badge = egui::Rect::from_min_size(
         egui::pos2(left.max(at.place.left()), at.place.top() + 1.0),
         size,
     );
+    (badge, galley)
+}
+
+/// Paints a badge at `badge` with `painter`: its words `galley` on a rounded patch of the accent colour of `visuals`,
+/// with the theme's rim round it.
+fn paint_badge(
+    painter: &egui::Painter,
+    badge: egui::Rect,
+    galley: Arc<egui::Galley>,
+    visuals: &egui::Visuals,
+) {
+    let rim = visuals.extreme_bg_color;
     painter.rect(
         badge,
-        size.y / 2.0,
-        accent,
+        badge.height() / 2.0,
+        visuals.selection.stroke.color,
         egui::Stroke::new(1.0, rim),
         egui::StrokeKind::Inside,
     );
     painter.galley(badge.min + BADGE_PAD, galley, rim);
-    badge
 }
 
 /// The words the pointer over a pin or a badge shows: those of each of `notes`, with who wrote them, oldest first,
@@ -2272,23 +2340,22 @@ fn notes_words(notes: &[&Note], mark: Option<&str>) -> String {
     lines.join("\n")
 }
 
-/// Draws the badge of the notes on `item`, where `badge_at` says, of the notes that no pin shows ([`draw_badge`]):
-/// those on the item as a whole, those at a point past the pixels of the image it shows now, or on an item that shows
-/// no image now, and those at a point of a scene in a node the scene has no more, at a point no place of the scene
-/// stands at, its numbers past what the GPU's hold or carried there by its node, or on an item that shows no scene now
-/// (canvas #23). A note at a pixel of an image whose picture is not there, or is out of sight, shows in neither, and
-/// its pin comes with the picture; so does a note at a point of a scene, whose pin comes with the view's picture, and
-/// hides while the point does ([`draw_scene_pins`]). On a page that takes input, the pointer over a pin or the badge
-/// shows its notes' words, over a pin before those of a mark there, and in the window a click on one opens the panel of
-/// notes with its place picked, and runs no `do` of the item ([`Controls::pick`]); on the stand-in's page, it does
-/// nothing.
+/// Takes in the pins of the notes on `item`, and gives back the count and the words of its badge, of the notes that no
+/// pin shows, for its caller to place ([`place_badges`]): those on the item as a whole, those at a point past the
+/// pixels of the image it shows now, or on an item that shows no image now, and those at a point of a scene in a node
+/// the scene has no more, at a point no place of the scene stands at, its numbers past what the GPU's hold or carried
+/// there by its node, or on an item that shows no scene now (canvas #23). A note at a pixel of an image whose picture
+/// is not there, or is out of sight, shows in neither, and its pin comes with the picture; so does a note at a point of
+/// a scene, whose pin comes with the view's picture, and hides while the point does ([`draw_scene_pins`]). On a page
+/// that takes input, the pointer over a pin shows its notes' words, before those of a mark there, and in the window a
+/// click on one opens the panel of notes with its place picked, and runs no `do` of the item ([`Controls::pick`]); on
+/// the stand-in's page, it does nothing. None when every note shows in a pin.
 fn draw_notes(
     ui: &mut egui::Ui,
     item: &HeldItem,
-    badge_at: Badge,
     (image, scene): (Option<&Picture<'_>>, Option<&Viewed>),
     controls: &mut Controls<'_>,
-) {
+) -> Option<(usize, String)> {
     let notes: Vec<&Note> = controls.notes_on(&item.id).to_vec();
     let pixels = match &item.content {
         HeldContent::Image { width, height, .. } => Some([*width, *height]),
@@ -2352,27 +2419,104 @@ fn draw_notes(
             }
         }
     }
-    if badged.is_empty() {
-        return;
+    (!badged.is_empty()).then(|| (badged.len(), notes_words(&badged, None)))
+}
+
+/// The badge of an item's notes, as its item gives it to be placed ([`place_badges`]): where it goes, the count of the
+/// notes it stands for and their words, its item, the clip it is cut at, its item's (canvas #62), the opacity its item
+/// is drawn at as it fades, and whether it takes the pointer, as its item's controls do: a leaving item's does not.
+struct LaidBadge {
+    at: Badge,
+    count: usize,
+    words: String,
+    item: Id,
+    clip: egui::Rect,
+    opacity: f32,
+    live: bool,
+}
+
+/// The room between two badges set side by side, or one under the other, in points ([`place_badges`]).
+const BADGE_SIDE: f32 = 3.0;
+
+/// Which way a badge moves off the badges it would cover ([`place_badges`]).
+#[derive(Debug, Clone, Copy)]
+enum Aside {
+    /// Right, away from what its item drew.
+    Out,
+    /// Left, over what its item drew.
+    In,
+    /// Down, under them.
+    Down,
+}
+
+/// Where a badge at `own` goes so as to cover none of `placed`: moved `way` past each one it covers, a step for each,
+/// so that it ends past them all; `own` where it covers none.
+fn aside(own: egui::Rect, placed: &[egui::Rect], way: Aside) -> egui::Rect {
+    let mut rect = own;
+    while let Some(under) = placed.iter().find(|other| other.intersects(rect)) {
+        rect = rect.translate(match way {
+            Aside::Out => egui::vec2(under.right() + BADGE_SIDE - rect.left(), 0.0),
+            Aside::In => egui::vec2(under.left() - BADGE_SIDE - rect.right(), 0.0),
+            Aside::Down => egui::vec2(0.0, under.bottom() + BADGE_SIDE - rect.top()),
+        });
     }
-    let badge = draw_badge(ui, badge_at, badged.len());
-    if live {
+    rect
+}
+
+/// Draws the badges `laid`, the last given first, each where [`badge_of`] puts it. One that would cover a badge drawn
+/// before it moves off it: further out, away from what its item drew, for a badge beside its item; further in; or
+/// under it; the first of these that stays in its item's place and in sight whole, and where none does, it stays
+/// where it would be, over the other. So the badges of layers that share a corner stand side by side, the uppermost
+/// layer's where its own would be (canvas #62). One its item's edges cut away whole where it would be shows nothing,
+/// and leaves its spot to the next. Each is cut at its clip and drawn at its item's opacity, and, on a page that takes
+/// input and for an item that is not leaving, the pointer over one shows its notes' words, and in the window a click
+/// on one opens the panel of notes with its item picked, and runs no `do` of the item ([`Controls::pick`]); on the
+/// stand-in's page, it does nothing.
+fn place_badges(ui: &mut egui::Ui, laid: Vec<LaidBadge>, controls: &mut Controls<'_>) {
+    let mut placed: Vec<egui::Rect> = Vec::new();
+    for badge in laid.into_iter().rev() {
+        let (own, galley) = badge_of(ui, badge.at, badge.count);
+        if !own.intersect(badge.clip).is_positive() {
+            continue;
+        }
+        let rect = if placed.iter().any(|other| other.intersects(own)) {
+            let beside = own.left() > badge.at.drawn.right();
+            [
+                beside.then_some(Aside::Out),
+                Some(Aside::In),
+                Some(Aside::Down),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|way| aside(own, &placed, way))
+            .find(|rect| badge.at.place.contains_rect(*rect) && badge.clip.contains_rect(*rect))
+            .unwrap_or(own)
+        } else {
+            own
+        };
+        placed.push(rect);
+        let mut painter = ui.painter().with_clip_rect(badge.clip);
+        painter.set_opacity(badge.opacity);
+        paint_badge(&painter, rect, galley, ui.visuals());
+        if !(badge.live && controls.takes_input()) {
+            continue;
+        }
         let response = ui
             .interact(
-                badge,
-                controls.salt().with(("badge", item.id.as_str())),
+                rect.intersect(badge.clip),
+                controls.salt().with(("badge", badge.item.as_str())),
                 // A drag too: egui gives a drag past a widget that only clicks to the one under it, and a slider
                 // under the badge would take its value from the press.
                 egui::Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let response = if response.hovered() {
-            response.on_hover_text(notes_words(&badged, None))
+            response.on_hover_text(badge.words)
         } else {
             response
         };
         if response.clicked() {
-            controls.pick(Spot::on(Some(item.id.clone())));
+            controls.pick(Spot::on(Some(badge.item)));
         }
     }
 }
@@ -3896,7 +4040,21 @@ mod tests {
         values: State,
         /// The board's notes, which its items show.
         notes: Vec<Note>,
+        /// The board's layout, none for a column of its items.
+        layout: Option<Node>,
+        /// The board's transitions.
+        transitions: Vec<symbios_canvas_protocol::track::Transition>,
+        /// The spot the last pass picked for a note, as a click on a badge picks its item.
+        picked: Option<Spot>,
         time: f64,
+    }
+
+    /// Draws the badge of `count` notes of an item where `at` says ([`badge_of`], [`paint_badge`]), and gives back its
+    /// rect.
+    fn draw_badge(ui: &egui::Ui, at: Badge, count: usize) -> egui::Rect {
+        let (badge, galley) = badge_of(ui, at, count);
+        paint_badge(ui.painter(), badge, galley, ui.visuals());
+        badge
     }
 
     /// What a pass drew: every shape, with its clip, and where each item was drawn.
@@ -3917,6 +4075,9 @@ mod tests {
                 loader: Loader::start(store, Waker::Headless(wake)).unwrap(),
                 values: State::new(),
                 notes: Vec::new(),
+                layout: None,
+                transitions: Vec::new(),
+                picked: None,
                 time: 0.0,
             }
         }
@@ -3938,14 +4099,19 @@ mod tests {
                 ..egui::RawInput::default()
             };
             let (shown, loader, values) = (&mut self.shown, &self.loader, &self.values);
-            let notes = &self.notes;
-            let mut places = HashMap::new();
+            let (notes, layout) = (&self.notes, self.layout.as_ref());
+            let (transitions, now) = (&self.transitions, self.time);
+            let (mut places, mut picked) = (HashMap::new(), None);
             let mut output = self.ctx.run_ui(input, |ui| {
-                let mut controls = Controls::live(values, egui::Id::new("board")).with_notes(notes);
-                shown.draw(ui, items, None, loader, &mut controls);
-                places = controls.finish().items;
+                let mut controls = Controls::live(values, egui::Id::new("board"))
+                    .with_notes(notes)
+                    .with_transitions(transitions, now);
+                shown.draw(ui, items, layout, loader, &mut controls);
+                let drawn = controls.finish();
+                (places, picked) = (drawn.items, drawn.picked);
             });
             output.textures_delta.clear();
+            self.picked = picked;
             (output.shapes, places)
         }
 
@@ -4572,6 +4738,7 @@ mod tests {
                 "nodes": [{"id": "crate", "box": [1, 1, 1]}]},
         }));
         let picking = Picking {
+            ground: None,
             surfaces: vec![Surface {
                 mesh: Arc::new(PickMesh::of(&Mesh::from(Cuboid::new(1.0, 1.0, 1.0))).unwrap()),
                 to_scene: Affine3A::IDENTITY,
@@ -4669,12 +4836,19 @@ mod tests {
                 drawn,
                 place,
                 beside,
+                mark: false,
+            };
+            let marked = |beside| Badge {
+                mark: true,
+                ..at(drawn, place, beside)
             };
             badges = vec![
                 draw_badge(ui, at(drawn, place, true), 2),
                 draw_badge(ui, at(drawn, place, false), 2),
                 draw_badge(ui, at(place, place, true), 2),
                 draw_badge(ui, at(narrow, narrow, true), 2),
+                draw_badge(ui, marked(false), 2),
+                draw_badge(ui, marked(true), 2),
             ];
             gap = badge_gap(ui.visuals());
             accent = ui.visuals().selection.stroke.color;
@@ -4722,6 +4896,26 @@ mod tests {
             near(badges[3].min, egui::pos2(narrow.left(), narrow.top() + 1.0)),
             "{badges:?}"
         );
+        // Where the mark of an untitled item's latest send goes on that corner, the badge over it keeps the mark's room
+        // left of it, and the badge beside it stands where it does, past the mark (canvas #63).
+        let ring = crate::heard::on_corner(drawn);
+        let (left_of_ring, right_of_ring) = (
+            ring.x - crate::heard::MARK_RADIUS,
+            ring.x + crate::heard::MARK_RADIUS,
+        );
+        assert!(
+            near(
+                badges[4].right_top(),
+                egui::pos2(
+                    drawn.right() - 1.0 - crate::heard::MARK_ROOM,
+                    place.top() + 1.0
+                )
+            ),
+            "{badges:?}"
+        );
+        assert!(badges[4].right() < left_of_ring, "{badges:?} {ring:?}");
+        assert_eq!(badges[5], badges[0]);
+        assert!(badges[5].left() > right_of_ring, "{badges:?} {ring:?}");
     }
 
     #[test]
@@ -4827,6 +5021,289 @@ mod tests {
             ["You: Less shine here.\nAgent: Toned it down.\nthe crack"]
         );
         assert_eq!(over_badge, ["Agent: The whole picture is dark."]);
+    }
+
+    #[test]
+    fn the_badges_of_items_in_layers_are_drawn_over_every_layer_and_two_that_would_cover_each_other_stand_side_by_side()
+     {
+        let dir = TestDir::new("shown-layer-badges");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let text = |id: &str, words: &[u8]| {
+            held(
+                &store,
+                id,
+                |hash, size| HeldContent::Text { hash, size },
+                words,
+            )
+        };
+        let items = [
+            text("below", b"the lower layer"),
+            text("above", b"the upper layer"),
+        ];
+        let mut passes = Passes::new(store);
+        passes.layout = Some(
+            serde_json::from_value(
+                serde_json::json!({"layers": [{"item": "below"}, {"item": "above"}]}),
+            )
+            .unwrap(),
+        );
+        let size = egui::vec2(800.0, 600.0);
+        let (accent, _) = passes.colours();
+        // With `notes`, where the upper layer's words are among the shapes drawn, and each badge, with where it is.
+        let mut badges_with = |notes: Vec<Note>| -> (usize, Vec<(usize, egui::Rect)>) {
+            passes.notes = notes;
+            let (shapes, _) = passes.ready(&items, size);
+            let upper_words = shapes
+                .iter()
+                .position(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "the upper layer")
+                })
+                .expect("the upper layer's words");
+            let badges = shapes
+                .iter()
+                .enumerate()
+                .filter_map(|(index, clipped)| match &clipped.shape {
+                    egui::Shape::Rect(rect) if rect.fill == accent => Some((index, rect.rect)),
+                    _ => None,
+                })
+                .collect();
+            (upper_words, badges)
+        };
+
+        let (upper_words, lower_alone) = badges_with(vec![note(1, "below", None, "Under.")]);
+        let (_, upper_alone) = badges_with(vec![note(2, "above", None, "Over.")]);
+        let (_, both) = badges_with(vec![
+            note(1, "below", None, "Under."),
+            note(2, "above", None, "Over."),
+        ]);
+
+        // The lower layer's badge is drawn after the upper layer, so that nothing of it covers the badge.
+        assert_eq!((lower_alone.len(), upper_alone.len()), (1, 1));
+        assert!(
+            lower_alone[0].0 > upper_words,
+            "the badge at {} is drawn after the upper layer's words at {upper_words}",
+            lower_alone[0].0
+        );
+        // Each alone, the two badges would stand on one another; together, the upper layer's stays where its own is,
+        // and the lower layer's stands beside it, further out, on its line.
+        let (lower_own, upper_own) = (lower_alone[0].1, upper_alone[0].1);
+        assert!(
+            lower_own.intersects(upper_own),
+            "{lower_own:?} {upper_own:?}"
+        );
+        let rects: Vec<egui::Rect> = both.iter().map(|(_, rect)| *rect).collect();
+        assert_eq!(rects.len(), 2, "{rects:?}");
+        assert!(rects.contains(&upper_own), "{rects:?}, {upper_own:?}");
+        let lower = *rects.iter().find(|rect| **rect != upper_own).unwrap();
+        assert!(!lower.intersects(upper_own), "{lower:?} {upper_own:?}");
+        assert_eq!(lower.top(), upper_own.top());
+        assert!(
+            (lower.left() - upper_own.right() - BADGE_SIDE).abs() < 0.01,
+            "{lower:?} just right of {upper_own:?}"
+        );
+    }
+
+    #[test]
+    fn the_badges_of_layers_cut_at_their_edges_stand_side_by_side_inward_and_one_cut_away_leaves_its_spot()
+     {
+        let dir = TestDir::new("shown-clipped-layer-badges");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        // Each within a clip edge, so that its badge goes over its box's corner: the lower layer within a left edge at
+        // 0, which leaves it whole, the upper one within a top edge the test moves.
+        let clipped = |id: &str, words: &[u8], edge: &str| {
+            let mut item = held(
+                &store,
+                id,
+                |hash, size| HeldContent::Text { hash, size },
+                words,
+            );
+            item.live =
+                serde_json::from_value(serde_json::json!({ edge: {"value": edge} })).unwrap();
+            item
+        };
+        let items = [
+            clipped("below", b"the lower layer", "clip_left"),
+            clipped("above", b"the upper layer", "clip_top"),
+        ];
+        let mut passes = Passes::new(store);
+        passes.layout = Some(
+            serde_json::from_value(
+                serde_json::json!({"layers": [{"item": "below"}, {"item": "above"}]}),
+            )
+            .unwrap(),
+        );
+        let size = egui::vec2(800.0, 600.0);
+        let (accent, _) = passes.colours();
+        // The badges in sight with `notes`, the upper layer cut from its top at `wipe`, in the order drawn.
+        let mut badges_with = |notes: Vec<Note>, wipe: f64| -> Vec<egui::Rect> {
+            passes.notes = notes;
+            passes.values =
+                serde_json::from_value(serde_json::json!({"clip_left": 0, "clip_top": wipe}))
+                    .unwrap();
+            passes.ready(&items, size);
+            // The edges cut at the box of the pass before: one pass more, after the box settled.
+            let (shapes, _) = passes.pass(&items, size, FRAME, Vec::new());
+            shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == accent
+                            && rect.rect.intersect(clipped.clip_rect).is_positive() =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let lower_own = badges_with(vec![note(1, "below", None, "Under.")], 0.0);
+        let upper_own = badges_with(vec![note(2, "above", None, "Over.")], 0.0);
+        let both = vec![
+            note(1, "below", None, "Under."),
+            note(2, "above", None, "Over."),
+        ];
+        let whole = badges_with(both.clone(), 0.0);
+        let cut_away = badges_with(both, 1.0);
+
+        // Over the corner, the two would stand on one another; the lower layer's goes further in, beside the other.
+        assert_eq!((lower_own.len(), upper_own.len()), (1, 1));
+        let (lower_own, upper_own) = (lower_own[0], upper_own[0]);
+        assert!(
+            lower_own.intersects(upper_own),
+            "{lower_own:?} {upper_own:?}"
+        );
+        assert_eq!(whole.len(), 2, "{whole:?}");
+        assert!(whole.contains(&upper_own), "{whole:?}, {upper_own:?}");
+        let lower = *whole.iter().find(|rect| **rect != upper_own).unwrap();
+        assert_eq!(lower.top(), upper_own.top());
+        assert!(
+            (upper_own.left() - lower.right() - BADGE_SIDE).abs() < 0.01,
+            "{lower:?} just left of {upper_own:?}"
+        );
+        // The upper layer cut away whole, its badge with it: the lower layer's stands where its own is.
+        assert_eq!(cut_away, [lower_own]);
+    }
+
+    #[test]
+    fn the_badge_of_an_item_in_layers_fades_with_it_and_takes_no_click_while_it_leaves() {
+        let dir = TestDir::new("shown-fading-layer-badge");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let text = |id: &str, words: &[u8]| {
+            held(
+                &store,
+                id,
+                |hash, size| HeldContent::Text { hash, size },
+                words,
+            )
+        };
+        let mut above = text("above", b"the upper layer");
+        above.live = serde_json::from_value(serde_json::json!({"shown": {"value": "on"}})).unwrap();
+        let items = [text("below", b"the lower layer"), above];
+        let mut passes = Passes::new(store);
+        passes.layout = Some(
+            serde_json::from_value(
+                serde_json::json!({"layers": [{"item": "below"}, {"item": "above"}]}),
+            )
+            .unwrap(),
+        );
+        // A fade of ten seconds, which the passes below fall well within.
+        passes.transitions = serde_json::from_value(
+            serde_json::json!([{"item": "above", "property": "shown", "secs": 10}]),
+        )
+        .unwrap();
+        passes.notes = vec![note(1, "above", None, "Over.")];
+        let set_on = |passes: &mut Passes, on: bool| {
+            passes.values = serde_json::from_value(serde_json::json!({"on": on})).unwrap();
+        };
+        let size = egui::vec2(800.0, 600.0);
+        let (accent, _) = passes.colours();
+        set_on(&mut passes, true);
+        let (shapes, _) = passes.ready(&items, size);
+        let badge = filled(&shapes, accent);
+        assert_eq!(badge.len(), 1, "{badge:?}");
+        let badge = badge[0];
+
+        // Halfway through its fade out, the badge is as faint as the item, and a click on it picks nothing.
+        set_on(&mut passes, false);
+        passes.pass(&items, size, FRAME, Vec::new());
+        let (shapes, _) = passes.pass(&items, size, 5.0, Vec::new());
+        let fill = shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) if rect.rect == badge => Some(rect.fill),
+                _ => None,
+            })
+            .expect("the badge, fading");
+        assert!(
+            fill.a() < accent.a() && fill.a() > 0,
+            "{fill:?}, fainter than {accent:?}"
+        );
+        let press = |pressed| egui::Event::PointerButton {
+            pos: badge.center(),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut picked = Vec::new();
+        for event in [
+            egui::Event::PointerMoved(badge.center()),
+            press(true),
+            press(false),
+        ] {
+            passes.pass(&items, size, FRAME, vec![event]);
+            picked.push(passes.picked.clone());
+        }
+        assert_eq!(picked, [None, None, None]);
+    }
+
+    #[test]
+    fn in_layers_too_narrow_for_two_badges_side_by_side_the_lower_layers_stands_under_the_other() {
+        let dir = TestDir::new("shown-narrow-layer-badges");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let text = |id: &str, words: &[u8]| {
+            held(
+                &store,
+                id,
+                |hash, size| HeldContent::Text { hash, size },
+                words,
+            )
+        };
+        let items = [text("below", b"lower"), text("above", b"upper")];
+        let mut passes = Passes::new(store);
+        passes.layout = Some(
+            serde_json::from_value(serde_json::json!({"layers": [
+                {"item": "below", "size": [64, 90]},
+                {"item": "above", "size": [64, 90]}
+            ]}))
+            .unwrap(),
+        );
+        passes.notes = vec![
+            note(1, "below", None, "Under."),
+            note(2, "above", None, "Over."),
+        ];
+        let size = egui::vec2(800.0, 600.0);
+        let (accent, _) = passes.colours();
+        let (shapes, places) = passes.ready(&items, size);
+        let mut badges = filled(&shapes, accent);
+        badges.sort_by(|one, other| one.top().total_cmp(&other.top()));
+
+        // Side by side, the lower layer's would leave the layers' 64 points; it stands under the other, in sight.
+        let layer = places[&Id::new("above").unwrap()].rect;
+        assert_eq!(badges.len(), 2, "{badges:?}");
+        let (upper, lower) = (badges[0], badges[1]);
+        assert!(
+            (lower.top() - upper.bottom() - BADGE_SIDE).abs() < 0.01,
+            "{lower:?} under {upper:?}"
+        );
+        assert!(
+            lower.x_range().intersects(upper.x_range()),
+            "{lower:?} {upper:?}"
+        );
+        assert!(
+            layer.contains_rect(upper) && layer.contains_rect(lower),
+            "{badges:?} in {layer:?}"
+        );
     }
 
     #[test]

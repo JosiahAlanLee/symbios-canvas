@@ -3318,6 +3318,7 @@ mod tests {
         use crate::picks::{PickMesh, Picking, Sides, Surface as PickSurface};
         use bevy::prelude::{Cuboid, Mesh};
         std::sync::Arc::new(Picking {
+            ground: None,
             surfaces: vec![PickSurface {
                 mesh: std::sync::Arc::new(
                     PickMesh::of(&Mesh::from(Cuboid::new(1.0, 1.0, 1.0))).unwrap(),

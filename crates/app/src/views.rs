@@ -4,13 +4,14 @@
 //! - A stage is a root entity on a render layer of its own, which it hands down to all it holds as they spawn
 //!   (`Propagate<RenderLayers>`): an entity for each node, under its group's, a group's holding its nodes; a glTF
 //!   instance of each model, whose file is loaded whole from the canvas's store through the asset source `store`
-//!   ([`register_source`]), once, its scene and its animations' clips held as its parts ([`Model`]);
-//!   each solid of a mesh and a material that every stage shares, one for each shape and size and one for each colour
-//!   and surface; the scene's lights, or the neutral sun when it has none; and the ground, which receives shadows and
-//!   casts none. Beside it, a 3D camera on the same layer renders into an image of the item's size in pixels, before
-//!   the egui cameras that paint it (order -1), with 4x MSAA, the scene's ambient light and its tonemapping. Lights
-//!   filter by layer, so stages never light each other: point and spot lights as the CPU clusters them, which
-//!   [`cluster_by_layer`] asks for, as Bevy 0.20's GPU clustering hands every camera every one.
+//!   ([`register_source`]), once, its scene and its animations' clips held as its parts ([`Model`]); each solid of a
+//!   mesh and a material that every stage shares, one for each shape and size and one for each colour and surface; the
+//!   scene's lights, or the neutral sun when it has none; and the ground, which receives shadows and casts none, drawn
+//!   a hair under its height, so that what lies there shows over it ([`GROUND_SINK`]). Beside it, a 3D camera on the
+//!   same layer renders into an image of the item's size in pixels, before the egui cameras that paint it (order -1),
+//!   with 4x MSAA, the scene's ambient light and its tonemapping. Lights filter by layer, so stages never light each
+//!   other: point and spot lights as the CPU clusters them, which [`cluster_by_layer`] asks for, as Bevy 0.20's GPU
+//!   clustering hands every camera every one.
 //! - The neutral light, which a light's `strength` and the scene's `ambient` are factors of, is [`NEUTRAL_SUN_LUX`],
 //!   [`NEUTRAL_LAMP_LUMENS`] and [`NEUTRAL_AMBIENT`]. A sun's shadows fit the scene: one cascade over the sphere round
 //!   twice what it shows, seen from the camera ([`fit_shadows`]).
@@ -168,6 +169,27 @@ pub(crate) const SOLID_ROUGHNESS: f64 = 0.5;
 
 /// The ground's colour when it gives none, in sRGB: a quiet grey, lit by the scene's lights.
 const QUIET_GROUND: [u8; 3] = [140, 140, 140];
+
+/// How far under its height the ground is drawn, as a share of the radius of the sphere round what the scene shows
+/// (canvas #66): what lies at its height, such as a plane at the scene's lowest point, is drawn over it, at every
+/// slant, not through it in stripes that shift as the view turns. A depth bias, as a material gives one, did not hold:
+/// what tells two surfaces at one depth apart grows with the slant they are seen at, and a bias that held at every
+/// slant would show what reaches under the ground through it. A click hits the ground where it is drawn, as every
+/// other surface, and gives the point at its height ([`Picking::ground`]).
+const GROUND_SINK: f64 = 1e-3;
+
+/// On a stage's ground: how far under its height it is drawn, in metres ([`ground_sink`]), which a hit on it takes
+/// back ([`picking_of`]).
+#[derive(Component, Debug, Clone, Copy, PartialEq)]
+struct Sunk(f32);
+
+/// How far under its height `y` the ground of a scene whose bounds are `bounds` is drawn, in metres: [`GROUND_SINK`]
+/// of the radius round the bounds, and at least four steps of a 32-bit float at `y`, which the GPU holds it at, so
+/// that it is drawn under its height even far from the origin.
+fn ground_sink(bounds: Option<scene::Bounds>, y: f64) -> f32 {
+    let share = GROUND_SINK * scene::sphere_of(bounds).1.max(1e-3);
+    share.max(4.0 * f64::from(f32::EPSILON) * y.abs()) as f32
+}
 
 /// How many segments a round solid's mesh has round its axis: smooth at the largest view.
 const ROUND_SEGMENTS: u32 = 64;
@@ -1777,7 +1799,8 @@ fn rebuild(world: &mut World, solids: &mut Solids, stage: &mut Stage, content: &
                 Mesh3d(mesh),
                 MeshMaterial3d(material),
                 NotShadowCaster,
-                ground_transform(centre, radius),
+                ground_transform(centre, radius, ground_sink(*bounds, centre[1])),
+                Sunk(ground_sink(*bounds, centre[1])),
                 ChildOf(root),
             ))
             .id();
@@ -1785,9 +1808,11 @@ fn rebuild(world: &mut World, solids: &mut Solids, stage: &mut Stage, content: &
     }
 }
 
-/// Where the ground's disc of radius 1 lies, to be one of `radius` round `centre`.
-fn ground_transform(centre: [f64; 3], radius: f64) -> Transform {
-    Transform::from_translation(point(centre)).with_scale(Vec3::splat(radius as f32))
+/// Where the ground's disc of radius 1 lies, to be one of `radius` round `centre`, drawn `sink` metres under it
+/// ([`GROUND_SINK`]).
+fn ground_transform(centre: [f64; 3], radius: f64, sink: f32) -> Transform {
+    Transform::from_translation(point(centre) - Vec3::Y * sink)
+        .with_scale(Vec3::splat(radius as f32))
 }
 
 /// What spawns a stage's nodes: the asset server its models load from, the meshes and materials its solids share, the
@@ -1989,9 +2014,10 @@ fn place_nodes(world: &mut World, stage: &Stage, content: &HeldContent) {
     });
     if let Some(entity) = stage.ground
         && let Some((centre, radius)) = scene::ground_disc(ground.as_deref(), *bounds)
-        && let Some(mut transform) = world.get_mut::<Transform>(entity)
+        && let Ok(mut ground) = world.get_entity_mut(entity)
     {
-        *transform = ground_transform(centre, radius);
+        let sink = ground_sink(*bounds, centre[1]);
+        ground.insert((ground_transform(centre, radius, sink), Sunk(sink)));
     }
 }
 
@@ -2430,6 +2456,10 @@ fn picking_of(
                 own,
                 cull,
             };
+            if stage.ground == Some(entity) {
+                let sink = world.get::<Sunk>(entity).map_or(0.0, |Sunk(sink)| *sink);
+                picking.ground = Some((picking.surfaces.len(), sink));
+            }
             picking.surfaces.push(Surface {
                 mesh: copy,
                 to_scene,
@@ -2516,7 +2546,11 @@ fn repick(world: &World, stage: &Stage) -> Option<Arc<Picking>> {
         .zip(node_anchors)
         .map(|((id, _), under)| (id.clone(), frame(Some(*under))))
         .collect();
-    Some(Arc::new(Picking { surfaces, nodes }))
+    Some(Arc::new(Picking {
+        surfaces,
+        nodes,
+        ground: picking.ground,
+    }))
 }
 
 /// Applies what the board moves of the stage's scene `content` (canvas #56), from `old` to `new`, each none for the
@@ -4188,6 +4222,78 @@ mod tests {
     }
 
     #[test]
+    fn a_plane_on_the_ground_is_drawn_over_it_and_a_click_anywhere_on_it_hits_it_not_the_ground() {
+        // A rug at the scene's lowest point, where the ground lies, seen at a slant.
+        let content = held(serde_json::json!({
+            "nodes": [{"id": "rug", "plane": [2, 2]}],
+            "camera": {"yaw": 20, "pitch": 35, "distance": 5, "target": [0, 0, 0]}
+        }));
+        let (app, view) = built_view(&content);
+        let (world, stage) = (app.world(), only_stage(&app));
+        // The ground drawn a thousandth of the scene's radius under the rug, where a ray hits it.
+        let ground = stage.ground.expect("the ground");
+        let sink = GROUND_SINK as f32 * 2_f32.sqrt();
+        let lies = world.get::<Transform>(ground).unwrap().translation;
+        assert!(near(lies, Vec3::new(0.0, -sink, 0.0)), "{lies}");
+        let Sunk(sunk) = *world.get::<Sunk>(ground).unwrap();
+        assert!((sunk - sink).abs() < 1e-7, "{sunk} {sink}");
+        let picking = view.picking.as_ref().expect("the picking");
+        let (surface, picked_sink) = picking.ground.expect("the ground's surface");
+        assert_eq!(picked_sink, sunk);
+        let picked = picking.surfaces[surface].to_scene.translation;
+        assert!(
+            near(picked.into(), lies),
+            "picked at {picked}, drawn at {lies}"
+        );
+
+        // Each pixel's centre over the rug hits the rug, and the ground only past it.
+        let (mut on_rug, mut on_ground) = (0, 0);
+        for x in 0..view.pixels[0] {
+            for y in 0..view.pixels[1] {
+                let spot = view.place.min + egui::vec2(x as f32 + 0.5, y as f32 + 0.5);
+                let Some(hit) = view.hit_at(spot) else {
+                    continue;
+                };
+                let (across, along) = (hit.point.x.abs(), hit.point.z.abs());
+                match hit.node {
+                    Some((node, _)) => {
+                        assert_eq!(node, id("rug"));
+                        on_rug += 1;
+                    }
+                    None => {
+                        assert!(
+                            across > 0.999 || along > 0.999,
+                            "{spot:?} hit the ground under the rug, at {:?}",
+                            hit.point
+                        );
+                        // Within what 32-bit floats tell apart some metres off, far under the 0.001 a point is sent at.
+                        assert!(
+                            hit.point.y.abs() < 1e-4,
+                            "at the ground's height: {:?}",
+                            hit.point
+                        );
+                        on_ground += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            on_rug > 100 && on_ground > 100,
+            "{on_rug} on the rug, {on_ground} on the ground"
+        );
+
+        // A rug a centimetre under a ground the scene lays at 0 is under it: the ground is hit there.
+        let content = held(serde_json::json!({
+            "nodes": [{"id": "rug", "plane": [2, 2], "move": [0, -0.01, 0]}],
+            "ground": {"y": 0},
+            "camera": {"yaw": 20, "pitch": 35, "distance": 5, "target": [0, 0, 0]}
+        }));
+        let (_app, view) = built_view(&content);
+        let hit = view.hit_at(view.place.center()).expect("the ground");
+        assert_eq!(hit.node, None, "{hit:?}");
+    }
+
+    #[test]
     fn a_pin_shows_where_its_point_does_and_hides_behind_a_box_behind_the_camera_or_in_a_node_gone()
     {
         let content = held(serde_json::json!({
@@ -4457,7 +4563,11 @@ mod tests {
         let stage = only_stage(&app);
         let ground = stage.ground.expect("a ground");
         let lies = app.world().get::<Transform>(ground).unwrap().translation;
-        assert!(near(lies, Vec3::new(10.0, 0.0, 0.0)), "{lies}");
+        let Sunk(sink) = *app.world().get::<Sunk>(ground).unwrap();
+        assert!(
+            sink > 0.0 && near(lies, Vec3::new(10.0, -sink, 0.0)),
+            "{lies}"
+        );
         let picking = stage.picking.clone().expect("picking");
         let surface = picking
             .surfaces

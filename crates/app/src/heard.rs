@@ -21,8 +21,8 @@
 //! ([`Heard::words`]); on each item whose press, click, Enter or choice made the person's latest send, a small ring
 //! while that event is unread, and a check for [`CHECK_FOR`] once it is read ([`draw_mark`]): just before the first
 //! line of its title, in the room the title of an item that is no control but sends keeps free for it there
-//! ([`MARK_ROOM`]), and at the top right corner of a control, or of an item without a title; and on each of the
-//! person's chat entries and notes, "sent" or "read" ([`Heard::receipt`]). A mark
+//! ([`MARK_ROOM`]), and at the top right corner of a control, or of what an item without a title draws; and on each
+//! of the person's chat entries and notes, "sent" or "read" ([`Heard::receipt`]). A mark
 //! and a receipt are shown only for an event the log still keeps, and a receipt only when the event the log keeps
 //! under the entry's or the note's number is that entry's or that note's own ([`Owned`]): a log that let the event
 //! go, or that started anew, as when it was set aside, says nothing of it. The stand-in's page draws them as the

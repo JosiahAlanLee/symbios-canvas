@@ -3692,11 +3692,17 @@ mod tests {
             (on_title.x - crate::heard::MARK_RADIUS - bare.left()).abs() < 1.0,
             "{on_title:?} at the item's left edge, where the untitled item's words start, {bare:?}"
         );
+        // On the top right corner of the box round its words, the room above them included, not of its place, which
+        // the column stretches far past them (canvas #63).
         assert!(
-            on_bare.x > first.right() - crate::heard::MARK_RADIUS
+            bare.right() + 4.0 * crate::heard::MARK_RADIUS < first.right(),
+            "the untitled item's words, {bare:?}, end well before its place does, {first:?}"
+        );
+        assert!(
+            (on_bare.x - crate::heard::on_corner(bare).x).abs() < 1.0
                 && on_bare.y < bare.top()
                 && on_bare.y > bare.top() - 8.0,
-            "{on_bare:?} on the untitled item's top right corner, above its words, {bare:?}"
+            "{on_bare:?} at the right end of the untitled item's words, above them, {bare:?}"
         );
     }
 

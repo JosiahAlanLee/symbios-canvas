@@ -727,19 +727,21 @@ A scene that holds no light is lit by the neutral sun, from yaw -30 and 50 degre
 node takes its place, and so does a model node whose lights load and whose model holds one. Its ambient light, `ambient`, a factor of the neutral one, and its `ground`, a quiet disc under
 what it shows that receives shadows and casts none, stay until it sets them to 0 or `false`. The ground lies at the
 lowest y of the scene's bounds, under their centre, four times their radius, unless it gives its own `color`, `y` or
-`radius`. The bounds take in models and solids, not lights or the ground, and frame a camera the scene leaves out. A
-sun's shadows fit the scene's size, so that a model of 10 cm and a scene of 100 m cast shadows alike. With
+`radius`. It is drawn a thousandth of the radius round the bounds under its height, so that what lies at its height,
+such as a plane at the scene's lowest point, is drawn over it at every slant; a click there hits that, and one on the
+ground gives its height. The bounds take in models and solids, not lights or the ground, and frame a camera the scene
+leaves out. A sun's shadows fit the scene's size, so that a model of 10 cm and a scene of 100 m cast shadows alike. With
 `tonemapping` true, as when not given, colours are drawn as natural light is, which keeps bright light from clipping and
 draws a colour a few steps off what it gives; `false` draws each colour exactly as given, for diagrams, best with
 `unlit` solids or soft light. A scene holds at most 10 suns and 64 point and spot lights, and a board at most 16 scenes.
 At most 4 of a scene's point and spot lights cast shadows, and 8 of a board's, its scenes together: each takes a shadow
 map of its own, in one texture for all the views the canvas draws in a frame. Suns are not counted. A model's lights
-that load count with the scene's own, each model's for each node that shows it, and cast shadows as its node says. A node's scale, its
-own times its groups', is 0.000001 to 1,000,000 in magnitude along each axis: a negative one mirrors it, and a zero one,
-which would leave a light no way to shine, is `bad_content` at its place. A scene draws at most 10,000,000 triangles,
-each model's for each node that shows it, and a board's scenes 20,000,000 together; a board's models, each distinct
-model once, take at most 2 GiB as the canvas reads them, and their images hold at most 100,000,000 pixels. Past
-these, the scene that takes the board past them is `too_large`.
+that load count with the scene's own, each model's for each node that shows it, and cast shadows as its node says. A
+node's scale, its own times its groups', is 0.000001 to 1,000,000 in magnitude along each axis: a negative one mirrors
+it, and a zero one, which would leave a light no way to shine, is `bad_content` at its place. A scene draws at most
+10,000,000 triangles, each model's for each node that shows it, and a board's scenes 20,000,000 together; a board's
+models, each distinct model once, take at most 2 GiB as the canvas reads them, and their images hold at most 100,000,000
+pixels. Past these, the scene that takes the board past them is `too_large`.
 
 A model is read as it is put, every scene and node of its file, as the canvas's loader builds them all, whichever scene
 the canvas shows. Its file, a GLB or a `.gltf`, holds at most 256 MiB, put in parts past 16 MiB
@@ -1463,14 +1465,14 @@ In the window, the board in front shows it:
   events by the person on the board are unread, when any are, those with no item, such as a key's `send`, among them:
   "talk / plan, revision 3 - talk is not listening, last looked 06:02; 2 of your sends wait". It wraps where the
   window is narrow, and none of its words is cut.
-- Each item whose press, click, Enter or choice made the person's latest event shows a small ring while that event
-  is unread; once it is read, a check, which goes after 3 seconds. On an item that is no control but sends, by its
-  `do` or its links, and has a title, the mark sits just before the title's first line: such a title starts a little
-  way in on every page, mark or not, so that its words never run under the mark and never move as it comes and goes.
-  On a control, and on an item without a title, it sits at the top right corner. Neither moves anything or takes
-  input, and each reads at a contrast of 3:1 or more on the patch it is drawn on, in the dark and the light theme. An
-  event by `agent`, from a `when` an agent's `state_set` set off, or by `clock`, from a cue, shows nothing. The rings
-  are kept in memory only.
+- Each item whose press, click, Enter or choice made the person's latest event shows a small ring while that event is
+  unread; once it is read, a check, which goes after 3 seconds. On an item that is no control but sends, by its `do` or
+  its links, and has a title, the mark sits just before the title's first line: such a title starts a little way in on
+  every page, mark or not, so that its words never run under the mark and never move as it comes and goes. On a control,
+  and on an item without a title, it sits at the top right corner of what is drawn: the control, or the item's picture,
+  drawing, view or words, not the rest of its place. Neither moves anything or takes input, and each reads at a contrast
+  of 3:1 or more on the patch it is drawn on, in the dark and the light theme. An event by `agent`, from a `when` an
+  agent's `state_set` set off, or by `clock`, from a cue, shows nothing. The rings are kept in memory only.
 - The person's chat entries say "sent" or "read" in their who-line ([Chat](#chat)), and the person's notes beside who
   wrote them in the panel of notes ([Notes](#notes)).
 - A ring, a check and a receipt are shown only for an event the log still keeps. An entry or a note says "sent" or
@@ -1527,9 +1529,11 @@ person writes a note: on the board, or on an item, at a pixel of an image or at 
 picks on the board, a line no request, board or action fills. On the board, a note at a pixel is a numbered pin over the
 image as it is scaled, a note at a point of a scene a pin over the view where the point shows ([3D views](#3d-views)),
 and an item's other notes are a badge with their count beside the top right of what the item draws, clear of its mark's
-frame, or over that corner where the item's place leaves no room beside it or its clip edges would cut it there, none of
-which takes room; the pointer over one shows its notes, a click on one opens the panel there, and a
-[snapshot](#snapshot) draws them as the window does, but not the panel.
+frame, or over that corner where the item's place leaves no room beside it or its clip edges would cut it there, left of
+where the mark of the latest send of an item without a title goes ([Sent and read](#sent-and-read)), none of which takes
+room. In layers, every badge is drawn over all the layers, and two that would cover each other stand side by side, or
+one under the other where the layers are too narrow for that. The pointer over a pin or a badge shows its notes, a click
+on one opens the panel there, and a [snapshot](#snapshot) draws them as the window does, but not the panel.
 
 Beside the Notes toggle, Helpful and Not helpful rate the board in front: a press records a `rating` event by `person`
 with the board's revision ([Events](#events)), and the pair shows that pick until the board's next revision or the

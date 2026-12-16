@@ -13,8 +13,10 @@
 //!   front, as their back faces are culled; a model's meshes as their glTF materials say, from the front for a
 //!   single-sided one, glTF's default, and from both sides for a double-sided one.
 //! - A click on a view casts a ray from the stage's camera through the spot clicked, within the view's image as it is
-//!   drawn ([`View::ray_at`]); the nearest surface hit is the click's point, with its normal, its node and the point
-//!   in the node's own space, and the glTF mesh's name when a model's mesh was hit and has one ([`Hit`]). The pass
+//!   drawn ([`View::ray_at`]); the nearest surface hit is the click's point, with its normal, its node and the point in
+//!   the node's own space, and the glTF mesh's name when a model's mesh was hit and has one ([`Hit`]). The ground is
+//!   hit where it is drawn, a hair under its height, so that a click hits what shows there, a plane lying on it among
+//!   them, and a hit on it gives the point where the ray crosses its height ([`Picking::ground`], canvas #66). The pass
 //!   picks with the stage's picking as the stage published it, so that a click is taken in the pass it falls in, the
 //!   window's and the stand-in's alike.
 //! - A note at a point of a scene is a pin over the view, where the point lands through the camera ([`View::pins`]):
@@ -229,6 +231,10 @@ pub struct Picking {
     pub surfaces: Vec<Surface>,
     /// Each node with an id, with the transform from its own space to the scene's.
     pub nodes: Vec<(Id, Affine3A)>,
+    /// The ground's surface, by its place among them, and how far under its height it is drawn, in metres
+    /// ([`crate::views`]): a ray hits it where it is drawn, as every other surface, so that a click hits what shows
+    /// there, and the point of a hit on it is where the ray crosses its height (canvas #66).
+    pub ground: Option<(usize, f32)>,
 }
 
 /// The nearest surface a ray hit.
@@ -252,8 +258,8 @@ impl Picking {
     /// there is one in the scene.
     pub fn cast(&self, ray: Ray3d) -> Option<Hit> {
         let mut nearest = f32::INFINITY;
-        let mut found: Option<(&Surface, usize)> = None;
-        for surface in &self.surfaces {
+        let mut found: Option<(usize, usize)> = None;
+        for (index, surface) in self.surfaces.iter().enumerate() {
             let to_mesh = surface.to_scene.inverse();
             let origin = to_mesh.transform_point3a(Vec3A::from(ray.origin));
             let toward = to_mesh.transform_vector3a(Vec3A::from(*ray.direction));
@@ -261,11 +267,18 @@ impl Picking {
                 surface.mesh.cast(origin, toward, surface.sides, nearest)
             {
                 nearest = distance;
-                found = Some((surface, triangle));
+                found = Some((index, triangle));
             }
         }
-        let (surface, triangle) = found?;
-        let distance = nearest;
+        let (place, triangle) = found?;
+        let surface = &self.surfaces[place];
+        let distance = match self.ground {
+            // The ground, drawn a hair under its height, is hit where the ray crosses its height.
+            Some((ground, sink)) if ground == place && ray.direction.y < 0.0 => {
+                (nearest - sink / -ray.direction.y).max(0.0)
+            }
+            _ => nearest,
+        };
         let [a, b, c] = surface
             .mesh
             .triangles()
@@ -539,6 +552,7 @@ mod tests {
         let near = Transform::from_xyz(0.0, 0.0, 2.0).with_scale(Vec3::new(2.0, 1.0, 1.0));
         let far = Transform::from_xyz(0.0, 0.0, -3.0);
         let picking = Picking {
+            ground: None,
             surfaces: vec![
                 Surface {
                     mesh: cube(),
@@ -593,8 +607,70 @@ mod tests {
     }
 
     #[test]
+    fn a_ray_hits_the_ground_where_it_is_drawn_and_gives_the_point_where_it_crosses_its_height() {
+        use bevy::prelude::{MeshBuilder, Meshable, Plane3d};
+        let flat = |size: f32| {
+            Arc::new(PickMesh::of(&Plane3d::default().mesh().size(size, size).build()).unwrap())
+        };
+        // The ground drawn a centimetre under its height, 0, first as a stage lists it; a rug at its height, x and z
+        // within 1; and a tile half a centimetre under the drawn ground, x from 2 to 4.
+        let sink = 0.01;
+        let tile = Affine3A::from_translation(Vec3::new(3.0, -0.015, 0.0));
+        let surface = |mesh, to_scene, node| Surface {
+            mesh,
+            to_scene,
+            node,
+            mesh_name: None,
+            sides: Sides::Front,
+        };
+        let picking = Picking {
+            ground: Some((0, sink)),
+            surfaces: vec![
+                surface(
+                    flat(20.0),
+                    Affine3A::from_translation(Vec3::new(0.0, -sink, 0.0)),
+                    None,
+                ),
+                surface(flat(2.0), Affine3A::IDENTITY, Some(0)),
+                surface(flat(2.0), tile, Some(1)),
+            ],
+            nodes: vec![(id("rug"), Affine3A::IDENTITY), (id("tile"), tile)],
+        };
+        // Down at a slant, as a camera looks, to the point (x, 0, 0).
+        let slant = Dir3::new(Vec3::new(0.0, -1.0, -1.0)).unwrap();
+        let cast = |x: f32| {
+            picking
+                .cast(Ray3d::new(Vec3::new(x, 5.0, 5.0), slant))
+                .unwrap()
+        };
+
+        let rug = cast(0.5);
+        assert_eq!(rug.node.map(|(node, _)| node), Some(id("rug")));
+        // Past the rug, the ground: at the point where the ray crosses its height, not where it is drawn.
+        let ground = cast(6.0);
+        assert_eq!(ground.node, None);
+        assert!(
+            (ground.point - Vec3::new(6.0, 0.0, 0.0)).length() < 1e-5,
+            "{ground:?}"
+        );
+        assert!(
+            (ground.distance - 5.0 * 2_f32.sqrt()).abs() < 1e-5,
+            "{ground:?}"
+        );
+        assert_eq!(ground.sent().1.normal, [0.0, 1.0, 0.0]);
+        // The tile under the drawn ground is hidden, as the view draws it: the ground is hit there.
+        let over_tile = cast(3.0);
+        assert_eq!(over_tile.node, None, "{over_tile:?}");
+        assert!(
+            (over_tile.point - Vec3::new(3.0, 0.0, 0.0)).length() < 1e-5,
+            "{over_tile:?}"
+        );
+    }
+
+    #[test]
     fn a_models_face_is_hit_from_behind_too_its_normal_turned_to_face_the_ray() {
         let picking = Picking {
+            ground: None,
             surfaces: vec![Surface {
                 mesh: cube(),
                 to_scene: Affine3A::IDENTITY,
@@ -633,6 +709,7 @@ mod tests {
     /// A picking of `mesh` alone, as it stands, with no node, hit from `sides`.
     fn alone(mesh: Arc<PickMesh>, sides: Sides) -> Picking {
         Picking {
+            ground: None,
             surfaces: vec![Surface {
                 mesh,
                 to_scene: Affine3A::IDENTITY,
@@ -727,6 +804,7 @@ mod tests {
             let mesh = Arc::new(PickMesh::of(&Cuboid::new(side, side, side).into()).unwrap());
             let to_scene = Transform::from_scale(Vec3::splat(2.0 / side)).compute_affine();
             let picking = Picking {
+                ground: None,
                 surfaces: vec![Surface {
                     mesh,
                     to_scene,
@@ -835,6 +913,7 @@ mod tests {
             (copy.bytes() - before) as f64 / 1e6,
         );
         let picking = Arc::new(Picking {
+            ground: None,
             surfaces: vec![Surface {
                 mesh: Arc::clone(&copy),
                 to_scene: Affine3A::IDENTITY,
