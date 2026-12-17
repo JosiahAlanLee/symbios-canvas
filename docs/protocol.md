@@ -684,6 +684,17 @@ through an orbit camera and drawn in a panel of its own. Each node is an object 
   "steps": 4}`. A module's name is a word: `F F` is two steps, and `FF` a module of its own, which draws nothing. It
   takes `seed`, `define`, numbers over its `#define`s by their names, `angle` in degrees, `step` and `width` in metres
   over the turtle's own, and `colors`, one for each material its `,` names, a bark and leaf palette when not given.
+  Its `source` is read a line at a time, as Overlands reads one: a blank line or a `//` comment skipped, a line that
+  starts with `#` a directive, one that starts with `omega:` the axiom, and any other a rule, so that a line that is
+  no rule is `bad_content` on its own line.
+  It grows as an Overlands L-system grows (canvas #69): a step at a time, its clock a step on after each, so that a
+  rule's `age` counts the steps since its module was last rewritten, within 1,048,576 modules; then, where it gives
+  `finalization`, `#define`s and rules a line each, once more by those rules alone, the source's cleared with the
+  symbols they ignore, its `omega:` lines skipped and a blank one none. `define` sets the finalization's own
+  `#define`s too. Each step bends toward `tropism`, `[x, y, z]`, each -1,000 to 1,000, by `elasticity`, -1,000 to
+  1,000, 0 when not given: it turns `elasticity` times the length of the cross product of its heading and
+  `tropism`, in radians, and not at all at or under 0. Its `step`, the length of an `F` that gives none, and its
+  first `width` are drawn at no less than 0.001 m; an `F` or a `!` that gives a number is drawn as it gives it.
   Each segment is of the material in force where it starts, a branch's first segment of the one at its `[`, so that
   `,(1) f(0)` in a branch starts a tube of material 1. A prop, `~`, draws a shape where the turtle stands, turned as it
   is turned and of the material in force there (canvas #67): `props`, `{"1": "sphere"}`, gives the shape of each prop
@@ -691,10 +702,12 @@ through an orbit camera and drawn in a panel of its own. Each node is an object 
   the turtle's heading, `twig`, one 0.7 by 1, `sphere`, of 0.2 m radius, `cone`, `cylinder` or `cube`, Overlands' six
   of Overlands' sizes, and a leaf for a number it does not give. `~(n, s)` scales it `s` times, `~(n, x, y, z)` along
   each axis, a negative number mirroring it, and `prop_scale`, 0 to 1,000, 1 when not given, all of them. The names
-  Overlands writes, `Leaf` or `Sphere`, are read too, so an Overlands L-system's `prop_mappings` go in as `props`, and
-  its `prop_scale` as `prop_scale` divided by 10,000, as its record writes that number 10,000 times over. Its
-  `finalization_code`, tropism and elasticity have no field here: a plant that places its props in its finalization
-  shows without them.
+  Overlands writes, `Leaf` or `Sphere`, are read too. So an Overlands L-system goes in field by field: its
+  `source_code` as `source`, `finalization_code` as `finalization`, `iterations` as `steps`, `prop_mappings` as
+  `props`, its `seed` as a number, at most 2^53 - 1, where its record writes the digits as a string, and its `angle`,
+  `step`, `width`, `elasticity`, `tropism` and `prop_scale` each divided by 10,000, as its record writes those numbers
+  10,000 times over. Its `materials` and `mesh_resolution` have no field here: `colors` colours a plant's materials,
+  and its tubes have 8 sides.
 - `building`: since 0.1.0 (canvas #28), a CGA shape grammar as symbios-shape reads it, a statement a line, derived on a
   lot centred on the node's origin: `{"rules": "Lot --> Extrude(9) Comp(Faces) { Top: Roof | Side: Wall }", "lot": [12,
   8]}`, with `start`, the rule it starts from, `Lot` when not given, `seed`, and `attr`, numbers over its `attr`s.

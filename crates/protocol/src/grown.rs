@@ -45,8 +45,9 @@ pub const MAX_PLANT_STEPS: f64 = 16.0;
 /// The steps a plant grows when it gives none.
 pub const PLANT_STEPS: f64 = 4.0;
 
-/// The most modules a plant's L-system holds as it grows: a derivation past it fails.
-pub const MAX_PLANT_MODULES: usize = 250_000;
+/// The most modules a plant's L-system holds as it grows, Overlands' own cap, 2^20 (canvas #69): a derivation past it
+/// fails.
+pub const MAX_PLANT_MODULES: usize = 1 << 20;
 
 /// The most colours a plant gives, one for each material its L-system names.
 pub const MAX_PLANT_COLORS: usize = 16;
@@ -153,6 +154,12 @@ const REPEAT: Rule = Rule::Within(0.001, 1000.0);
 /// The rule of a plant's `prop_scale`.
 const PROP_SCALE: Rule = Rule::Within(0.0, 1000.0);
 
+/// The rule of a plant's `elasticity`: the turtle bends by none at or under 0, which Overlands takes too.
+const ELASTICITY: Rule = Rule::Within(-1000.0, 1000.0);
+
+/// The rule of each of a plant's `tropism`'s three numbers.
+const TROPISM: Rule = Rule::Within(-1000.0, 1000.0);
+
 /// A body's plan when it is rolled from a seed: a person, a beast on four legs, or a body with wings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,15 +222,28 @@ pub struct AvatarPose {
 /// `~(n, s)` scales it by `s`, `~(n, x, y, z)` along each axis, and `prop_scale` all of them. It is of the material in
 /// force where it stands.
 ///
+/// It grows as an Overlands L-system grows (canvas #69): its source read a line at a time, as Overlands reads one, so
+/// that a line that is no rule is refused; a step at a time, its state's clock a step on after each, so that a rule's
+/// `age` counts the steps since its module was last rewritten; then, where it gives a `finalization`, once more by the
+/// finalization's rules alone, as Overlands applies a generator's `finalization_code`. The turtle bends each step
+/// toward `tropism` by `elasticity`, and draws its `step` and its first `width` at no less than 0.001 m, as Overlands'
+/// does.
+///
 /// ```json
 /// {"source": "#define a 25\nomega: X\nX -> F[+(a)X][-(a)X]F X\nF -> F F", "steps": "growth", "define": {"a": "bend"}}
 /// {"source": "omega: F A\nA -> [+F ~] [-F ~(1)] F A", "props": {"1": "sphere"}, "prop_scale": 0.8}
+/// {"source": "omega: A\nA -> F [+F B] A", "finalization": "B -> ,(1) ~", "tropism": [0, -1, 0], "elasticity": 0.2}
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlantGiven {
     /// The L-system's text, at most [`MAX_GROWN_TEXT`] bytes.
     pub source: String,
+    /// The rules applied once after its steps, at most [`MAX_GROWN_TEXT`] bytes: `#define`s and rules, one a line, as
+    /// an Overlands L-system's `finalization_code` gives them, read once the source's rules and the symbols they
+    /// ignore are cleared, its `omega:` lines and `//` comments skipped; none when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finalization: Option<String>,
     /// How many times its rules apply, a whole number from 0 to [`MAX_PLANT_STEPS`], or a name;
     /// [`PLANT_STEPS`] when not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,19 +251,28 @@ pub struct PlantGiven {
     /// The seed of its stochastic rules, or a name; 0 when not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<CameraValue>,
-    /// Numbers its `#define`s take in place of the source's own, by their names, each a number or a name; a define
-    /// the source lacks is added.
+    /// Numbers its `#define`s take in place of the source's and the finalization's own, by their names, each a number
+    /// or a name; a define the source lacks is added to it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub define: BTreeMap<String, CameraValue>,
     /// The turtle's turn when a module gives none, in degrees, or a name; the turtle's default when not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle: Option<CameraValue>,
-    /// The turtle's step when a module gives none, in metres, or a name; the turtle's default when not given.
+    /// The turtle's step when a module gives none, in metres, 0 to 1,000, or a name, drawn at no less than 0.001;
+    /// the turtle's default when not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<CameraValue>,
     /// The width the turtle starts with, in metres, or a name; the turtle's default when not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<CameraValue>,
+    /// How far each step bends toward `tropism`, -1,000 to 1,000, or a name: the angle in radians it turns by is this
+    /// times the length of the cross product of its heading and `tropism`, and none at or under 0; 0 when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elasticity: Option<CameraValue>,
+    /// The direction its steps bend toward, `[x, y, z]`, each -1,000 to 1,000 or a name, its length scaling the bend,
+    /// `[0, -1, 0]` for branches that droop; none when not given, and a name that holds no number counts as 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tropism: Option<[CameraValue; 3]>,
     /// A colour for each material its modules name, the first for material 0; a bark and leaf palette when not given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colors: Vec<String>,
@@ -436,7 +465,7 @@ pub struct AvatarAt {
 }
 
 /// A plant as a pass reads it, every name read: how many steps it grows, its seed, its `define`s that hold a number,
-/// the turtle's numbers it gives, and how large its props are drawn.
+/// the turtle's numbers it gives, how its steps bend, and how large its props are drawn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlantAt {
     /// How many times its rules apply.
@@ -451,6 +480,10 @@ pub struct PlantAt {
     pub step: Option<f64>,
     /// The turtle's first width, in metres.
     pub width: Option<f64>,
+    /// How far each step bends toward its tropism: 0 when not given.
+    pub elasticity: f64,
+    /// The direction its steps bend toward, each number whose name holds none 0: none when not given.
+    pub tropism: Option<[f64; 3]>,
     /// The factor its props are drawn at, over the size each `~` gives.
     pub prop_scale: f64,
 }
@@ -622,11 +655,22 @@ impl SceneNode {
                 }
                 for (field, value, rule) in [
                     ("angle", &plant.angle, Rule::Within(-360.0, 360.0)),
-                    ("step", &plant.step, Rule::Within(0.0001, 1000.0)),
+                    ("step", &plant.step, Rule::Within(0.0, 1000.0)),
                     ("width", &plant.width, Rule::Within(0.0, 1000.0)),
+                    ("elasticity", &plant.elasticity, ELASTICITY),
                     ("prop_scale", &plant.prop_scale, PROP_SCALE),
                 ] {
                     push(&mut found, format!("plant.{field}"), value.as_ref(), rule);
+                }
+                if let Some(tropism) = &plant.tropism {
+                    for (index, number) in tropism.iter().enumerate() {
+                        push(
+                            &mut found,
+                            format!("plant.tropism[{index}]"),
+                            Some(number),
+                            TROPISM,
+                        );
+                    }
                 }
             }
             NodeGeometry::Building(building) => {
@@ -724,8 +768,14 @@ impl SceneNode {
                     .filter_map(|(name, value)| Some((name.clone(), read(Some(value), PARAM)?)))
                     .collect(),
                 angle: read(plant.angle.as_ref(), Rule::Within(-360.0, 360.0)),
-                step: read(plant.step.as_ref(), Rule::Within(0.0001, 1000.0)),
+                step: read(plant.step.as_ref(), Rule::Within(0.0, 1000.0)),
                 width: read(plant.width.as_ref(), Rule::Within(0.0, 1000.0)),
+                elasticity: read(plant.elasticity.as_ref(), ELASTICITY).unwrap_or(0.0),
+                tropism: plant.tropism.as_ref().map(|tropism| {
+                    tropism
+                        .each_ref()
+                        .map(|number| read(Some(number), TROPISM).unwrap_or(0.0))
+                }),
                 prop_scale: read(plant.prop_scale.as_ref(), PROP_SCALE).unwrap_or(1.0),
             }),
             NodeGeometry::Building(building) => GrownAt::Building(BuildingAt {
@@ -827,6 +877,19 @@ pub(crate) fn check_grown(node: &SceneNode, place: &str) -> Result<(), Failure> 
         NodeGeometry::Avatar(avatar) => check_avatar(avatar, &at)?,
         NodeGeometry::Plant(plant) => {
             check_text(&format!("{at}.source"), &plant.source)?;
+            // A blank finalization is none, as Overlands writes a generator without one.
+            if let Some(finalization) = &plant.finalization
+                && finalization.len() > MAX_GROWN_TEXT
+            {
+                return Err(bad(
+                    format!(
+                        "`{at}.finalization` holds {} bytes, and a plant's finalization holds at most \
+                         {MAX_GROWN_TEXT}",
+                        finalization.len()
+                    ),
+                    "give the rules it applies after its steps, one a line, in at most 64 KiB",
+                ));
+            }
             check_params(&format!("{at}.define"), &plant.define)?;
             if plant.colors.len() > MAX_PLANT_COLORS {
                 return Err(bad(

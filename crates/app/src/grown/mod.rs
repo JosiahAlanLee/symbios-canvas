@@ -931,6 +931,108 @@ mod tests {
         assert_eq!(read(None), 1.0, "1 where the name holds no number");
     }
 
+    #[test]
+    #[cfg(feature = "lsystem")]
+    fn a_plants_finalization_tropism_and_elasticity_are_held_to_their_rules_and_read_names() {
+        let refused = |plant: serde_json::Value| {
+            let failure = scene(json!([{ "plant": plant }])).check().unwrap_err();
+            assert_eq!(failure.code, Code::BadContent, "{}", failure.message);
+            failure.message
+        };
+        let source = "omega: F";
+        assert!(
+            refused(json!({"source": source, "elasticity": 1001})).contains("plant.elasticity")
+        );
+        assert!(
+            refused(json!({"source": source, "elasticity": -1001})).contains("plant.elasticity")
+        );
+        // One at or under 0 bends the plant by none, and Overlands takes it, so it is taken here.
+        scene(json!([{"plant": {"source": source, "elasticity": -0.5}}]))
+            .check()
+            .unwrap();
+        assert!(
+            refused(json!({"source": source, "tropism": [0, -1001, 0]}))
+                .contains("plant.tropism[1]")
+        );
+        let long = "B -> F\n".repeat(symbios_canvas_protocol::grown::MAX_GROWN_TEXT / 7 + 1);
+        assert!(
+            refused(json!({"source": source, "finalization": long})).contains("plant.finalization")
+        );
+        // A blank finalization is none, as Overlands writes a generator without one.
+        let blank = scene(json!([{"plant": {"source": source, "finalization": " \n"}}]));
+        blank.check().unwrap();
+        check_scene(&blank).unwrap();
+        // One that does not read is refused at its place, on its own line, a node's define in place of its own.
+        let unread = scene(json!([{"plant": {
+            "source": "#define m 1\nomega: B",
+            "finalization": "#define m 2\nB",
+            "define": {"m": 3}
+        }}]));
+        unread.check().unwrap();
+        let failure = check_scene(&unread).unwrap_err();
+        assert_eq!(failure.code, Code::BadContent);
+        assert!(
+            failure
+                .message
+                .contains("`content.nodes[0].plant.finalization` does not grow a plant")
+                && failure.message.contains("line 2"),
+            "{}",
+            failure.message
+        );
+        // A source's line that is no rule is refused too, as Overlands refuses it, on its own line, where a node's
+        // define the source lacks is set before it.
+        let unread = scene(json!([{"plant": {
+            "source": "omega: F\n// a comment\nF F",
+            "define": {"m": 3}
+        }}]));
+        unread.check().unwrap();
+        let failure = check_scene(&unread).unwrap_err();
+        assert!(
+            failure
+                .message
+                .contains("`content.nodes[0].plant.source` does not grow a plant")
+                && failure.message.contains("line 3"),
+            "{}",
+            failure.message
+        );
+        let named = scene(json!([{"plant": {
+            "source": source,
+            "elasticity": "bend",
+            "tropism": [0, "down", 0.5]
+        }}]));
+        named.check().unwrap();
+        let names: Vec<&str> = named.nodes[0]
+            .grown_names()
+            .into_iter()
+            .map(|name| name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["bend", "down"],
+            "the names the board's state declares"
+        );
+        let read = |value: Option<f64>| match named.nodes[0].grown_at(&|_| value) {
+            Some(GrownAt::Plant(at)) => (at.elasticity, at.tropism),
+            _ => panic!("a plant reads as one"),
+        };
+        assert_eq!(read(Some(-2.0)), (-2.0, Some([0.0, -2.0, 0.5])));
+        assert_eq!(
+            read(Some(5000.0)),
+            (1000.0, Some([0.0, 1000.0, 0.5])),
+            "held to their ranges"
+        );
+        assert_eq!(
+            read(None),
+            (0.0, Some([0.0, 0.0, 0.5])),
+            "0 where a name holds no number"
+        );
+        let plain = scene(json!([{"plant": {"source": source}}]));
+        match plain.nodes[0].grown_at(&|_| None) {
+            Some(GrownAt::Plant(at)) => assert_eq!((at.elasticity, at.tropism), (0.0, None)),
+            _ => panic!("a plant reads as one"),
+        }
+    }
+
     #[cfg(feature = "texture")]
     #[test]
     fn a_texture_lays_its_fields_over_its_generators_defaults_and_refuses_one_it_lacks() {
