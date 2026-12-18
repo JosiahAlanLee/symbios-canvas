@@ -266,14 +266,19 @@ fn start_status_restart_and_stop_drive_the_real_canvas() {
         status.answer()
     );
 
-    // The canvas describes itself, and a command line of its own build knows nothing it lacks.
+    // The canvas describes itself, and a command line of its own build knows nothing it lacks: its index says so,
+    // and a part of the description is had by its name (canvas #76).
     let kinds = place.run(&["kinds"]);
     let described = result(&kinds);
     assert_eq!(described["described_by"], "canvas", "{described}");
     assert_eq!(described["build"], describe::BUILD);
-    // A canvas started for tests answers the stand-in as well, which a canvas with a window leaves out.
-    assert_eq!(described["requests"], json!(describe::answered_when(true)));
     assert_eq!(described["only_command_line_knows"], json!([]));
+    let requests = place.run(&["kinds", "requests"]);
+    // A canvas started for tests answers the stand-in as well, which a canvas with a window leaves out.
+    assert_eq!(
+        result(&requests)["requests"],
+        json!(describe::answered_when(true))
+    );
 
     let restarted = place.run(&["restart"]);
     let second_pid = pid(result(&restarted));
@@ -3802,6 +3807,7 @@ fn put_item(place: &Place, board: &str, item: Value) -> Answer {
         Request::ItemPut {
             board: Id::new(board).unwrap(),
             item: serde_json::from_value(item).unwrap(),
+            transient: false,
         },
     );
     client::call(&place.socket(), &call).unwrap().answer
@@ -8702,7 +8708,7 @@ fn a_press_reached_an_agent_once_it_reads_it_and_status_says_whether_the_session
     let kept_read = fs::read_to_string(place.state().join("events").join("s1.read.json")).unwrap();
     assert_eq!(
         kept_read,
-        format!(r#"{{"session":"s1","read":[[1,{seq}]]}}"#)
+        format!(r#"{{"format":1,"session":"s1","read":[[1,{seq}]]}}"#)
     );
     let second = pid(result(&place.run(&["start"])));
     place.watch(second);
@@ -8797,7 +8803,7 @@ fn a_press_while_say_wait_waits_for_the_reply_stays_unread_and_the_reply_is_read
     );
     assert_eq!(replied["newest"], 2);
     assert_eq!(
-        kept_read, r#"{"session":"s1","read":[[2,2]]}"#,
+        kept_read, r#"{"format":1,"session":"s1","read":[[2,2]]}"#,
         "only the reply was given to the agent"
     );
 }

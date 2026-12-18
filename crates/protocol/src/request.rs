@@ -139,6 +139,12 @@ pub enum Request {
         /// values again and makes no revision.
         #[serde(default, skip_serializing_if = "is_false")]
         reset_state: bool,
+        /// Since 0.1.0 (canvas #73): whether the revision the call makes is a refresh, not history, as of a board kept
+        /// live. It keeps its number, and the board's next revision, of either kind, takes its place on disk, so that
+        /// the board's history holds what was authored. A call without it on a board whose latest revision is a
+        /// refresh, which changes nothing else, keeps that revision as history.
+        #[serde(default, skip_serializing_if = "is_false")]
+        transient: bool,
     },
     /// Change the session's board by a list of small changes, in one call: [`BoardPatched`](crate::BoardPatched).
     /// Each [`Change`] meets the board as the changes before it left it, and they apply together or not at all, as
@@ -155,6 +161,10 @@ pub enum Request {
         /// brings it.
         #[serde(default, skip_serializing_if = "is_false")]
         show: bool,
+        /// Since 0.1.0 (canvas #73): whether the revision the patch makes is a refresh, not history, as
+        /// `board_apply`'s `transient` says.
+        #[serde(default, skip_serializing_if = "is_false")]
+        transient: bool,
     },
     /// The session's boards, or with `all` every board with its session: [`BoardList`](crate::BoardList).
     BoardList {
@@ -193,6 +203,10 @@ pub enum Request {
         board: Id,
         /// The item, with its content.
         item: Item,
+        /// Since 0.1.0 (canvas #73): whether the revision the put makes is a refresh, not history, as
+        /// `board_apply`'s `transient` says.
+        #[serde(default, skip_serializing_if = "is_false")]
+        transient: bool,
     },
     /// Remove an item from a board: [`ItemRemoved`](crate::ItemRemoved). The layout loses it too, with any row or
     /// column it leaves empty ([`Node::without_item`]). Removing one that is not there is no failure.
@@ -689,6 +703,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                 request: Request::ItemPut {
                     board: call.request.board,
                     item: call.request.item,
+                    transient: call.request.transient,
                 },
             });
         }
@@ -747,6 +762,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                 transitions,
                 show,
                 reset_state,
+                transient,
                 ..
             } = call.request;
             // The layout is read from its text once that is known to be no longer than a layout may be.
@@ -775,6 +791,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                     transitions,
                     show,
                     reset_state,
+                    transient,
                 },
             });
         }
@@ -792,6 +809,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                 board,
                 changes,
                 show,
+                transient,
                 ..
             } = call.request;
             return Ok(Call {
@@ -801,6 +819,7 @@ pub fn read_call(line: &str) -> Result<Call, Failure> {
                     board,
                     changes: read_changes(changes)?,
                     show,
+                    transient,
                 },
             });
         }
@@ -991,6 +1010,8 @@ struct ItemPutRequest {
     _command: IgnoredAny,
     board: Id,
     item: Item,
+    #[serde(default)]
+    transient: bool,
 }
 
 /// A `content_put` call, read on a path of its own for the same reason as an [`ItemPutCall`].
@@ -1080,6 +1101,8 @@ struct BoardApplyRequest<'a> {
     show: bool,
     #[serde(default)]
     reset_state: bool,
+    #[serde(default)]
+    transient: bool,
 }
 
 /// A `board_patch` call, read on a path of its own for the same reason as an [`ItemPutCall`]: its puts may carry
@@ -1106,6 +1129,8 @@ struct BoardPatchRequest<'a> {
     changes: Vec<ChangeWire<'a>>,
     #[serde(default)]
     show: bool,
+    #[serde(default)]
+    transient: bool,
 }
 
 /// A `state_set` call, read on a path of its own for the same reason as an [`ItemPutCall`]: its values may hold long
@@ -1276,6 +1301,7 @@ mod tests {
                 state: State::new(),
                 show: false,
                 reset_state: false,
+                transient: false,
             },
             json!({ "command": "board_apply", "board": "plan" }),
         );
@@ -1307,6 +1333,7 @@ mod tests {
                 state: State::new(),
                 show: false,
                 reset_state: false,
+                transient: false,
             },
             json!({
                 "command": "board_apply",
@@ -1376,6 +1403,7 @@ mod tests {
                         text: "Hello".into(),
                     },
                 },
+                transient: false,
             },
             json!({
                 "command": "item_put",
@@ -1494,6 +1522,7 @@ mod tests {
                     Change::Title("The plan".into()),
                 ],
                 show: false,
+                transient: false,
             },
             json!({
                 "command": "board_patch",
@@ -1524,6 +1553,7 @@ mod tests {
                 ]),
                 show: false,
                 reset_state: true,
+                transient: false,
             },
             json!({
                 "command": "board_apply",
@@ -1540,6 +1570,7 @@ mod tests {
                     (id("swing"), None),
                 ]))],
                 show: false,
+                transient: false,
             },
             json!({
                 "command": "board_patch",
@@ -2313,6 +2344,7 @@ mod tests {
                         caption: None,
                         content: Content::Text { text: "Hi".into() },
                     },
+                    transient: false,
                 },
             )
         );
@@ -2488,6 +2520,7 @@ mod tests {
             Request::ItemPut {
                 board: id("plan"),
                 item,
+                transient: false,
             },
         );
         let line = serde_json::to_string(&call).unwrap();
@@ -2527,6 +2560,7 @@ mod tests {
                 state: State::new(),
                 show: false,
                 reset_state: false,
+                transient: false,
             },
         );
         let line = serde_json::to_string(&call).unwrap();
@@ -2549,6 +2583,7 @@ mod tests {
                 state: State::new(),
                 show: false,
                 reset_state: false,
+                transient: false,
             }
         );
         for (line, reason) in [
@@ -2731,6 +2766,7 @@ mod tests {
                     )])))),
                 ],
                 show: false,
+                transient: false,
             },
         );
         let line = serde_json::to_string(&call).unwrap();
@@ -2744,6 +2780,7 @@ mod tests {
                 board: id("plan"),
                 changes: vec![],
                 show: false,
+                transient: false,
             }
         );
         let patch = |changes: &str| {
@@ -2888,6 +2925,7 @@ mod tests {
                 state: State::new(),
                 show: false,
                 reset_state: false,
+                transient: false,
             }
             .needs_session()
         );
@@ -2962,6 +3000,7 @@ mod tests {
                 state: State::new(),
                 show: true,
                 reset_state: false,
+                transient: false,
             },
             json!({ "command": "board_apply", "board": "plan", "show": true }),
         );
@@ -2970,6 +3009,7 @@ mod tests {
                 board: id("plan"),
                 changes: vec![Change::Title("Plan B".into())],
                 show: true,
+                transient: false,
             },
             json!({ "command": "board_patch", "board": "plan", "changes": [{ "title": "Plan B" }], "show": true }),
         );
@@ -2981,5 +3021,60 @@ mod tests {
             assert_eq!(failure.code, Code::BadRequest, "{command}");
             assert!(failure.message.contains("boolean"), "{}", failure.message);
         }
+    }
+
+    #[test]
+    fn an_apply_a_patch_or_a_put_is_a_refresh_only_when_it_says_so() {
+        // Each is read on a path of its own, which keeps the mark (canvas #73).
+        round_trip(
+            Request::BoardApply {
+                keys: Default::default(),
+                when: Vec::new(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
+                board: id("chart"),
+                title: None,
+                items: vec![],
+                layout: None,
+                state: State::new(),
+                show: false,
+                reset_state: false,
+                transient: true,
+            },
+            json!({ "command": "board_apply", "board": "chart", "transient": true }),
+        );
+        round_trip(
+            Request::BoardPatch {
+                board: id("chart"),
+                changes: vec![Change::Title("Load".into())],
+                show: false,
+                transient: true,
+            },
+            json!({ "command": "board_patch", "board": "chart", "changes": [{ "title": "Load" }], "transient": true }),
+        );
+        round_trip(
+            Request::ItemPut {
+                board: id("chart"),
+                item: Item {
+                    links: Default::default(),
+                    mark: false,
+                    marks: Vec::new(),
+                    actions: Vec::new(),
+                    live: Default::default(),
+                    id: id("load"),
+                    title: None,
+                    caption: None,
+                    content: Content::Text { text: "42".into() },
+                },
+                transient: true,
+            },
+            json!({
+                "command": "item_put",
+                "board": "chart",
+                "item": { "id": "load", "content": { "kind": "text", "text": "42" } },
+                "transient": true
+            }),
+        );
     }
 }

@@ -146,6 +146,8 @@ the canvas performs it.
   copied into the canvas's own store, so a board does not break when its source file changes or goes.
 - **Self-describing.** `canvas help` and `canvas kinds` print the commands and what the running canvas knows (kinds
   with their fields, actions, limits) as JSON, so an agent finds out what it can use without reading the source.
+  Each prints an index first, and one command, kind or part whole when asked, so that no answer is long unless the
+  agent asks for everything with `--all`.
 
 ## Architecture
 
@@ -281,10 +283,12 @@ canvas clock <board> <clock> play | pause | seek T | tempo BPM
 canvas snapshot <board> [--item ID] [--at T]... [--size WxH] --out F.png
 canvas events [--since N] [--wait S]               one page; for a harness that runs a command to its end
 canvas watch [--since N]                           one line per event, as it happens
+canvas wait [--board B] [--by W] [--for S]         the first event that matches, read on from where the agent was
 canvas ask <board> ... [--wait S]                  kit: a question; with --wait the answer in the same call
 canvas say <board> (--file F | --stdin)            kit: a line in the board's chat
 canvas code | diff | chart | slides | compare | guitar ...  kit: a board from a few arguments
-canvas help | kinds
+canvas help [<command>] [--all]                    an index, one command whole, or every one
+canvas kinds [<kind> | <part>] [--all]             an index, one kind or part whole, or everything
 ```
 
 `board show` brings a board's tab to the front inside the canvas and marks it. It does not raise the window over the
@@ -309,8 +313,9 @@ person's work.
 - **M6 Symbios content**: avatars, L-system plants, shapes, terrain, textures and synth patches from the family's
   crates, each in the app behind its Cargo feature (#26), as nodes of the scene kind and a sound a board plays, by
   the owner's decisions of 2026-12-11 and 2026-12-15.
-- **M7 Curation and reach**: history, pinning, archiving and retention; a later session finds and continues its
-  boards; decks and animations exported; an MCP server for agents without a shell.
+- **M7 Curation and reach**: history, pinning, archiving and retention; a later agent session picks up its desk,
+  the boards and notes of its session; decks and animations exported; an MCP server for agents without a shell.
+  Reach stays local, by the owner's decisions of 2026-12-18, which also set the step before it.
 
 The order follows what stands on what: state before controls, controls before actions, drawing and clocks before
 tracks, tracks before sound on the beat. Use 2 comes first because its parts are the ones the other two stand on.
@@ -348,14 +353,14 @@ owner's words, and the owner can overrule each:
 Asked in chat, each with a recommendation; the owner answered the same day. Decisions 1 and 2 are not the ones
 recommended.
 
-1. **Whose words count in a chat on the canvas: the console's.** A line the person types into a session's chat
-   counts as the console does, confirmations included: a "yes" there confirms a step as one on the console would
-   (a harness's own permission prompt still waits on the console). A line in another session's chat is data to
-   every other session. Recommended was the person's word, with anything destructive or outward-facing still
-   confirmed on the console. The rule is in `docs/agent/README.md`. What follows for the chat (#45), as Claude's
-   design: only the person writes a line, so no request, board, control or action sets or prefills the chat's
-   field, and a line arrives as an event of its own, never as an `answer`; the field names the session it speaks
-   to, because a line sent to the wrong board now has full effect.
+1. **Whose words count in a chat on the canvas: the console's.** A line the person types into a session's chat counts as
+   the console does, confirmations included: a "yes" there confirms a step as one on the console would (a harness's own
+   permission prompt still waits on the console). A line in another session's chat is data to every other session.
+   Recommended was the person's word, with anything destructive or outward-facing still confirmed on the console. The
+   rule is in `docs/agent/README.md`, and in full in `docs/agent/person.md`. What follows for the chat (#45), as
+   Claude's design: only the person writes a line, so no request, board, control or action sets or prefills the chat's
+   field, and a line arrives as an event of its own, never as an `answer`; the field names the session it speaks to,
+   because a line sent to the wrong board now has full effect.
 2. **Symbios content: in the app.** The family's content (avatars, L-system plants, shapes, terrain, textures,
    synth patches) gets kinds of its own in the app, each behind its Cargo feature (#26): it is live in the window,
    with no export step. The owner accepts that a move in one of those crates means rebuilding and restarting the
@@ -469,9 +474,37 @@ recommendation the same day ("We go ahead with the decisions we already made and
 
 The owner will commit M6's issues together at the end, as with M5.
 
+## Owner decisions (2026-12-18)
+
+The foundations review before M7 (#72, `exports/review-foundations/report.md`) found the foundations sound for the
+three uses and recommended settling four things before the milestone. The owner agreed with its analysis and its
+recommendations, and answered its eight questions the same day:
+
+1. **A session is a lasting desk**, named by project or role, such as `hub`, not one run of a harness: its boards,
+   their notes, its chat, its event log and what it has read stay for the next agent session that uses its name
+   ([agent/README.md](agent/README.md), "Setting up"). Two agents on one desk should be possible when the person
+   wants it (#86).
+2. **Only what the agent authored is history.** A refresh of a live board is marked transient, and the next revision
+   replaces it; history (#32) shows the rest (#73).
+3. **Reach stays local in M7:** decks and animations exported (#57), and a remote agent over a forwarded socket at
+   most.
+4. **No particular harness** is in mind for the MCP server (#35): it is a thin door over the protocol, as the review
+   shapes it, and what a harness defers, caps or starts a turn on is checked when it is built.
+5. **An older build is never started on data a newer one wrote**, so the format number in the files is strict: a
+   newer format is refused with its number, and a board with a file of one is held back as it is (#74).
+6. **The person may hand the agent content**, a dropped file, a paste or a sketch (#81), after M7.
+7. **The kit may take scripts** as commands: `canvas <name>` runs `canvas-<name>` (#80).
+8. **A "working" line** on the board says that the agent is at work (#79).
+
+The step before M7, one change: transient revisions (#73), a format number in the files (#74), these decisions
+written down (#75), `help` as an index and `kinds` with a selector (#76), a quick start and a page per topic for
+agents (#77), and `canvas wait` (#78). M7's order after it: the export (#57) first or alongside, as it touches no
+foundation; retention (#33) together with history (#32), as both decide which revisions are kept; continuing (#34),
+small once a session is a desk; and the MCP server (#35) last, as it shows everything above.
+
 ## Open decisions (the owner's)
 
-None open (2026-12-15).
+None open (2026-12-18).
 
 ## Not planned, noted
 
@@ -498,6 +531,8 @@ None open (2026-12-15).
 - The expression form growing into a language one operator at a time.
 - An agent's own turn stays the slowest part of every exchange, whatever the canvas does.
 - A document applied while the person is typing in one of its fields: state and the cursor must survive it.
-- Revisions piling up when a helper patches a board many times a minute.
-- Several agents at once: board ownership, event scoping, and a person faced with too many tabs.
+- Revisions piling up when a helper patches a board many times a minute: a refresh marked transient keeps one
+  revision, replaced by the next (#73).
+- Several agents at once: board ownership, event scoping, and a person faced with too many tabs; two on one desk
+  write over each other unseen and both hear the person's chat (#86).
 - Store growth: caps, and collecting content that no board uses.

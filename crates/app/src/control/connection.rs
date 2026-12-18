@@ -868,6 +868,7 @@ mod tests {
                 clocks: Default::default(),
                 tracks: Vec::new(),
                 transitions: Vec::new(),
+                transient: false,
             };
             let call = Call::new(session.map(|name| Id::new(name).unwrap()), request);
             format!("{}\n", serde_json::to_string(&call).unwrap())
@@ -966,6 +967,7 @@ mod tests {
                 Request::ItemPut {
                     board: symbios_canvas_protocol::Id::new("plan").unwrap(),
                     item: item.clone(),
+                    transient: false,
                 },
                 Some("s1"),
             ),
@@ -987,6 +989,7 @@ mod tests {
                 Request::ItemPut {
                     board: symbios_canvas_protocol::Id::new("plan").unwrap(),
                     item: lacking_item,
+                    transient: false,
                 },
                 Some("s1"),
             ),

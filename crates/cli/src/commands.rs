@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
     Answer, By, Bytes, Call, Code, Content, ContentHash, ContentKept, ContentLacking,
-    ContentPartKept, Failure, Id, Item, Kind, MAX_CONTENT_BYTES, MAX_EVENTS_PAGE, MAX_MOMENTS,
-    MAX_NOTE_BYTES, MAX_SAY_BYTES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Moment, NotePlace,
-    PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken, Span, State, StateRead,
-    StateType, StateValue, Transport, check_label, check_moments, check_note, check_say,
+    ContentPartKept, Failure, Id, Item, Kind, Listening, MAX_CONTENT_BYTES, MAX_EVENTS_PAGE,
+    MAX_MOMENTS, MAX_NOTE_BYTES, MAX_SAY_BYTES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Moment,
+    NotePlace, PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken, Span, State,
+    StateRead, StateType, StateValue, Transport, check_label, check_moments, check_note, check_say,
     socket_path,
 };
 
@@ -100,6 +100,7 @@ enum Runs {
     Content(OnContent),
     Snapshot,
     Events,
+    Wait,
     Watch,
     Note(OnNote),
     Say,
@@ -163,19 +164,21 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 42] = [
+static COMMANDS: [Command; 43] = [
     Command {
         takes: Takes {
             name: "help",
-            usage: "canvas help [<command>]",
-            arguments: &[],
+            usage: "canvas help [<command>] [--all]",
+            arguments: &["[<command>...]"],
             values: &[],
-            flags: &[],
+            flags: &["all"],
             repeats: &[],
         },
-        does: "print the commands this canvas has, as JSON, each with an example, or the ones a name begins with, \
-               such as `canvas help board`; `-h` or `--help` after a command prints that command's",
-        example: "canvas help board",
+        does: "print the commands this canvas has, as JSON: an index of every command's usage and example; with a \
+               command, such as `canvas help board apply`, what it does in full; with a group of commands, such as \
+               `canvas help board`, the index of those; and with --all, every command's whole text. `-h` or \
+               `--help` after a command prints what it does",
+        example: "canvas help board apply",
         runs: Runs::Help,
     },
     Command {
@@ -337,11 +340,11 @@ static COMMANDS: [Command; 42] = [
     Command {
         takes: Takes {
             name: "board apply",
-            usage: "canvas board apply <board> (--file <path> | --stdin) [--show] [--reset-state] [--snapshot <path>] \
-                    [--session <session>]",
+            usage: "canvas board apply <board> (--file <path> | --stdin) [--show] [--reset-state] [--transient] \
+                    [--snapshot <path>] [--session <session>]",
             arguments: &["<board>"],
             values: &["file", SNAPSHOT, SESSION],
-            flags: &["stdin", "show", "reset-state"],
+            flags: &["stdin", "show", "reset-state", "transient"],
             repeats: &[],
         },
         does: "make one of the session's boards what a document says, in one call: the JSON {\"title\": ..., \
@@ -350,7 +353,7 @@ static COMMANDS: [Command; 42] = [
                such as {\"id\": \"intro\", \"caption\": \"...\", \"content\": {\"kind\": \"markdown\", \"markdown\": \
                \"...\"}}, and its content may name a file in place of its own field, such as {\"kind\": \"image\", \
                \"file\": \"figure.png\", \"alt\": \"...\"}, read as `item put --file` reads it, a relative path from \
-               the directory the command runs in; `canvas kinds` lists each kind's fields, and `layout set` a \
+               the directory the command runs in; `canvas kinds <kind>` gives a kind's fields, and `layout set` a \
                layout's. An item may give \"mark\": true, which frames it for the person to see which one is meant, \
                and an image \"marks\", at most 100 regions of it in its pixels, each {\"at\": [x, y], \"size\": [w, \
                h], \"label\": \"...\"}, a rectangle, or a ring round `at` without `size`, drawn over it with its \
@@ -378,8 +381,9 @@ static COMMANDS: [Command; 42] = [
                {\"label\": {\"format\": [\"Count: {}\", {\"value\": \"count\"}]}, \"enabled\": {\"ne\": [{\"value\": \
                \"name\"}, \"\"]}}; a `set` may give one in a value's place, such as {\"set\": {\"count\": {\"add\": \
                [{\"value\": \"count\"}, 2]}}}. Each expression is checked against the state's names and types, at most \
-               256 nodes and 16 deep. `canvas kinds` lists the actions, what runs them, the key names, the operators \
-               and each kind's live properties. Since 0.1.0, \"clocks\" declares at most 16 clocks, the board's \
+               256 nodes and 16 deep. `canvas kinds actions`, `canvas kinds triggers`, `canvas kinds key_names` and \
+               `canvas kinds operators` list the actions, what runs them, the key names and the operators, and \
+               `canvas kinds live` the live properties every kind has. Since 0.1.0, \"clocks\" declares at most 16 clocks, the board's \
                own time, each by its name, such as {\"song\": {\"tempo\": 90, \"loop\": [0, 16], \"cues\": \
                [{\"every\": 1, \"do\": [{\"send\": \"beat\"}]}]}}: a tempo in beats a minute, 60 when not \
                given, or an expression of the state; a loop; and cues, which run actions as the running clock passes \
@@ -391,25 +395,27 @@ static COMMANDS: [Command; 42] = [
                \"playhead\", \"property\": \"move\", \"keys\": [[0, [0, 0]], [16, [640, 0]]]}, with \"node\" for a \
                layout node's `shown` or a pages node's `page`, and \"ease\": step, linear, in, out or in_out; and \
                \"transitions\" eases a property as it changes, such as {\"node\": \"deck\", \"property\": \"page\", \
-               \"secs\": 0.4}, which slides the page, or an item's or a node's `shown`, which fades; `canvas kinds` \
-               lists each target's properties in `targets`. A file is sent only when the canvas's store lacks it, \
+               \"secs\": 0.4}, which slides the page, or an item's or a node's `shown`, which fades; `canvas kinds \
+               targets` lists each target's properties. A file is sent only when the canvas's store lacks it, \
                so the same document again sends no file, makes no revision and leaves the values as they are. A \
                document with problems changes nothing: the failure, `bad_document`, lists each with its place. \
                With --show, the board's tab comes to the front inside the canvas in the same call, as `board show` \
                brings it. With --snapshot <path>, the board is drawn once it is applied, as `canvas snapshot` draws \
                it, and the answer adds `snapshot`: what `canvas snapshot` prints, which says why when there is no picture; the board \
-               stays applied either way",
+               stays applied either way. With --transient, the revision is a refresh, not history, for a board \
+               kept live: the board's next revision takes its place on disk, so that its history holds what was \
+               authored",
         example: "canvas board apply review --file review.json --show --snapshot review.png",
         runs: Runs::Apply,
     },
     Command {
         takes: Takes {
             name: "board patch",
-            usage: "canvas board patch <board> (--file <path> | --stdin) [--show] [--snapshot <path>] \
+            usage: "canvas board patch <board> (--file <path> | --stdin) [--show] [--transient] [--snapshot <path>] \
                     [--session <session>]",
             arguments: &["<board>"],
             values: &["file", SNAPSHOT, SESSION],
-            flags: &["stdin", "show"],
+            flags: &["stdin", "show", "transient"],
             repeats: &[],
         },
         does: "change one of the session's boards by a list of small changes, in one call: the JSON [<change>, ...], \
@@ -494,10 +500,10 @@ static COMMANDS: [Command; 42] = [
         takes: Takes {
             name: "item put",
             usage: "canvas item put <board> <item> --kind <kind> (--file <path> | --stdin | --hash <hash>) \
-                    [--title <title>] [--caption <caption>] [--alt <alt>] [--session <session>]",
+                    [--title <title>] [--caption <caption>] [--alt <alt>] [--transient] [--session <session>]",
             arguments: &["<board>", "<item>"],
             values: &["kind", "file", "hash", "title", "caption", "alt", SESSION],
-            flags: &["stdin"],
+            flags: &["stdin", "transient"],
             repeats: &[],
         },
         does: "put an item on one of the session's boards, its content read from a file or stdin, or named with \
@@ -506,7 +512,8 @@ static COMMANDS: [Command; 42] = [
                item names it by its hash, and so is an image past 16 MiB; either holds up to 256 MiB, sent in parts. \
                A scene is read from its JSON, each node's `file`, a GLB or a glTF, \
                kept in the store first with the files beside a glTF that it names, and named by its hash, as `board \
-               apply` does. `canvas kinds` lists the kinds",
+               apply` does. `canvas kinds` lists the kinds, and `canvas kinds <kind>` gives one's fields. With --transient, the revision is a refresh, not \
+               history, as `board apply --transient` makes it",
         example: "canvas item put plan intro --kind markdown --file intro.md --title \"Where we are\"",
         runs: Runs::Item(OnItem::Put),
     },
@@ -545,7 +552,7 @@ static COMMANDS: [Command; 42] = [
                feed between a header and a footer that stay. {\"layers\": [<node>, ...]} draws its nodes over one \
                another in one place, and a node in it may give \"at\": [x, y] and \"size\": [width, height] in \
                points. Any node may give an \"id\", once in the layout. The items the layout does not name follow \
-               below it; `--default` goes back to one column. `canvas kinds` lists every key of a node",
+               below it; `--default` goes back to one column. `canvas kinds layout` lists every key of a node",
         example: "canvas layout set plan --file layout.json",
         runs: Runs::Layout,
     },
@@ -689,16 +696,38 @@ static COMMANDS: [Command; 42] = [
         },
         does: "print one page of the session's events after --since, 0 when not given, oldest first, as the canvas \
                answers it: `events`, each with its `seq`, its `time` in seconds since the Unix epoch, its `board`, \
-               `by`, what set it off, `person` for the person in the window, which `canvas kinds` lists with the \
-               rest, its `kind` and its `payload`, such as a `press` of a button with its `item` and `label`, or a \
+               `by`, what set it off, `person` for the person in the window, which `canvas kinds event` lists with \
+               the rest, its `kind` and its `payload`, such as a `press` of a button with its `item` and `label`, or a \
                `send` an action of the board ran, with its `what` and `values`, and the pixel a click on an image \
                fell on as `point`; \
                `next`, what to pass as --since next time; and `dropped`, how many after --since the canvas no longer \
                keeps. With --wait, when there is no event yet, the command waits up to that many seconds, 110 at \
                most, and prints the first page that comes, or an empty page when none came: a watcher runs it again \
-               and again from each `next`. `canvas kinds` lists the kinds of event the canvas sends",
+               and again from each `next`; `canvas wait` does that for it. `canvas kinds events` lists the kinds \
+               of event the canvas sends",
         example: "canvas events --since 41 --wait 100",
         runs: Runs::Events,
+    },
+    Command {
+        takes: Takes {
+            name: "wait",
+            usage: "canvas wait [--board <board>] [--by <who>] [--for <seconds>] [--since <n>] [--session <session>]",
+            arguments: &[],
+            values: &["board", "by", "for", "since", SESSION],
+            flags: &[],
+            repeats: &[],
+        },
+        does: "wait for the session's next event, or the next of one board with --board, or the next set off by \
+               --by: `person`, `stand_in`, `agent` or `clock`; and print it as `canvas events` prints a page, \
+               {\"events\": [<event>], \"next\": <n>}, `next` what to pass as --since next time. It reads on \
+               from --since, or else from the newest event the session's agent was given, so that an event that \
+               came while the agent was busy is not missed. It waits as long as that takes, or --for that many \
+               seconds at most, and then prints no event, with the `next` to read on from. Only the event it prints \
+               is given to the agent: those it reads past stay unread on the person's board, for `canvas events`. It \
+               runs `canvas events --wait` again and again, so it waits past the 110 seconds one call may wait: run \
+               it in the background, and its end wakes the agent once the person acts",
+        example: "canvas wait --by person --for 600",
+        runs: Runs::Wait,
     },
     Command {
         takes: Takes {
@@ -757,7 +786,7 @@ static COMMANDS: [Command; 42] = [
         },
         does: "print every note of one of the session's boards, oldest first, the person's and the agents': each \
                with its number `note`; `by`, who wrote it, `person` for the person in the window or `agent`, which \
-               `canvas kinds` lists with the rest; its `time`; its `item` and `point` when it has them; `to` for an \
+               `canvas kinds event` lists with the rest; its `time`; its `item` and `point` when it has them; `to` for an \
                answer; and its `text`. Notes stay as documents change: `board apply` and `board patch` leave them, \
                those on an item the board no longer has among them, which show on an item of that id again when one \
                comes back, and `board remove` takes them along",
@@ -806,7 +835,8 @@ static COMMANDS: [Command; 42] = [
                (`canvas events`). With --wait <secs>, 1 to 110, the command then waits, up to that many seconds \
                from its start, for the person's next line in that feed, one sent after this one and not blank, read \
                from `since` on, and adds it as `reply`, the event as `canvas events` prints it, or `null` when none \
-               came in time; the events stay for `canvas events` as they were, and those it reads past stay unread \
+               came in time, and `next`, the number to read on from with --since: the reply's `seq`, or where the \
+               reading stopped when none came; the events stay for `canvas events` as they were, and those it reads past stay unread \
                on the person's board, as it reads them as a peek, while the reply it prints is read once more on \
                its own, and so shows as read",
         example: "canvas say talk --file line.txt --wait 100",
@@ -815,19 +845,21 @@ static COMMANDS: [Command; 42] = [
     Command {
         takes: Takes {
             name: "kinds",
-            usage: "canvas kinds",
-            arguments: &[],
+            usage: "canvas kinds [<kind> | <part> | --all]",
+            arguments: &["[<kind>|<part>]"],
             values: &[],
-            flags: &[],
+            flags: &["all"],
             repeats: &[],
         },
         does: "print what the running canvas knows, as it describes itself, or what the canvas that came with \
-               this command line knows when none answers: every kind an item can be, with what it shows, its fields \
-               and their types, its limits, the first build that has it, and what `item put` reads it from with \
-               the options it takes; the fields of an item and of a layout's node; the actions a board runs by itself, \
-               what runs them and the names of the keys it binds; the requests it answers and its limits; and what \
-               only this command line knows",
-        example: "canvas kinds",
+               this command line knows when none answers. Without a word: every kind an item can be, a line each \
+               with what it shows, and the names of the other parts. With a kind, such as `canvas kinds image`: its \
+               fields and their types, its limits, its live properties, the first build that has it, and what `item \
+               put` reads it from with the options it takes. With a part: that part, such as `actions`, what a board \
+               runs by itself, `triggers`, what runs them, `operators`, those of an expression, `events`, the kinds \
+               of event, `targets`, what a track moves, `requests` or `limits`. With --all, everything at once, and \
+               what only this command line knows",
+        example: "canvas kinds image",
         runs: Runs::Kinds,
     },
 ];
@@ -913,6 +945,7 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
         Runs::Content(on) => in_store(on, &command.takes, &words, env).into(),
         Runs::Snapshot => snapshot(&command.takes, &words, env).into(),
         Runs::Events => events(&command.takes, &words, env).into(),
+        Runs::Wait => wait(&command.takes, &words, env).into(),
         Runs::Watch => watch(&command.takes, &words, env, out),
         Runs::Note(on) => note(on, &command.takes, &words, env).into(),
         Runs::Say => say(&command.takes, &words, env),
@@ -922,7 +955,17 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
                 Ok(socket) => known::describe(&socket),
                 Err(failure) => Described::Failed(failure),
             };
-            Output::Made(Answer::Done(content::kinds(&described)))
+            let asked = if words.flag("all") {
+                content::Asked::All
+            } else if words.arguments_from(0).is_empty() {
+                content::Asked::Index
+            } else {
+                content::Asked::One(words.argument(0))
+            };
+            match content::kinds(&described, asked) {
+                Ok(printed) => Output::Made(Answer::Done(printed)),
+                Err(failure) => Output::Made(Answer::Failed(failure)),
+            }
         }
     }
 }
@@ -1082,17 +1125,19 @@ fn apply(takes: &Takes, words: &Words, env: &Env) -> Result<(Reply, Option<Look>
     let asks = Asks {
         show: words.flag("show"),
         reset_state: words.flag("reset-state"),
+        transient: words.flag("transient"),
     };
     let reply = apply_read(&socket, session, board, document, asks, env)?;
     Ok((reply, look))
 }
 
-/// What a `board_apply` asks of the canvas beside its document: the board's tab brought to the front, and every value
-/// of the board's state started again.
+/// What a `board_apply` asks of the canvas beside its document: the board's tab brought to the front, every value
+/// of the board's state started again, and the revision a refresh rather than history (canvas #73).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Asks {
     pub(crate) show: bool,
     pub(crate) reset_state: bool,
+    pub(crate) transient: bool,
 }
 
 /// The picture `--snapshot` asks for, of the board a command changed, once it is changed: drawn by the canvas on
@@ -1198,7 +1243,12 @@ fn from_kit(kit: Kit, words: &Words, env: &Env) -> Result<Value, Refusal> {
     } = kit.write(words, env)?;
     let mut document = document::read_text(&document.to_string(), env)?;
     document::by_hash(&mut document)?;
-    let asks = Asks { show, reset_state };
+    // The kit commands that refresh a board take --transient (canvas #73); the others never give it.
+    let asks = Asks {
+        show,
+        reset_state,
+        transient: words.flag("transient"),
+    };
     let mut result =
         apply_read(&socket, session.clone(), board.clone(), document, asks, env)?.into_result()?;
     if let Value::Object(fields) = &mut result {
@@ -1218,7 +1268,9 @@ fn from_kit(kit: Kit, words: &Words, env: &Env) -> Result<Value, Refusal> {
                     ..failure
                 })
             })?;
+            let (answer, next) = answer;
             fields.insert("answer".to_owned(), answer);
+            fields.insert("next".to_owned(), next.into());
         }
     }
     Ok(result)
@@ -1266,15 +1318,15 @@ fn events_page(
 
 /// The first event of the session's log that answers the ask on `board` that `wait` is for ([`Wait::is_answer`]), as
 /// `canvas events` prints it, read from the wait's `since` on until `until`, and then what the log holds by then
-/// ([`answer_read`]); `null` when none was among them. The events read stay in the log, for `canvas events`, and
-/// unread on the person's board, but for the answer, which is given to the agent.
+/// ([`answer_read`]); `null` when none was among them; with the number to read on from. The events read stay in the
+/// log, for `canvas events`, and unread on the person's board, but for the answer, which is given to the agent.
 fn waited(
     socket: &Path,
     session: &Id,
     board: &Id,
     wait: &Wait,
     until: Instant,
-) -> Result<Value, Refusal> {
+) -> Result<(Value, u64), Refusal> {
     answer_read(
         socket,
         session,
@@ -1285,7 +1337,8 @@ fn waited(
 }
 
 /// The first event of the session's log that `is_answer` takes, read from `since` on as [`first_answer`] reads, with
-/// `left` giving the time left; `null` when none was among them. Each page is read as a peek, which gives the agent
+/// `left` giving the time left; `null` when none was among them; with the number to read on from, as
+/// [`first_answer`] gives it. Each page is read as a peek, which gives the agent
 /// none of its events (canvas #46): the command prints only the answer, so the events it reads past stay unread on
 /// the person's board. The answer found is then read once more, alone, from the event before it up to it and not as
 /// a peek, so that it is given to the agent as the command prints it. When that read fails, or comes back without it,
@@ -1298,9 +1351,9 @@ fn answer_read(
     left: impl FnMut() -> Duration,
     since: u64,
     is_answer: impl Fn(&Value) -> bool,
-) -> Result<Value, Refusal> {
+) -> Result<(Value, u64), Refusal> {
     let peeks = std::cell::Cell::new(true);
-    let found = first_answer(
+    let (found, next) = first_answer(
         |since, wait_secs| {
             if peeks.get() {
                 let peek = Reading {
@@ -1328,7 +1381,7 @@ fn answer_read(
         // INTENTIONAL: the answer is printed as it was found whatever this read says; it only gives it to the agent.
         let _ = events_page(socket, session, seq - 1, 0, alone);
     }
-    Ok(found)
+    Ok((found, next))
 }
 
 /// Whether `failure` is a canvas's refusal of an `events` call's `peek`, which a canvas from before it cannot read:
@@ -1339,7 +1392,9 @@ fn cannot_peek(failure: &Failure) -> bool {
 }
 
 /// The first event that `is_answer` takes, read from `since` on in the pages `page` gives, each the events after a
-/// number, and the number to read on from, as [`events_page`] gives them; `null` when none was among them. While
+/// number, and the number to read on from, as [`events_page`] gives them; `null` when none was among them. With it,
+/// the number to read on from: the answer's `seq`, so that what came after it in its page is read again, or the last
+/// page's `next` when there is none. While
 /// `left` gives time left, each page waits for it, in whole seconds rounded up so that the wait's last part is waited
 /// for too, and at most [`MAX_WAIT_SECS`]. Once the time is up, what the log holds by then is still read, without
 /// waiting, up to the first page that is not full, of fewer than [`MAX_EVENTS_PAGE`] events, or that does not move
@@ -1350,7 +1405,7 @@ fn first_answer(
     mut left: impl FnMut() -> Duration,
     since: u64,
     is_answer: impl Fn(&Value) -> bool,
-) -> Result<Value, Refusal> {
+) -> Result<(Value, u64), Refusal> {
     let mut since = since;
     loop {
         let left = left();
@@ -1360,10 +1415,11 @@ fn first_answer(
         let (events, next) = page(since, wait_secs)?;
         let full = events.len() >= MAX_EVENTS_PAGE;
         if let Some(answer) = events.into_iter().find(|event| is_answer(event)) {
-            return Ok(answer);
+            let seq = answer["seq"].as_u64().unwrap_or(next);
+            return Ok((answer, seq));
         }
         if left.is_zero() && (!full || next == since) {
-            return Ok(Value::Null);
+            return Ok((Value::Null, next));
         }
         // A `since` past the newest event reads as 0, as the canvas reads it, so `next` may be less than `since`.
         since = next;
@@ -1386,6 +1442,7 @@ fn apply_session(board: &Id, words: &Words, env: &Env) -> Result<Id, Failure> {
         transitions: Vec::new(),
         show: false,
         reset_state: false,
+        transient: false,
     };
     Call::new(session(words, env)?, request)
         .require_session()
@@ -1419,6 +1476,7 @@ pub(crate) fn apply_read(
         transitions: document.transitions,
         show: asks.show,
         reset_state: asks.reset_state,
+        transient: asks.transient,
     };
     let call = Call::new(Some(session), request);
     if let Some(older) = known::older_before(socket, &call) {
@@ -1443,6 +1501,7 @@ fn patch(takes: &Takes, words: &Words, env: &Env) -> Result<(Reply, Option<Look>
             board: board.clone(),
             changes: Vec::new(),
             show: false,
+            transient: false,
         },
     )
     .require_session()?
@@ -1457,6 +1516,7 @@ fn patch(takes: &Takes, words: &Words, env: &Env) -> Result<(Reply, Option<Look>
         board,
         changes: patch.changes,
         show: words.flag("show"),
+        transient: words.flag("transient"),
     };
     let reply = ask(&socket, &Call::new(Some(session), request))?;
     Ok((reply, look))
@@ -1731,6 +1791,7 @@ fn item(on: OnItem, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Fa
                     caption: words.value("caption").map(str::to_owned),
                     content,
                 },
+                transient: words.flag("transient"),
             }
         }
         OnItem::Remove => Request::ItemRemove { board, item },
@@ -2357,6 +2418,132 @@ fn events(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
     )
 }
 
+/// `canvas wait` (canvas #78): the first of the session's events after `--since`, or else after the newest event the
+/// session's agent was given, that is of `--board` and set off by `--by`, as a page of one event with the number to
+/// read on from, read as [`answer_read`] reads, page after page of `events --wait` in this command line: no call waits
+/// longer than a call may, and the command waits as long as it takes, or `--for` seconds at most, past which it prints
+/// a page of no event. Each word is checked before any call.
+fn wait(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
+    let started = Instant::now();
+    let board = words
+        .value("board")
+        .map(|name| id("board", name))
+        .transpose()?;
+    let by = words
+        .value("by")
+        .map(|word| {
+            By::ALL
+                .into_iter()
+                .find(|by| by.name() == word)
+                .ok_or_else(|| {
+                    let names: Vec<&str> = By::ALL.iter().map(|by| by.name()).collect();
+                    refused(
+                        takes,
+                        format!("`--by` is one of {}, not `{word}`", names.join(", ")),
+                    )
+                })
+        })
+        .transpose()?;
+    let limit = words
+        .value("for")
+        .map(|word| {
+            whole(word)
+                .filter(|secs| *secs > 0)
+                .map(Duration::from_secs)
+                .ok_or_else(|| {
+                    refused(
+                        takes,
+                        format!("`--for` is a number of seconds such as 600, not `{word}`"),
+                    )
+                })
+        })
+        .transpose()?;
+    let given = words
+        .value("since")
+        .map(|_| since(takes, words))
+        .transpose()?;
+    let call = Call::new(
+        session(words, env)?,
+        Request::Events {
+            since: 0,
+            wait_secs: 0,
+            peek: true,
+            until: Some(0),
+        },
+    );
+    let session = call.require_session()?.clone();
+    let socket = socket_path(|name| env.var(name))?;
+    let since = match given {
+        Some(since) => since,
+        None => listening(&socket, &session, true, "`canvas wait` without --since")?
+            .map_or(0, |each| each.read),
+    };
+    let is_wanted = |event: &Value| {
+        board
+            .as_ref()
+            .is_none_or(|board| event["board"] == board.as_str())
+            && by.is_none_or(|by| event["by"] == by.name())
+    };
+    let left = || match limit {
+        Some(limit) => (started + limit).saturating_duration_since(Instant::now()),
+        None => Duration::MAX,
+    };
+    let (event, next) = answer_read(&socket, &session, left, since, is_wanted)?;
+    let events = if event.is_null() {
+        Vec::new()
+    } else {
+        vec![event]
+    };
+    Ok(json!({ "events": events, "next": next }))
+}
+
+/// How `session` listens, as the status of the canvas on `socket` says, or `None` when the canvas does not hold its
+/// log; with `touch`, a log the canvas does not hold yet is touched first, with a peek that reads nothing, so that its
+/// numbers are known. Refused by a canvas too old to say, for `needs`, what needs it.
+pub(crate) fn listening(
+    socket: &Path,
+    session: &Id,
+    touch: bool,
+    needs: &str,
+) -> Result<Option<Listening>, Refusal> {
+    let found = listening_of(socket, session, needs)?;
+    if found.is_some() || !touch {
+        return Ok(found);
+    }
+    client::call(
+        socket,
+        &Call::new(
+            Some(session.clone()),
+            Request::Events {
+                since: 0,
+                wait_secs: 0,
+                peek: true,
+                until: Some(0),
+            },
+        ),
+    )?
+    .into_result()?;
+    listening_of(socket, session, needs)
+}
+
+/// How `session` listens, as the status of the canvas on `socket` says, or `None` when its log is not held.
+fn listening_of(socket: &Path, session: &Id, needs: &str) -> Result<Option<Listening>, Refusal> {
+    let status = client::call(socket, &Call::new(None, Request::Status))?.into_result()?;
+    client::check_protocol(&status)?;
+    let Some(listening) = status.get("listening") else {
+        return Err(Refusal::Made(Failure::new(
+            Code::OlderCanvas,
+            format!(
+                "the running canvas is older than this command line, and its status does not say which sessions \
+                 listen, which {needs} needs"
+            ),
+            known::restart_hint(),
+        )));
+    };
+    let listening: Vec<Listening> = serde_json::from_value(listening.clone()).unwrap_or_default();
+    Ok(listening.into_iter().find(|each| each.session == *session))
+}
+
 /// `--since`: the number of the last event seen, 0 when not given; one that is no whole number is refused.
 pub(crate) fn since(takes: &Takes, words: &Words) -> Result<u64, Failure> {
     match words.value("since") {
@@ -2678,7 +2865,9 @@ fn say_waiting(takes: &Takes, words: &Words, env: &Env) -> Result<Output, Refusa
         })
     })?;
     if let Value::Object(fields) = &mut result {
-        fields.insert("reply".to_owned(), answer);
+        let (reply, next) = answer;
+        fields.insert("reply".to_owned(), reply);
+        fields.insert("next".to_owned(), next.into());
     }
     Ok(Output::Made(Answer::Done(result)))
 }
@@ -2868,38 +3057,60 @@ pub(crate) fn session(words: &Words, env: &Env) -> Result<Option<Id>, Failure> {
     named.map(|name| id("session", &name)).transpose()
 }
 
-/// The commands this build has, with what each does: every one, or those whose name begins with the words `named`,
-/// such as `board` or `board new`.
+/// The commands this build has: every one, or those whose name begins with the words `named`, such as `board` or
+/// `board new`. Several are an index, each by its name, usage and example, so that no help is long unless asked for
+/// (canvas #76); one, or every one with `--all`, comes whole, with what it does.
 fn help(named: &[&str]) -> Answer {
-    let commands: Vec<Value> = COMMANDS
+    let all = named.contains(&"--all");
+    let named: Vec<&str> = named
+        .iter()
+        .copied()
+        .filter(|word| *word != "--all")
+        .collect();
+    let found: Vec<&Command> = COMMANDS
         .iter()
         .filter(|command| {
             let name: Vec<&str> = command.takes.name.split(' ').collect();
             named.len() <= name.len() && named.iter().zip(&name).all(|(word, part)| word == part)
         })
-        .map(|command| {
-            json!({
-                "name": command.takes.name,
-                "usage": command.takes.usage,
-                "does": command.does,
-                "example": command.example,
-            })
-        })
         .collect();
-    if commands.is_empty() {
+    if found.is_empty() {
         return Answer::Failed(Failure::new(
             Code::UnknownCommand,
             format!("this canvas has no command `{}`", named.join(" ")),
             "run `canvas help` for the commands it has",
         ));
     }
-    Answer::Done(json!({
+    // One command, or --all, in full; otherwise an index, so that no help is long unless asked for (canvas #76).
+    let whole = all || found.len() == 1;
+    let commands: Vec<Value> = found
+        .iter()
+        .map(|command| {
+            let mut said = json!({
+                "name": command.takes.name,
+                "usage": command.takes.usage,
+                "example": command.example,
+            });
+            if whole {
+                said["does"] = json!(command.does);
+            }
+            said
+        })
+        .collect();
+    let mut printed = json!({
         "program": "canvas",
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": PROTOCOL_VERSION,
         "session": "a board command acts for the agent session that --session or CANVAS_SESSION names",
         "commands": commands,
-    }))
+    });
+    if !whole {
+        printed["more"] = json!(
+            "`canvas help <command>` says what one does, such as `canvas help board apply`, and `canvas help \
+             --all` every command's whole text; `canvas kinds` lists the kinds of item"
+        );
+    }
+    Answer::Done(printed)
 }
 
 #[cfg(test)]
@@ -2920,6 +3131,39 @@ mod tests {
             Answer::Failed(failure) => failure,
             Answer::Done(result) => panic!("done: {result}"),
         }
+    }
+
+    #[test]
+    fn no_self_describing_command_prints_more_than_about_10_000_bytes_unless_asked_for_everything()
+    {
+        let printed = |line: &[String]| run(line, &Env::default()).line().unwrap().len();
+        let mut lines = vec![args(&["help"]), args(&["kinds"])];
+        lines.extend(COMMANDS.iter().map(|command| {
+            ["help"]
+                .into_iter()
+                .chain(command.takes.name.split(' '))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        }));
+        lines.extend(Content::KINDS.iter().map(|kind| args(&["kinds", kind])));
+        lines.extend(
+            content::PARTS
+                .iter()
+                .map(|(part, _)| args(&["kinds", part])),
+        );
+        for line in &lines {
+            let bytes = printed(line);
+            // A scene's fields alone, its nodes, the grown ones among them, and its camera, are some 11,000 bytes,
+            // which whoever puts one needs whole: it is the one kind past the line.
+            let most = if line == &args(&["kinds", "scene"]) {
+                16_000
+            } else {
+                10_000
+            };
+            assert!(bytes <= most, "{line:?} prints {bytes} bytes");
+        }
+        assert!(printed(&args(&["help", "--all"])) > 10_000);
+        assert!(printed(&args(&["kinds", "--all"])) > 10_000);
     }
 
     #[test]
@@ -2976,6 +3220,7 @@ mod tests {
                     "content has",
                     "snapshot",
                     "events",
+                    "wait",
                     "watch",
                     "note add",
                     "note list",
@@ -2984,7 +3229,28 @@ mod tests {
                     "kinds"
                 ]
             );
+            let commands = result["commands"].as_array().unwrap();
+            assert!(
+                commands
+                    .iter()
+                    .all(|command| command.get("does").is_none() && command["usage"].is_string()),
+                "an index, each by its name, usage and example"
+            );
+            assert!(
+                result["more"]
+                    .as_str()
+                    .unwrap()
+                    .contains("canvas help --all")
+            );
         }
+        let whole = run(&args(&["help", "--all"]), &Env::default());
+        let Answer::Done(whole) = whole.answer() else {
+            panic!("help --all did not answer");
+        };
+        let commands = whole["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), COMMANDS.len());
+        assert!(commands.iter().all(|command| command["does"].is_string()));
+        assert_eq!(whole.get("more"), None);
     }
 
     #[test]
@@ -3427,6 +3693,14 @@ mod tests {
             ["board get"]
         );
         assert_eq!(names(&["help", "board", "list"]), ["board list"]);
+        let one = run(&args(&["help", "board", "list"]), &Env::default());
+        let Answer::Done(one) = one.answer() else {
+            panic!("help board list did not answer");
+        };
+        assert!(
+            one["commands"][0]["does"].is_string(),
+            "one command comes whole"
+        );
         assert_eq!(names(&["help", "board"]).len(), 7);
         assert_eq!(names(&["help", "--help"]).len(), COMMANDS.len());
         // Input in the person's place is for tests, which send it with this crate's client: no command sends it.
@@ -4226,7 +4500,7 @@ mod tests {
     #[test]
     fn kinds_prints_every_kind_from_the_protocol_crate_with_how_the_command_line_reads_it_without_a_canvas()
      {
-        let output = run(&args(&["kinds"]), &Env::default());
+        let output = run(&args(&["kinds", "--all"]), &Env::default());
 
         let Answer::Done(result) = output.answer() else {
             panic!("{:?}", output.answer());
@@ -4285,7 +4559,14 @@ mod tests {
             assert_eq!(kind["since"], info.since.as_str());
             assert_eq!(kind["fields"], json!(info.fields));
             assert_eq!(kind["limits"], json!(info.limits));
-            assert_eq!(kind["live"], json!(info.live));
+            // The live properties every kind has are said once, under `live`, and each kind's own in its own.
+            let every = result["live"].as_array().unwrap();
+            let own = kind["live"].as_array().unwrap();
+            assert_eq!(every.len() + own.len(), info.live.len(), "{kind}");
+            for property in &info.live {
+                let property = json!(property);
+                assert_ne!(every.contains(&property), own.contains(&property), "{kind}");
+            }
             let from = kind["from"].as_str().unwrap_or_default();
             if symbios_canvas_protocol::Control::KINDS.contains(&info.kind.as_str())
                 || info.kind == "feed"
@@ -4313,11 +4594,37 @@ mod tests {
             kinds[2]["options"],
             json!(["--title", "--caption", "--alt"])
         );
+        let every: Vec<&str> = result["live"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|property| property["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            every,
+            [
+                "shown",
+                "title",
+                "caption",
+                "mark",
+                "clip_left",
+                "clip_top",
+                "clip_right",
+                "clip_bottom"
+            ]
+        );
+        let text: Vec<&str> = kinds[0]["live"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|property| property["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(text, ["text"], "a kind's own");
     }
 
-    /// The answer `canvas kinds` gives in `env`.
+    /// The answer `canvas kinds --all` gives in `env`.
     fn kinds(env: &Env) -> Value {
-        match run(&args(&["kinds"]), env).answer() {
+        match run(&args(&["kinds", "--all"]), env).answer() {
             Answer::Done(result) => result.clone(),
             Answer::Failed(failure) => panic!("{failure:?}"),
         }
@@ -5825,8 +6132,10 @@ mod tests {
                     {"item": "choice-1", "value": "Yes", "label": "Yes"},
                     {"item": "choice-2", "value": "no", "label": "Not yet"}
                 ]},
-                "answer": sent(47, "go-ahead", "person", "no", &asked)
-            })
+                "answer": sent(47, "go-ahead", "person", "no", &asked),
+                "next": 47
+            }),
+            "`next`: the answer's number, to read on from"
         );
     }
 
@@ -5864,8 +6173,26 @@ mod tests {
             since,
             |event| event["seq"] == answer,
         )
-        .unwrap();
+        .unwrap()
+        .0;
         (found, asked)
+    }
+
+    #[test]
+    fn a_wait_says_where_to_read_on_from_its_answer_or_its_last_page() {
+        // An answer before the end of its page: read on from it, so that what came after it is read again.
+        let page = || Ok((vec![json!({"seq": 42}), json!({"seq": 43})], 43));
+        let (found, next) = first_answer(
+            |_, _| page(),
+            || Duration::ZERO,
+            41,
+            |event| event["seq"] == 42,
+        )
+        .unwrap();
+        assert_eq!((found["seq"].as_u64(), next), (Some(42), 42));
+        // None: read on from the last page's `next`.
+        let (found, next) = first_answer(|_, _| page(), || Duration::ZERO, 41, |_| false).unwrap();
+        assert_eq!((found, next), (Value::Null, 43));
     }
 
     #[test]
@@ -8171,6 +8498,87 @@ mod tests {
     }
 
     #[test]
+    fn wait_reads_on_from_what_the_agent_was_given_and_prints_the_first_event_it_wants_alone() {
+        let dir = TestDir::new("wait-person");
+        let socket = dir.join("c.sock");
+        let mut by_clock = event(6, "plan", "send", json!({"what": "beat", "values": {}}));
+        by_clock["by"] = json!("clock");
+        let elsewhere = event(7, "other", "press", json!({"item": "go", "label": "Go"}));
+        let wanted = event(8, "plan", "press", json!({"item": "go", "label": "Go"}));
+        let page =
+            json!({"ok": true, "result": {"events": [by_clock, elsewhere, wanted], "next": 8}});
+        let alone = json!({"ok": true, "result": {"events": [wanted], "next": 8}});
+        let canvas = canvas_by_command(&socket, 3, move |call| {
+            if call["request"]["command"] == "status" {
+                return json!({"ok": true, "result": {"app": "0.1.0", "protocol": PROTOCOL_VERSION,
+                    "listening": [{"session": "s1", "watches": 0, "waiting": 0, "read": 5, "newest": 9,
+                                   "looked": null}]}})
+                .to_string();
+            }
+            if call["request"]["peek"] == true {
+                page.to_string()
+            } else {
+                alone.to_string()
+            }
+        });
+
+        let output = run(
+            &args(&["wait", "--board", "plan", "--by", "person"]),
+            &session_env(&socket),
+        );
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(
+            calls[1]["request"],
+            json!({"command": "events", "since": 5, "wait_secs": MAX_WAIT_SECS, "peek": true}),
+            "from the newest event the agent was given, each call waiting as long as one may"
+        );
+        assert_eq!(
+            calls[2]["request"],
+            json!({"command": "events", "since": 7, "wait_secs": 0, "until": 8}),
+            "the event printed is given to the agent, and those read past are not"
+        );
+        let Answer::Done(result) = output.answer() else {
+            panic!("{:?}", output.answer());
+        };
+        assert_eq!(
+            result,
+            &json!({"events": [event(8, "plan", "press", json!({"item": "go", "label": "Go"}))],
+                                   "next": 8})
+        );
+    }
+
+    #[test]
+    fn wait_refuses_a_by_or_a_for_it_cannot_read_before_any_call() {
+        for (line, says) in [
+            (
+                &["wait", "--by", "someone"][..],
+                "one of person, stand_in, agent, clock",
+            ),
+            (
+                &["wait", "--for", "0"][..],
+                "`--for` is a number of seconds",
+            ),
+            (
+                &["wait", "--for", "ten"][..],
+                "`--for` is a number of seconds",
+            ),
+            (&["wait", "--since", "-1"][..], "`--since` is the number"),
+        ] {
+            let output = run(&args(line), &Env::default());
+            let Answer::Failed(failure) = output.answer() else {
+                panic!("{line:?} was not refused");
+            };
+            assert_eq!(failure.code, Code::BadArguments, "{line:?}");
+            assert!(
+                failure.message.contains(says),
+                "{line:?}: {}",
+                failure.message
+            );
+        }
+    }
+
+    #[test]
     fn say_wait_adds_null_when_no_reply_comes_in_time() {
         let dir = TestDir::new("say-wait-none");
         let socket = dir.join("c.sock");
@@ -8204,7 +8612,8 @@ mod tests {
         };
         assert_eq!(
             result,
-            &json!({"board": "talk", "item": "chat", "entry": 1, "since": 3, "reply": null})
+            &json!({"board": "talk", "item": "chat", "entry": 1, "since": 3, "reply": null, "next": 3}),
+            "`next`: where to read on from, past the pages read"
         );
     }
 

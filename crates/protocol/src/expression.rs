@@ -42,7 +42,7 @@ const AN_EXPRESSION: &str = "an expression is a number, true or false, a string,
 
 /// What a failure of an expression's types or names hints at.
 const TYPES_HINT: &str = "docs/protocol.md, \"Live properties\", lists each operator with the types it takes and \
-                          gives; `canvas kinds` lists them under `operators`";
+                          gives; `canvas kinds operators` lists them";
 
 /// An operator of two or more expressions: a comparison, `and` and `or`, or arithmetic. `not`, `choose` and `format`
 /// have shapes of their own ([`Expression`]).
@@ -1086,7 +1086,8 @@ impl Live {
                         own.join(", ")
                     ),
                     "leave the property out of the item's `live`, or give it on an item of a kind that has it; \
-                     `canvas kinds` lists each kind's live properties",
+                     `canvas kinds <kind>` gives a kind's own live properties, and `canvas kinds live` those every \
+                     kind has",
                 ));
             }
             expression.check().map_err(|failure| Failure {

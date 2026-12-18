@@ -23,9 +23,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
-use symbios_canvas_protocol::{
-    Answer, Call, Change, Code, Failure, Id, Listening, Request, State, socket_path,
-};
+use symbios_canvas_protocol::{Answer, Change, Code, Failure, Id, Request, State, socket_path};
 
 use super::QUIZ_TAKES;
 use super::chord::{self, Named, strings};
@@ -34,11 +32,10 @@ use super::picture::ChordBox;
 use super::theory::{Chord, Key, Note, Quality};
 use super::voicing::Fingering;
 use crate::Env;
-use crate::client::{self, Refusal};
-use crate::commands::{Asks, Output, apply_read, session, whole};
+use crate::client::Refusal;
+use crate::commands::{Asks, Output, apply_read, listening, session, whole};
 use crate::document;
 use crate::kit::helper::{self, Calls, Ended, Helps, Watch};
-use crate::known;
 use crate::words::{Words, refused};
 
 /// The chords asked when none are given.
@@ -1460,6 +1457,8 @@ impl Canvas for Live<'_> {
                 board: self.calls.board().clone(),
                 changes,
                 show: false,
+                // Each question refreshes the board: no history of its own (canvas #73).
+                transient: true,
             })
             .map(drop)
     }
@@ -1537,6 +1536,7 @@ fn start(words: &Words, env: &Env, out: &mut dyn Write) -> Result<Value, Refusal
     let asks = Asks {
         show: true,
         reset_state: true,
+        transient: false,
     };
     let applied =
         apply_read(&socket, session.clone(), board.clone(), document, asks, env)?.into_result()?;
@@ -1582,7 +1582,7 @@ fn start(words: &Words, env: &Env, out: &mut dyn Write) -> Result<Value, Refusal
 fn open_watch(socket: &Path, session: &Id) -> Result<Watch, Refusal> {
     let since = newest(socket, session)?;
     let mut watch = Watch::open(socket, session, since)?;
-    if listening(socket, session)?.is_some_and(|each| each.watches > 1) {
+    if listening(socket, session, false, "a quiz")?.is_some_and(|each| each.watches > 1) {
         watch.close();
         return Err(runs_already(session));
     }
@@ -1604,47 +1604,13 @@ fn runs_already(session: &Id) -> Refusal {
 
 /// The number of `session`'s newest event, from which the quiz's watch starts, so that no older event is answered;
 /// refused when a quiz holds a watch there already, or when the canvas is too old to say. A session whose log the
-/// canvas does not hold yet is touched first, with a peek that reads nothing, so that its newest is known.
+/// canvas does not hold yet is touched first, so that its newest is known ([`listening`]).
 fn newest(socket: &Path, session: &Id) -> Result<u64, Refusal> {
-    let mut found = listening(socket, session)?;
-    if found.is_none() {
-        client::call(
-            socket,
-            &Call::new(
-                Some(session.clone()),
-                Request::Events {
-                    since: 0,
-                    wait_secs: 0,
-                    peek: true,
-                    until: Some(0),
-                },
-            ),
-        )?
-        .into_result()?;
-        found = listening(socket, session)?;
-    }
-    match found {
+    match listening(socket, session, true, "a quiz")? {
         Some(each) if each.watches > 0 => Err(runs_already(session)),
         Some(each) => Ok(each.newest),
         None => Ok(0),
     }
-}
-
-/// How `session` listens, as the status of the canvas on `socket` says, or `None` when its log is not held; refused
-/// by a canvas too old to say.
-fn listening(socket: &Path, session: &Id) -> Result<Option<Listening>, Refusal> {
-    let status = client::call(socket, &Call::new(None, Request::Status))?.into_result()?;
-    client::check_protocol(&status)?;
-    let Some(listening) = status.get("listening") else {
-        return Err(Refusal::Made(Failure::new(
-            Code::OlderCanvas,
-            "the running canvas is older than this command line, and its status does not say which sessions \
-             listen, which a quiz needs",
-            known::restart_hint(),
-        )));
-    };
-    let listening: Vec<Listening> = serde_json::from_value(listening.clone()).unwrap_or_default();
-    Ok(listening.into_iter().find(|each| each.session == *session))
 }
 
 /// The time now, in seconds since the Unix epoch, as an event's `time` counts.

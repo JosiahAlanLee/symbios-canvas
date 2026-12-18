@@ -88,7 +88,7 @@ pub fn refused(place: &str, key: &str, feature: &str) -> Failure {
             "`{place}` is a {key}, and this canvas was built without its `{feature}` feature, so it shows none"
         ),
         "run a canvas built with every feature, as a full build is, or show it another way, such as a model \
-         exported from its engine; `canvas kinds` lists what this canvas shows",
+         exported from its engine; `canvas kinds` says in `lacks` what this canvas was built without",
     )
 }
 

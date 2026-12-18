@@ -208,6 +208,7 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             transitions,
             show,
             reset_state,
+            transient,
             ..
         } => {
             let session = call.require_session()?;
@@ -226,10 +227,13 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
                 tracks: tracks.clone(),
                 transitions: transitions.clone(),
             };
-            let applied =
-                world
-                    .resource_mut::<Boards>()
-                    .apply(session, board, document, *reset_state)?;
+            let applied = world.resource_mut::<Boards>().apply_marked(
+                session,
+                board,
+                document,
+                *reset_state,
+                *transient,
+            )?;
             retab(world, session, board);
             if *show {
                 world.resource_mut::<Tabs>().show(session, board);
@@ -244,6 +248,7 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             board,
             changes,
             show,
+            transient,
         } => {
             let session = call.require_session()?;
             let Some(Kept::Changes(kept)) = kept else {
@@ -252,7 +257,7 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             let looked_at = looked_at(world, session, board);
             let patched = world
                 .resource_mut::<Boards>()
-                .patch(session, board, changes, kept)?;
+                .patch_marked(session, board, changes, kept, *transient)?;
             retab(world, session, board);
             if *show {
                 world.resource_mut::<Tabs>().show(session, board);
@@ -260,14 +265,16 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             }
             Answer::done(patched)
         }
-        Request::ItemPut { board, .. } => {
+        Request::ItemPut {
+            board, transient, ..
+        } => {
             let session = call.require_session()?;
             let Some(Kept::Item(item)) = kept else {
                 return Err(not_kept(call));
             };
             let written = world
                 .resource_mut::<Boards>()
-                .put_item(session, board, *item)?;
+                .put_item_marked(session, board, *item, *transient)?;
             retab(world, session, board);
             Answer::done(written)
         }
@@ -534,7 +541,8 @@ fn retab(world: &mut World, session: &Id, board: &Id) {
 }
 
 /// The canvas's status, with the watches still open, those whose readers have gone dropped first, how each session
-/// whose log the canvas holds listens (canvas #46), and what the window knows of its person (canvas #21).
+/// whose log the canvas holds listens (canvas #46), what the window knows of its person (canvas #21), and the format of
+/// its files with the boards it held back as they loaded (canvas #74).
 fn status(world: &mut World) -> Status {
     let (watchers, listening) = world
         .get_resource_mut::<EventLog>()
@@ -554,6 +562,8 @@ fn status(world: &mut World) -> Status {
         listening,
         window,
         sound: Some(boards.sounds.status()),
+        format: crate::format::FORMAT,
+        held_back: boards.held_back().to_vec(),
     }
 }
 
@@ -611,6 +621,7 @@ mod tests {
         let request = Request::ItemPut {
             board: id(board),
             item,
+            transient: false,
         };
         answer(
             world,
@@ -699,6 +710,9 @@ mod tests {
         assert_eq!(status.app, symbios_canvas_protocol::describe::BUILD);
         assert_eq!(status.protocol, PROTOCOL_VERSION);
         assert_eq!(status.pid, std::process::id());
+        // The format of its files on disk, and no board held back, which `held_back` then leaves out (canvas #74).
+        assert_eq!(status.format, crate::format::FORMAT);
+        assert!(status.held_back.is_empty());
     }
 
     #[test]
@@ -1097,11 +1111,13 @@ mod tests {
                 clocks: Default::default(),
                 tracks: Vec::new(),
                 transitions: Vec::new(),
+                transient: false,
             },
             Request::BoardPatch {
                 board: id("plan"),
                 changes: vec![],
                 show: false,
+                transient: false,
             },
             Request::BoardList { all: false },
             Request::BoardGet {
@@ -1116,6 +1132,7 @@ mod tests {
             Request::ItemPut {
                 board: id("plan"),
                 item,
+                transient: false,
             },
             Request::ItemRemove {
                 board: id("plan"),
@@ -1556,6 +1573,7 @@ mod tests {
                 clocks: Default::default(),
                 tracks: Vec::new(),
                 transitions: Vec::new(),
+                transient: false,
             };
             answer(
                 world,
@@ -1586,6 +1604,7 @@ mod tests {
                 clocks: Default::default(),
                 tracks: Vec::new(),
                 transitions: Vec::new(),
+                transient: false,
             },
         ));
 
@@ -1616,6 +1635,7 @@ mod tests {
                 board: id("plan"),
                 changes,
                 show: false,
+                transient: false,
             };
             answer(
                 world,
@@ -1663,6 +1683,7 @@ mod tests {
                 board: id("plan"),
                 changes: vec![],
                 show: false,
+                transient: false,
             },
         ));
         let board = done(from(
@@ -1888,6 +1909,7 @@ mod tests {
                 clocks: Default::default(),
                 tracks: Vec::new(),
                 transitions: Vec::new(),
+                transient: false,
             };
             answer(
                 world,
@@ -1902,6 +1924,7 @@ mod tests {
                 board: id("plan"),
                 changes,
                 show: true,
+                transient: false,
             };
             answer(
                 world,
@@ -1962,6 +1985,7 @@ mod tests {
             clocks: Default::default(),
             tracks: Vec::new(),
             transitions: Vec::new(),
+            transient: false,
         };
         done(answer(
             &mut world,
@@ -2124,6 +2148,7 @@ mod tests {
             clocks: Default::default(),
             tracks: Vec::new(),
             transitions: Vec::new(),
+            transient: false,
         };
         done(answer(
             &mut world,
@@ -2482,6 +2507,7 @@ mod tests {
             clocks: Default::default(),
             tracks: Vec::new(),
             transitions: Vec::new(),
+            transient: false,
         };
         done(answer(
             &mut world,

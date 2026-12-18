@@ -25,6 +25,7 @@ mod controls;
 mod draw;
 mod events;
 mod feeds;
+mod format;
 mod full;
 mod grown;
 mod heard;
@@ -65,7 +66,6 @@ use symbios_canvas_protocol::{
 use crate::boards::Boards;
 use crate::store::Store;
 use crate::tabs::Tabs;
-use crate::window_state::{Geometry, Remembered};
 
 fn main() -> AppExit {
     let env = |name: &str| std::env::var_os(name);
@@ -89,11 +89,19 @@ fn main() -> AppExit {
         Ok(disk) => disk,
         Err(message) => return refuse(&message),
     };
+    // With the lock taken, and before anything in the directory is read or written: a build never goes on from data
+    // a newer build wrote (canvas #74).
+    if let Err(message) = format::check_dir(&data, "data") {
+        return refuse(&message);
+    }
     // The events' lock too, so that one canvas at a time writes the events of this state directory; none without
-    // one, as the events are then kept in memory only.
-    let events = match state_dir(env)
-        .map(|state| events::EventLog::open(state.join("events"), control::LOCK_WAIT))
-    {
+    // one, as the events are then kept in memory only. Its format is checked once the lock is taken, before anything
+    // in it is touched, as the data's is.
+    let events = match state_dir(env).map(|state| {
+        events::EventLog::open_checked(state.join("events"), control::LOCK_WAIT, || {
+            format::check_dir(&state, "state")
+        })
+    }) {
         Some(Ok(events)) => Some(events),
         Some(Err(message)) => return refuse(&message),
         None => None,
@@ -249,11 +257,8 @@ fn with_window(
     env: impl Fn(&str) -> Option<OsString>,
     store: &Store,
 ) -> Result<control::Waker, String> {
-    let path = state_dir(env).map(|dir| dir.join("window.json"));
-    let geometry = path
-        .as_deref()
-        .and_then(window_state::load)
-        .unwrap_or(Geometry::DEFAULT);
+    let remembered = window_state::remembered(state_dir(env).map(|dir| dir.join("window.json")));
+    let geometry = remembered.geometry;
     // The canvas's store serves the models of its scenes, read before the asset plugin starts (canvas #22).
     views::register_source(app, store);
     app.insert_resource(WinitSettings {
@@ -269,7 +274,7 @@ fn with_window(
             .set(assets()),
     )
     .add_plugins(EguiPlugin::default())
-    .insert_resource(Remembered { path, geometry })
+    .insert_resource(remembered)
     .insert_resource(Frames {
         drawn: 0,
         since: Instant::now(),

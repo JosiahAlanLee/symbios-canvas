@@ -57,18 +57,19 @@ use symbios_canvas_protocol::sound::{
 use symbios_canvas_protocol::track::Target;
 use symbios_canvas_protocol::{
     Action, Board as BoardAnswer, BoardApplied, BoardCreated, BoardList, BoardPatched,
-    BoardRemoved, BoardSummary, By, Change, ClockRead, Code, Failure, HeldContent, HeldItem, Id,
-    ItemRemoved, ItemSet, ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS, MAX_CLOCKS, MAX_KEYS,
-    MAX_NOTES, MAX_STATE_NAMES, MAX_WHENS, Node, NoteList, NotePlace, NoteRemoved, Problem, Span,
-    State, StateRead, StateType, StateValue, StateWritten, Track, Transition, When,
-    board_costs_past, board_scenes_failure, check_label, check_marks_kind, check_note, check_say,
-    check_state_change, check_state_len, past_board_marks,
+    BoardRemoved, BoardSummary, By, Change, ClockRead, Code, Failure, HeldBack, HeldContent,
+    HeldItem, Id, ItemRemoved, ItemSet, ItemWritten, Keys, LayoutWritten, MAX_BOARD_ITEMS,
+    MAX_CLOCKS, MAX_KEYS, MAX_NOTES, MAX_STATE_NAMES, MAX_WHENS, Node, NoteList, NotePlace,
+    NoteRemoved, Problem, Span, State, StateRead, StateType, StateValue, StateWritten, Track,
+    Transition, When, board_costs_past, board_scenes_failure, check_label, check_marks_kind,
+    check_note, check_say, check_state_change, check_state_len, past_board_marks,
 };
 
 use crate::clocks::{Due, LOOK_AHEAD, Run, cues_play_sound, plays_sound};
 use crate::control::Waker;
 use crate::controls::ClockShown;
 use crate::feeds::Feeds;
+use crate::format::{self, FORMAT};
 use crate::notes::{Note, Notes, Spot};
 use crate::persist::{Disk, LAST_NOTE, Saved};
 use crate::sound::{Placing, PlayKey, Sounds};
@@ -86,6 +87,9 @@ pub struct Board {
     pub title: String,
     /// Its latest revision: 1 when it was made, one more with each change.
     pub revision: u64,
+    /// Whether its latest revision is a refresh rather than history (canvas #73): the next revision takes its place on
+    /// disk ([`Boards::keep`]).
+    pub transient: bool,
     /// Its layout; `None` for the default, one column.
     pub layout: Option<Node>,
     /// Its items, in the order they were put.
@@ -197,6 +201,8 @@ impl Board {
     /// The board as its revision on disk holds it.
     fn saved(&self) -> Saved {
         Saved {
+            format: FORMAT,
+            transient: self.transient,
             session: self.session.clone(),
             board: self.id.clone(),
             made: self.made,
@@ -242,6 +248,7 @@ impl From<Saved> for Board {
             made: saved.made,
             title: saved.title,
             revision: saved.revision,
+            transient: saved.transient,
             layout: saved.layout,
             items: saved.items,
             runs: standing(
@@ -290,6 +297,9 @@ pub struct Boards {
     disk: Option<Disk>,
     /// The place in the order of making that the next new board takes.
     next_made: u64,
+    /// The boards held back as they loaded, as a file of each is of a format newer than this build reads (canvas
+    /// #74): each stays on disk as it is, and no board is made anew under its id ([`Boards::create`]).
+    held_back: Vec<HeldBack>,
     /// When values the disk could not keep are tried again, so that a disk that keeps failing is not tried, and
     /// told of in the log, in every frame.
     retry_at: Option<Instant>,
@@ -353,9 +363,11 @@ impl Source {
 impl Boards {
     /// The boards that `disk` keeps, each at its latest revision that reads, with the values of its state that the
     /// disk keeps for the names that revision declares, each of its type; any other name starts from its starting
-    /// value; and with its notes. Every revision made from now on, every value set and every note is kept there.
+    /// value; and with its notes. Every revision made from now on, every value set and every note is kept there. A
+    /// board a file of which is of a newer format is held back ([`Disk::load`]).
     pub fn open(disk: Disk) -> Result<Self, String> {
-        let mut boards: Vec<Board> = disk.load()?.into_iter().map(Board::from).collect();
+        let loaded = disk.load()?;
+        let mut boards: Vec<Board> = loaded.boards.into_iter().map(Board::from).collect();
         for board in &mut boards {
             if let Some(values) = disk.load_values(&board.session, &board.id)? {
                 board.values = keep_or_start(&board.state, &values, false);
@@ -381,6 +393,7 @@ impl Boards {
             boards,
             disk: Some(disk),
             next_made,
+            held_back: loaded.held_back,
             retry_at: None,
             waking: None,
             sounds: Sounds::default(),
@@ -392,6 +405,11 @@ impl Boards {
         &self.boards
     }
 
+    /// The boards held back as they loaded (canvas #74), ordered by session and board.
+    pub fn held_back(&self) -> &[HeldBack] {
+        &self.held_back
+    }
+
     /// Makes the session's board `board` with `title`, or gives the session's board of that id the title. A new
     /// title is a change, and makes a revision; the title it has already changes nothing, so that running the
     /// command twice leaves the board as it was.
@@ -399,7 +417,7 @@ impl Boards {
         if let Some(found) = self.find(session, board) {
             let mut draft = Draft::of(found, board);
             title.clone_into(&mut draft.title);
-            let (revision, _) = self.keep(session, board, draft, false)?;
+            let (revision, _) = self.keep(session, board, draft, false, false)?;
             return Ok(BoardCreated {
                 board: board.clone(),
                 revision,
@@ -420,6 +438,7 @@ impl Boards {
                 tracks: Vec::new(),
                 transitions: Vec::new(),
             },
+            false,
         )?;
         Ok(BoardCreated {
             board: board.clone(),
@@ -428,12 +447,8 @@ impl Boards {
         })
     }
 
-    /// Makes the session's board `board` what a document says: its title, its items in their order, its layout, the
-    /// names of its state with their starting values, and its keys and whens, each checked already
-    /// ([`crate::items::keep_document`]). A board the session does not have is made at revision 1, its values its
-    /// starting values; on one it has, the document replaces all of them, the items it does not name go, and its
-    /// values follow the names it declares ([`keep_or_start`]), each starting again when `reset`. A document the
-    /// board is already makes no revision, and leaves its values as they are, unless `reset`.
+    /// [`Boards::apply_marked`], its revision history, as most tests apply a document.
+    #[cfg(test)]
     pub fn apply(
         &mut self,
         session: &Id,
@@ -441,8 +456,26 @@ impl Boards {
         document: Document,
         reset: bool,
     ) -> Result<BoardApplied, Failure> {
+        self.apply_marked(session, board, document, reset, false)
+    }
+
+    /// Makes the session's board `board` what a document says: its title, its items in their order, its layout, the
+    /// names of its state with their starting values, and its keys and whens, each checked already
+    /// ([`crate::items::keep_document`]). A board the session does not have is made at revision 1, its values its
+    /// starting values; on one it has, the document replaces all of them, the items it does not name go, and its
+    /// values follow the names it declares ([`keep_or_start`]), each starting again when `reset`. A document the
+    /// board is already makes no revision, and leaves its values as they are, unless `reset`. Its revision is a
+    /// refresh rather than history when `transient` (canvas #73, [`Boards::keep`]).
+    pub fn apply_marked(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        document: Document,
+        reset: bool,
+        transient: bool,
+    ) -> Result<BoardApplied, Failure> {
         if self.find(session, board).is_none() {
-            self.create(session, board, document)?;
+            self.create(session, board, document, transient)?;
             return Ok(BoardApplied {
                 board: board.clone(),
                 revision: 1,
@@ -451,7 +484,7 @@ impl Boards {
             });
         }
         let draft = Draft::new(board, document);
-        let (revision, changed) = self.keep(session, board, draft, reset)?;
+        let (revision, changed) = self.keep(session, board, draft, reset, transient)?;
         Ok(BoardApplied {
             board: board.clone(),
             revision,
@@ -460,19 +493,33 @@ impl Boards {
         })
     }
 
-    /// Changes the session's board by a patch's changes, in their order, each meeting the board as those before it
-    /// left it, with what the socket's thread kept of each ([`crate::items::keep_patch`]): together, as one
-    /// revision, or not at all. A patch that leaves the board as it was makes no revision. One with problems changes
-    /// nothing, and fails with every problem found, each at its change ([`Failure::patch`]); each change is checked
-    /// as if those before it had worked, so that a put with a problem is not told again as a problem of a later
-    /// change that names its item. The board's images' marks together, then its expressions together, are checked
-    /// last, as the patch leaves the board ([`Draft::past_marks`], [`Draft::past_cap`]).
+    /// [`Boards::patch_marked`], its revision history, as most tests patch a board.
+    #[cfg(test)]
     pub fn patch(
         &mut self,
         session: &Id,
         board: &Id,
         changes: &[Change],
         kept: Vec<Result<Option<HeldItem>, Failure>>,
+    ) -> Result<BoardPatched, Failure> {
+        self.patch_marked(session, board, changes, kept, false)
+    }
+
+    /// Changes the session's board by a patch's changes, in their order, each meeting the board as those before it
+    /// left it, with what the socket's thread kept of each ([`crate::items::keep_patch`]): together, as one
+    /// revision, or not at all. A patch that leaves the board as it was makes no revision. One with problems changes
+    /// nothing, and fails with every problem found, each at its change ([`Failure::patch`]); each change is checked
+    /// as if those before it had worked, so that a put with a problem is not told again as a problem of a later
+    /// change that names its item. The board's images' marks together, then its expressions together, are checked
+    /// last, as the patch leaves the board ([`Draft::past_marks`], [`Draft::past_cap`]). Its revision is a refresh
+    /// rather than history when `transient` (canvas #73, [`Boards::keep`]).
+    pub fn patch_marked(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        changes: &[Change],
+        kept: Vec<Result<Option<HeldItem>, Failure>>,
+        transient: bool,
     ) -> Result<BoardPatched, Failure> {
         let found = self
             .find(session, board)
@@ -585,7 +632,7 @@ impl Boards {
         if !problems.is_empty() {
             return Err(Failure::patch(problems));
         }
-        let (revision, changed) = self.keep(session, board, draft, false)?;
+        let (revision, changed) = self.keep(session, board, draft, false, transient)?;
         Ok(BoardPatched {
             board: board.clone(),
             revision,
@@ -595,8 +642,32 @@ impl Boards {
 
     /// Makes a board the session does not have, at revision 1, with what it holds, its values its starting values,
     /// and keeps that revision on disk. Its values need no file of their own until they change: a board without one
-    /// starts from its starting values.
-    fn create(&mut self, session: &Id, board: &Id, document: Document) -> Result<(), Failure> {
+    /// starts from its starting values. A board held back as the boards loaded (canvas #74) is not made anew, as its
+    /// directory is a newer build's.
+    fn create(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        document: Document,
+        transient: bool,
+    ) -> Result<(), Failure> {
+        if let Some(held) = self
+            .held_back
+            .iter()
+            .find(|held| held.session == *session && held.board == *board)
+        {
+            return Err(Failure::new(
+                Code::Io,
+                format!(
+                    "board `{board}` is held back: its {} on disk is of format {}, which a newer build wrote, and this \
+                     build, {}, reads format {FORMAT} and older",
+                    held.file,
+                    held.format,
+                    format::BUILD
+                ),
+                "start the build that wrote it, or give this board another id",
+            ));
+        }
         let Document {
             title,
             items,
@@ -614,6 +685,7 @@ impl Boards {
             made: self.next_made,
             title,
             revision: 1,
+            transient,
             layout,
             items,
             runs: standing(&clocks, &state, &BTreeMap::new(), Instant::now()),
@@ -736,16 +808,29 @@ impl Boards {
         }
     }
 
-    /// Puts an item, its content already kept, on the session's board: a new id at the end, and one the board has
-    /// already in its place, which keeps its place in the layout too. A put that changes nothing makes no revision.
-    /// A board that holds [`MAX_BOARD_ITEMS`] takes no new item, but its items can still be replaced, and the item
-    /// must leave the board's images' marks and its expressions within their caps together ([`Draft::past_marks`],
-    /// [`Draft::past_cap`]). It is a patch of one change, `put`.
+    /// [`Boards::put_item_marked`], its revision history, as most tests put an item.
+    #[cfg(test)]
     pub fn put_item(
         &mut self,
         session: &Id,
         board: &Id,
         item: HeldItem,
+    ) -> Result<ItemWritten, Failure> {
+        self.put_item_marked(session, board, item, false)
+    }
+
+    /// Puts an item, its content already kept, on the session's board: a new id at the end, and one the board has
+    /// already in its place, which keeps its place in the layout too. A put that changes nothing makes no revision.
+    /// A board that holds [`MAX_BOARD_ITEMS`] takes no new item, but its items can still be replaced, and the item
+    /// must leave the board's images' marks and its expressions within their caps together ([`Draft::past_marks`],
+    /// [`Draft::past_cap`]). It is a patch of one change, `put`. Its revision is a refresh rather than history when
+    /// `transient` (canvas #73, [`Boards::keep`]).
+    pub fn put_item_marked(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        item: HeldItem,
+        transient: bool,
     ) -> Result<ItemWritten, Failure> {
         let found = self
             .find(session, board)
@@ -772,7 +857,7 @@ impl Boards {
                 past.failure,
             )]));
         }
-        let (revision, _) = self.keep(session, board, draft, false)?;
+        let (revision, _) = self.keep(session, board, draft, false, transient)?;
         Ok(ItemWritten {
             board: board.clone(),
             item: id,
@@ -795,7 +880,7 @@ impl Boards {
             .ok_or_else(|| no_such_board(board))?;
         let mut draft = Draft::of(found, board);
         let removed = draft.remove(item)?;
-        let (revision, _) = self.keep(session, board, draft, false)?;
+        let (revision, _) = self.keep(session, board, draft, false, false)?;
         Ok(ItemRemoved {
             board: board.clone(),
             item: item.clone(),
@@ -822,7 +907,7 @@ impl Boards {
         if let Some((_, _, past)) = draft.past_cap(&[(0, Brought::Layout)]) {
             return Err(past.failure);
         }
-        let (revision, _) = self.keep(session, board, draft, false)?;
+        let (revision, _) = self.keep(session, board, draft, false, false)?;
         Ok(LayoutWritten {
             board: board.clone(),
             revision,
@@ -1778,12 +1863,21 @@ impl Boards {
     /// before the board takes them, as a `state_set`'s are. Answers the board's revision now, and whether the draft
     /// changed it. A draft that stands in for an item ([`Draft::stand_in`]) belongs to a patch with problems, and
     /// never comes here.
+    ///
+    /// A revision kept with `transient` is a refresh rather than history (canvas #73): it keeps its number, and the
+    /// board's next revision, of either kind, takes its place on disk, the refresh deleted once that is kept
+    /// ([`Disk::drop_revision`]), but for the board's first revision, which stays: a revision is written without
+    /// waiting for the disk, so a power cut may take the newest with it, and a board made by a refresh then goes on
+    /// from its first rather than from nothing. So the board's history holds what was authored, and its latest
+    /// revision. A draft without `transient` that changes nothing keeps a refresh it meets as history
+    /// ([`Boards::keep_as_history`]).
     fn keep(
         &mut self,
         session: &Id,
         board: &Id,
         draft: Draft<'_>,
         reset: bool,
+        transient: bool,
     ) -> Result<(u64, bool), Failure> {
         let index = self
             .position(session, board)
@@ -1836,11 +1930,21 @@ impl Boards {
             && transitions == found.transitions
         {
             let revision = found.revision;
-            if values != found.values {
+            let changes_values = values != found.values;
+            // The refresh is kept as history first, so that a disk that cannot keep it leaves the values as they were.
+            if found.transient && !transient {
+                self.keep_as_history(index)?;
+            }
+            if changes_values {
                 self.write_values(index, values)?;
             }
             return Ok((revision, false));
         }
+        // The refresh the new revision takes the place of, deleted once that is kept, unless it is the board's first.
+        let replaced = found
+            .transient
+            .then_some(found.revision)
+            .filter(|revision| *revision > 1);
         let changes_values = values != found.values;
         let now = Instant::now();
         let runs = carried(&found.clocks, &found.runs, &clocks, &values, now);
@@ -1853,6 +1957,7 @@ impl Boards {
             made: found.made,
             title,
             revision: found.revision + 1,
+            transient,
             layout,
             items,
             state,
@@ -1894,6 +1999,9 @@ impl Boards {
                 self.retry_at
                     .get_or_insert_with(|| Instant::now() + RETRY_AFTER);
             }
+            if let Some(replaced) = replaced {
+                disk.drop_revision(&next.session, &next.id, replaced);
+            }
         }
         let revision = next.revision;
         next.notes = std::mem::take(&mut self.boards[index].notes);
@@ -1905,6 +2013,21 @@ impl Boards {
         self.sounds
             .follow_synths((session, board), kept.revision, &kept.items, &kept.values);
         Ok((revision, true))
+    }
+
+    /// Keeps the latest revision of the board at `index`, a refresh, as history (canvas #73): written again without
+    /// the mark, in place of itself, so that the board's next revision no longer takes its place. A disk that cannot
+    /// keep it leaves it a refresh, and fails.
+    fn keep_as_history(&mut self, index: usize) -> Result<(), Failure> {
+        let board = &mut self.boards[index];
+        board.transient = false;
+        if let Some(disk) = &self.disk
+            && let Err(error) = disk.save(&board.saved())
+        {
+            board.transient = true;
+            return Err(not_kept(board, &error));
+        }
+        Ok(())
     }
 
     /// Follows the synths of every board (canvas #65): each board whose revision, or a number its synths name, changed
@@ -3957,6 +4080,186 @@ mod tests {
             .unwrap();
         let changed = boards.find(&id("s1"), &id("old")).unwrap();
         assert_eq!((changed.revision, &changed.keys), (2, &keys));
+    }
+
+    /// The revisions on disk of board `board` of session `s1` under the boards' directory `path`, in order.
+    fn revisions_on_disk(path: &std::path::Path, board: &str) -> Vec<u64> {
+        let mut revisions: Vec<u64> = fs::read_dir(path.join("s1").join(board))
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".json")?.parse().ok()
+            })
+            .collect();
+        revisions.sort_unstable();
+        revisions
+    }
+
+    #[test]
+    fn a_board_refreshed_a_thousand_times_keeps_what_was_authored_and_one_refresh() {
+        let dir = TestDir::new("boards-transient");
+        let path = dir.join("boards");
+        let (s1, chart) = (id("s1"), id("chart"));
+        let refresh = |n: usize| document("Load", vec![held("load", &format!("{n} jobs"))], None);
+        {
+            let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+            boards.apply(&s1, &chart, refresh(0), false).unwrap();
+            boards
+                .patch(
+                    &s1,
+                    &chart,
+                    &[Change::Title("Load, authored".into())],
+                    vec![Ok(None)],
+                )
+                .unwrap();
+            for n in 1..=1000 {
+                let applied = boards
+                    .apply_marked(&s1, &chart, refresh(n), false, true)
+                    .unwrap();
+                assert!(applied.changed);
+            }
+            let board = boards.find(&s1, &chart).unwrap();
+            assert_eq!((board.revision, board.transient), (1002, true));
+            assert_eq!(
+                revisions_on_disk(&path, "chart"),
+                [1, 2, 1002],
+                "each refresh took the place of the one before; the authored change stays"
+            );
+            assert_eq!(
+                boards.get(&s1, &chart, Some(2)).unwrap().title,
+                "Load, authored"
+            );
+            let gone = boards.get(&s1, &chart, Some(500)).unwrap_err();
+            assert_eq!(gone.code, Code::NoSuchRevision, "{gone:?}");
+            // A refresh put as an item, and one patched, take their places too.
+            boards
+                .put_item_marked(&s1, &chart, held("load", "put"), true)
+                .unwrap();
+            boards
+                .patch_marked(
+                    &s1,
+                    &chart,
+                    &[Change::Title("Load, live".into())],
+                    vec![Ok(None)],
+                    true,
+                )
+                .unwrap();
+            assert_eq!(revisions_on_disk(&path, "chart"), [1, 2, 1004]);
+            // An authored call that changes nothing keeps the refresh it meets as history.
+            let board = boards.find(&s1, &chart).unwrap();
+            let same = document(&board.title.clone(), board.items.clone(), None);
+            let applied = boards.apply(&s1, &chart, same, false).unwrap();
+            assert_eq!((applied.revision, applied.changed), (1004, false));
+            assert!(!boards.find(&s1, &chart).unwrap().transient);
+            boards
+                .apply_marked(&s1, &chart, refresh(1001), false, true)
+                .unwrap();
+            assert_eq!(revisions_on_disk(&path, "chart"), [1, 2, 1004, 1005]);
+        }
+        // A refresh read back is one still: the next revision takes its place.
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let board = boards.find(&s1, &chart).unwrap();
+        assert_eq!((board.revision, board.transient), (1005, true));
+        boards
+            .patch(
+                &s1,
+                &chart,
+                &[Change::Title("Load, done".into())],
+                vec![Ok(None)],
+            )
+            .unwrap();
+        assert_eq!(revisions_on_disk(&path, "chart"), [1, 2, 1004, 1006]);
+        assert!(!boards.find(&s1, &chart).unwrap().transient);
+    }
+
+    /// A revision is written without waiting for the disk, so a power cut may leave the newest empty: a board made by
+    /// a refresh keeps its first revision for that, and goes on from it rather than from nothing.
+    #[test]
+    fn a_board_made_by_a_refresh_keeps_its_first_revision_and_goes_on_from_it_after_a_crash() {
+        let dir = TestDir::new("boards-transient-first");
+        let path = dir.join("boards");
+        let (s1, live) = (id("s1"), id("live"));
+        let refresh = |n: usize| document("Load", vec![held("load", &format!("{n} jobs"))], None);
+        {
+            let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+            for n in 0..=10 {
+                boards
+                    .apply_marked(&s1, &live, refresh(n), false, true)
+                    .unwrap();
+            }
+            let board = boards.find(&s1, &live).unwrap();
+            assert_eq!((board.revision, board.transient), (11, true));
+            assert_eq!(
+                revisions_on_disk(&path, "live"),
+                [1, 11],
+                "the first stays, and each later refresh took the place of the one before"
+            );
+        }
+        // The newest as a crash before its bytes reached the disk leaves it.
+        fs::write(path.join("s1").join("live").join("11.json"), b"").unwrap();
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        let board = boards.find(&s1, &live).expect("the board goes on");
+        assert_eq!((board.revision, board.transient), (12, true));
+        assert_eq!(board.items, refresh(0).items, "from its first revision");
+        boards
+            .apply_marked(&s1, &live, refresh(12), false, true)
+            .unwrap();
+        assert_eq!(
+            revisions_on_disk(&path, "live"),
+            [1, 11, 13],
+            "the copy of the first is a refresh, which the next one takes the place of; what does not read stays"
+        );
+    }
+
+    #[test]
+    fn a_board_held_back_is_listed_and_not_made_anew_under_its_id() {
+        let dir = TestDir::new("boards-held-back");
+        let path = dir.join("boards");
+        {
+            let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+            boards.make(&id("s1"), &id("plan"), "The plan").unwrap();
+        }
+        let plan = path.join("s1").join("plan");
+        let mut newer: serde_json::Value =
+            serde_json::from_slice(&fs::read(plan.join("1.json")).unwrap()).unwrap();
+        newer["format"] = (FORMAT + 1).into();
+        newer["revision"] = 2.into();
+        fs::write(plan.join("2.json"), serde_json::to_vec(&newer).unwrap()).unwrap();
+
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+
+        assert_eq!(boards.count(), 0, "the board is not loaded");
+        assert_eq!(
+            boards.held_back(),
+            [HeldBack {
+                session: id("s1"),
+                board: id("plan"),
+                file: "2.json".into(),
+                format: FORMAT + 1,
+            }]
+        );
+        let refused = boards.make(&id("s1"), &id("plan"), "Again").unwrap_err();
+        assert_eq!(refused.code, Code::Io);
+        assert!(
+            refused.message.contains("held back")
+                && refused.message.contains(&format!("format {}", FORMAT + 1)),
+            "{refused:?}"
+        );
+        let applied = boards.apply(
+            &id("s1"),
+            &id("plan"),
+            document("Again", Vec::new(), None),
+            false,
+        );
+        assert_eq!(applied.unwrap_err().code, Code::Io);
+        assert_eq!(
+            revisions_on_disk(&path, "plan"),
+            [1, 2],
+            "its directory is left as it is"
+        );
+        boards
+            .make(&id("s2"), &id("plan"), "Another session's")
+            .unwrap();
     }
 
     #[test]
@@ -7656,7 +7959,7 @@ mod tests {
         let sought: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(
             sought,
-            json!({"session": "s1", "board": "song", "clocks": {"song": 4.0}})
+            json!({"format": 1, "session": "s1", "board": "song", "clocks": {"song": 4.0}})
         );
         // While it only runs, nothing waits to be written, and nothing is.
         fs::remove_file(&file).unwrap();

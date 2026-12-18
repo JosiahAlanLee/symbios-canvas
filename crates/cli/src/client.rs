@@ -448,6 +448,7 @@ pub(crate) mod tests {
                         text: "a".repeat(8 << 20),
                     },
                 },
+                transient: false,
             },
         );
 
@@ -483,6 +484,7 @@ pub(crate) mod tests {
                         text: "\u{1}".repeat(4 << 20),
                     },
                 },
+                transient: false,
             },
         );
 

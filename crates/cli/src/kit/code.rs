@@ -26,10 +26,10 @@ use crate::words::{Takes, Words, id, refused};
 pub const TAKES: Takes = Takes {
     name: "code",
     usage: "canvas code <file> [--lines <a>-<b>] [--mark <n>|<a>-<b>]... [--board <board>] [--title <title>] \
-            [--snapshot <path>] [--session <session>]",
+            [--transient] [--snapshot <path>] [--session <session>]",
     arguments: &["<file>"],
     values: &["lines", "mark", "board", "title", SNAPSHOT, SESSION],
-    flags: &[],
+    flags: &["transient"],
     repeats: &["mark"],
 };
 
@@ -54,7 +54,9 @@ pub const DOES: &str = "show a source file, or the lines --lines a-b of it, on a
                         coloured as, or null; with --snapshot <path>, the board is drawn to that file once it is \
                         applied, as for `board apply`. The view travels once: the same command again sends nothing \
                         and makes no revision. A file the command cannot read as text, a range or a mark outside it, \
-                        and a view past the caps of a code view are `bad_arguments`, and nothing is sent";
+                        and a view past the caps of a code view are `bad_arguments`, and nothing is sent. \
+                        With --transient, the board's revision is a refresh, not history, as `board apply \
+                        --transient` makes it";
 
 /// An example of `canvas code`, as a shell takes it.
 pub const EXAMPLE: &str = "canvas code src/main.rs --lines 10-40 --mark 12 --mark 20-22";

@@ -642,6 +642,7 @@ pub(crate) mod tests {
                     caption: None,
                     content,
                 },
+                transient: false,
             },
         )
     }
@@ -689,6 +690,7 @@ pub(crate) mod tests {
             ]),
             show: false,
             reset_state: true,
+            transient: false,
         });
         let patch = call(Request::BoardPatch {
             board: id("song"),
@@ -697,6 +699,7 @@ pub(crate) mod tests {
                 Some(StateValue::Text("C".into())),
             )]))],
             show: false,
+            transient: false,
         });
         let set = call(Request::StateSet {
             board: id("song"),
@@ -1094,6 +1097,7 @@ pub(crate) mod tests {
             board: Id::new("talk").unwrap(),
             changes: vec![Change::Layout(Some(deck.clone()))],
             show: false,
+            transient: false,
         });
 
         for full in [true, false] {
@@ -1177,6 +1181,7 @@ pub(crate) mod tests {
                 state: symbios_canvas_protocol::State::new(),
                 show: false,
                 reset_state: false,
+                transient: false,
             },
         );
 
@@ -1203,6 +1208,7 @@ pub(crate) mod tests {
                 board: Id::new("plan").unwrap(),
                 changes,
                 show: false,
+                transient: false,
             },
         );
         assert_eq!(
@@ -1344,6 +1350,7 @@ pub(crate) mod tests {
                     state,
                     show: false,
                     reset_state,
+                    transient: false,
                 },
             )
         };
@@ -1434,6 +1441,7 @@ pub(crate) mod tests {
                 state: State::new(),
                 show: false,
                 reset_state: false,
+                transient: false,
             },
         );
         let patch = Call::new(
@@ -1453,6 +1461,7 @@ pub(crate) mod tests {
                     }])),
                 })],
                 show: false,
+                transient: false,
             },
         );
         let unread =

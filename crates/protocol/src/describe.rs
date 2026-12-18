@@ -883,13 +883,29 @@ pub fn transition_fields() -> Vec<FieldInfo> {
     ]
 }
 
-/// What a track or a transition moves (canvas #50): an item of each kind, a layout's node, a pages node, a shape, a
-/// group, and a scene's node and light (canvas #56), each with the properties it takes and their types.
+/// What a track or a transition moves (canvas #50): any item, with the properties every item takes, said once
+/// (canvas #76); an item of each kind, with the properties of its kind beside those; a layout's node, a pages node, a
+/// shape, a group, and a scene's node and light (canvas #56); each with the properties it takes and their types.
 pub fn target_fields() -> Vec<FieldInfo> {
     use crate::track::{On, Takes};
-    let typed = |on: On<'_>| -> String {
+    let kinds = crate::Content::KINDS;
+    // The properties every item takes, each the same for every kind.
+    let common: Vec<&str> = kinds.first().map_or_else(Vec::new, |first| {
+        Takes::properties(On::Item(first))
+            .into_iter()
+            .filter(|property| {
+                kinds.iter().all(|kind| {
+                    Takes::of(On::Item(kind), property).is_some()
+                        && Takes::of(On::Item(kind), property)
+                            == Takes::of(On::Item(first), property)
+                })
+            })
+            .collect()
+    });
+    let typed_but = |on: On<'_>, but: &[&str]| -> String {
         Takes::properties(on)
             .into_iter()
+            .filter(|property| !but.contains(property))
             .filter_map(|property| {
                 let takes = Takes::of(on, property)?;
                 let what = match takes {
@@ -910,20 +926,36 @@ pub fn target_fields() -> Vec<FieldInfo> {
             .collect::<Vec<_>>()
             .join("; ")
     };
-    let mut targets: Vec<FieldInfo> = crate::Content::KINDS
-        .iter()
-        .map(|kind| {
-            field(
-                &format!("item:{kind}"),
-                "object",
-                false,
-                format!(
-                    "an item of the kind `{kind}`, by `item`: {}",
-                    typed(On::Item(kind))
-                ),
-            )
-        })
+    let typed = |on: On<'_>| typed_but(on, &[]);
+    let first = kinds.first().copied().unwrap_or_default();
+    let its_own: Vec<&str> = Takes::properties(On::Item(first))
+        .into_iter()
+        .filter(|property| !common.contains(property))
         .collect();
+    let mut targets = vec![field(
+        "item",
+        "object",
+        false,
+        format!(
+            "any item, by `item`, which takes these and those of its kind, `item:<kind>`: {}",
+            typed_but(On::Item(first), &its_own)
+        ),
+    )];
+    targets.extend(kinds.iter().map(|kind| {
+        let own = typed_but(On::Item(kind), &common);
+        field(
+            &format!("item:{kind}"),
+            "object",
+            false,
+            if own.is_empty() {
+                format!("an item of the kind `{kind}`, by `item`: those of any item, `item`")
+            } else {
+                format!(
+                    "an item of the kind `{kind}`, by `item`: those of any item, `item`, and {own}"
+                )
+            },
+        )
+    }));
     targets.extend([
         field(
             "node",
@@ -1160,6 +1192,13 @@ pub fn apply_fields() -> Vec<FieldInfo> {
             false,
             "whether every value of the board's state starts again from its starting value, rather than keep the \
              value it has",
+        ),
+        field(
+            "transient",
+            "boolean",
+            false,
+            "since 0.1.0: whether the revision is a refresh, not history, as of a board kept live: the board's next \
+             revision takes its place on disk",
         ),
     ]
 }
@@ -3557,7 +3596,8 @@ mod tests {
             "tracks": [{"clock": "song", "item": "intro", "property": "caption", "keys": [[0, "one"], [4, "two"]]}],
             "transitions": [{"item": "intro", "property": "shown", "secs": 0.25}],
             "show": true,
-            "reset_state": true
+            "reset_state": true,
+            "transient": true
         });
         check_fields::<Request>("a board_apply", &full, &["command", "board"], &fields);
     }
@@ -3588,7 +3628,23 @@ mod tests {
         }
         assert_eq!(eases, ["step", "linear", "in", "out", "in_out"]);
         let targets = target_fields();
-        assert_eq!(targets.len(), crate::Content::KINDS.len() + 6);
+        assert_eq!(targets.len(), crate::Content::KINDS.len() + 7);
+        let any = targets.iter().find(|field| field.name == "item").unwrap();
+        assert!(
+            any.means.contains("`shown`, true or false")
+                && any.means.contains("`clip_left`, a number from 0 to 1"),
+            "the properties every item takes are said once: {}",
+            any.means
+        );
+        let text = targets
+            .iter()
+            .find(|field| field.name == "item:text")
+            .unwrap();
+        assert!(
+            text.means.contains("`text`, a string") && !text.means.contains("`shown`"),
+            "{}",
+            text.means
+        );
         let scene = targets
             .iter()
             .find(|field| field.name == "item:scene")
@@ -3622,7 +3678,7 @@ mod tests {
             .find(|field| field.name == "item:draw")
             .unwrap();
         assert!(
-            draw.means.contains("`shown`, true or false"),
+            draw.means.contains("those of any item") && !draw.means.contains("`shown`"),
             "{}",
             draw.means
         );

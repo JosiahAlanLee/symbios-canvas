@@ -13,6 +13,7 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize as _};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+use symbios_canvas_protocol::describe::FieldInfo;
 use symbios_canvas_protocol::draw::MAX_GROUP_DEPTH;
 use symbios_canvas_protocol::{
     Bytes, Cell, Code, Content, ContentHash, Control, Failure, ImageFormat, Kind,
@@ -108,7 +109,11 @@ const NAMED: &str = "; or, with --hash, a content of the kind that the canvas's 
 /// limits. The command line adds to each kind what `canvas item put` reads it from and the options it
 /// takes, joined by the kind's name, so that a kind it has no reading of, as a newer canvas's may be, comes without
 /// them; and to the running canvas's description, what only the command line knows ([`known::known_only_here`]).
-pub fn kinds(described: &Described) -> Value {
+///
+/// What it prints is what `asked` asks for (canvas #76): an index of the kinds, a line each with what each shows, and
+/// the names of the other parts; one kind, or one part, by its name; or everything. A name that is neither is refused,
+/// with where to find the names.
+pub fn kinds(described: &Described, asked: Asked<'_>) -> Result<Value, Failure> {
     let own = "this is what the canvas that came with this command line knows";
     let (description, note) = match described {
         Described::Canvas(canvas) => ((**canvas).clone(), None),
@@ -132,12 +137,27 @@ pub fn kinds(described: &Described) -> Value {
             )),
         ),
     };
+    // The live properties every kind has, said once, under `live`, beside each kind's own (canvas #76).
+    let every: Vec<&FieldInfo> = match description.kinds.split_first() {
+        Some((first, rest)) => first
+            .live
+            .iter()
+            .filter(|property| rest.iter().all(|info| info.live.contains(property)))
+            .collect(),
+        None => Vec::new(),
+    };
     let kinds: Vec<Value> = description
         .kinds
         .iter()
         .map(|info| {
             let own = KINDS.iter().find(|(kind, ..)| *kind == info.kind);
             let mut described = json!(info);
+            described["live"] = info
+                .live
+                .iter()
+                .filter(|property| !every.contains(property))
+                .map(|property| json!(property))
+                .collect();
             if let Some((_, from, own)) = own {
                 let options: Vec<&str> = ["--title", "--caption"]
                     .into_iter()
@@ -173,7 +193,8 @@ pub fn kinds(described: &Described) -> Value {
                   fields, which `canvas events` prints; `actions` the keys of an action a board runs by itself, \
                   `triggers` what runs actions, an item's `do` and a document's `keys` and `when`, `key_names` \
                   the keys a document's `keys` may bind, and `operators` the operators of an expression, which an \
-                  item's `live` and each kind's `live` properties are worked out by; since 0.1.0, `tracks` the \
+                  item's `live` and the live properties are worked out by, `live` those every kind has, said once, \
+                  beside each kind's own in its `live`; since 0.1.0, `tracks` the \
                   fields of a document's track, `transitions` those of its transition, `targets` what each moves \
                   with the properties it takes, and `eases` the eases; `chimes` the kinds of chime the person may turn \
                   on in the window, each with what sets it off; `limits` are its caps by name; `lacks`, \
@@ -188,6 +209,7 @@ pub fn kinds(described: &Described) -> Value {
         "requests": description.requests,
         "item": description.item,
         "kinds": kinds,
+        "live": every,
         "layout": description.layout,
         "apply": description.apply,
         "changes": description.changes,
@@ -205,15 +227,135 @@ pub fn kinds(described: &Described) -> Value {
         "chimes": description.chimes,
         "limits": description.limits,
     });
+    let mut head = json!({
+        "described_by": printed["described_by"],
+        "build": printed["build"],
+        "command_line_build": printed["command_line_build"],
+        "protocol": printed["protocol"],
+    });
     match note {
         None => printed["only_command_line_knows"] = json!(known::known_only_here(&description)),
-        Some(note) => printed["note"] = json!(note),
+        Some(note) => {
+            printed["note"] = json!(note);
+            head["note"] = json!(note);
+        }
     }
     if !description.lacks.is_empty() {
         printed["lacks"] = json!(description.lacks);
+        head["lacks"] = json!(description.lacks);
     }
-    printed
+    match asked {
+        Asked::All => Ok(printed),
+        Asked::Index => {
+            head["about"] = json!(INDEX_ABOUT);
+            head["kinds"] = printed["kinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|kind| json!({"kind": kind["kind"], "shows": kind["shows"]}))
+                .collect();
+            head["parts"] = json!(PARTS.map(|(part, _)| part));
+            if let Some(only) = printed.get("only_command_line_knows") {
+                head["only_command_line_knows"] = only.clone();
+            }
+            Ok(head)
+        }
+        Asked::One(name) => {
+            if let Some(kind) = printed["kinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|kind| kind["kind"] == name)
+            {
+                head["about"] = json!(KIND_ABOUT);
+                head["kind"] = kind.clone();
+                return Ok(head);
+            }
+            let Some((part, about)) = PARTS.iter().find(|(part, _)| *part == name) else {
+                return Err(Failure::new(
+                    Code::BadArguments,
+                    format!("the canvas knows no kind and no part `{name}`"),
+                    "run `canvas kinds` for the kinds and the parts it knows",
+                ));
+            };
+            head["about"] = json!(about);
+            head[*part] = printed[*part].clone();
+            Ok(head)
+        }
+    }
 }
+
+/// What `canvas kinds` prints (canvas #76).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked<'a> {
+    /// The kinds, a line each with what each shows, and the names of the other parts.
+    Index,
+    /// One kind, or one part, by its name.
+    One(&'a str),
+    /// Everything at once.
+    All,
+}
+
+/// What the index of `canvas kinds` says it is.
+const INDEX_ABOUT: &str = "what the canvas knows: the running one's, as it describes itself, or the one's that came \
+                           with this command line when none does, as `described_by` says, with a `note` that says \
+                           why. `kinds` are the kinds an item can be, each with what it shows: `canvas kinds <kind>` \
+                           gives one whole. `parts` are the rest of what it knows, each by `canvas kinds <part>`, and \
+                           `canvas kinds --all` gives everything at once";
+
+/// What `canvas kinds <kind>` says a kind is.
+const KIND_ABOUT: &str = "one kind an item can be: `fields` are the JSON of its content in an `item_put` call, \
+                          `limits` its caps, and `live` the properties an item of the kind may work out from the \
+                          board's state, beside those every kind has, which `canvas kinds live` gives; `from` says what \
+                          the \
+                          command line reads it from, and `options` what `canvas item put` takes for it, which a \
+                          control lacks, as only a document or a patch puts one. A kind or a field is in a canvas from \
+                          the build its `since` names on";
+
+/// The parts of what the canvas knows beside its kinds, each by its name with what it is.
+pub(crate) const PARTS: [(&str, &str); 19] = [
+    ("requests", "the requests the canvas answers"),
+    (
+        "item",
+        "the fields of an item, beside its content, as an `item_put` call carries it",
+    ),
+    (
+        "live",
+        "the live properties every kind has, each an expression of the board's values, said once: each kind's \
+         `live` gives its own",
+    ),
+    ("layout", "the keys of a layout's node"),
+    ("apply", "the fields of a `board_apply` beside its board"),
+    ("changes", "the changes of a `board_patch`"),
+    ("values", "the types of a value of a board's state"),
+    ("event", "the fields every event has"),
+    (
+        "events",
+        "the kinds of event the canvas sends, each with its payload's fields, which `canvas events` prints",
+    ),
+    ("actions", "the keys of an action a board runs by itself"),
+    (
+        "triggers",
+        "what runs actions: an item's `do`, and a document's `keys` and `when`",
+    ),
+    ("key_names", "the keys a document's `keys` may bind"),
+    (
+        "operators",
+        "the operators of an expression, which an item's `live` and each kind's `live` properties are worked out by",
+    ),
+    ("tracks", "the fields of a document's track"),
+    ("transitions", "the fields of a document's transition"),
+    (
+        "targets",
+        "what a track or a transition moves, with the properties each takes: those of any item once, under `item`",
+    ),
+    ("eases", "the eases of a track or a transition"),
+    (
+        "chimes",
+        "the kinds of chime the person may turn on in the window, each with what sets it off",
+    ),
+    ("limits", "the canvas's caps by name"),
+];
 
 /// The bytes of the file at `path`, or of stdin when there is none, and where they came from. Reading stops one byte
 /// past `most`, so that a caller refuses what is too large without reading it all.
@@ -835,8 +977,10 @@ fn check_kind(kind: &str, alt: Option<&str>) -> Result<(), Failure> {
         return Err(Failure::new(
             Code::BadArguments,
             format!("a {kind} is a control, which no file holds"),
-            "give a control its fields in an item's content, in a document (`canvas board apply`) or a patch \
-             (`canvas board patch`); `canvas kinds` lists them",
+            format!(
+                "give a control its fields in an item's content, in a document (`canvas board apply`) or a patch \
+                 (`canvas board patch`); `canvas kinds {kind}` gives its fields"
+            ),
         ));
     }
     if !Content::KINDS.contains(&kind) {
@@ -846,7 +990,7 @@ fn check_kind(kind: &str, alt: Option<&str>) -> Result<(), Failure> {
                 "there is no kind `{kind}`: an item is one of {}",
                 Content::KINDS.join(", ")
             ),
-            "run `canvas kinds` for what each kind shows and takes",
+            "run `canvas kinds` for the kinds, a line each, and `canvas kinds <kind>` for what one takes",
         ));
     }
     if alt.is_some() && kind != "image" {
@@ -1127,8 +1271,8 @@ pub fn load_scene(path: Option<&str>, env: &Env) -> Result<(Content, Vec<NodeFil
 
 /// What a scene's JSON that does not read is told to do.
 const SCENE_HINT: &str = "write it as {\"nodes\": [{\"file\": \"chair.glb\", \"move\": [0, 0, 0]}], \"camera\": \
-                          {\"yaw\": 30, \"pitch\": 20}}, of which only `nodes` is needed; `canvas kinds` lists a \
-                          scene's fields";
+                          {\"yaw\": 30, \"pitch\": 20}}, of which only `nodes` is needed; `canvas kinds scene` \
+                          gives a scene's fields";
 
 /// The content of `kind` made from `bytes`, and checked as the canvas will check it.
 fn content(kind: &str, bytes: Vec<u8>, alt: Option<&str>) -> Result<Content, Failure> {
@@ -1602,7 +1746,7 @@ pub(crate) mod tests {
 
     #[test]
     fn kinds_lists_every_kind_with_its_options() {
-        let listed = kinds(&Described::NoCanvas);
+        let listed = kinds(&Described::NoCanvas, Asked::All).unwrap();
         let names: Vec<&str> = listed["kinds"]
             .as_array()
             .unwrap()
@@ -1638,6 +1782,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn kinds_lists_the_kinds_a_line_each_and_gives_one_kind_or_one_part_whole() {
+        let index = kinds(&Described::NoCanvas, Asked::Index).unwrap();
+        let all = kinds(&Described::NoCanvas, Asked::All).unwrap();
+        let listed = index["kinds"].as_array().unwrap();
+        let names: Vec<&str> = listed
+            .iter()
+            .map(|kind| kind["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, Content::KINDS);
+        assert!(
+            listed
+                .iter()
+                .all(|kind| kind.as_object().unwrap().len() == 2 && kind["shows"].is_string()),
+            "a kind and what it shows, a line each"
+        );
+        assert_eq!(index["note"], all["note"], "said whatever is asked for");
+        for part in index["parts"].as_array().unwrap() {
+            let part = part.as_str().unwrap();
+            let one = kinds(&Described::NoCanvas, Asked::One(part)).unwrap();
+            assert_eq!(one[part], all[part], "{part}");
+            assert!(one["about"].is_string(), "{part}");
+        }
+        let image = kinds(&Described::NoCanvas, Asked::One("image")).unwrap();
+        assert_eq!(image["kind"], all["kinds"][2]);
+        let unknown = kinds(&Described::NoCanvas, Asked::One("picture")).unwrap_err();
+        assert_eq!(unknown.code, Code::BadArguments);
+        assert!(unknown.message.contains("`picture`"), "{}", unknown.message);
+        assert!(unknown.hint.contains("`canvas kinds`"), "{}", unknown.hint);
+    }
+
+    #[test]
     fn kinds_offers_a_content_by_its_hash_only_where_the_canvas_has_the_field() {
         let mut before = describe::description();
         for info in &mut before.kinds {
@@ -1652,8 +1827,8 @@ pub(crate) mod tests {
                 .collect()
         };
 
-        let old = froms(&kinds(&Described::Canvas(Box::new(before))));
-        let own = froms(&kinds(&Described::NoCanvas));
+        let old = froms(&kinds(&Described::Canvas(Box::new(before)), Asked::All).unwrap());
+        let own = froms(&kinds(&Described::NoCanvas, Asked::All).unwrap());
 
         assert_eq!(old.len(), Content::KINDS.len());
         assert!(old.iter().all(|from| !from.contains("--hash")), "{old:?}");

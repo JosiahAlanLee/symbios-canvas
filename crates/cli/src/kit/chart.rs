@@ -39,13 +39,14 @@ pub const TAKES: Takes = Takes {
     name: "chart",
     usage: "canvas chart (<board> | --write <path>) (--file <path> | --stdin) [--kind line|bar|scatter] [--x \
             <column>] [--y <column>]... [--x-label <words>] [--y-label <words>] [--x-unit <unit>] [--y-unit <unit>] \
-            [--zero] [--size <w>x<h>] [--title <title>] [--show] [--snapshot <path>] [--session <session>]",
+            [--zero] [--size <w>x<h>] [--title <title>] [--show] [--transient] [--snapshot <path>] [--session \
+            <session>]",
     arguments: &["[<board>]"],
     values: &[
         "file", "kind", "x", "y", "x-label", "y-label", "x-unit", "y-unit", "size", "title",
         "write", SNAPSHOT, SESSION,
     ],
-    flags: &["stdin", "zero", "show"],
+    flags: &["stdin", "zero", "show", "transient"],
     repeats: &["y"],
 };
 
@@ -96,7 +97,9 @@ pub const DOES: &str = "write a board of one chart of a table's columns, the ite
                         from + (px - left) / width * (to - from), and y = from + (top + height - py) / height * (to - \
                         from). With --write, the answer gives `file`, the file's absolute path, and `chart` without \
                         `item` and `sends`, with `do`, [{\"send\": \"point\"}], the actions to give the item so that \
-                        its clicks reach the agent";
+                        its clicks reach the agent. \
+                        With --transient, the board's revision is a refresh, not history, as `board apply \
+                        --transient` makes it";
 
 /// An example of `canvas chart`, as a shell takes it.
 pub const EXAMPLE: &str =

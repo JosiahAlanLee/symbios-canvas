@@ -242,7 +242,7 @@ struct FileContent {
 /// What every problem of a document that does not read is told to do.
 const UNREAD_HINT: &str = "write the document as JSON: {\"title\": ..., \"items\": [...], \"layout\": ..., \"state\": \
                            {...}, \"keys\": {...}, \"when\": [...], \"clocks\": {...}, \"tracks\": [...], \"transitions\": [...]}, each item as `item_put` carries it, whose content may give \"file\" in place of its \
-                           own field; `canvas help board apply` shows one, and `canvas kinds` lists each kind's fields";
+                           own field; `canvas help board apply` shows one, and `canvas kinds <kind>` gives a kind's fields";
 
 /// What a document's `keys` or `when` that does not read is told to do.
 const KEYS_HINT: &str = "write `keys` as an object of key names, each with a list of actions, such as {\"ArrowRight\": \
@@ -856,11 +856,11 @@ fn unread_doing(what: &str, error: &serde_json::Error) -> Problem {
 /// What a document's track that does not read is told to do.
 const TRACK_HINT: &str = "write each track as {\"clock\": \"<clock>\", \"item\": \"<item>\", \"property\": \"<property>\", \
                           \"keys\": [[<beat>, <value>], ...]}, with \"shape\" for a drawing's shape, or \"node\" in place \
-                          of \"item\", and \"ease\" if it needs one; `canvas kinds` lists the fields in `tracks`";
+                          of \"item\", and \"ease\" if it needs one; `canvas kinds tracks` gives the fields";
 
 /// What a document's transition that does not read is told to do.
 const TRANSITION_HINT: &str = "write each transition as {\"node\": \"<node>\", \"property\": \"page\", \"secs\": \
-                               0.4}, or with \"item\" and \"shown\"; `canvas kinds` lists the fields in `transitions`";
+                               0.4}, or with \"item\" and \"shown\"; `canvas kinds transitions` gives the fields";
 
 /// A document's list `list`, named `what`, each entry read on its own: how many it gives, and those that read, each
 /// with its index; and a problem in `problems` for each that does not, at its place, such as `tracks[2]`, or one at

@@ -32,3 +32,7 @@ Add one as `- YYYY-MM-DD, board <id>: what happened, and the rule it supports or
   given differed in size and subject, so they showed at two sizes, and the board could only say in words that they
   were not comparable. Supports "Before | after under one camera": when the pictures cannot share the size and the
   crop, make them share it before showing them, and when they show different things, say so first.
+- 2026-12-18, board `milestones` (the owner's progress board, session `hub`): rated helpful at revision 49. It draws
+  each milestone as a bar of its closed issues out of all, and under it a line for each issue in work, saying what
+  runs or waits, coloured by whose turn it is (the agent's, the person's, or queued), applied again at each step.
+  Supports "Draw what has a shape": the state of the work reads at a glance, and so does what waits on the person.

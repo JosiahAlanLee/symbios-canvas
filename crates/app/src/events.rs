@@ -19,9 +19,11 @@
 //! most [`MAX_EVENTS_KEPT_BYTES`] of them; the file is written anew, beside its place and moved there, once it holds
 //! twice that, and an `events` page counts in `dropped` the events after its `since` that went unread. A session's log
 //! is read in the frame that first touches the session, up to those caps, and stays in memory until the canvas ends.
+//! Its lines carry no format of their own (canvas #74): the state directory's covers them ([`mod@crate::format`]), and a
+//! session's file of what its agent was given says its own.
 //!
 //! One canvas writes the events of a state directory at a time: it holds the lock beside the events' directory
-//! ([`EventLog::open`]). An event the disk fails to keep is kept in memory, still read and waited for, and the log's
+//! ([`EventLog::open_checked`]). An event the disk fails to keep is kept in memory, still read and waited for, and the log's
 //! file is written anew from memory at a later event; a file that fails to be written anew is tried again after a
 //! pause that grows, up to [`REWRITE_PAUSE_MOST`], so that a full or read-only disk does not cost every frame a
 //! rewrite.
@@ -394,13 +396,26 @@ pub struct Listening {
 }
 
 impl EventLog {
+    /// [`EventLog::open_checked`] with no check of the directory, for tests.
+    #[cfg(test)]
+    pub fn open(dir: PathBuf, wait: Duration) -> Result<Self, String> {
+        Self::open_checked(dir, wait, || Ok(()))
+    }
+
     /// The logs kept in `dir`, one file a session, with the lock beside it, `<dir>.lock`, taken as the boards' is
     /// ([`crate::persist::lock_beside`]): two canvases that wrote one session's log would number its events twice
-    /// over. A lock that another canvas holds is waited for up to `wait`; past that, this canvas is refused. What a
-    /// canvas that stopped while it wrote a log anew left beside it is removed. Nothing is read until a session is
-    /// touched, and the directory is made, private to its owner, when the first event is appended.
-    pub fn open(dir: PathBuf, wait: Duration) -> Result<Self, String> {
+    /// over. A lock that another canvas holds is waited for up to `wait`; past that, this canvas is refused. Once the
+    /// lock is held, and before anything in the directory is read or written, `check` runs, the caller's check of the
+    /// format of the directory the logs are in (canvas #74), and its refusal is this one's. What a canvas that stopped
+    /// while it wrote a log anew left beside it is removed. Nothing is read until a session is touched, and the
+    /// directory is made, private to its owner, when the first event is appended.
+    pub fn open_checked(
+        dir: PathBuf,
+        wait: Duration,
+        check: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Self, String> {
         let lock = crate::persist::lock_beside(&dir, "events", wait)?;
+        check()?;
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 if entry.file_name().to_string_lossy().starts_with(WRITING) {
@@ -1030,9 +1045,11 @@ struct Sent {
     read_at: Option<Instant>,
 }
 
-/// What a session's file of what its agent was given holds: the session, and the ranges of numbers.
+/// What a session's file of what its agent was given holds: its format (canvas #74), the session, and the ranges of
+/// numbers.
 #[derive(Serialize)]
 struct ReadOut<'a> {
+    format: u32,
     session: &'a Id,
     read: &'a Ranges,
 }
@@ -1041,6 +1058,12 @@ struct ReadOut<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadIn {
+    #[serde(
+        rename = "format",
+        default = "crate::format::first",
+        deserialize_with = "crate::format::known"
+    )]
+    _format: u32,
     session: Id,
     read: Vec<[u64; 2]>,
 }
@@ -1112,7 +1135,12 @@ fn make_dir(path: &Path) -> io::Result<()> {
 fn write_read(path: &Path, session: &Id, read: &Ranges) -> io::Result<()> {
     make_dir(path)?;
     let dir = path.parent().unwrap_or(Path::new("."));
-    let json = serde_json::to_vec(&ReadOut { session, read }).map_err(io::Error::other)?;
+    let json = serde_json::to_vec(&ReadOut {
+        format: crate::format::FORMAT,
+        session,
+        read,
+    })
+    .map_err(io::Error::other)?;
     let writing = dir.join(format!(
         "{WRITING}{}-{}",
         process::id(),
@@ -2844,7 +2872,7 @@ mod tests {
         let rewritten = fs::read_to_string(&file).unwrap();
 
         assert_eq!(due, None, "nothing waits once written");
-        assert_eq!(written, r#"{"session":"s1","read":[[3,4]]}"#);
+        assert_eq!(written, r#"{"format":1,"session":"s1","read":[[3,4]]}"#);
         assert_eq!(mode(&file), 0o600);
         assert_eq!(read_back, [[3, 4]]);
         assert_eq!(
@@ -2857,7 +2885,7 @@ mod tests {
             "a file that does not read starts the session with none given"
         );
         assert_eq!(set_aside.len(), 1, "{set_aside:?}");
-        assert_eq!(rewritten, r#"{"session":"s1","read":[[4,4]]}"#);
+        assert_eq!(rewritten, r#"{"format":1,"session":"s1","read":[[4,4]]}"#);
     }
 
     #[test]
@@ -2943,7 +2971,10 @@ mod tests {
         let at_exit = fs::read_to_string(&file).unwrap();
 
         assert_eq!(first, None);
-        assert_eq!(first_written, r#"{"session":"s1","read":[[1,1]]}"#);
+        assert_eq!(
+            first_written,
+            r#"{"format":1,"session":"s1","read":[[1,1]]}"#
+        );
         assert_eq!(
             soon,
             Some(start + READ_SAVE_EVERY),
@@ -2952,9 +2983,12 @@ mod tests {
         assert_eq!(soon_written, first_written);
         assert_eq!(unchanged, Some(start + READ_SAVE_EVERY));
         assert_eq!(later, None);
-        assert_eq!(later_written, r#"{"session":"s1","read":[[1,2]]}"#);
         assert_eq!(
-            at_exit, r#"{"session":"s1","read":[[1,3]]}"#,
+            later_written,
+            r#"{"format":1,"session":"s1","read":[[1,2]]}"#
+        );
+        assert_eq!(
+            at_exit, r#"{"format":1,"session":"s1","read":[[1,3]]}"#,
             "the end passes over the wait"
         );
     }

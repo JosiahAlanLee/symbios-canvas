@@ -592,7 +592,7 @@ fn motion_problems(
 
 /// Keeps each item a patch puts as [`keep`] does, in the patch's order: for a put, its item as the board will hold
 /// it, or the problem the item has, which the board tells at the change with the problems it finds itself
-/// ([`crate::boards::Boards::patch`]); nothing for any other change. A failure that is the canvas's rather than the
+/// ([`crate::boards::Boards::patch_marked`]); nothing for any other change. A failure that is the canvas's rather than the
 /// item's, a store that is full or a disk that fails, ends it, and the call fails with it.
 pub fn keep_patch(
     store: &Store,

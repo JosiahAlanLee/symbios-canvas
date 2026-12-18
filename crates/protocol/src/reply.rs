@@ -45,6 +45,30 @@ pub struct Status {
     /// when a canvas leaves it out.
     #[serde(default)]
     pub sound: Option<SoundStatus>,
+    /// Since 0.1.0 (canvas #74): the format of the files the canvas writes on disk, the newest it reads; 0 when a
+    /// canvas leaves it out.
+    #[serde(default)]
+    pub format: u32,
+    /// Since 0.1.0 (canvas #74): the boards the canvas holds back, as a file of each is of a format newer than it
+    /// reads, which a newer build wrote: each stays on disk as it is, and no board is made anew under its id. Left out
+    /// when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_back: Vec<HeldBack>,
+}
+
+/// A board the canvas holds back (canvas #74), as `status` reports it in `held_back`: a file of the board is of a
+/// format newer than the canvas reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldBack {
+    /// The board's session.
+    pub session: Id,
+    /// The board.
+    pub board: Id,
+    /// The file of a newer format, by its name in the board's directory, such as `7.json` for a revision or
+    /// `state.json` for the values of its state.
+    pub file: String,
+    /// The format that file is of.
+    pub format: u32,
 }
 
 /// The canvas's sound, as `status` reports it in `sound` (canvas #30).
@@ -626,8 +650,16 @@ mod tests {
                         passed_over: 1,
                     }),
                 }),
+                format: 1,
+                held_back: vec![HeldBack {
+                    session: id("s1"),
+                    board: id("chart"),
+                    file: "7.json".into(),
+                    format: 2,
+                }],
             },
             json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5, "watchers": 1, "pid": 4242,
+                    "format": 1, "held_back": [{"session": "s1", "board": "chart", "file": "7.json", "format": 2}],
                     "listening": [
                         {"session": "s1", "watches": 1, "waiting": 0, "read": 42, "newest": 43, "looked": 1_765_400_031.5},
                         {"session": "s2", "watches": 0, "waiting": 0, "read": 0, "newest": 0, "looked": null}
@@ -959,8 +991,28 @@ mod tests {
                 listening: Vec::new(),
                 window: None,
                 sound: None,
+                format: 0,
+                held_back: Vec::new(),
             }
         );
+        // A canvas that holds no board back leaves `held_back` out.
+        let none_held = serde_json::to_value(Status {
+            app: "0.1.0".into(),
+            protocol: 1,
+            uptime_secs: 0,
+            sessions: 0,
+            boards: 0,
+            watchers: 0,
+            pid: 1,
+            listening: Vec::new(),
+            window: None,
+            sound: None,
+            format: 1,
+            held_back: Vec::new(),
+        })
+        .unwrap();
+        assert_eq!(none_held.get("held_back"), None);
+        assert_eq!(none_held["format"], 1);
         // A canvas older than the chimes (canvas #31) leaves them out of its sound.
         let before_chimes = json!({"device": "open", "settings": "allowed"});
         assert_eq!(

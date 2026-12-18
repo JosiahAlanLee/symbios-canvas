@@ -115,7 +115,7 @@ pub fn check(given: &TextureGiven, place: &str) -> Result<(), Failure> {
             Code::BadContent,
             format!("`{place}.config` does not read as a symbios-texture config: {why}"),
             "give `$type`, a generator's name, and any of its fields, as symbios-texture writes them; \
-             `canvas kinds` names where the generators are listed",
+             `canvas kinds scene` gives a texture's fields",
         )
     })
 }

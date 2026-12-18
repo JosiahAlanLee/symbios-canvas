@@ -27,6 +27,16 @@
 //! a board, its values and its notes with it.
 //!
 //! One canvas keeps its boards in a directory at a time: it holds the lock beside it ([`Disk::open`]).
+//!
+//! Every file here says the format it is of (canvas #74, [`mod@crate::format`]), and a file without one is of format 1.
+//! A board a file of which is of a format newer than this build reads, which a newer build wrote, is held back: it is
+//! not loaded, nothing in its directory is touched, and `status` lists it ([`Disk::load`]).
+//!
+//! A revision may be a refresh rather than history (canvas #73, [`Saved::transient`]): the board's next revision takes
+//! its place, and it is deleted once that is kept ([`Disk::drop_revision`]), unless it is the board's first. So a
+//! board refreshed many times holds its authored revisions, its first, and at most one refresh more, its latest. As
+//! a revision is not synced, a power cut can take the latest refresh with it, and the board then goes on from its
+//! last authored revision, or from its first: from older words than the refreshes it lost, but never from nothing.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
@@ -42,10 +52,11 @@ use std::{process, thread};
 use bevy::log::warn;
 use serde::{Deserialize, Serialize};
 use symbios_canvas_protocol::{
-    Clocks, HeldItem, Id, Keys, Node, State, Track, Transition, When, lock_holder,
+    Clocks, HeldBack, HeldItem, Id, Keys, Node, State, Track, Transition, When, lock_holder,
 };
 
 use crate::feeds::{Feed, Feeds};
+use crate::format::{self, FORMAT};
 use crate::notes::{Note, Notes};
 
 /// How the name of a file that is still being written begins. Any found as the boards load is one that a canvas
@@ -105,6 +116,10 @@ const LOCK_POLL: Duration = Duration::from_millis(50);
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Saved {
+    /// The format the revision is of (canvas #74): [`FORMAT`] as it is written, and 1 in a revision of a build before
+    /// the number. One newer than this build reads does not read ([`format::known`]).
+    #[serde(default = "format::first", deserialize_with = "format::known")]
+    pub format: u32,
     /// The session the board belongs to.
     pub session: Id,
     /// The board's id in its session.
@@ -140,11 +155,20 @@ pub struct Saved {
     /// The properties its document eases to a new value as they change; none in a revision of a build before them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transitions: Vec<Transition>,
+    /// Whether the revision is a refresh rather than history (canvas #73): the board's next revision takes its place,
+    /// and it is deleted once that is kept. None is in a revision of a build before it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transient: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The values of a board's state, as its file of values holds them, with whose they are.
 #[derive(Serialize)]
 struct ValuesOut<'a> {
+    format: u32,
     session: &'a Id,
     board: &'a Id,
     values: &'a State,
@@ -154,6 +178,12 @@ struct ValuesOut<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ValuesIn {
+    #[serde(
+        rename = "format",
+        default = "format::first",
+        deserialize_with = "format::known"
+    )]
+    _format: u32,
     session: Id,
     board: Id,
     values: State,
@@ -162,6 +192,7 @@ struct ValuesIn {
 /// A board's notes as their file holds them, with whose they are and the number the next note takes.
 #[derive(Serialize)]
 struct NotesOut<'a> {
+    format: u32,
     session: &'a Id,
     board: &'a Id,
     next: u64,
@@ -172,6 +203,12 @@ struct NotesOut<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NotesIn {
+    #[serde(
+        rename = "format",
+        default = "format::first",
+        deserialize_with = "format::known"
+    )]
+    _format: u32,
     session: Id,
     board: Id,
     next: u64,
@@ -181,6 +218,7 @@ struct NotesIn {
 /// The entries of a board's feeds as their file holds them, with whose they are.
 #[derive(Serialize)]
 struct FeedsOut<'a> {
+    format: u32,
     session: &'a Id,
     board: &'a Id,
     feeds: &'a Feeds,
@@ -190,6 +228,12 @@ struct FeedsOut<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FeedsIn {
+    #[serde(
+        rename = "format",
+        default = "format::first",
+        deserialize_with = "format::known"
+    )]
+    _format: u32,
     session: Id,
     board: Id,
     feeds: Feeds,
@@ -198,6 +242,7 @@ struct FeedsIn {
 /// Where a board's clocks stand, as their file holds them, with whose they are.
 #[derive(Serialize)]
 struct ClocksOut<'a> {
+    format: u32,
     session: &'a Id,
     board: &'a Id,
     clocks: &'a BTreeMap<Id, f64>,
@@ -207,9 +252,38 @@ struct ClocksOut<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClocksIn {
+    #[serde(
+        rename = "format",
+        default = "format::first",
+        deserialize_with = "format::known"
+    )]
+    _format: u32,
     session: Id,
     board: Id,
     clocks: BTreeMap<Id, f64>,
+}
+
+/// The files beside a board's revisions, each of which says its format: one of a newer format holds the board back
+/// ([`Disk::load`]).
+const SIDE_FILES: [&str; 4] = [VALUES, NOTES, FEEDS, CLOCKS];
+
+/// The boards on disk as they load ([`Disk::load`]).
+#[derive(Debug, Default, PartialEq)]
+pub struct Loaded {
+    /// Every board at the latest revision that reads, in the order they were made.
+    pub boards: Vec<Saved>,
+    /// The boards held back, as a file of each is of a format newer than this build reads (canvas #74), ordered by
+    /// session and board.
+    pub held_back: Vec<HeldBack>,
+}
+
+/// Why a revision does not read ([`Disk::read`]).
+#[derive(Debug)]
+enum Unread {
+    /// It is of a format newer than this build reads, which a newer build wrote.
+    Newer(u32),
+    /// It does not read otherwise, as one a full disk cut short.
+    Broken(io::Error),
 }
 
 /// The boards' directory, and the lock that makes this canvas the only one that keeps boards there.
@@ -287,25 +361,28 @@ impl Disk {
         })
     }
 
-    /// Every board at the latest revision that reads, in the order they were made. A revision that does not read,
-    /// such as one a full disk cut short or one a later build wrote, is passed over for the one before it, and the
+    /// Every board at the latest revision that reads, in the order they were made, and the boards held back. A
+    /// revision that does not read, such as one a full disk cut short, is passed over for the one before it, and the
     /// log says so. Its number is not used again: the board goes on with a copy of the revision that reads, numbered
     /// after every revision on disk, so that no number ever names two different boards and nothing there is written
-    /// over. What removals cut short left is deleted.
-    pub fn load(&self) -> Result<Vec<Saved>, String> {
+    /// over. A board is held back instead (canvas #74) when the first of its revisions, from the latest, that does not
+    /// read as broken is of a format newer than this build reads, or when a file beside its revisions is
+    /// ([`SIDE_FILES`]): a newer build wrote it, and the board is not loaded, nothing in its directory is touched, and
+    /// the log says so. What removals cut short left is deleted.
+    pub fn load(&self) -> Result<Loaded, String> {
         let failed =
             |error: io::Error| format!("reading the boards at {}: {error}", self.dir.display());
-        let mut boards = Vec::new();
+        let mut loaded = Loaded::default();
         for (session, session_dir) in ids_in(&self.dir).map_err(failed)? {
             finish_removals(&session_dir);
             for (board, board_dir) in ids_in(&session_dir).map_err(failed)? {
                 let mut revisions = Vec::new();
+                let mut left = Vec::new();
                 for entry in fs::read_dir(&board_dir).map_err(failed)? {
                     let name = entry.map_err(failed)?.file_name();
                     let name = name.to_string_lossy();
                     if name.starts_with(WRITING) {
-                        // INTENTIONAL: best effort; one left again is removed at the next start.
-                        let _ = fs::remove_file(board_dir.join(name.as_ref()));
+                        left.push(board_dir.join(name.as_ref()));
                     } else if let Some(revision) = name
                         .strip_suffix(".json")
                         .and_then(|number| number.parse::<u64>().ok())
@@ -316,15 +393,44 @@ impl Disk {
                 }
                 revisions.sort_unstable_by(|a, b| b.cmp(a));
                 let highest = revisions.first().copied();
-                let latest = revisions
-                    .into_iter()
-                    .find_map(|revision| match self.read(&session, &board, revision) {
-                        Ok(saved) => saved,
-                        Err(error) => {
-                            warn!("board {session}/{board}: revision {revision} does not read, and is passed over: {error}");
-                            None
+                let mut latest = None;
+                let mut newer = None;
+                for revision in revisions {
+                    match self.read_revision(&session, &board, revision) {
+                        Ok(Some(saved)) => {
+                            latest = Some(saved);
+                            break;
                         }
+                        Ok(None) => {}
+                        Err(Unread::Newer(format)) => {
+                            newer = Some((format!("{revision}.json"), format));
+                            break;
+                        }
+                        Err(Unread::Broken(error)) => {
+                            warn!(
+                                "board {session}/{board}: revision {revision} does not read, and is passed over: {error}"
+                            );
+                        }
+                    }
+                }
+                if let Some((file, format)) = newer.or_else(|| side_newer(&board_dir)) {
+                    warn!(
+                        "board {session}/{board} is held back, and left as it is on disk: its {file} is of format \
+                         {format}, which a newer build wrote; this build, {}, reads format {FORMAT} and older",
+                        format::BUILD
+                    );
+                    loaded.held_back.push(HeldBack {
+                        session: session.clone(),
+                        board,
+                        file,
+                        format,
                     });
+                    continue;
+                }
+                for path in left {
+                    // INTENTIONAL: best effort; one left again is removed at the next start.
+                    let _ = fs::remove_file(path);
+                }
                 let Some(mut saved) = latest else {
                     warn!("board {session}/{board} has no revision that reads, and is left out");
                     continue;
@@ -332,6 +438,8 @@ impl Disk {
                 if let Some(highest) = highest.filter(|highest| *highest > saved.revision) {
                     let read = saved.revision;
                     saved.revision = highest + 1;
+                    // Written by this build, so of its format, whatever the one it was read from said.
+                    saved.format = FORMAT;
                     self.save(&saved).map_err(|error| {
                         format!(
                             "board {session}/{board}: keeping its revision {read} again as {}, after the revisions \
@@ -345,11 +453,14 @@ impl Disk {
                         saved.revision
                     );
                 }
-                boards.push(saved);
+                loaded.boards.push(saved);
             }
         }
-        boards.sort_by_key(|saved| saved.made);
-        Ok(boards)
+        loaded.boards.sort_by_key(|saved| saved.made);
+        loaded
+            .held_back
+            .sort_by(|a, b| (&a.session, &a.board).cmp(&(&b.session, &b.board)));
+        Ok(loaded)
     }
 
     /// Writes a board's revision.
@@ -370,25 +481,62 @@ impl Disk {
         written
     }
 
-    /// One revision of a board, or `None` when the board has no such revision.
+    /// Deletes a revision of a board that a later one took the place of, a refresh (canvas #73): best effort, as one
+    /// left is only a revision more, and the log says why it stays.
+    pub fn drop_revision(&self, session: &Id, board: &Id, revision: u64) {
+        let path = self
+            .board_dir(session, board)
+            .join(format!("{revision}.json"));
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => warn!(
+                "board {session}/{board}: revision {revision}, a refresh a later revision took the place of, could \
+                 not be deleted, and stays: {error}"
+            ),
+        }
+    }
+
+    /// One revision of a board, or `None` when the board has no such revision. One of a format newer than this build
+    /// reads does not read, and says so.
     pub fn read(&self, session: &Id, board: &Id, revision: u64) -> io::Result<Option<Saved>> {
+        self.read_revision(session, board, revision)
+            .map_err(|unread| match unread {
+                Unread::Newer(format) => io::Error::other(format::newer(format)),
+                Unread::Broken(error) => error,
+            })
+    }
+
+    /// [`Disk::read`], with why a revision does not read: a format newer than this build reads, told by the format the
+    /// revision says when it does not read as one of this build's, or anything else.
+    fn read_revision(
+        &self,
+        session: &Id,
+        board: &Id,
+        revision: u64,
+    ) -> Result<Option<Saved>, Unread> {
         let path = self
             .board_dir(session, board)
             .join(format!("{revision}.json"));
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+            Err(error) => return Err(Unread::Broken(error)),
         };
-        let saved: Saved = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        let saved: Saved = serde_json::from_slice(&bytes).map_err(|error| {
+            match format::of(&bytes).filter(|format| *format > FORMAT) {
+                Some(format) => Unread::Newer(format),
+                None => Unread::Broken(io::Error::other(error)),
+            }
+        })?;
         if saved.session != *session || saved.board != *board || saved.revision != revision {
-            return Err(io::Error::other(format!(
+            return Err(Unread::Broken(io::Error::other(format!(
                 "{} holds revision {} of {}/{}",
                 path.display(),
                 saved.revision,
                 saved.session,
                 saved.board
-            )));
+            ))));
         }
         Ok(Some(saved))
     }
@@ -410,6 +558,7 @@ impl Disk {
             .mode(0o700)
             .create(&dir)?;
         let json = serde_json::to_vec(&ValuesOut {
+            format: FORMAT,
             session,
             board,
             values,
@@ -490,6 +639,7 @@ impl Disk {
             .mode(0o700)
             .create(&dir)?;
         let json = serde_json::to_vec(&NotesOut {
+            format: FORMAT,
             session,
             board,
             next: notes.next,
@@ -600,6 +750,7 @@ impl Disk {
             .mode(0o700)
             .create(&dir)?;
         let json = serde_json::to_vec(&ClocksOut {
+            format: FORMAT,
             session,
             board,
             clocks,
@@ -687,6 +838,7 @@ impl Disk {
             .mode(0o700)
             .create(&dir)?;
         let json = serde_json::to_vec(&FeedsOut {
+            format: FORMAT,
             session,
             board,
             feeds,
@@ -876,6 +1028,15 @@ fn finish_removals(session_dir: &Path) {
     }
 }
 
+/// The first file beside the revisions in `board_dir` ([`SIDE_FILES`]) of a format newer than this build reads, with
+/// that format, read loosely: one that does not read at all is no newer, and its own load sets it aside.
+fn side_newer(board_dir: &Path) -> Option<(String, u32)> {
+    SIDE_FILES.iter().find_map(|name| {
+        let format = format::of(&fs::read(board_dir.join(name)).ok()?)?;
+        (format > FORMAT).then(|| ((*name).to_owned(), format))
+    })
+}
+
 /// The directories in `dir` whose names are ids, with their paths. Anything else there is not the canvas's, and
 /// is left alone.
 fn ids_in(dir: &Path) -> io::Result<Vec<(Id, PathBuf)>> {
@@ -968,6 +1129,8 @@ mod tests {
 
     fn saved(session: &str, board: &str, made: u64, revision: u64) -> Saved {
         Saved {
+            format: FORMAT,
+            transient: false,
             keys: Default::default(),
             when: Vec::new(),
             session: id(session),
@@ -1029,7 +1192,7 @@ mod tests {
         }
 
         let disk = Disk::open(&boards, Duration::ZERO).unwrap();
-        let loaded = disk.load().unwrap();
+        let loaded = disk.load().unwrap().boards;
 
         assert_eq!(loaded.len(), 1, "state.json is no revision");
         assert_eq!(loaded[0].revision, 1);
@@ -1137,7 +1300,7 @@ mod tests {
             }
         }
         // The board loads as it did, at its revision, and values written from now on are a file of their own.
-        assert_eq!(disk.load().unwrap().len(), 2);
+        assert_eq!(disk.load().unwrap().boards.len(), 2);
         disk.save_values(&id("s1"), &id("plan"), &State::new())
             .unwrap();
         assert_eq!(
@@ -1185,7 +1348,11 @@ mod tests {
 
         let disk = Disk::open(&boards, Duration::ZERO).unwrap();
 
-        assert_eq!(disk.load().unwrap().len(), 1, "notes.json is no revision");
+        assert_eq!(
+            disk.load().unwrap().boards.len(),
+            1,
+            "notes.json is no revision"
+        );
         assert_eq!(disk.load_notes(&s1, &plan).unwrap(), Some(notes.clone()));
         let board_dir = boards.join("s1").join("plan");
         assert_eq!(mode(&board_dir.join(NOTES)), 0o600);
@@ -1250,7 +1417,11 @@ mod tests {
             fs::read_to_string(&aside[0]).unwrap().contains("pinned"),
             "kept as it was"
         );
-        assert_eq!(disk.load().unwrap().len(), 1, "the board loads as it did");
+        assert_eq!(
+            disk.load().unwrap().boards.len(),
+            1,
+            "the board loads as it did"
+        );
     }
 
     #[test]
@@ -1304,7 +1475,7 @@ mod tests {
         }
 
         let disk = Disk::open(&boards, Duration::ZERO).unwrap();
-        let loaded = disk.load().unwrap();
+        let loaded = disk.load().unwrap().boards;
 
         let seen: Vec<(String, u64)> = loaded
             .iter()
@@ -1346,8 +1517,8 @@ mod tests {
         )
         .unwrap();
 
-        let loaded = disk.load().unwrap();
-        let again = disk.load().unwrap();
+        let loaded = disk.load().unwrap().boards;
+        let again = disk.load().unwrap().boards;
 
         let goes_on = Saved {
             revision: 3,
@@ -1372,6 +1543,136 @@ mod tests {
         assert!(plan.join("notes.txt").exists() && plan.join("0.json").exists());
     }
 
+    /// The names of the files in `dir`, with their bytes.
+    fn files_in(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// `saved` as JSON, its `format` set to `format`, or left out for `None`, as a build before the number wrote it.
+    fn of_format(saved: &Saved, format: Option<u32>) -> Vec<u8> {
+        let mut json = serde_json::to_value(saved).unwrap();
+        match format {
+            Some(format) => json["format"] = format.into(),
+            None => {
+                json.as_object_mut().unwrap().remove("format");
+            }
+        }
+        serde_json::to_vec(&json).unwrap()
+    }
+
+    #[test]
+    fn a_board_a_file_of_which_is_of_a_newer_format_is_held_back_and_left_as_it_is() {
+        let dir = TestDir::new("persist-newer");
+        let boards = dir.join("boards");
+        let newer = FORMAT + 1;
+        let disk = Disk::open(&boards, Duration::ZERO).unwrap();
+        // `plan`: its latest revision a newer build's, with a field this build does not know, after one cut short.
+        disk.save(&saved("s1", "plan", 1, 1)).unwrap();
+        disk.save(&saved("s1", "plan", 1, 2)).unwrap();
+        let plan = boards.join("s1").join("plan");
+        let mut later = serde_json::from_slice::<serde_json::Value>(&of_format(
+            &saved("s1", "plan", 1, 3),
+            Some(newer),
+        ))
+        .unwrap();
+        later["moved"] = true.into();
+        fs::write(plan.join("3.json"), serde_json::to_vec(&later).unwrap()).unwrap();
+        fs::write(plan.join("4.json"), b"{\"cut sh").unwrap();
+        fs::write(plan.join(format!("{WRITING}1-5")), b"{").unwrap();
+        // `chart`: its revisions this build's, its values a newer build's.
+        disk.save(&saved("s1", "chart", 2, 1)).unwrap();
+        let chart = boards.join("s1").join("chart");
+        fs::write(
+            chart.join(VALUES),
+            format!(r#"{{"format": {newer}, "session": "s1", "board": "chart", "values": {{}}}}"#),
+        )
+        .unwrap();
+        // `old`: a revision and values as a build before the number wrote them, which read as format 1.
+        let old = saved("s1", "old", 3, 1);
+        fs::create_dir_all(boards.join("s1").join("old")).unwrap();
+        fs::write(
+            boards.join("s1").join("old").join("1.json"),
+            of_format(&old, None),
+        )
+        .unwrap();
+        fs::write(
+            boards.join("s1").join("old").join(VALUES),
+            br#"{"session": "s1", "board": "old", "values": {}}"#,
+        )
+        .unwrap();
+        let plan_before = files_in(&plan);
+        let chart_before = files_in(&chart);
+
+        let loaded = disk.load().unwrap();
+
+        assert_eq!(loaded.boards, [old], "today's files load unchanged");
+        assert_eq!(
+            loaded.held_back,
+            [
+                HeldBack {
+                    session: id("s1"),
+                    board: id("chart"),
+                    file: VALUES.to_owned(),
+                    format: newer,
+                },
+                HeldBack {
+                    session: id("s1"),
+                    board: id("plan"),
+                    file: "3.json".to_owned(),
+                    format: newer,
+                },
+            ],
+            "by session and board"
+        );
+        assert_eq!(
+            files_in(&plan),
+            plan_before,
+            "nothing is written, moved or deleted"
+        );
+        assert_eq!(files_in(&chart), chart_before);
+        let unread = disk
+            .read(&id("s1"), &id("plan"), 3)
+            .unwrap_err()
+            .to_string();
+        assert!(unread.contains(&format!("format {newer}")), "{unread}");
+        assert_eq!(
+            disk.load_values(&id("s1"), &id("old")).unwrap(),
+            Some(State::new())
+        );
+    }
+
+    #[test]
+    fn a_revision_dropped_is_gone_and_one_already_gone_is_no_failure() {
+        let dir = TestDir::new("persist-drop");
+        let disk = Disk::open(&dir.join("boards"), Duration::ZERO).unwrap();
+        let transient = Saved {
+            transient: true,
+            ..saved("s1", "plan", 1, 2)
+        };
+        disk.save(&saved("s1", "plan", 1, 1)).unwrap();
+        disk.save(&transient).unwrap();
+        assert_eq!(
+            disk.read(&id("s1"), &id("plan"), 2).unwrap(),
+            Some(transient),
+            "a refresh says so on disk"
+        );
+
+        disk.drop_revision(&id("s1"), &id("plan"), 2);
+        disk.drop_revision(&id("s1"), &id("plan"), 2);
+
+        assert_eq!(disk.read(&id("s1"), &id("plan"), 2).unwrap(), None);
+        assert!(disk.read(&id("s1"), &id("plan"), 1).unwrap().is_some());
+    }
+
     #[test]
     fn a_removal_cut_short_is_finished_as_the_boards_load_and_a_board_set_aside_is_kept() {
         let dir = TestDir::new("persist-aside");
@@ -1385,7 +1686,7 @@ mod tests {
 
         let aside = disk.set_aside(&id("s1"), &id("notes")).unwrap().unwrap();
         let nothing = disk.set_aside(&id("s1"), &id("missing")).unwrap();
-        let loaded = disk.load().unwrap();
+        let loaded = disk.load().unwrap().boards;
 
         assert_eq!(
             loaded,
@@ -1437,7 +1738,7 @@ mod tests {
         disk.remove(&id("s1"), &id("plan")).unwrap();
         disk.remove(&id("s1"), &id("plan")).unwrap();
 
-        assert_eq!(disk.load().unwrap(), []);
+        assert_eq!(disk.load().unwrap().boards, []);
         assert!(!boards.join("s1").exists());
     }
 
@@ -1467,7 +1768,11 @@ mod tests {
         disk.save_feeds(&s1, &talk, &feeds).unwrap();
         assert_eq!(disk.load_feeds(&s1, &talk).unwrap(), Some(feeds.clone()));
         assert_eq!(mode(&talk_dir.join(FEEDS)), 0o600);
-        assert_eq!(disk.load().unwrap().len(), 1, "feeds.json is no revision");
+        assert_eq!(
+            disk.load().unwrap().boards.len(),
+            1,
+            "feeds.json is no revision"
+        );
         // A field a later build may write: feed `chat` gave 1 to 8, feed `side` 1 to 4, and the key `x y` is no id.
         fs::write(
             talk_dir.join(FEEDS),

@@ -16,10 +16,11 @@ use crate::words::{Takes, Words, id};
 /// What `canvas show` takes.
 pub const TAKES: Takes = Takes {
     name: "show",
-    usage: "canvas show <file>... [--board <board>] [--title <title>] [--snapshot <path>] [--session <session>]",
+    usage: "canvas show <file>... [--board <board>] [--title <title>] [--transient] [--snapshot <path>] [--session \
+            <session>]",
     arguments: &["<file>..."],
     values: &["board", "title", SNAPSHOT, SESSION],
-    flags: &[],
+    flags: &["transient"],
     repeats: &[],
 };
 
@@ -45,7 +46,9 @@ pub const DOES: &str = "put files on a board in one short command, one item each
                         once it is applied and the answer adds `snapshot` too, as for `board apply`. A file is sent \
                         only when the canvas's store lacks it, so the same files again send none and make no \
                         revision; a file with a problem changes nothing: the failure, `bad_document`, lists each \
-                        problem at its file's item";
+                        problem at its file's item. \
+                        With --transient, the board's revision is a refresh, not history, as `board apply \
+                        --transient` makes it";
 
 /// An example of `canvas show`, as a shell takes it.
 pub const EXAMPLE: &str = "canvas show notes.md plot.png";

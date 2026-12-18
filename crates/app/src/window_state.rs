@@ -1,4 +1,5 @@
-//! The window's size and position, remembered between runs in `$XDG_STATE_HOME/symbios-canvas/window.json`.
+//! The window's size and position, remembered between runs in `$XDG_STATE_HOME/symbios-canvas/window.json`, which
+//! says its format (canvas #74, [`mod@crate::format`]): one of a newer format is not used, nor written over.
 //!
 //! Wayland neither tells a client where its window is nor lets it choose, so under Wayland only the size is
 //! remembered, and the compositor places the window.
@@ -68,29 +69,99 @@ impl Geometry {
     }
 }
 
-/// The geometry kept at `path`: `None` when there is none, or when it does not read as one a window can take.
+/// A file of the window's geometry as it is written, with its format.
+#[derive(Serialize)]
+struct GeometryOut {
+    format: u32,
+    #[serde(flatten)]
+    geometry: Geometry,
+}
+
+/// A file of the window's geometry as it is read: one without a format is of the first, and one of a newer format than
+/// this build reads does not read.
+#[derive(Deserialize)]
+struct GeometryIn {
+    #[serde(
+        rename = "format",
+        default = "crate::format::first",
+        deserialize_with = "crate::format::known"
+    )]
+    _format: u32,
+    #[serde(flatten)]
+    geometry: Geometry,
+}
+
+/// The geometry kept at `path`: `None` when there is none, or when it does not read as one a window can take. For
+/// tests: the app reads it with [`remembered`].
+#[cfg(test)]
 pub fn load(path: &Path) -> Option<Geometry> {
+    match read(path) {
+        Read::Geometry(geometry) => Some(geometry),
+        Read::Nothing | Read::Newer => None,
+    }
+}
+
+/// What a file of the window's geometry holds.
+enum Read {
+    /// A geometry a window can take.
+    Geometry(Geometry),
+    /// No file, or none this build can use, which the canvas's end writes anew.
+    Nothing,
+    /// One of a format newer than this build reads, which a newer build wrote: left as it is (canvas #74).
+    Newer,
+}
+
+/// What the file at `path` holds, with the log told why when it holds no geometry a window can take.
+fn read(path: &Path) -> Read {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Read::Nothing,
         Err(error) => {
             warn!(
                 "could not read {}: {error}; the window opens at its default size",
                 path.display()
             );
-            return None;
+            return Read::Nothing;
         }
     };
-    let geometry = serde_json::from_str::<Geometry>(&text)
-        .ok()
-        .and_then(Geometry::sane);
-    if geometry.is_none() {
-        warn!(
-            "{} holds no window size this canvas can use; the window opens at its default size",
-            path.display()
-        );
+    if let Ok(file) = serde_json::from_str::<GeometryIn>(&text)
+        && let Some(geometry) = file.geometry.sane()
+    {
+        return Read::Geometry(geometry);
     }
-    geometry
+    if let Some(format) =
+        crate::format::of(text.as_bytes()).filter(|format| *format > crate::format::FORMAT)
+    {
+        warn!(
+            "{} is of format {format}, which a newer build wrote; this build, {}, reads format {} and older, so the \
+             window opens at its default size, and the file is left as it is",
+            path.display(),
+            crate::format::BUILD,
+            crate::format::FORMAT
+        );
+        return Read::Newer;
+    }
+    warn!(
+        "{} holds no window size this canvas can use; the window opens at its default size",
+        path.display()
+    );
+    Read::Nothing
+}
+
+/// The window's geometry as the file at `path` keeps it, or the default, and where to keep it when the app ends: at
+/// `path`, but for a file of a newer format, which is left as it is.
+pub fn remembered(path: Option<PathBuf>) -> Remembered {
+    match path.as_deref().map(read) {
+        Some(Read::Geometry(geometry)) => Remembered { path, geometry },
+        Some(Read::Newer) => Remembered {
+            path: None,
+            geometry: Geometry::DEFAULT,
+        },
+        Some(Read::Nothing) | None => Remembered {
+            path,
+            geometry: Geometry::DEFAULT,
+        },
+    }
 }
 
 /// Keeps `geometry` at `path`, in a directory only its owner can open, by writing a file beside it and renaming it
@@ -109,16 +180,20 @@ pub fn save(path: &Path, geometry: Geometry) -> io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(&partial)?;
-    file.write_all(serde_json::to_string_pretty(&geometry)?.as_bytes())?;
+    let written = GeometryOut {
+        format: crate::format::FORMAT,
+        geometry,
+    };
+    file.write_all(serde_json::to_string_pretty(&written)?.as_bytes())?;
     file.write_all(b"\n")?;
     drop(file);
     fs::rename(&partial, path)
 }
 
-/// The window's geometry as the person last left it, and where to keep it when the app ends.
+/// The window's geometry as the person last left it, and where to keep it when the app ends ([`remembered`]).
 #[derive(Resource, Debug)]
 pub struct Remembered {
-    /// Where the geometry is kept; `None` without a home.
+    /// Where the geometry is kept; `None` without a home, or where a newer build keeps its own.
     pub path: Option<PathBuf>,
     /// The geometry now.
     pub geometry: Geometry,
@@ -212,8 +287,12 @@ mod tests {
         assert_eq!(load(&path), Some(geometry));
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"position\""), "{text}");
+        assert!(
+            text.contains(&format!("\"format\": {}", crate::format::FORMAT)),
+            "{text}"
+        );
 
-        // A later build's extra key is passed over, and a size without a place reads without one.
+        // A later build's extra key is passed over, and a size without a place, or a format, reads without one.
         fs::write(&path, r#"{"width": 800, "height": 600, "maximized": true}"#).unwrap();
         assert_eq!(
             load(&path),
@@ -224,17 +303,30 @@ mod tests {
             })
         );
 
+        let newer = format!(
+            r#"{{"format": {}, "width": 800, "height": 600}}"#,
+            crate::format::FORMAT + 1
+        );
         for damaged in [
             "",
             "{",
             r#"{"width": 800}"#,
             r#"{"width": 10, "height": 10}"#,
+            &newer,
         ] {
             fs::write(&path, damaged).unwrap();
             assert_eq!(load(&path), None, "{damaged}");
+            // A damaged file is written anew as the app ends; one of a newer format is left as it is.
+            let remembered = remembered(Some(path.clone()));
+            assert_eq!(remembered.geometry, Geometry::DEFAULT, "{damaged}");
+            assert_eq!(remembered.path.is_none(), damaged == newer, "{damaged}");
         }
+        assert_eq!(fs::read_to_string(&path).unwrap(), newer);
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(load(&path), None);
+        let remembered = remembered(Some(path.clone()));
+        assert_eq!(remembered.path, Some(path));
+        assert_eq!(remembered.geometry, Geometry::DEFAULT);
     }
 
     /// The first run on the desktop lost the geometry: the save ran in `Last` before Bevy's exit systems, which

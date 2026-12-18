@@ -1006,7 +1006,7 @@ pub fn read_key(written: &str) -> Result<(bool, bool, &'static str), Failure> {
         None => (false, rest),
     };
     let hint = "name a key as egui does, such as ArrowRight, N, Space, Num1 or F2, with Ctrl+, Shift+ or Ctrl+Shift+ \
-                before it; `canvas kinds` lists every name under `key_names`";
+                before it; `canvas kinds key_names` lists every name";
     match KEY_NAMES.iter().find(|known| **known == name) {
         Some(known) if CANVAS_KEYS.contains(known) => Err(Failure::new(
             Code::BadDocument,

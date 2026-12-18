@@ -66,7 +66,8 @@ pub const DOES: &str = "put a question to the person on a board of its own, whic
                         first answer of this ask by the person: once the board is applied, it reads the session's \
                         events from --since, 0 when not given, and passes over a blank answer, as from Enter in an \
                         empty field; then it adds `answer`: the event as `canvas events` prints it, or null when none \
-                        came in time. The question stays on its board either way, and its answer comes as an event \
+                        came in time, and `next`, the number to read on from with --since: the answer's `seq`, or \
+                        where the reading stopped when none came. The question stays on its board either way, and its answer comes as an event \
                         for `canvas events` too, as the command moves no event on. The events it reads past stay \
                         unread on the person's board, as it reads them as a peek; the answer it prints is read once \
                         more on its own, and so shows as read. To take a question back, remove \

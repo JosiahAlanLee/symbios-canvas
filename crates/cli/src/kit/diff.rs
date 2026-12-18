@@ -29,11 +29,11 @@ use crate::words::{Takes, Words, id, refused};
 /// What `canvas diff` takes.
 pub const TAKES: Takes = Takes {
     name: "diff",
-    usage: "canvas diff <old> <new> [--context <n>] [--board <board>] [--title <title>] [--snapshot <path>] \
-            [--session <session>]",
+    usage: "canvas diff <old> <new> [--context <n>] [--board <board>] [--title <title>] [--transient] [--snapshot \
+            <path>] [--session <session>]",
     arguments: &["<old>", "<new>"],
     values: &["context", "board", "title", SNAPSHOT, SESSION],
-    flags: &[],
+    flags: &["transient"],
     repeats: &[],
 };
 
@@ -58,7 +58,9 @@ pub const DOES: &str = "show what changed from the file <old> to the file <new> 
                         `identical`, byte for byte, and whether the diff is `whole`; with --snapshot <path>, the \
                         board is drawn to that file once it is applied, as for `board apply`. A change of more \
                         than 20000 lines, a diff of more than 20000 lines with its context, or one past the caps \
-                        of a code view, is `bad_arguments`, and nothing is sent";
+                        of a code view, is `bad_arguments`, and nothing is sent. \
+                        With --transient, the board's revision is a refresh, not history, as `board apply \
+                        --transient` makes it";
 
 /// An example of `canvas diff`, as a shell takes it.
 pub const EXAMPLE: &str = "canvas diff before/main.rs src/main.rs --context 5";
