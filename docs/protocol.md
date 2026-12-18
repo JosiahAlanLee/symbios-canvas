@@ -232,7 +232,7 @@ from before `content_part` still takes every content it took before.
 | A snapshot's side, and the side of the page a [stand_in](#stand_in) meets | 16 to 4,096 pixels | `bad_content` |
 | A snapshot's PNG | 16 MiB | `too_large` |
 | A snapshot's moments ([snapshot](#snapshot)); and a strip of them, its frames and their bands together | 16, and 4,096 pixels a side | `too_large` |
-| Everything the canvas's store keeps: each content its boards show or a client put, once, and the whole size of each put in parts under way | 16 GiB | `store_full` |
+| Everything the canvas's store keeps: each content its boards show or a client put, once, and the whole size of each put in parts under way; since 0.1.0 the collector deletes what nothing names ([Keeping boards](#keeping-boards)) | 16 GiB | `store_full` |
 | How long `events` waits | 110 seconds | waits 110 seconds |
 | How long the canvas takes to answer a call, after the wait of an `events` call | 30 seconds | `internal` |
 | The events the canvas keeps of a session: its newest, by count and by the bytes of its log's lines | 10,000, and 8 MiB | the oldest go, counted in a page's `dropped` |
@@ -244,6 +244,7 @@ from before `content_part` still takes every content it took before.
 | A feed's entries: the agent's and the person's together ([Chat](#chat)) | 1,000 | the oldest entry goes |
 | A board's entries over all its feeds, each counted as the JSON it is kept in | 2 MiB | the board's oldest entries go, whichever feed holds them |
 | A `say`: its spans, and the bytes of their words together | 1,000 spans, and 16,384 bytes of words | `too_large` |
+| A `board_list`'s `search` | 1,024 bytes | `too_large` |
 | A line the person sends in a feed's field | 4,096 bytes | the field takes no more |
 | The socket's path | 107 bytes | `bad_arguments` for `CANVAS_SOCKET`, `io` for the runtime directory |
 
@@ -1370,10 +1371,11 @@ it plays under the drawing, and the words of each part on a deck whose page slid
 
 ## Events
 
-An event is something that happened on a board that its session's agent should hear about. This build sends five
+An event is something that happened on a board that its session's agent should hear about. This build sends eight
 kinds: `press`, a button pressed, `send`, a `send` action run ([Actions](#actions)), `note`, a note the person wrote
-([Notes](#notes)), `rating`, the person's Helpful or Not helpful for a board, and `chat`, a line the person sent in a
-feed ([Chat](#chat)):
+([Notes](#notes)), `rating`, the person's Helpful or Not helpful for a board, `chat`, a line the person sent in a
+feed ([Chat](#chat)), and, since 0.1.0, `restored`, `archived` and `removed`, what the person did to a board itself
+in the window ([Keeping boards](#keeping-boards)):
 
 ```json
 {"seq": 42, "time": 1765400000.125, "session": "s1", "board": "song", "by": "person", "kind": "press", "payload": {"item": "play", "label": "Play"}}
@@ -1387,6 +1389,9 @@ feed ([Chat](#chat)):
 {"seq": 47, "time": 1765400020.75, "session": "s1", "board": "review", "by": "person", "kind": "rating", "payload": {"helpful": true, "revision": 3}}
 {"seq": 48, "time": 1765400031.5, "session": "s1", "board": "talk", "by": "person", "kind": "chat", "payload": {"item": "chat", "entry": 2, "text": "Yes, go ahead."}}
 {"seq": 49, "time": 1765400040.0, "session": "s1", "board": "song", "by": "clock", "kind": "send", "payload": {"what": "beat", "values": {"bar": 1}, "clock": "song", "beat": 5}}
+{"seq": 50, "time": 1765400050.0, "session": "s1", "board": "plan", "by": "person", "kind": "restored", "payload": {"from": 3, "revision": 7}}
+{"seq": 51, "time": 1765400060.5, "session": "s1", "board": "old", "by": "person", "kind": "archived", "payload": {}}
+{"seq": 52, "time": 1765400071.25, "session": "s1", "board": "draft", "by": "person", "kind": "removed", "payload": {}}
 ```
 
 | Field | What |
@@ -1406,6 +1411,9 @@ feed ([Chat](#chat)):
 | `chat` | `item`: the feed. `entry`: the entry's number in the feed. `text`: the line the person sent, not blank. |
 | `press` | `item`: the button's item. `label`: the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it. |
 | `send` | `what`: what the action calls it. `values`: each value the action names, with its value as it stood after the actions before it; `{}` for none. One of `item`, `key`, `when` and, since 0.1.0, `clock`, what ran it: `item`, the item whose `do` or link ran it, with `label`, the words the person saw on it, a button's or a field's label or another item's title, when it shows any, or the words of the span of a link clicked, `point`, when a click on an image, a drawing or, since 0.1.0, a 3D view ran it, where it fell, `shape`, since 0.1.0, when a click on a shape of a drawing with an `id` ran it, that id, since 0.1.0 for a click on a 3D view `node`, the id of the innermost node with an `id` round the surface hit, with `at`, the point in that node's space, `normal`, the surface's normal, and `mesh`, the glTF mesh's name of a model's mesh hit ([3D views](#3d-views)), and `link`, since 0.1.0, when a click on a styled text's link ran it, the link's name; `key`, the key as the document binds it; `when`, the value whose change the `when` follows; `clock`, the clock whose cue ran it, with `beat`, the cue's beat: its `at`, or the position of its `every` that the clock passed. |
+| `restored` | Since 0.1.0: `from`, the revision of the board's history the person restored; `revision`, the board's new revision, which holds that revision's document ([Keeping boards](#keeping-boards)). |
+| `archived` | Since 0.1.0: none. The person archived the board: it has no tab, and keeps everything. |
+| `removed` | Since 0.1.0: none. The person deleted the board, as [board_remove](#board_remove) removes one. |
 
 A `send` that a click on an image item ran carries `point`, `[x, y]`: the pixel of the stored image the click's press
 fell on, wherever near it the button is let go, from its top left, each a whole number from 0 to the image's width or
@@ -1432,7 +1440,10 @@ a note a [stand_in](#stand_in) step writes; an agent's own note, and a note remo
 each time the person picks Helpful or Not helpful for the board in front ([Notes](#notes)), and for a `rate` step of a
 [stand_in](#stand_in), by `stand_in`. It sends `chat` each time the person sends a line in a feed's field, once it is
 the feed's entry, by `person`, or by `stand_in` for a `chat` step; an agent's own line, which [say](#say) adds, is no
-event, and only the field makes one ([Chat](#chat)). A question an agent puts with `canvas ask` is a board like any
+event, and only the field makes one ([Chat](#chat)). Since 0.1.0 it sends `restored`, `archived` and `removed`, by
+`person`, each time the person restores a revision of a board, archives a board or deletes one in the window, once the
+change is kept; a pin, a board archived for being left unused, and one brought back are no event
+([Keeping boards](#keeping-boards)). A question an agent puts with `canvas ask` is a board like any
 other, and its answer is the `send` its `do` records, with `what` `answer`, and among its values `asked`, the token of
 the ask it answers, which tells it from an answer to an earlier ask of the board. The person may change the answer: each
 change is another `send` with the same `asked`. [describe](#describe) lists the kinds a canvas sends, each with its
@@ -1621,6 +1632,57 @@ The person's words are theirs, and reach the agent as `chat` events, never as an
 entry is no event: it marks the board's tab, as an agent's note does, without bringing it to the front, and it wakes
 the window to draw it.
 
+## Keeping boards
+
+Since 0.1.0 (canvas #32, #33), the person keeps boards in the window, from a tab's menu, which a right click opens:
+
+- **Pin** keeps the board from being archived for being left unused; its tab shows a pin. A pin is no event.
+- **History** opens a band over the page with a slider over the board's history: the revisions its agent authored that
+  the disk keeps, oldest first, and its latest last, a refresh or not; a refresh that a crash left shows among them
+  until the collector deletes it. A past revision shows in place of the board, to
+  look at: its controls are drawn disabled, its values are the board's own for the names the revision declares and
+  the starting values for the others, and no clock moves on it. **Restore** applies that revision's document as the
+  board's next revision, as [board_apply](#board_apply) applies one without `reset_state`: the values are kept, the
+  revision is history, and the agent hears a `restored` event by `person` ([Events](#events)). The revision restored
+  stays in the history, and so does the one it replaced, unless that was a refresh, which goes as any refresh does
+  once a revision takes its place. This is the one way the person changes what a board is; everything else the person
+  does is state, events and notes.
+- **Archive** puts the board away. Its tab goes, its clocks pause, its sounds stop and none plays on it until it is
+  brought back, whatever the settings allow; it keeps its revisions, values, notes and feeds, [board_list](#board_list) says `"archived": true`, and the agent
+  hears an `archived` event. An agent's change to an archived board is taken and opens no tab. The "Boards" menu at the
+  right of the tab bar lists the archived boards, and brings one back with its tab in front, as do
+  [board_show](#board_show), and an apply or a patch with `show`; a board brought back is no event.
+- **Delete** asks for the person's yes in a band over the page, and then removes the board, as
+  [board_remove](#board_remove) does; the agent hears a `removed` event.
+
+The "Boards" menu sets as well how long an unpinned board may be left unused before the canvas archives it: never, as
+it is until the person picks a time, a day, a week or a month. The canvas keeps the choice in its settings file, the
+one that allows sound ([Sound](#sound)), as `archive_after_days`, a whole number of days from 1 to 3,650; any other
+value, or none, is never. A board is in use while it is in front in the window, and when it gets a new revision; the
+canvas looks for boards left unused at most once a minute, as its window draws, and a board archived so is no event.
+A canvas without a window archives none.
+
+The canvas keeps its disk bounded with a collector, a thread of its own that runs ten minutes after the canvas starts
+and then every hour, off every frame:
+
+1. Each board keeps its first revision, its latest, and the newest 100 its agent authored. Older authored revisions
+   go, and so do refreshes a later revision took the place of that a crash left. A board with a revision that does not
+   read, or with a file of a newer format, is left as it is. A revision cut short that a board went on past, as after
+   a power cut, is set aside in the board's directory as the canvas loads, under a name that begins with `.unread-`.
+2. Each content of the store that no file under the boards' directory names, and that nobody put, asked about with
+   [content_has](#content_has), read or used within the last hour, is deleted. Every file counts: revisions, values,
+   notes, feeds, and what the canvas set aside for the person to look into. A content named so that is a model keeps
+   what it names in turn, the buffers and images beside a glTF and those a GLB's JSON names. So a client has an hour
+   from its [content_put](#content_put), or from a [content_has](#content_has) that found the content, to name it on a
+   board, and the hour holds when the canvas starts again in between.
+3. A file the collector cannot read as it reads them holds the second step up: a board's revision that is not JSON,
+   any file of a newer format than the canvas reads, or one it may not read. No content is deleted while one stands,
+   and [status](#status) names each, with why, in `store`'s `collected`, until it is moved away or can be read. A
+   board that moves as the collector reads, as one removed does, keeps that pass from deleting any content.
+
+[status](#status) says what the last pass did. A board's notes, values and feeds are never collected: they go with
+the board.
+
 ## Every request
 
 Each example is a call and its answer. The command line's own commands are in its `canvas help`.
@@ -1667,6 +1729,15 @@ Since 0.1.0, `sound` says how the canvas's sound stands ([Sound](#sound)); a can
 | `settings` | What the settings file allows: `allowed`, every board, or `board by board`, the boards the person allowed sound on. |
 | `chimes` | Since 0.1.0 (canvas #31): the chimes ([Sound](#sound)), as `{"on": [...], "played": ..., "passed_over": ...}`: `on`, the kinds the person turned on, in the order `board`, `show`, `chat`, `[]` until they do; `played`, how many chimes agents' requests set off played since the canvas started; and `passed_over`, how many of kinds turned on were passed over since then. A canvas older than the field leaves it out. |
 
+Since 0.1.0 (canvas #33), `store` says how the canvas's store stands ([Keeping boards](#keeping-boards)); a canvas
+older than the field leaves it out.
+
+| Field | What |
+| --- | --- |
+| `bytes` | How many bytes the store's contents take. |
+| `cap` | The most they may take, 16 GiB ([Content and limits](#content-and-limits)). |
+| `collected` | What the collector's last pass did, left out before its first: `at`, when it ended, in seconds since the Unix epoch; `revisions`, how many revisions it deleted; `contents` and `bytes`, how many contents it deleted and how many bytes they took; and `held_up`, left out when empty, each file that held the collecting of contents up, with why. |
+
 Since 0.1.0 (canvas #74), `format` is the format of the files the canvas writes on disk, the newest it reads; a
 canvas older than the field leaves it out, which reads as 0. Each file says its format, and so do the data and the
 state directories, each in `format.json`; a file without one is of format 1. A canvas never goes on from what a newer
@@ -1678,7 +1749,7 @@ list, and no board is made anew under its id: such a call is `io`, which names t
 
 ```json
 {"protocol": 1, "request": {"command": "status"}}
-{"ok": true, "result": {"app": "0.1.0", "protocol": 1, "uptime_secs": 5400, "sessions": 2, "boards": 3, "watchers": 1, "pid": 31337, "format": 1, "listening": [{"session": "s1", "watches": 1, "waiting": 0, "read": 42, "newest": 43, "looked": 1765400031.5}, {"session": "s2", "watches": 0, "waiting": 0, "read": 0, "newest": 0, "looked": null}], "window": {"focused": false, "visible": null, "last_input": 1765400020.25, "front": {"session": "s1", "board": "plan"}, "full": null}, "sound": {"device": "closed", "settings": "board by board", "chimes": {"on": ["show", "chat"], "played": 4, "passed_over": 9}}}}
+{"ok": true, "result": {"app": "0.1.0", "protocol": 1, "uptime_secs": 5400, "sessions": 2, "boards": 3, "watchers": 1, "pid": 31337, "format": 1, "listening": [{"session": "s1", "watches": 1, "waiting": 0, "read": 42, "newest": 43, "looked": 1765400031.5}, {"session": "s2", "watches": 0, "waiting": 0, "read": 0, "newest": 0, "looked": null}], "window": {"focused": false, "visible": null, "last_input": 1765400020.25, "front": {"session": "s1", "board": "plan"}, "full": null}, "sound": {"device": "closed", "settings": "board by board", "chimes": {"on": ["show", "chat"], "played": 4, "passed_over": 9}}, "store": {"bytes": 2200000, "cap": 17179869184, "collected": {"at": 1765399500.75, "revisions": 12, "contents": 3, "bytes": 40960}}}}
 ```
 
 ### stop
@@ -1703,7 +1774,7 @@ what runs actions (`triggers`), the names of the keys a board may bind (`key_nam
 (`tracks`) and of a transition (`transitions`), what each target of one takes (`targets`: what any item takes said once,
 under `item`, and each kind's own under `item:<kind>`) and their eases (`eases`)
 ([Tracks and transitions](#tracks-and-transitions)), and the fields of a [snapshot](#snapshot)'s moment (`moments`),
-since 0.1.0 the kinds of chime, each with what sets it off (`chimes`, [Sound](#sound)), and its limits by name, in
+since 0.1.0 the fields a snapshot carries beside `command` and `board` (`snapshot`), since 0.1.0 the kinds of chime, each with what sets it off (`chimes`, [Sound](#sound)), and its limits by name, in
 bytes, pixels, counts and seconds. It needs no session. A request the protocol has that a build does not answer yet is
 left out of `requests`, and so is [stand_in](#stand_in) by a canvas with a window, as only a canvas started for tests
 answers it; this page shows a canvas that answers them all. A client reads a description of another build leniently: it
@@ -1714,7 +1785,7 @@ canvas whose limits lack it is too old for it. The answer, shortened here to one
 
 ```json
 {"protocol": 1, "request": {"command": "describe"}}
-{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "clock", "content_put", "content_part", "content_has", "snapshot", "events", "watch", "note_add", "note_list", "note_remove", "say", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"], "live": [{"name": "shown", "type": "expression", "required": false, "means": "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in cannot reach it", "since": "0.1.0"}, {"name": "title", "type": "expression", "required": false, "means": "text: the heading above the item, in place of its `title`", "since": "0.1.0"}, {"name": "caption", "type": "expression", "required": false, "means": "text: the line below the item, in place of its `caption`", "since": "0.1.0"}, {"name": "mark", "type": "expression", "required": false, "means": "true or false: whether the item is framed for the person to see, in place of its `mark`; one that gives no value frames nothing", "since": "0.1.0"}, {"name": "text", "type": "expression", "required": false, "means": "text: what the item shows, in place of its content's text", "since": "0.1.0"}, {"name": "clip_left", "type": "expression", "required": false, "means": "a number: the left edge the item is drawn within, a fraction of its box, the box a mark frames, from its left, 0 when it gives none; outside 0 to 1 it counts as the nearer end, a left edge at or past the right one, or a top at or past the bottom, draws nothing, and nothing outside the edges takes the pointer", "since": "0.1.0"}, {"name": "clip_top", "type": "expression", "required": false, "means": "a number: the top edge it is drawn within, a fraction of its box from its top, 0 when it gives none; as `clip_left`", "since": "0.1.0"}, {"name": "clip_right", "type": "expression", "required": false, "means": "a number: the right edge it is drawn within, a fraction of its box from its left, 1 when it gives none; as `clip_left`", "since": "0.1.0"}, {"name": "clip_bottom", "type": "expression", "required": false, "means": "a number: the bottom edge it is drawn within, a fraction of its box from its top, 1 when it gives none; as `clip_left`", "since": "0.1.0"}]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type, or an expression that gives one, computed from the values as they stand after the actions before it; an action has exactly one of `set`, `toggle`, `step`, `send`, `clock` and `sound`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view, a drawing or a 3D view, whose click picks a point of its scene; a button with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that names one of its item's `links` runs that link's actions in its place, and a click on a 3D view's node that gives `do`, or on what the node holds, the `do` of the innermost such node round the surface hit", "since": "0.1.0"}], "key_names": ["ArrowDown"], "operators": [{"name": "value", "type": "id", "required": false, "means": "a value of the board's state, by its name, which the state declares: of its type", "since": "0.1.0"}], "tracks": [{"name": "clock", "type": "id", "required": true, "means": "the clock whose position the track follows, as its loop wraps it, which the document declares", "since": "0.1.0"}], "transitions": [{"name": "item", "type": "id", "required": false, "means": "the item whose `shown` it fades; a transition names `item` or `node`", "since": "0.1.0"}], "targets": [{"name": "item", "type": "object", "required": false, "means": "any item, by `item`, which takes these and those of its kind, `item:<kind>`: `shown`, true or false; `title`, a string of at most 4,096 bytes; `caption`, a string of at most 4,096 bytes; `mark`, true or false; `clip_left`, a number from 0 to 1; `clip_top`, a number from 0 to 1; `clip_right`, a number from 0 to 1; `clip_bottom`, a number from 0 to 1", "since": "0.1.0"}], "eases": [{"name": "step", "type": "string", "required": false, "means": "the key's value holds until the next key; a track's only, and always for true or false and strings", "since": "0.1.0"}], "moments": [{"name": "clocks", "type": "object", "required": false, "means": "positions in beats by the name of a clock the board's document declares, each within 1,000,000 either side of 0, taken as a seek takes one: a loop wraps it, and one below 0 is a count-in; a clock left out stands where it stands now, playing or not", "since": "0.1.0"}], "chimes": [{"name": "board", "type": "string", "required": false, "means": "\"A new board\": an agent's request made a board its session did not have: a `board_new` that answers `created`, or a `board_apply` that makes one; off until the person turns it on in the window's \"Chimes\" menu, and passed over while the person types in the canvas, for the board in front of the window that has the focus, and within two seconds of the last chime", "since": "0.1.0"}], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "beats": 1000000, "board_expression_nodes": 4096, "board_items": 1000, "board_marks": 1000, "board_scenes": 16, "board_shadowed_lamps": 8, "board_track_keys": 10000, "board_triangles": 20000000, "chat_line_bytes": 4096, "clocks": 16, "code_lines": 20000, "content_bytes": 16777216, "cues": 256, "cues_a_frame": 32, "draw_points": 100000, "draw_shapes": 10000, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "expression_depth": 16, "expression_nodes": 256, "feed_entries": 1000, "feeds_bytes": 2097152, "group_depth": 16, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "links": 100, "marks": 100, "model_triangles": 2000000, "note_bytes": 4096, "notes": 200, "open_puts": 4, "page_points": 10000, "part_idle_secs": 600, "parted_bytes": 268435456, "patch_changes": 1000, "say_bytes": 16384, "say_spans": 1000, "scene_lamps": 64, "scene_models": 64, "scene_nodes": 1000, "scene_shadowed_lamps": 4, "scene_suns": 10, "scene_triangles": 10000000, "shape_points": 4096, "small_line_bytes": 1048576, "snapshot_moments": 16, "sound_secs": 86400, "sounds": 32, "spans": 250000, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 17179869184, "table_cells": 250000, "table_columns": 1000, "tempo": 1000, "track_keys": 1000, "tracks": 256, "transition_secs": 10, "transitions": 256, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
+{"ok": true, "result": {"build": "0.1.0", "protocol": 1, "requests": ["status", "stop", "describe", "board_new", "board_apply", "board_patch", "board_list", "board_get", "board_remove", "board_show", "item_put", "item_remove", "layout_set", "state_get", "state_set", "clock", "content_put", "content_part", "content_has", "snapshot", "events", "watch", "note_add", "note_list", "note_remove", "say", "stand_in"], "item": [{"name": "title", "type": "string", "required": false, "means": "a heading shown above the item, at most 4,096 bytes", "since": "0.1.0"}], "kinds": [{"kind": "text", "shows": "the text as written, in a fixed-width font; a very long text shows its beginning", "since": "0.1.0", "fields": [{"name": "text", "type": "string", "required": true, "means": "the text; or `hash` in its place", "since": "0.1.0"}, {"name": "hash", "type": "hash", "required": false, "means": "in place of `text`: the hash of a UTF-8 text the canvas's store holds, as `content_put` answers it, so that the content travels once", "since": "0.1.0"}], "limits": ["at most 16 MiB of UTF-8", "the whole call that carries it at most 23,418,200 bytes, an `item_put`, or a `board_apply` or `board_patch` with all else it carries, in which JSON writes each line end, tab, quote and backslash of the text in two bytes and each other control character in six"], "live": [{"name": "shown", "type": "expression", "required": false, "means": "true or false: whether the item is drawn; one not drawn takes no room, and the stand-in cannot reach it", "since": "0.1.0"}, {"name": "title", "type": "expression", "required": false, "means": "text: the heading above the item, in place of its `title`", "since": "0.1.0"}, {"name": "caption", "type": "expression", "required": false, "means": "text: the line below the item, in place of its `caption`", "since": "0.1.0"}, {"name": "mark", "type": "expression", "required": false, "means": "true or false: whether the item is framed for the person to see, in place of its `mark`; one that gives no value frames nothing", "since": "0.1.0"}, {"name": "text", "type": "expression", "required": false, "means": "text: what the item shows, in place of its content's text", "since": "0.1.0"}, {"name": "clip_left", "type": "expression", "required": false, "means": "a number: the left edge the item is drawn within, a fraction of its box, the box a mark frames, from its left, 0 when it gives none; outside 0 to 1 it counts as the nearer end, a left edge at or past the right one, or a top at or past the bottom, draws nothing, and nothing outside the edges takes the pointer", "since": "0.1.0"}, {"name": "clip_top", "type": "expression", "required": false, "means": "a number: the top edge it is drawn within, a fraction of its box from its top, 0 when it gives none; as `clip_left`", "since": "0.1.0"}, {"name": "clip_right", "type": "expression", "required": false, "means": "a number: the right edge it is drawn within, a fraction of its box from its left, 1 when it gives none; as `clip_left`", "since": "0.1.0"}, {"name": "clip_bottom", "type": "expression", "required": false, "means": "a number: the bottom edge it is drawn within, a fraction of its box from its top, 1 when it gives none; as `clip_left`", "since": "0.1.0"}]}], "layout": [{"name": "item", "type": "id", "required": false, "means": "an item of the board, placed here; a node has exactly one of `row`, `column`, `item`, `pages`, `scroll` and `layers`", "since": "0.1.0"}], "apply": [{"name": "reset_state", "type": "boolean", "required": false, "means": "whether every value of the board's state starts again from its starting value, rather than keep the value it has", "since": "0.1.0"}], "changes": [{"name": "title", "type": "string", "required": false, "means": "the title on the board's tab", "since": "0.1.0"}], "values": [{"name": "bool", "type": "boolean", "required": false, "means": "true or false", "since": "0.1.0"}], "event": [{"name": "time", "type": "number", "required": true, "means": "when it happened, in seconds since the Unix epoch, to the millisecond", "since": "0.1.0"}], "events": [{"kind": "press", "means": "a button without `do` was pressed; each press is one, and its count goes up in the board's state as well", "since": "0.1.0", "payload": [{"name": "item", "type": "id", "required": true, "means": "the button's item", "since": "0.1.0"}, {"name": "label", "type": "string", "required": true, "means": "the button's label as it was drawn: its live `label`'s when it has one, or as the board's document gives it", "since": "0.1.0"}]}], "steps": [{"name": "by", "type": "number[]", "required": true, "means": "with `scroll`: [dx, dy], how far the region's content moves, in points, each from -100,000 to 100,000: a positive dy brings what is further down into sight; every region scrolls up and down only, so dx moves nothing yet", "since": "0.1.0"}], "actions": [{"name": "set", "type": "object", "required": false, "means": "values of the board's state, 1 to 32, each a name with the value it is set to, a number, true or false, or a string of the name's type, or an expression that gives one, computed from the values as they stand after the actions before it; an action has exactly one of `set`, `toggle`, `step`, `send`, `clock` and `sound`", "since": "0.1.0"}], "triggers": [{"name": "do", "type": "action[]", "required": false, "means": "an item's: run as the person presses a button, presses Enter in a field of one line or Ctrl+Enter in one of several, or clicks a text, a Markdown, an image, a table, a styled text, a code view, a drawing or a 3D view, whose click picks a point of its scene; a button with `do` records no `press`, and may leave out `value`. A click on a span of a styled text that names one of its item's `links` runs that link's actions in its place, and a click on a 3D view's node that gives `do`, or on what the node holds, the `do` of the innermost such node round the surface hit", "since": "0.1.0"}], "key_names": ["ArrowDown"], "operators": [{"name": "value", "type": "id", "required": false, "means": "a value of the board's state, by its name, which the state declares: of its type", "since": "0.1.0"}], "tracks": [{"name": "clock", "type": "id", "required": true, "means": "the clock whose position the track follows, as its loop wraps it, which the document declares", "since": "0.1.0"}], "transitions": [{"name": "item", "type": "id", "required": false, "means": "the item whose `shown` it fades; a transition names `item` or `node`", "since": "0.1.0"}], "targets": [{"name": "item", "type": "object", "required": false, "means": "any item, by `item`, which takes these and those of its kind, `item:<kind>`: `shown`, true or false; `title`, a string of at most 4,096 bytes; `caption`, a string of at most 4,096 bytes; `mark`, true or false; `clip_left`, a number from 0 to 1; `clip_top`, a number from 0 to 1; `clip_right`, a number from 0 to 1; `clip_bottom`, a number from 0 to 1", "since": "0.1.0"}], "eases": [{"name": "step", "type": "string", "required": false, "means": "the key's value holds until the next key; a track's only, and always for true or false and strings", "since": "0.1.0"}], "moments": [{"name": "clocks", "type": "object", "required": false, "means": "positions in beats by the name of a clock the board's document declares, each within 1,000,000 either side of 0, taken as a seek takes one: a loop wraps it, and one below 0 is a count-in; a clock left out stands where it stands now, playing or not", "since": "0.1.0"}], "snapshot": [{"name": "item", "type": "id", "required": false, "means": "the one item to draw, alone across the picture; the whole board when left out", "since": "0.1.0"}], "chimes": [{"name": "board", "type": "string", "required": false, "means": "\"A new board\": an agent's request made a board its session did not have: a `board_new` that answers `created`, or a `board_apply` that makes one; off until the person turns it on in the window's \"Chimes\" menu, and passed over while the person types in the canvas, for the board in front of the window that has the focus, and within two seconds of the last chime", "since": "0.1.0"}], "limits": {"action_names": 32, "actions": 32, "answer_secs": 30, "beats": 1000000, "board_expression_nodes": 4096, "board_items": 1000, "board_marks": 1000, "board_scenes": 16, "board_shadowed_lamps": 8, "board_track_keys": 10000, "board_triangles": 20000000, "chat_line_bytes": 4096, "clocks": 16, "code_lines": 20000, "content_bytes": 16777216, "cues": 256, "cues_a_frame": 32, "draw_points": 100000, "draw_shapes": 10000, "events_kept": 10000, "events_kept_bytes": 8388608, "events_page": 1000, "events_page_bytes": 1048576, "expression_depth": 16, "expression_nodes": 256, "feed_entries": 1000, "feeds_bytes": 2097152, "group_depth": 16, "id_bytes": 64, "image_pixels": 50000000, "image_side": 16384, "keys": 100, "label_bytes": 4096, "layout_depth": 32, "layout_nodes": 4096, "line_bytes": 23418200, "links": 100, "marks": 100, "model_triangles": 2000000, "note_bytes": 4096, "notes": 200, "open_puts": 4, "page_points": 10000, "part_idle_secs": 600, "parted_bytes": 268435456, "patch_changes": 1000, "say_bytes": 16384, "say_spans": 1000, "search_bytes": 1024, "scene_lamps": 64, "scene_models": 64, "scene_nodes": 1000, "scene_shadowed_lamps": 4, "scene_suns": 10, "scene_triangles": 10000000, "shape_points": 4096, "small_line_bytes": 1048576, "snapshot_moments": 16, "sound_secs": 86400, "sounds": 32, "spans": 250000, "state_bytes": 1048576, "state_names": 1000, "state_text_bytes": 65536, "store_bytes": 17179869184, "table_cells": 250000, "table_columns": 1000, "tempo": 1000, "track_keys": 1000, "tracks": 256, "transition_secs": 10, "transitions": 256, "trigger_actions": 256, "trigger_send_bytes": 1048576, "trigger_sends": 8, "wait_secs": 110, "watch_queue": 1000, "watches": 64, "whens": 100}}}
 ```
 
 ### board_new
@@ -1863,10 +1934,35 @@ With `all`, every board with its session. It needs no session then:
 {"ok": true, "result": {"boards": [{"board": "plan", "session": "s1", "title": "The plan", "revision": 6, "items": 3}, {"board": "plan", "session": "s2", "title": "Road layout", "revision": 2, "items": 1}]}}
 ```
 
+Since 0.1.0 (canvas #34), `search` lists only the boards that hold each of its words, case aside: in the session's
+name, the board's id or title, an item's id, title or caption, an image's `alt` or a table's columns, a note's text,
+or the words of a text, a Markdown source, a styled text or a code view, as the store keeps them. Words are what
+whitespace parts; a search with none lists every board, and one past 1,024 bytes is `too_large`. So a later agent
+session finds yesterday's board on its desk, or with `all` on another desk, by what it shows:
+
+```json
+{"protocol": 1, "request": {"command": "board_list", "all": true, "search": "hair shine"}}
+{"ok": true, "result": {"boards": [{"board": "review", "session": "avatar", "title": "Hair, 0.26.2", "revision": 4, "items": 5}]}}
+```
+
+`canvas board list --search <words>` sends it, with `--all` for every desk; a canvas older than the field is refused
+before the call is sent, with the hint to restart it.
+
+Since 0.1.0 (canvas #33) a board the person pinned says `"pinned": true`, and one the person archived, which has no
+tab, `"archived": true`; each is left out when false ([Keeping boards](#keeping-boards)). An archived board keeps
+its place in the list:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "board_list"}}
+{"ok": true, "result": {"boards": [{"board": "plan", "session": "s1", "title": "The plan", "revision": 6, "items": 3, "pinned": true}, {"board": "old", "session": "s1", "title": "Last week", "revision": 14, "items": 9, "archived": true}]}}
+```
+
 ### board_get
 
-A board at its latest revision, or at `revision`. The canvas keeps every revision on disk, and an earlier one reads
-back from there as it was; a revision past the latest is `no_such_revision`. Since 0.1.0 it answers the board's
+A board at its latest revision, or at `revision`. The canvas keeps revisions on disk, and an earlier one reads
+back from there as it was; since 0.1.0 it keeps a board's first, its latest and the newest 100 its agent authored
+([Keeping boards](#keeping-boards)), and one it keeps no more, like a revision past the latest, is
+`no_such_revision`. Since 0.1.0 it answers the board's
 `clocks`, `tracks` and `transitions` as its document gives them, each left out when it has none. A board whose document declares a
 [state](#state) gives it in `state`, each name with its starting value; its values now are
 [state_get](#state_get)'s, as they are no revision. Since 0.1.0 a board that holds a sound item gives `sound`, how its
@@ -1891,7 +1987,8 @@ Removes a board, with every revision of it. Removing one that is not there is no
 ### board_show
 
 Brings the board's tab to the front inside the canvas and marks it. It never raises the window over the person's
-work.
+work. Since 0.1.0 a board the person archived comes back with its tab, as the "Boards" menu brings it back
+([Keeping boards](#keeping-boards)); so does one an apply or a patch with `show` changes.
 
 Since 0.1.0, `"full": true` brings it to the front and into the full view as well, and `"full": false` leaves the full
 view; left out, the view stays as it is. The answer's `full` says whether the window shows the board in the full view
@@ -2206,6 +2303,25 @@ kit's commands draws the board as it stands. The command line prints, with the f
 ```json printed
 {"ok": true, "result": {"path": "/home/me/work/song.png", "width": 960, "height": 222, "revision": 1, "drawn_at": 1765400000125000, "moments": 3, "frames": [{"x": 0, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song 0"}, {"x": 320, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song 8, part=1"}, {"x": 640, "y": 22, "width": 320, "height": 200, "band": 22, "words": "song -4"}]}}
 ```
+
+Since 0.1.0 (canvas #57), `"full": true` draws the board as the full view ([board_show](#board_show)) would draw it,
+whatever the window shows: a board whose layout has a `pages` node that gives the `size` of its page shows that node
+alone, the first such node in the layout's order, its page laid out at that size in points and scaled to fit the
+picture, letterboxed and centred where the picture's shape is another, as the full view fits it to the window. The band
+that asks the person to allow sound is theirs, and is not drawn. A page of 1280x720 points fills a picture of 1920x1080
+at 1.5 pixels a point. Any other board, and an item asked for with `item`, is drawn as without it. With `moments`, each
+frame shows the page at its moment. A canvas from before it does not name `full` in its description's `snapshot`, and
+the command line refuses `canvas snapshot --full` for it before sending, with the hint to restart it.
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "snapshot", "board": "talk", "size": {"width": 1920, "height": 1080}, "full": true}}
+{"ok": true, "result": {"png": "iVBORw0KGgoAAAANSUhEUg==", "width": 1920, "height": 1080, "revision": 4, "drawn_at": 1765400000125000}}
+```
+
+`canvas export` is built on these pictures. `--pages` takes each page of a deck whole, as the full view shows it, to a
+PNG of its own, and with `--pdf` puts them together in one PDF; `--frames` takes an animation at a rate of frames a
+second, each picture a moment of the board's clock at its time, and with `--video` puts them together by `ffmpeg`.
+`canvas help export` says how.
 
 ### events
 

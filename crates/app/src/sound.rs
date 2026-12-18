@@ -518,7 +518,8 @@ pub enum Asked {
     Stopped,
     /// Nothing changed: a stop of a quiet sound.
     Nothing,
-    /// It was refused, as the person has not allowed sound on its board: it makes no sound, and the board asks.
+    /// It was refused, as the person has not allowed sound on its board, which then asks them, or as its board is
+    /// archived: it makes no sound.
     Refused,
 }
 
@@ -604,6 +605,9 @@ pub struct Sounds {
     allowed: HashSet<(Id, Id)>,
     /// The boards that tried to play a sound the person had not allowed, which ask them until they do.
     tried: HashSet<(Id, Id)>,
+    /// The boards the person archived (canvas #33), which no one sees: none sounds, whatever the settings or a press
+    /// allowed ([`Sounds::hush`]).
+    hushed: HashSet<(Id, Id)>,
     /// The sounds that play, in the order they started.
     voices: Vec<Voice>,
     /// The plays of cues placed ahead that have not started, in the order of their instants (canvas #55).
@@ -637,6 +641,7 @@ impl fmt::Debug for Sounds {
             .field("settings", &self.settings)
             .field("allowed", &self.allowed)
             .field("tried", &self.tried)
+            .field("hushed", &self.hushed)
             .field("voices", &self.voices)
             .field("placed", &self.placed)
             .field("started", &self.started)
@@ -663,6 +668,7 @@ impl Sounds {
             settings,
             allowed: HashSet::new(),
             tried: HashSet::new(),
+            hushed: HashSet::new(),
             voices: Vec::new(),
             placed: Vec::new(),
             started: Vec::new(),
@@ -675,10 +681,25 @@ impl Sounds {
         }
     }
 
-    /// Whether the session's board may sound: the settings allow every board, or the person allowed this one.
+    /// Whether the session's board may sound: it is not archived ([`Sounds::hush`]), and the settings allow every
+    /// board, or the person allowed this one.
     pub fn allowed(&self, session: &Id, board: &Id) -> bool {
-        self.settings == SoundSettings::Allowed
-            || self.allowed.contains(&(session.clone(), board.clone()))
+        let key = (session.clone(), board.clone());
+        !self.hushed.contains(&key)
+            && (self.settings == SoundSettings::Allowed || self.allowed.contains(&key))
+    }
+
+    /// Hushes the session's board, as the person archived it, or lets it sound again, as they brought it back (canvas
+    /// #33): a board hushed plays nothing, not even from a press, and asks nothing. What plays on it the caller stops
+    /// ([`Sounds::forget_board`]).
+    pub fn hush(&mut self, session: &Id, board: &Id, hushed: bool) {
+        let key = (session.clone(), board.clone());
+        if hushed {
+            self.tried.remove(&key);
+            self.hushed.insert(key);
+        } else {
+            self.hushed.remove(&key);
+        }
     }
 
     /// Whether the session's board asks the person to allow sound: it tried to play one before they had, and they have
@@ -852,6 +873,13 @@ impl Sounds {
         });
         if !transport.plays(at.is_some()) {
             return self.stop_item((session, board), &item.id, now, beat);
+        }
+        if self.hushed.contains(&(session.clone(), board.clone())) {
+            debug!(
+                "board {session}/{board} is archived, and its sound `{}` makes no sound",
+                item.id
+            );
+            return Asked::Refused;
         }
         let pressed = direct && matches!(who, Source::Person | Source::StandIn);
         if pressed {

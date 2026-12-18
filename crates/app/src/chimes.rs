@@ -477,6 +477,46 @@ static PARTIALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// that has more than one hard link, which a new file in its place would part; a link that does not resolve; and one
 /// whose directory cannot be written.
 pub fn write_chimes(path: &Path, kind: ChimeKind, on: bool) -> Result<Vec<ChimeKind>, Unwritten> {
+    write_settings(path, |settings, target| {
+        let mut names = match settings.get("chimes") {
+            None => Vec::new(),
+            Some(serde_json::Value::Array(list))
+                if list.iter().all(serde_json::Value::is_string) =>
+            {
+                list.clone()
+            }
+            Some(other) => {
+                return Err(Unwritten::new(
+                    Reason::NotAList,
+                    format!(
+                        "the settings file {} gives `chimes` as {other}, not a list of the kinds' names such as \
+                         [\"board\", \"chat\"]: the canvas leaves it as it is",
+                        target.display()
+                    ),
+                ));
+            }
+        };
+        names.retain(|name| name.as_str() != Some(kind.name()));
+        if on {
+            names.push(serde_json::Value::from(kind.name()));
+        }
+        let kinds: Vec<ChimeKind> = names
+            .iter()
+            .filter_map(|name| name.as_str().and_then(ChimeKind::named))
+            .collect();
+        settings.insert("chimes".to_owned(), serde_json::Value::Array(names));
+        Ok(in_order(&kinds))
+    })
+}
+
+/// Writes the settings file at `path` with what `change` makes of it, given its keys and the file it writes, a link's
+/// target: the file read anew, and every key `change` leaves as it stands written back, in the order of their names,
+/// as the canvas keeps no other. What `change` answers; why the file was left as it is when it was (the rules are
+/// those of [`write_chimes`], whose change this was first).
+pub fn write_settings<T>(
+    path: &Path,
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>, &Path) -> Result<T, Unwritten>,
+) -> Result<T, Unwritten> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let linked = std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
     let target = if linked {
@@ -530,31 +570,7 @@ pub fn write_chimes(path: &Path, kind: ChimeKind, on: bool) -> Result<Vec<ChimeK
         }
     }
     let mut settings = read_object(&target)?.unwrap_or_default();
-    let mut names = match settings.get("chimes") {
-        None => Vec::new(),
-        Some(serde_json::Value::Array(list)) if list.iter().all(serde_json::Value::is_string) => {
-            list.clone()
-        }
-        Some(other) => {
-            return Err(Unwritten::new(
-                Reason::NotAList,
-                format!(
-                    "the settings file {} gives `chimes` as {other}, not a list of the kinds' names such as \
-                     [\"board\", \"chat\"]: the canvas leaves it as it is",
-                    target.display()
-                ),
-            ));
-        }
-    };
-    names.retain(|name| name.as_str() != Some(kind.name()));
-    if on {
-        names.push(serde_json::Value::from(kind.name()));
-    }
-    let kinds: Vec<ChimeKind> = names
-        .iter()
-        .filter_map(|name| name.as_str().and_then(ChimeKind::named))
-        .collect();
-    settings.insert("chimes".to_owned(), serde_json::Value::Array(names));
+    let changed = change(&mut settings, &target)?;
     let failed = |error: std::io::Error| {
         Unwritten::new(
             Reason::WriteFailed,
@@ -604,7 +620,7 @@ pub fn write_chimes(path: &Path, kind: ChimeKind, on: bool) -> Result<Vec<ChimeK
         let _ = std::fs::remove_file(&partial);
         return Err(failed(error));
     }
-    Ok(in_order(&kinds))
+    Ok(changed)
 }
 
 /// Whether the person types in a field of `ctx` in the pass that begins: a text field has the keyboard as it begins,

@@ -92,7 +92,7 @@ impl From<[u32; 2]> for Point {
 }
 
 /// What happened, by `kind`, with the kind's `payload`. The canvas of this build sends every kind: `press`, `send`,
-/// `note`, `rating` and `chat`. A question the agent puts with `canvas ask` is a board like any other, and its answer
+/// `note`, `rating`, `chat`, `restored`, `archived` and `removed`. A question the agent puts with `canvas ask` is a board like any other, and its answer
 /// a `send`; a line of the person's in a feed's field is a `chat`, of its own, never an answer.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
@@ -141,6 +141,23 @@ pub enum EventKind {
         /// [`MAX_CHAT_LINE_BYTES`](crate::MAX_CHAT_LINE_BYTES) bytes, not blank.
         text: String,
     },
+    /// Since 0.1.0 (canvas #32): the person restored an earlier revision of the board from its history in the canvas's
+    /// window: the board is that revision's document again, as its new revision `revision`, the values of its state
+    /// kept as a `board_apply` keeps them. It is the one change of what a board is that the person makes: read the
+    /// board again before changing it.
+    Restored {
+        /// The revision restored.
+        from: u64,
+        /// The board's new revision, which holds it.
+        revision: u64,
+    },
+    /// Since 0.1.0 (canvas #33): the person archived the board: it is kept, with no tab in the window, until the person
+    /// brings it back or a `board_show` does. A board archived for being left unused, after the time the person set,
+    /// makes none.
+    Archived {},
+    /// Since 0.1.0 (canvas #33): the person deleted the board in the canvas's window, with every revision of it, its
+    /// values, its notes and its feeds, as a `board_remove` does. A board of its id made anew starts empty.
+    Removed {},
     /// A button was pressed: each press is one, as a button is how the person tells the agent something. Its
     /// count goes up in the board's state as well. A button whose item has `do` runs its actions in its place.
     Press {
@@ -311,6 +328,17 @@ mod tests {
                 "chat",
                 json!({ "item": "chat", "entry": 4, "text": "Yes, go ahead." }),
             ),
+            (
+                6,
+                EventKind::Restored {
+                    from: 4,
+                    revision: 9,
+                },
+                "restored",
+                json!({ "from": 4, "revision": 9 }),
+            ),
+            (7, EventKind::Archived {}, "archived", json!({})),
+            (8, EventKind::Removed {}, "removed", json!({})),
             (
                 5,
                 EventKind::Press {

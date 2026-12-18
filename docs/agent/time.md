@@ -30,6 +30,12 @@ without moving the board the person sees; a bare `--at 8` names the board's one 
 in place in every moment. No cue runs in a moment. The answer's `frames` say where each frame is in the picture. The
 protocol page's "Clocks", "Tracks and transitions" and "snapshot" have every field and limit.
 
+To hand the person a movement to keep, `canvas export song --frames 30 --to 10 --out frames --video song.mp4` draws
+the board a frame every 1/30 of a second for ten seconds, each a moment of its clock at that time and tempo, to
+`frames/frame-00001.png` on, and puts them together as a video with `ffmpeg`, which the machine must have; `--clock`
+picks one of several clocks, `--from` the first second, `--item` one item, and `--size` the frames' size. At most
+120 frames a second and 3,600 frames. As with moments, no cue runs, and the board the person sees does not move.
+
 A 3D view moves with time too. A track by `item` moves a scene's camera, `yaw`, `pitch`, `distance` and `target`, and
 one by `item` and `shape`, a node's `id`, moves the node's `move`, `turn` and `scale`, and a light's `strength` and
 `color`. A node's numbers, as the camera's, may name values of the board's state instead, which then move it; a field

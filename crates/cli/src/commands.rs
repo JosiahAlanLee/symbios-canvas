@@ -22,7 +22,7 @@ use crate::document::Document;
 use crate::kit::{Kit, Wait, Written, ask, chart, chat, code, compare, diff, guitar, show, slides};
 use crate::known::{self, Described};
 use crate::words::{Takes, Words, id, refused};
-use crate::{content, document, launch};
+use crate::{content, document, export, launch};
 
 /// What a command prints: one JSON object, and whether the command worked, which the exit code follows.
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +99,7 @@ enum Runs {
     Clock,
     Content(OnContent),
     Snapshot,
+    Export,
     Events,
     Wait,
     Watch,
@@ -106,6 +107,7 @@ enum Runs {
     Say,
     Kinds,
     Quiz,
+    Mcp,
 }
 
 /// What a note command does with the notes of one of the session's boards.
@@ -164,7 +166,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 43] = [
+static COMMANDS: [Command; 45] = [
     Command {
         takes: Takes {
             name: "help",
@@ -437,14 +439,16 @@ static COMMANDS: [Command; 43] = [
     Command {
         takes: Takes {
             name: "board list",
-            usage: "canvas board list [--all] [--session <session>]",
+            usage: "canvas board list [--all] [--search <words>] [--session <session>]",
             arguments: &[],
-            values: &[SESSION],
+            values: &["search", SESSION],
             flags: &["all"],
             repeats: &[],
         },
-        does: "list the session's boards, or with --all every board with its session, in the order of their tabs",
-        example: "canvas board list --all",
+        does: "list the session's boards, or with --all every board with its session, in the order of their tabs; \
+               with --search only those that hold each word, case aside, in their names, titles, items, notes or \
+               texts, to pick a desk up",
+        example: "canvas board list --all --search \"hair shine\"",
         runs: Runs::Board(OnBoard::List),
     },
     Command {
@@ -659,10 +663,10 @@ static COMMANDS: [Command; 43] = [
         takes: Takes {
             name: "snapshot",
             usage: "canvas snapshot <board> --out <path> [--item <item>] [--size <width>x<height>] \
-                    [--at <clock>=<beats>]... [--state <name>=<value>]... [--session <session>]",
+                    [--at <clock>=<beats>]... [--state <name>=<value>]... [--full] [--session <session>]",
             arguments: &["<board>"],
             values: &["out", "item", "size", "at", "state", SESSION],
-            flags: &[],
+            flags: &["full"],
             repeats: &["at", "state"],
         },
         does: "draw one of the session's boards, or with --item one item of it, off screen as the window draws the \
@@ -681,9 +685,19 @@ static COMMANDS: [Command; 43] = [
                16 --at give one picture of a frame for each, left to right in rows, each --size, under a band \
                that names its moment, such as `song 8, bar=2`, as many a row as fit in 4096 pixels: the answer \
                adds `moments`, their count, and `frames`, where each frame is in the picture, its band the `band` \
-               pixels above its `y`, with the band's `words`. A strip past 4096 pixels a side is `too_large`",
+               pixels above its `y`, with the band's `words`. A strip past 4096 pixels a side is `too_large`. With \
+               --full, a board whose layout has a `pages` node that gives the size of its page, as a deck of `canvas \
+               slides`, is drawn as the full view draws it: that page alone, fitted to the picture, centred on the \
+               full view's letterbox where the picture's shape is another, without the band that asks for sound; \
+               any other board, and an item, as without it. `canvas export` takes each page of a deck so",
         example: "canvas snapshot plan --out plan.png --size 1280x800",
         runs: Runs::Snapshot,
+    },
+    Command {
+        takes: export::TAKES,
+        does: export::DOES,
+        example: export::EXAMPLE,
+        runs: Runs::Export,
     },
     Command {
         takes: Takes {
@@ -862,6 +876,27 @@ static COMMANDS: [Command; 43] = [
         example: "canvas kinds image",
         runs: Runs::Kinds,
     },
+    Command {
+        takes: Takes {
+            name: "mcp",
+            usage: "canvas mcp",
+            arguments: &[],
+            values: &[],
+            flags: &[],
+            repeats: &[],
+        },
+        does: "serve these commands over MCP, the Model Context Protocol, on stdin and stdout, for a harness that \
+               runs an agent's tools but gives it no shell; it prints no answer of its own, and ends as stdin does, \
+               once the calls it took have answered. Its tools: `canvas`, one command line given as a list of \
+               words, which answers the command's JSON object, with `stdin` for what --stdin reads and `picture` for \
+               the PNG a snapshot wrote; `canvas_help`, the guide for agents, the protocol's sections, and what \
+               `canvas help` and `canvas kinds` print; and `canvas_wait`, which waits for the person's next event \
+               for up to 1,200 seconds. The session is CANVAS_SESSION's, as for the shell, and the commands read and \
+               write the files the user may. A harness starts it with its own environment, such as Claude Code with \
+               `claude mcp add --env CANVAS_SESSION=<desk> --transport stdio canvas -- <path to canvas> mcp`",
+        example: "canvas mcp",
+        runs: Runs::Mcp,
+    },
 ];
 
 /// Runs one command line as the system gives it, without the program's name, as [`run_os_to`] does with the
@@ -944,12 +979,19 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
         Runs::Clock => clock(&command.takes, &words, env).into(),
         Runs::Content(on) => in_store(on, &command.takes, &words, env).into(),
         Runs::Snapshot => snapshot(&command.takes, &words, env).into(),
+        Runs::Export => export::run(&words, env).into(),
         Runs::Events => events(&command.takes, &words, env).into(),
         Runs::Wait => wait(&command.takes, &words, env).into(),
         Runs::Watch => watch(&command.takes, &words, env, out),
         Runs::Note(on) => note(on, &command.takes, &words, env).into(),
         Runs::Say => say(&command.takes, &words, env),
         Runs::Quiz => guitar::quiz::run(&words, env, out),
+        // The program runs `canvas mcp` itself, on its own stdin and stdout ([`crate::mcp::serve`]).
+        Runs::Mcp => Output::Made(Answer::Failed(Failure::new(
+            Code::BadArguments,
+            "`canvas mcp` serves MCP on the program's own stdin and stdout, and runs as the program alone",
+            "start it as its own process, `canvas mcp`, from the harness that runs the agent's tools",
+        ))),
         Runs::Kinds => {
             let described = match socket_path(|name| env.var(name)) {
                 Ok(socket) => known::describe(&socket),
@@ -1012,7 +1054,7 @@ fn find(args: &[String]) -> Result<(&'static Command, &[String]), Failure> {
 /// Sends `call` to the canvas on `socket`, and gives its answer as it came; or, when the canvas refused the call for
 /// something it lacks, the failure that says what, and how to get a canvas that has it ([`known::lacking`]). A call
 /// that uses the full view is not sent to a canvas that lacks it, which says so ([`known::older_before`]).
-fn ask(socket: &Path, call: &Call) -> Result<Reply, Failure> {
+pub(crate) fn ask(socket: &Path, call: &Call) -> Result<Reply, Failure> {
     if let Some(older) = known::older_before(socket, call) {
         return Err(older);
     }
@@ -1020,7 +1062,7 @@ fn ask(socket: &Path, call: &Call) -> Result<Reply, Failure> {
 }
 
 /// [`ask()`], with no question asked of the canvas before the call goes.
-fn sent(socket: &Path, call: &Call) -> Result<Reply, Failure> {
+pub(crate) fn sent(socket: &Path, call: &Call) -> Result<Reply, Failure> {
     let reply = client::call(socket, call)?;
     if let Answer::Failed(refusal) = &reply.answer
         && let Some(lacking) = known::lacking(socket, call, refusal)
@@ -1060,6 +1102,14 @@ fn board(on: OnBoard, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, 
         }
         OnBoard::List => Request::BoardList {
             all: words.flag("all"),
+            search: match words.value("search") {
+                // Refused here as the canvas would refuse it (canvas #34).
+                Some(search) => {
+                    symbios_canvas_protocol::search_words(search)?;
+                    Some(search.to_owned())
+                }
+                None => None,
+            },
         },
         OnBoard::Get => Request::BoardGet {
             board: board()?,
@@ -1181,6 +1231,7 @@ impl Look {
             item: None,
             size: None,
             moments: None,
+            full: false,
         };
         match picture(&self.socket, Some(self.session.clone()), request, &self.out) {
             Ok(saved) => json!(Answer::Done(saved)),
@@ -1970,6 +2021,7 @@ fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
         )
         .into());
     }
+    let full = words.flag("full");
     let out = writable(out)?;
     let session = session(words, env)?;
     let socket = socket_path(|name| env.var(name))?;
@@ -1978,6 +2030,7 @@ fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
         item: item.clone(),
         size,
         moments: None,
+        full,
     };
     // Nothing is asked without a session, which the canvas would refuse the picture for.
     Call::new(session.clone(), request).require_session()?;
@@ -1990,6 +2043,7 @@ fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
             item,
             size,
             moments,
+            full,
         },
         &out,
     )
@@ -2054,29 +2108,7 @@ fn moments(
         None
     };
     let state = match &read {
-        Some(read) if !named.is_empty() => {
-            let undeclared: Vec<String> = named
-                .iter()
-                .filter(|(name, _)| !read.state.contains_key(name))
-                .map(|(name, _)| format!("`{name}`"))
-                .collect();
-            if !undeclared.is_empty() {
-                let message = match undeclared.as_slice() {
-                    [one] => format!("board `{board}` declares no {one} in its state"),
-                    many => format!(
-                        "board `{board}` declares none of {} in its state",
-                        many.join(", ")
-                    ),
-                };
-                return Err(Failure::new(
-                    Code::NoSuchState,
-                    message,
-                    format!("run `canvas state get {board}` for the names it declares"),
-                )
-                .into());
-            }
-            typed(named, &read.state)?
-        }
+        Some(read) if !named.is_empty() => state_in_place(board, named, read)?,
         _ => State::new(),
     };
     let one_clock = || -> Result<Id, Failure> {
@@ -2126,6 +2158,36 @@ fn moments(
     };
     check_moments(&moments)?;
     Ok(Some(moments))
+}
+
+/// The values `named`, a command's `--state` words, to put in place in a picture of board `board`, each read as its
+/// name's type as `state set` reads it ([`typed`]) by `read`, the canvas's answer to `state_get`; a name the board does
+/// not declare is [`Code::NoSuchState`], every such name told.
+pub(crate) fn state_in_place(
+    board: &Id,
+    named: Vec<(Id, String)>,
+    read: &StateRead,
+) -> Result<State, Failure> {
+    let undeclared: Vec<String> = named
+        .iter()
+        .filter(|(name, _)| !read.state.contains_key(name))
+        .map(|(name, _)| format!("`{name}`"))
+        .collect();
+    if !undeclared.is_empty() {
+        let message = match undeclared.as_slice() {
+            [one] => format!("board `{board}` declares no {one} in its state"),
+            many => format!(
+                "board `{board}` declares none of {} in its state",
+                many.join(", ")
+            ),
+        };
+        return Err(Failure::new(
+            Code::NoSuchState,
+            message,
+            format!("run `canvas state get {board}` for the names it declares"),
+        ));
+    }
+    typed(named, &read.state)
 }
 
 /// The picture `request`, a `snapshot`, asks the canvas on `socket` for, written to `out` ([`write_whole`]); and, in
@@ -2181,7 +2243,7 @@ fn writable(out: &str) -> Result<PathBuf, Failure> {
 
 /// Writes `bytes` to `path` whole: to a file beside it first, which then takes its name, so that the file is never
 /// seen half written, and one there already is replaced only by a whole picture.
-fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy())
@@ -2978,7 +3040,7 @@ pub(crate) fn whole(word: &str) -> Option<u64> {
 
 /// The NAME=VALUE words of a `state set`, each name an id given once, with its value's word as written: everything
 /// after the first `=`.
-fn named_values(takes: &Takes, words: &[String]) -> Result<Vec<(Id, String)>, Failure> {
+pub(crate) fn named_values(takes: &Takes, words: &[String]) -> Result<Vec<(Id, String)>, Failure> {
     let mut named: Vec<(Id, String)> = Vec::with_capacity(words.len());
     for word in words {
         let Some((name, value)) = word.split_once('=') else {
@@ -3219,6 +3281,7 @@ mod tests {
                     "content put",
                     "content has",
                     "snapshot",
+                    "export",
                     "events",
                     "wait",
                     "watch",
@@ -3226,7 +3289,8 @@ mod tests {
                     "note list",
                     "note remove",
                     "say",
-                    "kinds"
+                    "kinds",
+                    "mcp"
                 ]
             );
             let commands = result["commands"].as_array().unwrap();
@@ -3646,6 +3710,32 @@ mod tests {
         assert_eq!(sent["session"], "s2");
         assert_eq!(sent["request"], json!({"command": "board_list"}));
         assert!(output.is_ok());
+    }
+
+    #[test]
+    fn a_search_goes_as_written_and_one_too_long_is_refused_before_it_is_sent() {
+        let dir = TestDir::new("board-list-search");
+        let socket = dir.join("c.sock");
+        let canvas = stand_in(&socket, r#"{"ok": true, "result": {"boards": []}}"#);
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", socket.clone().into_os_string()),
+                ("CANVAS_SESSION", "hub".into()),
+            ],
+            None,
+        );
+        let too_long = "a".repeat(symbios_canvas_protocol::MAX_SEARCH_BYTES + 1);
+
+        let output = run(&args(&["board", "list", "--search", "Hair  shine"]), &env);
+        let refused = run(&args(&["board", "list", "--search", &too_long]), &env);
+
+        let sent: Value = serde_json::from_str(&canvas.join().unwrap()).unwrap();
+        assert_eq!(
+            sent["request"],
+            json!({"command": "board_list", "search": "Hair  shine"})
+        );
+        assert!(output.is_ok());
+        assert_eq!(failure(&refused).code, Code::TooLarge);
     }
 
     #[test]

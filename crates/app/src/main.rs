@@ -20,8 +20,10 @@ mod boards;
 mod chimes;
 mod clock;
 mod clocks;
+mod collect;
 mod control;
 mod controls;
+mod curation;
 mod draw;
 mod events;
 mod feeds;
@@ -36,6 +38,7 @@ mod persist;
 mod picks;
 mod presence;
 mod rating;
+mod search;
 mod shown;
 mod snapshot;
 mod sound;
@@ -131,6 +134,18 @@ fn main() -> AppExit {
         Ok(boards) => boards,
         Err(message) => return refuse(&message),
     };
+    // From here on each revision written keeps what it names from the collector, which runs a while after the start,
+    // off every frame (canvas #33).
+    let collecting = collect::Collecting::default();
+    if let Some(dir) = boards.collect_with(store.clone()) {
+        collect::start(
+            &dir,
+            store.clone(),
+            collect::Times::from_env(),
+            collecting.clone(),
+        );
+    }
+    app.insert_resource(collecting);
     // What the settings file allows of sound, read once as the canvas starts (canvas #30), and the chimes it turns on
     // (canvas #31); and what plays the boards' sounds and the chimes: the sound device, opened at the first play the
     // canvas allows, or, on a canvas started for tests, nothing aloud.
@@ -153,7 +168,9 @@ fn main() -> AppExit {
         Mode::Window => Box::new(sound::Device::new(store.clone(), waker.clone())),
         Mode::Headless | Mode::Rendering => Box::new(sound::Silent::default()),
     };
-    boards.sounds = sound::Sounds::new(output, settings);
+    boards.use_sounds(sound::Sounds::new(output, settings));
+    // And the time after which an unpinned board left unused is archived, which the "Boards" menu sets (canvas #33).
+    app.insert_resource(curation::ArchiveAfter::read(settings_file.clone()));
     boards.sounds.chimes = chimes::Chimes::new(&chimes_on, settings_file);
     // One pool grows the scenes' Symbios content and bakes the synths' notes (M6), made here so that both share it.
     let grower = grown::Grower::default();
@@ -167,7 +184,8 @@ fn main() -> AppExit {
         events::EventLog::default()
     });
     let mut tabs = Tabs::default();
-    for board in boards.all() {
+    // An archived board has no tab (canvas #33).
+    for board in boards.all().iter().filter(|board| !board.shelf.archived) {
         tabs.restore(&board.session, &board.id, &board.title, board.revision);
     }
     info!("{} boards kept from the last run", boards.count());

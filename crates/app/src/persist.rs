@@ -58,15 +58,16 @@ use symbios_canvas_protocol::{
 use crate::feeds::{Feed, Feeds};
 use crate::format::{self, FORMAT};
 use crate::notes::{Note, Notes};
+use crate::store::Store;
 
 /// How the name of a file that is still being written begins. Any found as the boards load is one that a canvas
 /// which stopped while it wrote left behind, and it is removed.
-const WRITING: &str = "writing-";
+pub(crate) const WRITING: &str = "writing-";
 
 /// How the name of a board's directory that is being removed begins. It is moved there in one step, so that the
 /// board is gone at once, and deleted after; what a removal cut short left is deleted as the boards load. No id
 /// begins with a dot, so neither this nor [`SET_ASIDE`] is ever read as a board.
-const REMOVING: &str = ".removing-";
+pub(crate) const REMOVING: &str = ".removing-";
 
 /// How the name of a board's directory that was set aside begins: one left by a board of the same id, kept for the
 /// person to look into, as its revisions did not read. A board's values that did not read are set aside in its
@@ -85,6 +86,10 @@ const FEEDS: &str = "feeds.json";
 
 /// The name of the file that holds where a board's clocks stand, in the board's directory.
 const CLOCKS: &str = "clocks.json";
+
+/// The name of the file that holds where the person put a board (canvas #33): whether it is pinned, whether it is
+/// archived, and when it was last in use ([`Shelf`]).
+const SHELF: &str = "shelf.json";
 
 /// The highest revision number the canvas reads. A file numbered past it was not written by a canvas, and is left
 /// alone; up to it, a number stays exact as a JSON number in any client.
@@ -108,6 +113,9 @@ static FEEDS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// Tells apart the files of clocks one canvas writes, beside their place, before each is moved there.
 static CLOCKS_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Tells apart the files of where boards were put that one canvas writes (canvas #33).
+static SHELVES_WRITTEN: AtomicU64 = AtomicU64::new(0);
 
 /// How often the lock is tried while another canvas holds it.
 const LOCK_POLL: Duration = Duration::from_millis(50);
@@ -248,6 +256,53 @@ struct ClocksOut<'a> {
     clocks: &'a BTreeMap<Id, f64>,
 }
 
+/// Where the person put a board (canvas #33), which no revision holds: one file beside its revisions, [`SHELF`],
+/// written whole as it changes ([`Disk::save_shelf`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shelf {
+    /// Whether the person pinned it, so that it is never archived for being left unused.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    /// Whether it is archived: kept, with no tab, until it is brought back.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
+    /// When it was last in use, in seconds since the Unix epoch ([`crate::boards::Board::used`]), written at most once
+    /// an hour; none before it was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+}
+
+/// A board's shelf as its file holds it, with whose it is.
+#[derive(Serialize)]
+struct ShelfOut<'a> {
+    format: u32,
+    session: &'a Id,
+    board: &'a Id,
+    #[serde(flatten)]
+    shelf: &'a Shelf,
+}
+
+/// A board's file of its shelf as it is read back.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShelfIn {
+    #[serde(
+        rename = "format",
+        default = "format::first",
+        deserialize_with = "format::known"
+    )]
+    _format: u32,
+    session: Id,
+    board: Id,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    used: Option<f64>,
+}
+
 /// A board's file of clocks as it is read back.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,9 +318,52 @@ struct ClocksIn {
     clocks: BTreeMap<Id, f64>,
 }
 
+/// What a revision says of itself, read loosely, whatever else it holds (canvas #33): its format, and whether it is a
+/// refresh. The collector reads revisions so ([`crate::collect`]), and so does the person's history (canvas #32).
+#[derive(Debug, Deserialize)]
+pub(crate) struct Header {
+    /// Its format, 1 when it says none.
+    #[serde(default = "format::first")]
+    pub format: u32,
+    /// Whether it is a refresh ([`Saved::transient`]).
+    #[serde(default)]
+    pub transient: bool,
+}
+
 /// The files beside a board's revisions, each of which says its format: one of a newer format holds the board back
 /// ([`Disk::load`]).
-const SIDE_FILES: [&str; 4] = [VALUES, NOTES, FEEDS, CLOCKS];
+pub(crate) const SIDE_FILES: [&str; 5] = [VALUES, NOTES, FEEDS, CLOCKS, SHELF];
+
+/// The revision a file of a board's directory is, by its name, `<revision>.json`; none for any other file, and for a
+/// number past [`LAST_REVISION`], which no canvas wrote.
+pub(crate) fn revision_number(name: &str) -> Option<u64> {
+    name.strip_suffix(".json")
+        .and_then(|number| number.parse::<u64>().ok())
+        .filter(|revision| (1..=LAST_REVISION).contains(revision))
+}
+
+/// Sets the revision `revision` of the board in `board_dir`, one that does not read and that the board went on past,
+/// aside in that directory under a name of its own that begins with [`SET_ASIDE`] ([`Disk::load`]). Where it is kept
+/// now, or, when it could not be set aside, where it stays and why: the collector then holds up on it, and says so.
+fn set_aside_revision(board_dir: &Path, revision: u64) -> Option<String> {
+    let path = board_dir.join(format!("{revision}.json"));
+    let since = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let aside = board_dir.join(format!(
+        "{SET_ASIDE}revision-{revision}-{since}-{}.json",
+        MOVED_ASIDE.fetch_add(1, Ordering::Relaxed)
+    ));
+    match fs::rename(&path, &aside) {
+        Ok(()) => Some(aside.display().to_string()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => Some(format!(
+            "{} stays, as it could not be set aside: {error}",
+            path.display()
+        )),
+    }
+}
 
 /// The boards on disk as they load ([`Disk::load`]).
 #[derive(Debug, Default, PartialEq)]
@@ -292,6 +390,9 @@ pub struct Disk {
     dir: PathBuf,
     /// Held while the canvas runs.
     _lock: File,
+    /// The store whose contents each revision written names are noted as used in, before it is written (canvas #33,
+    /// [`Store::touch_named`]), once the canvas runs ([`Disk::name_in`]); none as the boards load, and in tests.
+    store: Option<Store>,
 }
 
 /// Takes the lock beside the directory `dir` that holds the canvas's `what`, `<dir>.lock`, made private to its owner
@@ -358,6 +459,7 @@ impl Disk {
         Ok(Self {
             dir: dir.to_owned(),
             _lock: lock,
+            store: None,
         })
     }
 
@@ -365,10 +467,13 @@ impl Disk {
     /// revision that does not read, such as one a full disk cut short, is passed over for the one before it, and the
     /// log says so. Its number is not used again: the board goes on with a copy of the revision that reads, numbered
     /// after every revision on disk, so that no number ever names two different boards and nothing there is written
-    /// over. A board is held back instead (canvas #74) when the first of its revisions, from the latest, that does not
-    /// read as broken is of a format newer than this build reads, or when a file beside its revisions is
-    /// ([`SIDE_FILES`]): a newer build wrote it, and the board is not loaded, nothing in its directory is touched, and
-    /// the log says so. What removals cut short left is deleted.
+    /// over; the revisions passed over are then set aside in the board's directory, under names that begin with
+    /// [`SET_ASIDE`], which nothing reads as a revision, so that the collector neither leaves the board's revisions as
+    /// they are for them nor holds the collecting of contents up (canvas #33). A board is held back instead (canvas
+    /// #74) when the first of its revisions, from the latest, that does not read as broken is of a format newer than
+    /// this build reads, or when a file beside its revisions is ([`SIDE_FILES`]): a newer build wrote it, and the board
+    /// is not loaded, nothing in its directory is touched, and the log says so. What removals cut short left is
+    /// deleted.
     pub fn load(&self) -> Result<Loaded, String> {
         let failed =
             |error: io::Error| format!("reading the boards at {}: {error}", self.dir.display());
@@ -383,11 +488,7 @@ impl Disk {
                     let name = name.to_string_lossy();
                     if name.starts_with(WRITING) {
                         left.push(board_dir.join(name.as_ref()));
-                    } else if let Some(revision) = name
-                        .strip_suffix(".json")
-                        .and_then(|number| number.parse::<u64>().ok())
-                        .filter(|revision| (1..=LAST_REVISION).contains(revision))
-                    {
+                    } else if let Some(revision) = revision_number(&name) {
                         revisions.push(revision);
                     }
                 }
@@ -395,6 +496,7 @@ impl Disk {
                 let highest = revisions.first().copied();
                 let mut latest = None;
                 let mut newer = None;
+                let mut passed_over = Vec::new();
                 for revision in revisions {
                     match self.read_revision(&session, &board, revision) {
                         Ok(Some(saved)) => {
@@ -410,6 +512,7 @@ impl Disk {
                             warn!(
                                 "board {session}/{board}: revision {revision} does not read, and is passed over: {error}"
                             );
+                            passed_over.push(revision);
                         }
                     }
                 }
@@ -447,10 +550,15 @@ impl Disk {
                             saved.revision
                         )
                     })?;
+                    let aside: Vec<String> = passed_over
+                        .iter()
+                        .filter_map(|revision| set_aside_revision(&board_dir, *revision))
+                        .collect();
                     warn!(
                         "board {session}/{board} goes on from revision {read}, kept again as {}; the revisions after \
-                         {read} do not read, and stay as they are",
-                        saved.revision
+                         {read} do not read, and are kept for the person to look into: {}",
+                        saved.revision,
+                        aside.join(", ")
                     );
                 }
                 loaded.boards.push(saved);
@@ -463,7 +571,19 @@ impl Disk {
         Ok(loaded)
     }
 
-    /// Writes a board's revision.
+    /// Notes in `store`, from now on, each content a revision names as used as the revision is written
+    /// ([`Disk::save`]), so that the collector, which may have read the boards before it was written, keeps what it
+    /// names (canvas #33).
+    pub fn name_in(&mut self, store: Store) {
+        self.store = Some(store);
+    }
+
+    /// The boards' directory, which the collector reads (canvas #33, [`crate::collect`]).
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Writes a board's revision, once the contents it names are noted as used ([`Disk::name_in`]).
     pub fn save(&self, saved: &Saved) -> io::Result<()> {
         let dir = self.board_dir(&saved.session, &saved.board);
         fs::DirBuilder::new()
@@ -471,6 +591,9 @@ impl Disk {
             .mode(0o700)
             .create(&dir)?;
         let json = serde_json::to_vec(saved).map_err(io::Error::other)?;
+        if let Some(store) = &self.store {
+            store.touch_named(&json);
+        }
         let writing = dir.join(format!("{WRITING}{}-{}", process::id(), saved.revision));
         let written = write_new(&writing, &json)
             .and_then(|()| fs::rename(&writing, dir.join(format!("{}.json", saved.revision))));
@@ -827,6 +950,115 @@ impl Disk {
             aside.display()
         );
         Ok(None)
+    }
+
+    /// Writes where the person put a board (canvas #33) in place of what was written before, beside its revisions, as
+    /// where its clocks stand is ([`Disk::save_clocks`]).
+    pub fn save_shelf(&self, session: &Id, board: &Id, shelf: &Shelf) -> io::Result<()> {
+        let dir = self.board_dir(session, board);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        let json = serde_json::to_vec(&ShelfOut {
+            format: FORMAT,
+            session,
+            board,
+            shelf,
+        })
+        .map_err(io::Error::other)?;
+        let writing = dir.join(format!(
+            "{WRITING}{}-shelf-{}",
+            process::id(),
+            SHELVES_WRITTEN.fetch_add(1, Ordering::Relaxed)
+        ));
+        let written =
+            write_new(&writing, &json).and_then(|()| fs::rename(&writing, dir.join(SHELF)));
+        if written.is_err() {
+            // INTENTIONAL: best effort; one left is removed at the next start.
+            let _ = fs::remove_file(&writing);
+        }
+        written
+    }
+
+    /// Where the person put a board (canvas #33), as its file holds it: none put anywhere when there is none. One that
+    /// does not read, as one a later build wrote, is set aside, as values that do not read are ([`Disk::load_values`]),
+    /// and the board is neither pinned nor archived; one that cannot be set aside fails the load.
+    pub fn load_shelf(&self, session: &Id, board: &Id) -> Result<Shelf, String> {
+        let dir = self.board_dir(session, board);
+        let path = dir.join(SHELF);
+        let read = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<ShelfIn>(&bytes)
+                .map_err(|error| error.to_string())
+                .and_then(|saved| {
+                    if saved.session != *session || saved.board != *board {
+                        Err(format!(
+                            "it holds where {}/{} was put",
+                            saved.session, saved.board
+                        ))
+                    } else {
+                        Ok(Shelf {
+                            pinned: saved.pinned,
+                            archived: saved.archived,
+                            used: saved.used.filter(|used| used.is_finite()),
+                        })
+                    }
+                }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Shelf::default()),
+            Err(error) => Err(error.to_string()),
+        };
+        let error = match read {
+            Ok(shelf) => return Ok(shelf),
+            Err(error) => error,
+        };
+        let since = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let aside = dir.join(format!(
+            "{SET_ASIDE}shelf-{since}-{}.json",
+            MOVED_ASIDE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::rename(&path, &aside).map_err(|set_aside| {
+            format!(
+                "board {session}/{board}: where it was put, at {}, does not read ({error}), and could not be set \
+                 aside, so as not to be written over: {set_aside}",
+                path.display()
+            )
+        })?;
+        warn!(
+            "board {session}/{board}: where it was put does not read, and it is neither pinned nor archived; what was \
+             there is kept at {}: {error}",
+            aside.display()
+        );
+        Ok(Shelf::default())
+    }
+
+    /// When a board's revision was written, by the system's clock; none when the disk cannot say.
+    pub fn written_at(&self, session: &Id, board: &Id, revision: u64) -> Option<SystemTime> {
+        fs::metadata(
+            self.board_dir(session, board)
+                .join(format!("{revision}.json")),
+        )
+        .and_then(|meta| meta.modified())
+        .ok()
+    }
+
+    /// The numbers of the revisions of a board the disk keeps, oldest first, from its directory alone, none of them
+    /// read, so that the frame that asks waits on no board's size: the board's history as the person steps through it
+    /// (canvas #32). A refresh is deleted as the revision that takes its place is written (canvas #73), so that all but
+    /// the latest are revisions its agent authored, but for a refresh that a crash left, until the collector deletes
+    /// it.
+    pub fn revisions(&self, session: &Id, board: &Id) -> Vec<u64> {
+        let Ok(entries) = fs::read_dir(self.board_dir(session, board)) else {
+            return Vec::new();
+        };
+        let mut revisions: Vec<u64> = entries
+            .flatten()
+            .filter_map(|entry| revision_number(&entry.file_name().to_string_lossy()))
+            .collect();
+        revisions.sort_unstable();
+        revisions
     }
 
     /// Writes the entries of a board's feeds, all of them, each feed with the number its next entry takes, in place of
@@ -1529,10 +1761,21 @@ mod tests {
             std::slice::from_ref(&goes_on),
             "revision 1 goes on as 3, after the cut revision 2, and the mislabelled board is left out"
         );
+        let aside: Vec<Vec<u8>> = fs::read_dir(&plan)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{SET_ASIDE}revision-2-"))
+            })
+            .map(|entry| fs::read(entry.path()).unwrap())
+            .collect();
         assert_eq!(
-            fs::read(plan.join("2.json")).unwrap(),
-            b"{\"cut sh",
-            "the cut revision stays as it is"
+            (plan.join("2.json").exists(), aside),
+            (false, vec![b"{\"cut sh".to_vec()]),
+            "the cut revision is set aside as it is"
         );
         assert_eq!(
             disk.read(&id("s1"), &id("plan"), 3).unwrap(),

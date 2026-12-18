@@ -45,12 +45,12 @@ use symbios_canvas_protocol::{
     MAX_FEEDS_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_KEYS, MAX_LABEL_BYTES, MAX_LAYOUT_DEPTH,
     MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_LINKS, MAX_MARKS, MAX_MOMENTS, MAX_NOTE_BYTES, MAX_NOTES,
     MAX_OPEN_PUTS, MAX_PART_IDLE_SECS, MAX_PARTED_BYTES, MAX_PATCH_CHANGES, MAX_SAY_BYTES,
-    MAX_SAY_SPANS, MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES, MAX_SOUND_SECS,
-    MAX_SOUNDS, MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES,
-    MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES,
-    MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node, Note,
-    NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION, Request, Said, Size, SnapshotSaved,
-    SnapshotTaken, StateRead, StateWritten, Status, Watching, describe, read_call,
+    MAX_SAY_SPANS, MAX_SEARCH_BYTES, MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES, MAX_SOCKET_PATH_BYTES,
+    MAX_SOUND_SECS, MAX_SOUNDS, MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES,
+    MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
+    MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES,
+    MAX_WHENS, Node, Note, NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION, Request, Said, Size,
+    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching, describe, read_call,
 };
 
 const PAGE: &str = include_str!("../../../docs/protocol.md");
@@ -198,7 +198,7 @@ fn check_description(result: &Value) {
     let steps = describe::step_fields();
     let (actions, triggers) = (describe::action_fields(), describe::trigger_fields());
     let operators = describe::operator_fields();
-    let moments = describe::moment_fields();
+    let (moments, snapshot) = (describe::moment_fields(), describe::snapshot_fields());
     let chimes = describe::chime_fields();
     for (field, of) in shown
         .item
@@ -214,6 +214,7 @@ fn check_description(result: &Value) {
         .chain(shown.triggers.iter().map(|field| (field, &triggers)))
         .chain(shown.operators.iter().map(|field| (field, &operators)))
         .chain(shown.moments.iter().map(|field| (field, &moments)))
+        .chain(shown.snapshot.iter().map(|field| (field, &snapshot)))
         .chain(shown.chimes.iter().map(|field| (field, &chimes)))
     {
         assert!(
@@ -256,6 +257,10 @@ fn check_description(result: &Value) {
         );
     }
     assert!(!shown.chimes.is_empty(), "the page shows a kind of chime");
+    assert!(
+        !shown.snapshot.is_empty(),
+        "the page shows a field of a snapshot"
+    );
     // The page shows a canvas started for tests, which lists the keys of a stand-in's step.
     assert!(
         !shown.steps.is_empty(),
@@ -327,6 +332,12 @@ fn rebuild_event(event: &Value) -> Event {
                     .unwrap_or_else(|error| panic!("{event}: {error}"))
             }),
         },
+        Some("restored") => EventKind::Restored {
+            from: whole(&payload["from"]),
+            revision: whole(&payload["revision"]),
+        },
+        Some("archived") => EventKind::Archived {},
+        Some("removed") => EventKind::Removed {},
         _ => panic!("an event of no kind the crate has: {event}"),
     };
     let by = By::ALL
@@ -438,6 +449,12 @@ fn event_kinds() -> Vec<String> {
             beat: None,
             at: None,
         },
+        EventKind::Restored {
+            from: 1,
+            revision: 2,
+        },
+        EventKind::Archived {},
+        EventKind::Removed {},
     ];
     for kind in &every {
         // No wildcard: a kind added to the crate stops this compiling until the list above has it.
@@ -446,7 +463,10 @@ fn event_kinds() -> Vec<String> {
             | EventKind::Rating { .. }
             | EventKind::Chat { .. }
             | EventKind::Press { .. }
-            | EventKind::Send { .. } => {}
+            | EventKind::Send { .. }
+            | EventKind::Restored { .. }
+            | EventKind::Archived {}
+            | EventKind::Removed {} => {}
         }
     }
     every
@@ -1071,6 +1091,10 @@ fn the_limits_on_the_page_are_the_crates() {
                 thousands(MAX_SAY_SPANS),
                 thousands(MAX_SAY_BYTES)
             ),
+        ),
+        (
+            "A `board_list`'s `search`",
+            format!("{} bytes", thousands(MAX_SEARCH_BYTES)),
         ),
         (
             "A line the person sends in a feed",

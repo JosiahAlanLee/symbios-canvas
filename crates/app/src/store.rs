@@ -10,6 +10,13 @@
 //!
 //! One canvas uses a store at a time: it holds the lock on its boards ([`crate::persist::Disk::open`]), which are
 //! beside the store in the canvas's data directory, before it opens the store.
+//!
+//! What no board names any more is collected (canvas #33, [`crate::collect`]), with one rule here that keeps a content
+//! from going while it is wanted: each content the store is asked about, put, read or checked, or that a revision names
+//! as it is written ([`Store::touch_named`]), is noted as used then ([`Store::touch`]), and the collector deletes only
+//! a content that was neither used nor written for a while ([`Store::collect`]). The note is taken before the store
+//! looks for the file, and the collector reads it and deletes the file in one step under the same lock, so that a call
+//! that found a content keeps it, and one that comes after it was deleted finds it gone and says so.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -18,9 +25,9 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt 
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use bevy::log::warn;
+use bevy::log::{debug, warn};
 use bevy::prelude::Resource;
 use symbios_canvas_protocol::{
     Code, ContentHash, ContentHasher, Failure, MAX_CONTENT_BYTES, MAX_OPEN_PUTS,
@@ -55,6 +62,53 @@ pub fn is_content_hash(name: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Adds to `names` every content's name that `bytes` show: each run of exactly 32 lowercase hexadecimal digits, with
+/// none right before or after it, whatever is around it (canvas #33). The bytes are read as they are, not as any type
+/// of file, so that a file this build reads in no other way, such as one of a newer build, still keeps what it names;
+/// a run that only looks like a name keeps a content that no board shows, which costs room and nothing else.
+pub fn names_in(bytes: &[u8], names: &mut HashSet<String>) {
+    let hex = |byte: &u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    let mut start = 0;
+    while start < bytes.len() {
+        if !hex(&bytes[start]) {
+            start += 1;
+            continue;
+        }
+        let run = bytes[start..].iter().take_while(|byte| hex(byte)).count();
+        if run == HASH_DIGITS {
+            // Hexadecimal digits are ASCII.
+            names.insert(String::from_utf8_lossy(&bytes[start..start + run]).into_owned());
+        }
+        start += run;
+    }
+}
+
+/// [`names_in`] for the bytes `reader` gives, read a piece at a time, so that a file of any length is read in little
+/// memory (canvas #33): a run of hexadecimal digits that a piece ends in is carried into the next, and of one longer
+/// than a name only as much as keeps it too long to be one.
+pub fn names_in_reader(mut reader: impl io::Read, names: &mut HashSet<String>) -> io::Result<()> {
+    const PIECE: usize = 1024 * 1024;
+    let hex = |byte: &&u8| matches!(byte, b'0'..=b'9' | b'a'..=b'f');
+    let mut buffer: Vec<u8> = Vec::with_capacity(PIECE + HASH_DIGITS + 1);
+    let mut piece = vec![0; PIECE];
+    loop {
+        let read = match reader.read(&mut piece) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if read == 0 {
+            names_in(&buffer, names);
+            return Ok(());
+        }
+        buffer.extend_from_slice(&piece[..read]);
+        let run = buffer.iter().rev().take_while(hex).count();
+        let cut = buffer.len() - run;
+        names_in(&buffer[..cut], names);
+        buffer.drain(..buffer.len() - run.min(HASH_DIGITS + 1));
+    }
+}
+
 /// The store. A clone shares it: the app holds one, and the socket's threads another.
 #[derive(Resource, Clone, Debug)]
 pub struct Store(Arc<Shared>);
@@ -65,8 +119,21 @@ struct Shared {
     cap: u64,
     /// What the store holds, and the puts in parts under way. Held while a put writes, and while a part is added, so
     /// that two puts never both pass the cap, nor write one content at once, and two clients that put one content in
-    /// parts add each part once.
+    /// parts add each part once; and while the collector deletes a content ([`Store::collect`]).
     held: Mutex<Held>,
+    /// When each content was last used, by its name: asked about, put, read or checked, or named by a revision as it
+    /// was written (canvas #33, [`Store::touch`]). Taken after `held` where both are, never the other way round, and
+    /// alone by a frame, which never waits on a put's writing.
+    touched: Mutex<HashMap<String, Instant>>,
+}
+
+/// What one pass of the collector deleted from the store ([`Store::collect`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Collected {
+    /// How many contents.
+    pub contents: u64,
+    /// How many bytes they took.
+    pub bytes: u64,
 }
 
 /// What names a put in parts: the hash of the content it makes, and the size its first part said that content has.
@@ -164,7 +231,116 @@ impl Store {
             dir: dir.to_owned(),
             cap,
             held: Mutex::new(held),
+            touched: Mutex::new(HashMap::new()),
         })))
+    }
+
+    /// Notes that the contents `names` were used now, so that the collector leaves them for a while even when nothing
+    /// names them ([`Store::collect`]): a client that was told the store has a content names it in its next call.
+    pub fn touch<'n>(&self, names: impl IntoIterator<Item = &'n str>) {
+        let now = Instant::now();
+        let mut touched = self
+            .0
+            .touched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for name in names {
+            match touched.get_mut(name) {
+                Some(at) => *at = now,
+                None => {
+                    touched.insert(name.to_owned(), now);
+                }
+            }
+        }
+    }
+
+    /// Notes every content that `bytes`, a file about to be written such as a revision, names ([`names_in`]), as
+    /// used now ([`Store::touch`]): what a revision written after the collector read the boards names is kept by it.
+    pub fn touch_named(&self, bytes: &[u8]) {
+        let mut names = HashSet::new();
+        names_in(bytes, &mut names);
+        self.touch(names.iter().map(String::as_str));
+    }
+
+    /// Deletes every content of the store that no name of `named` is, and that was neither used ([`Store::touch`])
+    /// nor written within `grace` before `now`, by the system's clock for the file and the monotonic one for its use
+    /// (canvas #33). A content is looked at, and deleted, under the store's locks, one at a time, so that a put, a
+    /// call that checks it, and a frame are kept waiting for one deletion at most. A file that is not a content's, a
+    /// put under way's included, is left alone. What it deleted; a content it could not delete stays, and the log says
+    /// why.
+    pub fn collect(
+        &self,
+        named: &HashSet<String>,
+        grace: Duration,
+        now: (Instant, SystemTime),
+    ) -> Collected {
+        let mut collected = Collected::default();
+        let Ok(entries) = fs::read_dir(&self.0.dir) else {
+            return collected;
+        };
+        let names: Vec<String> = entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| is_content_hash(name) && !named.contains(name))
+            .collect();
+        for name in names {
+            let mut held = self.0.held.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut touched = self
+                .0
+                .touched
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if touched
+                .get(&name)
+                .is_some_and(|at| now.0.saturating_duration_since(*at) < grace)
+            {
+                continue;
+            }
+            let path = self.0.dir.join(&name);
+            let Ok(kept) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            // A file written later than `now` by the system's clock, which can step back, is as young as can be.
+            let young = !kept
+                .modified()
+                .is_ok_and(|written| now.1.duration_since(written).is_ok_and(|age| age >= grace));
+            if !kept.is_file() || young {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    held.bytes = held.bytes.saturating_sub(kept.len());
+                    touched.remove(&name);
+                    collected.contents += 1;
+                    collected.bytes = collected.bytes.saturating_add(kept.len());
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => warn!(
+                    "the store's content {name}, which no board names, could not be deleted, and stays: {error}"
+                ),
+            }
+        }
+        // What was used longer ago than the grace needs no note: its file's age keeps it, or nothing does.
+        self.0
+            .touched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, at| now.0.saturating_duration_since(*at) < grace);
+        if collected.contents > 0 {
+            self.sync_dir();
+        }
+        collected
+    }
+
+    /// How many bytes the store's contents take, and the most they may.
+    pub fn holds(&self) -> (u64, u64) {
+        let bytes = self
+            .0
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bytes;
+        (bytes, self.0.cap)
     }
 
     /// Keeps `bytes`, and answers the hash that names them. A content the store has already is not written again.
@@ -187,6 +363,8 @@ impl Store {
         let key = (hash.clone(), size);
         let mut held = self.0.held.lock().unwrap_or_else(PoisonError::into_inner);
         held.drop_idle(now);
+        // Used now, kept or not: its client names it next (canvas #33).
+        self.touch([hash.as_str()]);
         // A copy that is not these bytes, of another length or spoiled where it lies, is written again; and what is
         // no file is not read, as a pipe would keep the put waiting.
         let before = fs::metadata(&path)
@@ -194,6 +372,10 @@ impl Store {
             .filter(fs::Metadata::is_file)
             .map(|kept| kept.len());
         if before == Some(size) && fs::read(&path).is_ok_and(|kept| kept == bytes) {
+            // Its client names it next, which may come after the canvas started again ([`written_now`]).
+            if let Ok(file) = File::open(&path) {
+                written_now(&file, hash.as_str());
+            }
             held.end_parted(&key);
             return Ok(hash);
         }
@@ -302,6 +484,8 @@ impl Store {
         check_part(size, offset, bytes)?;
         let mut held = self.0.held.lock().unwrap_or_else(PoisonError::into_inner);
         held.drop_idle(now);
+        // Used now, as a whole put's content is (canvas #33).
+        self.touch([hash.as_str()]);
         let path = self.0.dir.join(hash.as_str());
         let key = (hash.clone(), size);
         if let Some(parted) = held.parted.get(&key) {
@@ -431,7 +615,8 @@ impl Store {
     }
 
     /// The content named `hash`, checked against its hash, so that a copy the disk spoiled is never shown as it. What
-    /// is no file under its name, such as a directory, is not found.
+    /// is no file under its name, such as a directory, is not found. It is used now ([`Store::touch`]), before it is
+    /// looked for.
     pub fn get(&self, hash: &str) -> io::Result<Vec<u8>> {
         if !is_content_hash(hash) {
             return Err(io::Error::new(
@@ -439,6 +624,7 @@ impl Store {
                 format!("`{hash}` is not a content's name"),
             ));
         }
+        self.touch([hash]);
         let mut bytes = Vec::new();
         open_kept(&self.0.dir.join(hash))?.read_to_end(&mut bytes)?;
         if content_hash(&bytes) != hash {
@@ -452,7 +638,7 @@ impl Store {
 
     /// The length of the store's file named `hash`, from what the disk says of it, without reading it: so that a
     /// content far longer than its kind may be is refused before it is read. What is no file under its name is not
-    /// found, as for [`Store::get`].
+    /// found, as for [`Store::get`], and it is used now as there.
     pub fn size(&self, hash: &str) -> io::Result<u64> {
         if !is_content_hash(hash) {
             return Err(io::Error::new(
@@ -460,6 +646,7 @@ impl Store {
                 format!("`{hash}` is not a content's name"),
             ));
         }
+        self.touch([hash]);
         let path = self.0.dir.join(hash);
         let kept = fs::metadata(&path)?;
         if !kept.is_file() {
@@ -472,11 +659,51 @@ impl Store {
     }
 
     /// Whether the store holds the content named `hash`: a copy whose bytes match their name, read a piece at a time.
-    /// A copy the disk spoiled counts as lacking, so that a client sends the content again, and the put mends it.
+    /// A copy the disk spoiled counts as lacking, so that a client sends the content again, and the put mends it. It is
+    /// used now, as for [`Store::get`]: a client told that the store has it names it next, and as that may come after
+    /// the canvas started again, its file is marked as written now as well ([`written_now`]).
     pub fn has(&self, hash: &ContentHash) -> bool {
-        open_kept(&self.0.dir.join(hash.as_str()))
-            .and_then(ContentHash::of_reader)
-            .is_ok_and(|read| read == *hash)
+        self.touch([hash.as_str()]);
+        let Ok(file) = open_kept(&self.0.dir.join(hash.as_str())) else {
+            return false;
+        };
+        let has = ContentHash::of_reader(&file).is_ok_and(|read| read == *hash);
+        if has {
+            written_now(&file, hash.as_str());
+        }
+        has
+    }
+
+    /// Adds to `named` the name of every content that a content of `named` names in its turn, and so on (canvas
+    /// #33): a model names the files beside it, its buffers and images, by their store names, `<hash>.bin`,
+    /// `<hash>.png` and `<hash>.jpg` ([`symbios_canvas_protocol::ModelFile`]), where a revision names the model alone.
+    /// Only what can name a content is read ([`json_within`]), and nothing is noted as used. Answers each content that
+    /// could not be read, with why: what it names is not known, so it holds the collecting of contents up.
+    pub fn names_within(&self, named: &mut HashSet<String>) -> Vec<String> {
+        let mut held_up = Vec::new();
+        let mut left: Vec<String> = named
+            .iter()
+            .filter(|name| is_content_hash(name))
+            .cloned()
+            .collect();
+        while let Some(name) = left.pop() {
+            let path = self.0.dir.join(&name);
+            let json = match json_within(&path) {
+                Ok(json) => json,
+                Err(error) => {
+                    held_up.push(format!("{}: it cannot be read: {error}", path.display()));
+                    continue;
+                }
+            };
+            let mut found = HashSet::new();
+            names_in(&json, &mut found);
+            for name in found {
+                if named.insert(name.clone()) {
+                    left.push(name);
+                }
+            }
+        }
+        held_up
     }
 
     /// Which of `hashes` the store lacks ([`Store::has`]), each once, in the order they come. A list that names a
@@ -586,6 +813,76 @@ fn open_kept(path: &Path) -> io::Result<File> {
         ));
     }
     File::open(path)
+}
+
+/// Marks the store's content `name`, open as `file`, as written now, by the system's clock (canvas #33): what a client
+/// was told the store has is kept through the collector's grace from then, as a content just put is, though the canvas
+/// starts again and forgets what was used ([`Store::touch`]). Best effort: a file that keeps its time is kept for the
+/// grace while the canvas runs, and the debug log says why.
+fn written_now(file: &File, name: &str) {
+    if let Err(error) = file.set_modified(SystemTime::now()) {
+        debug!(
+            "the store's content {name} could not be marked as used now, and is kept for an hour only while the \
+             canvas runs: {error}"
+        );
+    }
+}
+
+/// How a GLB begins: its magic, then its version, its length, and its first chunk's length and type, each a
+/// little-endian `u32`.
+const GLB_MAGIC: &[u8; 4] = b"glTF";
+
+/// The type of a GLB's JSON chunk, which is its first: `JSON` as a little-endian `u32`.
+const GLB_JSON: u32 = 0x4E4F_534A;
+
+/// The JSON in the store's file at `path` that can name other contents (canvas #33, [`Store::names_within`]): a GLB's
+/// JSON chunk, read without its binary chunk, up to [`MAX_CONTENT_BYTES`]; or the whole file when it holds at most
+/// [`MAX_CONTENT_BYTES`] and its first byte but white space is `{`, as a glTF's is, the most a model's JSON may hold.
+/// Nothing for any other file, and for what is no file or is gone.
+fn json_within(path: &Path) -> io::Result<Vec<u8>> {
+    let gone = |error: io::Error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            Ok(Vec::new())
+        } else {
+            Err(error)
+        }
+    };
+    let kept = match fs::symlink_metadata(path) {
+        Ok(kept) if kept.is_file() => kept,
+        Ok(_) => return Ok(Vec::new()),
+        Err(error) => return gone(error),
+    };
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) => return gone(error),
+    };
+    let mut head = Vec::with_capacity(20);
+    (&mut file).take(20).read_to_end(&mut head)?;
+    let cap = u64::try_from(MAX_CONTENT_BYTES).unwrap_or(u64::MAX);
+    if head.starts_with(GLB_MAGIC) {
+        let word = |at: usize| {
+            head.get(at..at + 4)
+                .and_then(|word| word.try_into().ok())
+                .map(u32::from_le_bytes)
+        };
+        if word(16) != Some(GLB_JSON) {
+            return Ok(Vec::new());
+        }
+        let length = word(12).map_or(0, u64::from).min(cap);
+        let mut json = Vec::new();
+        file.take(length).read_to_end(&mut json)?;
+        return Ok(json);
+    }
+    let first = head
+        .iter()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+    // A head of white space alone may lead to a `{` further on.
+    if first.is_some_and(|byte| *byte != b'{') || kept.len() > cap {
+        return Ok(Vec::new());
+    }
+    let mut json = head;
+    file.take(cap).read_to_end(&mut json)?;
+    Ok(json)
 }
 
 /// Writes `bytes` to a new file at `path`, private to its owner, and makes sure they are on the disk.
@@ -1131,5 +1428,159 @@ mod tests {
             store.size("../x").unwrap_err().kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn the_names_in_bytes_are_the_runs_of_exactly_32_lowercase_hexadecimal_digits_wherever_they_stand()
+     {
+        let [a, b, c, d, e, f, g, h, i] = [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i"]
+            .map(|bytes| ContentHash::of(bytes).as_str().to_owned());
+        let mut bytes = format!(
+            "{a} {{\"hash\": \"{b}\"}} {c}0 0{d} {} {f}{g} ",
+            e.to_uppercase()
+        )
+        .into_bytes();
+        bytes.extend([0xff, 0x00]);
+        bytes.extend(h.as_bytes());
+        bytes.extend([0x00, b' ']);
+        bytes.extend(i.as_bytes());
+        let mut names = HashSet::new();
+
+        names_in(&bytes, &mut names);
+
+        assert_eq!(names, HashSet::from([a, b, h, i]));
+    }
+
+    #[test]
+    fn a_content_found_by_a_check_or_put_again_is_kept_through_the_grace_after_the_canvas_starts_again()
+     {
+        let dir = TestDir::new("store-checked-kept");
+        let (checked, put_again) = {
+            let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+            (
+                store.put(b"checked").unwrap(),
+                store.put(b"put again").unwrap(),
+            )
+        };
+        let hour = Duration::from_secs(60 * 60);
+        for hash in [&checked, &put_again] {
+            File::options()
+                .write(true)
+                .open(dir.join("store").join(hash.as_str()))
+                .unwrap()
+                .set_modified(SystemTime::now() - 3 * hour)
+                .unwrap();
+        }
+        // The canvas starts again, and forgets what was used; a client checks one content and puts the other again.
+        {
+            let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+            assert!(store.has(&checked));
+            assert_eq!(store.put(b"put again").unwrap(), put_again);
+        }
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+
+        let kept = store.collect(&HashSet::new(), hour, (Instant::now(), SystemTime::now()));
+        let later = store.collect(
+            &HashSet::new(),
+            hour,
+            (Instant::now(), SystemTime::now() + 2 * hour),
+        );
+
+        assert_eq!((kept.contents, later.contents), (0, 2));
+    }
+
+    #[test]
+    fn the_names_read_a_piece_at_a_time_are_those_of_the_bytes_read_whole_wherever_a_piece_ends() {
+        let name = "0123456789abcdef0123456789abcdef";
+        let mut bytes = Vec::new();
+        // A name that a piece of a MiB ends in, a run too long that runs over the next end, 36 digits before it, and a
+        // name at the very end.
+        bytes.resize(1024 * 1024 - 10, b' ');
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(b'"');
+        bytes.resize(2 * 1024 * 1024 - 36, b'x');
+        bytes.extend_from_slice(&[b'a'; 40]);
+        bytes.push(b' ');
+        bytes.extend_from_slice(b"ffffffffffffffffffffffffffffffff");
+        let (mut whole, mut pieces) = (HashSet::new(), HashSet::new());
+
+        names_in(&bytes, &mut whole);
+        names_in_reader(bytes.as_slice(), &mut pieces).unwrap();
+
+        assert_eq!(pieces, whole);
+        assert_eq!(
+            whole,
+            HashSet::from([name.to_owned(), "f".repeat(32)]),
+            "the run of 40 is too long to be a name"
+        );
+    }
+    #[test]
+    fn the_collector_deletes_a_content_nothing_names_that_was_neither_used_nor_written_within_the_grace()
+     {
+        let dir = TestDir::new("store-collect");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let named = store.put(b"named").unwrap();
+        let used = store.put(b"used").unwrap();
+        let old = store.put(b"old").unwrap();
+        fs::write(store.dir().join("notes.txt"), b"not a content").unwrap();
+        let hour = Duration::from_secs(60 * 60);
+        // Each was put now, which keeps it through the grace whatever its file's age.
+        let in_two_hours = (Instant::now(), SystemTime::now() + 2 * hour);
+        let names = HashSet::from([named.as_str().to_owned()]);
+        assert_eq!(
+            store.collect(&names, hour, in_two_hours),
+            Collected::default()
+        );
+        // A canvas started again knows of no use before it: the files' age counts.
+        let store = Store::open(store.dir(), MAX_STORE_BYTES).unwrap();
+        store.touch([used.as_str()]);
+        let now = (Instant::now(), SystemTime::now());
+
+        assert_eq!(store.collect(&names, hour, now), Collected::default());
+        let gone = store.collect(&names, hour, in_two_hours);
+
+        assert_eq!(
+            gone,
+            Collected {
+                contents: 1,
+                bytes: 3
+            }
+        );
+        assert!(store.has(&named) && store.has(&used) && !store.has(&old));
+        assert_eq!(store.holds(), (9, MAX_STORE_BYTES));
+        assert!(store.dir().join("notes.txt").is_file());
+    }
+
+    #[test]
+    fn reading_checking_or_naming_a_content_in_a_revision_being_written_keeps_it_through_the_grace()
+    {
+        let dir = TestDir::new("store-touched");
+        let first = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let [read, sized, checked, written, left] = [
+            b"read".as_slice(),
+            b"sized",
+            b"checked",
+            b"written",
+            b"left",
+        ]
+        .map(|bytes| first.put(bytes).unwrap());
+        let store = Store::open(first.dir(), MAX_STORE_BYTES).unwrap();
+
+        store.get(read.as_str()).unwrap();
+        store.size(sized.as_str()).unwrap();
+        assert!(store.has(&checked));
+        store.touch_named(format!("{{\"items\": [{{\"hash\": \"{written}\"}}]}}").as_bytes());
+        let hour = Duration::from_secs(60 * 60);
+        let gone = store.collect(
+            &HashSet::new(),
+            hour,
+            (Instant::now(), SystemTime::now() + 2 * hour),
+        );
+
+        assert_eq!(gone.contents, 1);
+        assert!(!store.has(&left));
+        for kept in [read, sized, checked, written] {
+            assert!(store.has(&kept), "{kept}");
+        }
     }
 }

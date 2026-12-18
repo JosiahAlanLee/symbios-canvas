@@ -150,12 +150,13 @@ pub use patch::{Change, ItemSet, check_layouts_len};
 pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_path, state_dir};
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
-    BoardSound, BoardSummary, ChimeStatus, ClockRead, ContentKept, ContentLacking, ContentPartKept,
-    EventPage, Front, HeldBack, ItemRemoved, ItemWritten, LayoutWritten, Listening, NoteAdded,
-    NoteList, NoteRemoved, Said, SnapshotFrame, SnapshotSaved, SnapshotTaken, SoundDevice,
-    SoundSettings, SoundStatus, StateRead, StateWritten, Status, Watching, WindowStatus,
+    BoardSound, BoardSummary, ChimeStatus, ClockRead, CollectorPass, ContentKept, ContentLacking,
+    ContentPartKept, EventPage, Front, HeldBack, ItemRemoved, ItemWritten, LayoutWritten,
+    Listening, NoteAdded, NoteList, NoteRemoved, Said, SnapshotFrame, SnapshotSaved, SnapshotTaken,
+    SoundDevice, SoundSettings, SoundStatus, StateRead, StateWritten, Status, StoreStatus,
+    Watching, WindowStatus,
 };
-pub use request::{Call, Request, Size, read_call};
+pub use request::{Call, Request, Size, read_call, search_words};
 pub use scene::{
     CameraAt, CameraField, CameraValue, Ground, GroundDisc, LightKind, ModelFacts, ModelFile,
     ModelFiles, ModelFormat, ModelLights, ModelLightsWith, NodeAnimation, NodeGeometry, Scene,
@@ -403,6 +404,10 @@ pub const MAX_SAY_SPANS: usize = 1_000;
 /// The most bytes of words one `say` carries, its spans' `text` together ([`check_say`]). Past it, the `say` is
 /// refused with [`Code::TooLarge`].
 pub const MAX_SAY_BYTES: usize = 16 * 1024;
+
+/// The most bytes of the words a `board_list` searches for (canvas #34, [`search_words`]). Past it, the call is
+/// refused with [`Code::TooLarge`].
+pub const MAX_SEARCH_BYTES: usize = 1_024;
 
 /// The most bytes of a line the person writes in a feed's field, which takes no more ([`check_chat_line`]); a
 /// stand-in's `chat` step of more is refused with [`Code::TooLarge`].

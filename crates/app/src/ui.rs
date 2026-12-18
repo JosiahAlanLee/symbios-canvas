@@ -15,14 +15,16 @@ use symbios_canvas_protocol::clock::Transport;
 use symbios_canvas_protocol::{HeldContent, HeldItem, Id, Keys, Node, Part, State};
 
 use crate::actions::{self, Run};
-use crate::boards::{Boards, Source};
+use crate::boards::{Boards, Source, keep_or_start};
 use crate::chimes;
 use crate::controls::{ClockMove, Controls, Press};
+use crate::curation::{self, ArchiveAfter, BandAsk, Curation};
 use crate::events::EventLog;
 use crate::feeds::{self, Feeds};
 use crate::full::{self, CanvasKeys};
 use crate::heard::Heard;
 use crate::notes::{self, Note, Panel};
+use crate::persist::Saved;
 use crate::rating;
 use crate::shown::{Loader, Shown};
 use crate::tabs::{Tab, Tabs};
@@ -38,10 +40,11 @@ pub fn draw(
     mut tabs: ResMut<Tabs>,
     // The boards and their events together, which the person's input changes.
     (mut boards, mut events): (ResMut<Boards>, ResMut<EventLog>),
-    mut shown: ResMut<Shown>,
-    loader: Res<Loader>,
+    // The pictures shown and the loader that reads them.
+    (mut shown, loader): (ResMut<Shown>, Res<Loader>),
     windows: Query<&Window, With<PrimaryWindow>>,
-    (mut styled, mut panel): (Local<bool>, Local<Panel>),
+    (mut styled, mut panel, mut curation): (Local<bool>, Local<Panel>, Local<Curation>),
+    mut archive_after: ResMut<ArchiveAfter>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -62,7 +65,7 @@ pub fn draw(
         &mut tabs,
         (&mut boards, &mut events),
         (&mut shown, &loader),
-        &mut panel,
+        (&mut panel, &mut curation, &mut archive_after),
     );
 }
 
@@ -102,8 +105,10 @@ fn window(
     tabs: &mut Tabs,
     (boards, events): (&mut Boards, &mut EventLog),
     (shown, loader): (&mut Shown, &Loader),
-    panel: &mut Panel,
+    (panel, curation, archive_after): (&mut Panel, &mut Curation, &mut ArchiveAfter),
 ) {
+    // Boards left unused for longer than the person allows are archived first, at most once a minute (canvas #33).
+    curation.archive_unused(archive_after.after(), boards, tabs);
     let front = tabs
         .front_tab()
         .map(|tab| (tab.session.clone(), tab.board.clone()));
@@ -113,9 +118,10 @@ fn window(
         panel.flip();
     }
     let picking = panel.picking();
-    // Nor while the "Chimes" menu is open, whose Escape, or a key pressed in it, does only what it does there.
+    // Nor while a menu is open, the "Chimes" or the "Boards" menu or a tab's, whose Escape, or a key pressed in it,
+    // does only what it does there.
     let keys_run = !picking
-        && !egui::Popup::is_id_open(ctx, chimes::menu_id())
+        && !egui::Popup::is_any_open(ctx)
         && ctx.memory(|memory| memory.focused()).is_none();
     if chimes::typing(ctx) {
         boards.sounds.chimes.typed(Instant::now());
@@ -164,6 +170,21 @@ fn window(
     let mut said = None;
     let mut allowed = None;
     let mut full_asked = false;
+    // The person's curation (canvas #32, #33): a tab's menu, the "Boards" menu, and the bands over the page.
+    let mut tab_asked = None;
+    let mut menu_asked = curation::MenuAsk::default();
+    let mut band_asked = BandAsk::default();
+    let archived: Vec<(Id, Id, String)> = boards
+        .all()
+        .iter()
+        .filter(|board| board.shelf.archived)
+        .map(|board| (board.session.clone(), board.id.clone(), board.title.clone()))
+        .collect();
+    let pinned = |session: &Id, board: &Id| {
+        boards
+            .find(session, board)
+            .is_some_and(|found| found.shelf.pinned)
+    };
     if !tabs.tabs().is_empty() && !in_full {
         egui::Panel::top("tabs")
             .resizable(false)
@@ -186,6 +207,7 @@ fn window(
                     )
                     .clicked();
                 chimes_asked = chimes::menu(&mut right, &chimes_on, unwritten.as_ref());
+                menu_asked = curation::boards_menu(&mut right, &archived, archive_after);
                 panel.toggle(&mut right, notes.len());
                 if let Some(found) = found {
                     rated = rating::pair(&mut right, found.rated);
@@ -200,8 +222,15 @@ fn window(
                 );
                 left.horizontal_wrapped(|ui| {
                     for (index, tab) in tabs.tabs().iter().enumerate() {
-                        if tab_button(ui, tab, tabs.front() == Some(index)).clicked() {
+                        let is_pinned = pinned(&tab.session, &tab.board);
+                        let button = tab_button(ui, tab, tabs.front() == Some(index), is_pinned);
+                        if button.clicked() {
                             tab_picked = Some(index);
+                        }
+                        let title = tab.label();
+                        let named = (title.as_str(), &tab.session, &tab.board);
+                        if let Some(ask) = curation::tab_menu(&button, named, is_pinned) {
+                            tab_asked = Some((tab.session.clone(), tab.board.clone(), ask));
                         }
                     }
                 });
@@ -220,6 +249,8 @@ fn window(
                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                 );
                 chimes_asked = chimes::menu(&mut right, &chimes_on, unwritten.as_ref());
+                // Archived boards are brought back from here when no board has a tab (canvas #33).
+                menu_asked = curation::boards_menu(&mut right, &archived, archive_after);
                 ui.advance_cursor_after_rect(right.min_rect());
             });
     }
@@ -260,6 +291,22 @@ fn window(
     central.show(&mut root, |ui| match tabs.front_tab() {
         Some(tab) => {
             let none = State::new();
+            // The bands over the page, and a past revision the history shows in place of the board, while the view is
+            // not full (canvas #32, #33).
+            if !in_full {
+                band_asked = curation.band(ui, &tab.session, &tab.board, boards);
+                if let Some(saved) = curation.past(&tab.session, &tab.board) {
+                    let holds = found.map_or(&none, |board| &board.values);
+                    past_page(
+                        ui,
+                        (&tab.session, &tab.board),
+                        saved,
+                        holds,
+                        (shown, loader),
+                    );
+                    return;
+                }
+            }
             let no_keys = Keys::default();
             let no_feeds = Feeds::new();
             let salt = egui::Id::new(("board", &tab.session, &tab.board));
@@ -337,6 +384,30 @@ fn window(
     });
     if let Some(index) = tab_picked {
         tabs.pick(index);
+    }
+    if let Some((session, board, ask)) = tab_asked {
+        curation.take(
+            (&session, &board),
+            (Some(ask), BandAsk::default()),
+            (boards, events, tabs),
+        );
+        // The tab, its menu's change and the band show in the next frame.
+        ctx.request_repaint();
+    }
+    if let Some((session, board)) = &front
+        && !band_asked.is_empty()
+    {
+        curation.take((session, board), (None, band_asked), (boards, events, tabs));
+        ctx.request_repaint();
+    }
+    if let Some((session, board)) = menu_asked.bring_back {
+        curation.bring_back(&session, &board, (boards, tabs));
+        ctx.request_repaint();
+    }
+    if let Some(days) = menu_asked.archive_after {
+        // At once, and in the settings file; the menu shows it in the next frame.
+        archive_after.set(days);
+        ctx.request_repaint();
     }
     if full_asked {
         tabs.set_full(true);
@@ -512,16 +583,17 @@ pub fn move_clocks(
 }
 
 /// One tab: the board's title, then its session in small type, with a dot in the corner while it is marked.
-fn tab_button(ui: &mut egui::Ui, tab: &Tab, in_front: bool) -> egui::Response {
+fn tab_button(ui: &mut egui::Ui, tab: &Tab, in_front: bool, pinned: bool) -> egui::Response {
     let mut label = egui::text::LayoutJob::default();
-    label.append(
-        &tab.label(),
-        0.0,
-        egui::TextFormat::simple(
-            egui::TextStyle::Button.resolve(ui.style()),
-            ui.visuals().text_color(),
-        ),
+    let words = egui::TextFormat::simple(
+        egui::TextStyle::Button.resolve(ui.style()),
+        ui.visuals().text_color(),
     );
+    if pinned {
+        // A pinned board is never archived for being left unused (canvas #33).
+        label.append("\u{1f4cc} ", 0.0, words.clone());
+    }
+    label.append(&tab.label(), 0.0, words);
     label.append(
         tab.session.as_str(),
         8.0,
@@ -531,8 +603,11 @@ fn tab_button(ui: &mut egui::Ui, tab: &Tab, in_front: bool) -> egui::Response {
         ),
     );
     let response = ui.selectable_label(in_front, label).on_hover_text(format!(
-        "board `{}` of session `{}`, revision {}",
-        tab.board, tab.session, tab.revision
+        "board `{}` of session `{}`, revision {}{}; a right click opens its menu",
+        tab.board,
+        tab.session,
+        tab.revision,
+        if pinned { ", pinned" } else { "" }
     ));
     if tab.is_marked() {
         let corner = response.rect.right_top() + egui::vec2(-4.0, 4.0);
@@ -540,6 +615,36 @@ fn tab_button(ui: &mut egui::Ui, tab: &Tab, in_front: bool) -> egui::Response {
             .circle_filled(corner, 3.5, ui.visuals().warn_fg_color);
     }
     response
+}
+
+/// Draws `saved`, a past revision of the session's board in front, in place of the board while its history shows it
+/// (canvas #32): to look at, not to use. Its items and layout show the values the board `holds` now for the names the
+/// revision declares, and the start of each one it declares that the board holds no more ([`keep_or_start`]); its
+/// controls are drawn disabled and take nothing, no clock moves and no key runs.
+fn past_page(
+    ui: &mut egui::Ui,
+    (session, board): (&Id, &Id),
+    saved: &Saved,
+    holds: &State,
+    (shown, loader): (&mut Shown, &Loader),
+) {
+    let values = keep_or_start(&saved.state, holds, false);
+    let mut controls = Controls::still(&values)
+        .with_starts(&saved.state)
+        .with_tracks(&saved.tracks)
+        .with_transitions(&saved.transitions, ui.input(|input| input.time));
+    let heading = crate::tabs::heading(&saved.title, board);
+    let shows = Page {
+        heading: &heading,
+        session,
+        board,
+        revision: saved.revision,
+        items: &saved.items,
+        layout: saved.layout.as_ref(),
+        heard: None,
+        asks_sound: false,
+    };
+    ui.add_enabled_ui(false, |ui| page(ui, &shows, shown, loader, &mut controls));
 }
 
 /// What a board shows as a page: the board in front, or a board a snapshot draws (crate::snapshot), each from what
@@ -1482,6 +1587,8 @@ mod tests {
         shown: Shown,
         loader: Loader,
         panel: Panel,
+        curation: Curation,
+        archive_after: ArchiveAfter,
         time: f64,
         _dir: crate::control::tests::TestDir,
     }
@@ -1582,6 +1689,8 @@ mod tests {
                 shown: Shown::default(),
                 loader,
                 panel: Panel::default(),
+                curation: Curation::default(),
+                archive_after: ArchiveAfter::default(),
                 time: 0.0,
                 _dir: dir,
             };
@@ -1629,7 +1738,7 @@ mod tests {
                 &mut self.tabs,
                 (&mut self.boards, &mut self.events),
                 (&mut self.shown, &self.loader),
-                &mut self.panel,
+                (&mut self.panel, &mut self.curation, &mut self.archive_after),
             );
             let mut output = self.ctx.end_pass();
             output.textures_delta.clear();
@@ -1651,14 +1760,15 @@ mod tests {
             self.time += 1.0 / 60.0;
             self.shown.take_ready(&self.loader, &self.ctx);
             let mut passes = 0;
-            let (tabs, boards, events, shown, loader, panel) = (
+            let (tabs, boards, events, shown, loader) = (
                 &mut self.tabs,
                 &mut self.boards,
                 &mut self.events,
                 &mut self.shown,
                 &self.loader,
-                &mut self.panel,
             );
+            let (panel, curation, archive_after) =
+                (&mut self.panel, &mut self.curation, &mut self.archive_after);
             let mut output = self.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -1668,7 +1778,13 @@ mod tests {
                 },
                 |ui| {
                     passes += 1;
-                    window(ui.ctx(), tabs, (boards, events), (shown, loader), panel);
+                    window(
+                        ui.ctx(),
+                        tabs,
+                        (boards, events),
+                        (shown, loader),
+                        (&mut *panel, &mut *curation, &mut *archive_after),
+                    );
                 },
             );
             output.textures_delta.clear();
@@ -4068,13 +4184,17 @@ mod tests {
         for _ in 0..4 {
             windowed.time += 1.0 / 60.0;
             let points = size * scale / windowed.ctx.pixels_per_point();
-            let (tabs, boards, events, shown, loader, panel) = (
+            let (tabs, boards, events, shown, loader) = (
                 &mut windowed.tabs,
                 &mut windowed.boards,
                 &mut windowed.events,
                 &mut windowed.shown,
                 &windowed.loader,
+            );
+            let (panel, curation, archive_after) = (
                 &mut windowed.panel,
+                &mut windowed.curation,
+                &mut windowed.archive_after,
             );
             let mut output = windowed.ctx.run_ui(
                 egui::RawInput {
@@ -4082,7 +4202,15 @@ mod tests {
                     time: Some(windowed.time),
                     ..egui::RawInput::default()
                 },
-                |ui| window(ui.ctx(), tabs, (boards, events), (shown, loader), panel),
+                |ui| {
+                    window(
+                        ui.ctx(),
+                        tabs,
+                        (boards, events),
+                        (shown, loader),
+                        (&mut *panel, &mut *curation, &mut *archive_after),
+                    );
+                },
             );
             for (id, deltas) in std::mem::take(&mut output.textures_delta.set) {
                 for delta in deltas {
@@ -5736,5 +5864,96 @@ mod tests {
             .unwrap();
         }
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    impl Windowed {
+        /// A right click on the words `words`, where the last pass drew them, as the person's.
+        fn right_click_words(&mut self, words: &str) {
+            let drawn = self.pass(Vec::new());
+            let (_, rect) = drawn
+                .iter()
+                .find(|(text, _)| text == words)
+                .unwrap_or_else(|| panic!("`{words}` is drawn: {drawn:?}"));
+            let spot = rect.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: spot,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.pass(vec![egui::Event::PointerMoved(spot)]);
+            self.pass(vec![button(true)]);
+            self.pass(vec![button(false)]);
+        }
+    }
+
+    #[test]
+    fn a_tabs_menu_archives_and_deletes_its_board_once_the_person_says_yes_and_the_boards_menu_brings_one_back()
+     {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-curation"),
+            json!([]),
+            (json!({}), json!({})),
+        );
+        let (s1, board) = (id("s1"), id("board"));
+        // The tab's words: its title, and its session.
+        let tab = "Boards1";
+        let kinds = |windowed: &mut Windowed| -> Vec<(By, EventKind)> {
+            windowed
+                .events()
+                .into_iter()
+                .map(|event| (event.by, event.what))
+                .collect()
+        };
+
+        windowed.right_click_words(tab);
+        windowed.click_words("Pin");
+        let pinned = windowed.boards.find(&s1, &board).unwrap().shelf.pinned;
+        let pin_drawn = windowed.pass(Vec::new());
+        windowed.right_click_words(&format!("\u{1f4cc} {tab}"));
+        windowed.click_words("Archive");
+        let archived = windowed.boards.find(&s1, &board).unwrap().shelf.archived;
+        let tabs_archived = windowed.tabs.tabs().len();
+        let after_archive = kinds(&mut windowed);
+        windowed.click_words("Boards (1 archived)");
+        windowed.click_words("Board  (s1)");
+        let back = !windowed.boards.find(&s1, &board).unwrap().shelf.archived;
+        let tabs_back = windowed.tabs.tabs().len();
+        windowed.right_click_words(&format!("\u{1f4cc} {tab}"));
+        windowed.click_words("Delete...");
+        windowed.click_words("Keep");
+        let kept = windowed.boards.find(&s1, &board).is_some();
+        windowed.right_click_words(&format!("\u{1f4cc} {tab}"));
+        windowed.click_words("Delete...");
+        let asked = windowed.boards.find(&s1, &board).is_some();
+        windowed.click_words("Delete");
+
+        assert!(pinned, "a pin is no event");
+        assert!(
+            pin_drawn
+                .iter()
+                .any(|(text, _)| text == &format!("\u{1f4cc} {tab}")),
+            "{pin_drawn:?}"
+        );
+        assert!(
+            archived && tabs_archived == 0,
+            "an archived board has no tab"
+        );
+        assert_eq!(after_archive, [(By::Person, EventKind::Archived {})]);
+        assert!(back && tabs_back == 1, "brought back, with its tab");
+        assert!(
+            kept && asked,
+            "nothing is deleted before the person says yes"
+        );
+        assert!(windowed.boards.find(&s1, &board).is_none());
+        assert!(windowed.tabs.tabs().is_empty());
+        assert_eq!(
+            kinds(&mut windowed),
+            [
+                (By::Person, EventKind::Archived {}),
+                (By::Person, EventKind::Removed {})
+            ],
+            "a board brought back is no event"
+        );
     }
 }

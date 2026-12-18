@@ -54,6 +54,40 @@ pub struct Status {
     /// when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_back: Vec<HeldBack>,
+    /// Since 0.1.0 (canvas #33): the canvas's store of contents, how full it is, and what its collector did last; null
+    /// when a canvas leaves it out.
+    #[serde(default)]
+    pub store: Option<StoreStatus>,
+}
+
+/// The canvas's store of contents, as `status` reports it in `store` (canvas #33).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoreStatus {
+    /// How many bytes its contents take.
+    pub bytes: u64,
+    /// The most they may take.
+    pub cap: u64,
+    /// What the collector's last pass did; null before its first, which runs a while after the canvas starts.
+    #[serde(default)]
+    pub collected: Option<CollectorPass>,
+}
+
+/// What a pass of the collector did (canvas #33): it deletes the revisions a board keeps no more, and then the contents
+/// that no file of the boards names and that nobody used for a while.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectorPass {
+    /// When it ended, in seconds since the Unix epoch.
+    pub at: f64,
+    /// How many revisions it deleted.
+    pub revisions: u64,
+    /// How many contents it deleted.
+    pub contents: u64,
+    /// How many bytes those contents took.
+    pub bytes: u64,
+    /// The files that kept it from deleting any content, each its path and why: a revision that does not read, a
+    /// file of a format newer than the canvas reads, or one that cannot be read at all. Left out when none did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_up: Vec<String>,
 }
 
 /// A board the canvas holds back (canvas #74), as `status` reports it in `held_back`: a file of the board is of a
@@ -261,6 +295,19 @@ pub struct BoardSummary {
     pub revision: u64,
     /// How many items it holds.
     pub items: u32,
+    /// Since 0.1.0 (canvas #33): whether the person pinned it, so that it is never archived for being left unused.
+    /// Left out when not.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
+    /// Since 0.1.0 (canvas #33): whether it is archived: kept, with no tab in the window, until the person brings it
+    /// back or an agent's `board_show` does. Left out when not.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
+}
+
+/// Whether `value` is false, for a field left out when it is.
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// What `board_get` answers: a board at one revision.
@@ -657,9 +704,23 @@ mod tests {
                     file: "7.json".into(),
                     format: 2,
                 }],
+                store: Some(StoreStatus {
+                    bytes: 2_200_000,
+                    cap: 17_179_869_184,
+                    collected: Some(CollectorPass {
+                        at: 1_765_400_100.5,
+                        revisions: 12,
+                        contents: 3,
+                        bytes: 40_960,
+                        held_up: vec!["/home/me/.local/share/symbios-canvas/boards/s1/chart/7.json: it is of format 2, which a newer build wrote".into()],
+                    }),
+                }),
             },
             json!({ "app": "0.1.0", "protocol": 1, "uptime_secs": 3600, "sessions": 2, "boards": 5, "watchers": 1, "pid": 4242,
                     "format": 1, "held_back": [{"session": "s1", "board": "chart", "file": "7.json", "format": 2}],
+                    "store": {"bytes": 2_200_000, "cap": 17_179_869_184_u64, "collected": {"at": 1_765_400_100.5, "revisions": 12,
+                              "contents": 3, "bytes": 40_960,
+                              "held_up": ["/home/me/.local/share/symbios-canvas/boards/s1/chart/7.json: it is of format 2, which a newer build wrote"]}},
                     "listening": [
                         {"session": "s1", "watches": 1, "waiting": 0, "read": 42, "newest": 43, "looked": 1_765_400_031.5},
                         {"session": "s2", "watches": 0, "waiting": 0, "read": 0, "newest": 0, "looked": null}
@@ -713,15 +774,32 @@ mod tests {
         );
         round_trip(
             &BoardList {
-                boards: vec![BoardSummary {
-                    board: id("plan"),
-                    session: id("s1"),
-                    title: "The plan".into(),
-                    revision: 4,
-                    items: 3,
-                }],
+                boards: vec![
+                    BoardSummary {
+                        board: id("plan"),
+                        session: id("s1"),
+                        title: "The plan".into(),
+                        revision: 4,
+                        items: 3,
+                        pinned: false,
+                        archived: false,
+                    },
+                    BoardSummary {
+                        board: id("old"),
+                        session: id("s1"),
+                        title: "Old".into(),
+                        revision: 9,
+                        items: 1,
+                        pinned: true,
+                        archived: true,
+                    },
+                ],
             },
-            json!({ "boards": [{ "board": "plan", "session": "s1", "title": "The plan", "revision": 4, "items": 3 }] }),
+            json!({ "boards": [
+                { "board": "plan", "session": "s1", "title": "The plan", "revision": 4, "items": 3 },
+                { "board": "old", "session": "s1", "title": "Old", "revision": 9, "items": 1, "pinned": true,
+                  "archived": true }
+            ] }),
         );
         round_trip(
             &Board {
@@ -993,6 +1071,7 @@ mod tests {
                 sound: None,
                 format: 0,
                 held_back: Vec::new(),
+                store: None,
             }
         );
         // A canvas that holds no board back leaves `held_back` out.
@@ -1009,6 +1088,7 @@ mod tests {
             sound: None,
             format: 1,
             held_back: Vec::new(),
+            store: None,
         })
         .unwrap();
         assert_eq!(none_held.get("held_back"), None);

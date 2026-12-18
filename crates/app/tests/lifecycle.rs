@@ -41,7 +41,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use symbios_canvas_cli::{Env, Output, client, run, run_to};
 use symbios_canvas_protocol::{
-    Answer, Call, Code, Id, PROTOCOL_VERSION, Request, describe, lock_holder, lock_path,
+    Answer, Call, Code, ContentHash, Id, PROTOCOL_VERSION, Request, describe, lock_holder,
+    lock_path,
 };
 
 /// The app this package builds.
@@ -11542,4 +11543,349 @@ fn item_put_keeps_a_wav_or_an_ogg_with_its_facts_and_a_document_plays_only_the_s
     assert!(s1(&["item", "remove", "plan", "go"]).is_ok());
     assert!(s1(&["item", "remove", "plan", "bell"]).is_ok());
     assert_eq!(board_sound(&place, "plan"), Value::Null);
+}
+
+/// `canvas export` (canvas #57): a deck of `canvas slides` exports a PNG a page, each page drawn alone and whole, as
+/// the full view draws it with every build shown, and a PDF of them; an animation exports a frame a step, each with its
+/// clock where that time puts it, the board the person sees left where it was.
+#[test]
+fn a_deck_exports_each_page_whole_and_a_pdf_and_an_animation_a_frame_for_each_step_of_its_clock() {
+    let place = Place::rendering("export");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let file = |name: &str| place.dir.join(name);
+    let path = |name: &str| file(name).to_str().unwrap().to_owned();
+    fs::write(
+        file("talk.md"),
+        "# One\n\nThe first page.\n\n---\n\n## Two\n\n- shown at once\n\n. . .\n\n- shown at the next step\n",
+    )
+    .unwrap();
+    let made = result(&place.run(&[
+        "slides",
+        "talk",
+        "--file",
+        &path("talk.md"),
+        "--session",
+        "s1",
+    ]))
+    .clone();
+    assert_eq!(made["pages"].as_array().unwrap().len(), 2, "{made}");
+
+    let exported = place.run(&[
+        "export",
+        "talk",
+        "--pages",
+        "--out",
+        &path("pages"),
+        "--pdf",
+        &path("talk.pdf"),
+        "--size",
+        "640x360",
+        "--session",
+        "s1",
+    ]);
+    let answer = result(&exported);
+    assert_eq!(answer["files"]["count"], 2, "{answer}");
+    assert_eq!(answer["size"], json!([640, 360]), "{answer}");
+    assert!(
+        fs::read(file("talk.pdf"))
+            .unwrap()
+            .starts_with(b"%PDF-1.4\n")
+    );
+    let second = picture(&file("pages/page-002.png"), 640, 360);
+    let look = |name: &str, slide: &str| {
+        let taken = place.run(&[
+            "snapshot",
+            "talk",
+            "--full",
+            "--size",
+            "640x360",
+            "--state",
+            &format!("slide={slide}"),
+            "--out",
+            &path(name),
+            "--session",
+            "s1",
+        ]);
+        assert!(taken.is_ok(), "{taken:?}");
+        picture(&file(name), 640, 360)
+    };
+    // The page whole, its build shown, as the person sees it at its last step; not at its start.
+    assert_eq!(second, look("built.png", "1.015625"));
+    assert_ne!(second, look("start.png", "1"));
+    // The page alone fills the picture to its corners, in the page's fill: no heading, no buttons, no letterbox.
+    let fill = *second.get_pixel(320, 350);
+    for (x, y) in [(0, 0), (639, 0), (0, 359), (639, 359)] {
+        assert_eq!(*second.get_pixel(x, y), fill, "({x}, {y})");
+    }
+    // The person's place on the deck is where it was.
+    let state = result(&place.run(&["state", "get", "talk", "--session", "s1"])).clone();
+    assert_eq!(state["state"]["slide"], 0, "{state}");
+
+    let orbit = json!({
+        "title": "Orbit",
+        "clocks": {"spin": {"tempo": 60, "loop": [0, 10]}},
+        "items": [{"id": "stage", "content": {"kind": "draw", "view": [0, 0, 320, 180], "shapes": [
+            {"id": "dot", "group": [{"circle": [20, 90, 12], "fill": "teal"}]}
+        ]}}],
+        "tracks": [{"clock": "spin", "item": "stage", "shape": "dot", "property": "move",
+            "keys": [[0, [0, 0]], [10, [280, 0]]]}]
+    });
+    fs::write(file("orbit.json"), orbit.to_string()).unwrap();
+    assert!(
+        place
+            .run(&[
+                "board",
+                "apply",
+                "orbit",
+                "--file",
+                &path("orbit.json"),
+                "--session",
+                "s1"
+            ])
+            .is_ok()
+    );
+    let exported = place.run(&[
+        "export",
+        "orbit",
+        "--frames",
+        "2",
+        "--to",
+        "2",
+        "--item",
+        "stage",
+        "--size",
+        "320x180",
+        "--out",
+        &path("frames"),
+        "--session",
+        "s1",
+    ]);
+    let answer = result(&exported);
+    assert_eq!(answer["frames"], 4, "{answer}");
+    assert_eq!(answer["beats"], json!([0.0, 1.5]), "{answer}");
+    let frames: Vec<image::RgbImage> = (1..=4)
+        .map(|frame| picture(&file(&format!("frames/frame-0000{frame}.png")), 320, 180))
+        .collect();
+    assert_ne!(frames[0], frames[2]);
+    // The third frame, a second in, is the board with its clock at beat 1, at 60 beats a minute.
+    let taken = place.run(&[
+        "snapshot",
+        "orbit",
+        "--item",
+        "stage",
+        "--size",
+        "320x180",
+        "--at",
+        "spin=1",
+        "--out",
+        &path("at-1.png"),
+        "--session",
+        "s1",
+    ]);
+    assert!(taken.is_ok(), "{taken:?}");
+    assert_eq!(frames[2], picture(&file("at-1.png"), 320, 180));
+}
+
+#[test]
+fn the_collector_trims_old_revisions_and_deletes_what_nothing_names_unless_a_file_it_cannot_read_holds_it_up()
+ {
+    // A pass a second after the start and every second, with a second of grace (canvas #33).
+    let place = Place::new("collect");
+    let mut vars = place.vars();
+    vars.push(("CANVAS_COLLECT_SECS", "1".into()));
+    let collecting = Env::new(vars, None);
+    let started = run(&["start".to_owned()], &collecting);
+    place.watch(pid(result(&started)));
+    let text = |words: &str| ContentHash::of(words.as_bytes()).as_str().to_owned();
+    let nothing = place.dir.join("nothing.txt");
+    fs::write(&nothing, "named by nothing").unwrap();
+    let put = place.run(&[
+        "content",
+        "put",
+        "--kind",
+        "text",
+        "--file",
+        nothing.to_str().unwrap(),
+    ]);
+    assert_eq!(result(&put)["hash"], text("named by nothing").as_str());
+    // 103 revisions: the first, the latest and the newest 100 are kept.
+    let document = place.dir.join("plan.json");
+    for revision in 1..=103 {
+        let shown = json!({"title": "Plan", "items": [
+            {"id": "note", "content": {"kind": "text", "text": format!("revision {revision}")}}
+        ]});
+        fs::write(&document, shown.to_string()).unwrap();
+        let applied = place.run(&[
+            "board",
+            "apply",
+            "plan",
+            "--file",
+            document.to_str().unwrap(),
+            "--session",
+            "s1",
+        ]);
+        assert_eq!(result(&applied)["revision"], revision);
+    }
+    let boards = place.dir.join("data").join("symbios-canvas").join("boards");
+    let plan = boards.join("s1").join("plan");
+    let stored = |words: &str| place.store().join(text(words)).exists();
+    let collected = |done: &dyn Fn() -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < until, "the collector is done in time");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    collected(&|| !stored("named by nothing") && !stored("revision 2") && !stored("revision 3"));
+
+    assert!(!plan.join("2.json").exists() && !plan.join("3.json").exists());
+    for kept in [1, 4, 103] {
+        assert!(plan.join(format!("{kept}.json")).exists(), "{kept}");
+    }
+    assert!(stored("revision 1") && stored("revision 4") && stored("revision 103"));
+    let status = place.run(&["status"]);
+    let store = &result(&status)["store"];
+    assert_eq!(store["cap"], symbios_canvas_protocol::MAX_STORE_BYTES);
+    assert!(
+        store["bytes"].as_u64().is_some_and(|bytes| bytes > 0),
+        "{store}"
+    );
+    assert!(store["collected"]["at"].as_f64().is_some(), "{store}");
+    assert!(store["collected"].get("held_up").is_none(), "{store}");
+
+    // A revision that does not read as JSON holds collecting up, and says so, until it is moved away.
+    fs::write(plan.join("999.json"), "{\"items\": [").unwrap();
+    fs::write(&nothing, "named by nothing, again").unwrap();
+    place.run(&[
+        "content",
+        "put",
+        "--kind",
+        "text",
+        "--file",
+        nothing.to_str().unwrap(),
+    ]);
+    collected(&|| {
+        let status = place.run(&["status"]);
+        result(&status)["store"]["collected"]["held_up"]
+            .as_array()
+            .is_some_and(|held_up| {
+                held_up
+                    .iter()
+                    .any(|why| why.as_str().is_some_and(|why| why.contains("999.json")))
+            })
+    });
+    // Two more passes, past the grace.
+    thread::sleep(Duration::from_millis(2500));
+    let held = stored("named by nothing, again");
+    fs::remove_file(plan.join("999.json")).unwrap();
+
+    collected(&|| !stored("named by nothing, again"));
+
+    assert!(held, "nothing is deleted while a file holds collecting up");
+    assert!(stored("revision 103"));
+}
+
+/// The server `canvas mcp` (canvas #35), run on `messages` with the session `s1` from its environment, as a harness
+/// runs it: each answer it wrote, in the order of the requests' ids.
+fn mcp(place: &Place, messages: &[Value]) -> Vec<Value> {
+    let input: String = messages
+        .iter()
+        .map(|message| format!("{message}\n"))
+        .collect();
+    let written = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let mut vars = place.vars();
+    vars.push(("CANVAS_SESSION", "s1".into()));
+    symbios_canvas_cli::mcp::serve_from(input.as_bytes(), written.clone(), &Env::new(vars, None))
+        .unwrap();
+    let written = written.lock().unwrap().clone();
+    let mut answers: Vec<Value> = String::from_utf8(written)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    answers.sort_by_key(|answer| answer["id"].as_u64());
+    answers
+}
+
+/// The JSON object a call of a tool answered with, and whether the call failed.
+fn tool_said(answer: &Value) -> (Value, bool) {
+    let result = &answer["result"];
+    let text = result["content"][0]["text"].as_str().unwrap();
+    (
+        serde_json::from_str(text).unwrap(),
+        result["isError"].as_bool().unwrap(),
+    )
+}
+
+#[test]
+fn an_mcp_client_makes_a_board_shows_an_item_and_reads_the_event_the_press_on_it_makes() {
+    let place = Place::new("mcp");
+    let started = pid(result(&place.run(&["start"])));
+    place.watch(started);
+    let document = place.dir.join("song.json");
+    fs::write(
+        &document,
+        json!({
+            "title": "Song",
+            "items": [
+                {"id": "words", "content": {"kind": "markdown", "markdown": "Shall we go on?"}},
+                {"id": "play", "content": {"kind": "button", "label": "Go on", "value": "presses"}}
+            ],
+            "state": {"presses": 0}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let call = |id: u64, name: &str, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": name, "arguments": arguments}})
+    };
+
+    let made = mcp(
+        &place,
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"protocolVersion": "2025-11-25", "capabilities": {}}}),
+            call(
+                2,
+                "canvas",
+                json!({"args": ["board", "apply", "song", "--file", document.to_str().unwrap(), "--show"]}),
+            ),
+        ],
+    );
+    let shown = mcp(
+        &place,
+        &[call(3, "canvas", json!({"args": ["board", "get", "song"]}))],
+    );
+    stand_in(&place, "song", json!([{"click": "play"}]));
+    let heard = mcp(
+        &place,
+        &[call(
+            4,
+            "canvas_wait",
+            json!({"by": "stand_in", "secs": 20}),
+        )],
+    );
+
+    assert_eq!(made[0]["result"]["serverInfo"]["name"], "symbios-canvas");
+    let (applied, failed) = tool_said(&made[1]);
+    assert!(!failed, "{applied}");
+    assert_eq!(applied["result"]["created"], true);
+    let (board, failed) = tool_said(&shown[0]);
+    assert!(!failed, "{board}");
+    let items: Vec<&str> = board["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(items, ["words", "play"]);
+    let (page, failed) = tool_said(&heard[0]);
+    assert!(!failed, "{page}");
+    let events = page["result"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "{page}");
+    assert_eq!(events[0]["by"], "stand_in");
+    assert_eq!(events[0]["board"], "song");
+    assert!(page["result"]["next"].as_u64().is_some());
 }

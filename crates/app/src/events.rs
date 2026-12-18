@@ -203,6 +203,12 @@ impl Record {
                     entry: *entry,
                     text: text.clone(),
                 },
+                Happened::Restored { from, revision } => EventKind::Restored {
+                    from: *from,
+                    revision: *revision,
+                },
+                Happened::Archived {} => EventKind::Archived {},
+                Happened::Removed {} => EventKind::Removed {},
             },
         }
     }
@@ -309,6 +315,17 @@ pub enum Happened {
         /// The line.
         text: String,
     },
+    /// An earlier revision of the board was restored from its history, as a new revision (canvas #32).
+    Restored {
+        /// The revision restored.
+        from: u64,
+        /// The new revision that holds it.
+        revision: u64,
+    },
+    /// The board was archived (canvas #33).
+    Archived {},
+    /// The board was deleted (canvas #33).
+    Removed {},
 }
 
 impl Happened {
@@ -319,7 +336,12 @@ impl Happened {
         match self {
             Self::Press { item, .. } => Some(item),
             Self::Send { item, .. } => item.as_ref(),
-            Self::Note { .. } | Self::Rating { .. } | Self::Chat { .. } => None,
+            Self::Note { .. }
+            | Self::Rating { .. }
+            | Self::Chat { .. }
+            | Self::Restored { .. }
+            | Self::Archived {}
+            | Self::Removed {} => None,
         }
     }
 
@@ -3408,6 +3430,52 @@ mod tests {
             heard.receipt(line, &owned[0].1),
             None,
             "not \"read\" for the press's reading"
+        );
+    }
+
+    #[test]
+    fn what_the_person_does_to_a_board_itself_is_told_to_its_agent_and_reads_back_after_a_restart()
+    {
+        let dir = TestDir::new("events-curation");
+        let events = dir.join("state").join("events");
+        let mut log = EventLog::open(events.clone(), Duration::ZERO).unwrap();
+        for happened in [
+            Happened::Restored {
+                from: 2,
+                revision: 6,
+            },
+            Happened::Archived {},
+            Happened::Removed {},
+        ] {
+            log.append(&id("s1"), &id("plan"), Source::Person, happened);
+        }
+        drop(log);
+
+        let back = EventLog::open(events, Duration::ZERO)
+            .unwrap()
+            .page(&id("s1"), 0, None);
+
+        let seen: Vec<(By, serde_json::Value)> = back
+            .events
+            .iter()
+            .map(|event| (event.by, serde_json::to_value(&event.what).unwrap()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    By::Person,
+                    serde_json::json!({"kind": "restored", "payload": {"from": 2, "revision": 6}})
+                ),
+                (
+                    By::Person,
+                    serde_json::json!({"kind": "archived", "payload": {}})
+                ),
+                (
+                    By::Person,
+                    serde_json::json!({"kind": "removed", "payload": {}})
+                ),
+            ]
         );
     }
 }

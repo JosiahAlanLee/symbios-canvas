@@ -1,5 +1,5 @@
 //! `canvas`: the command line with which AI agents show their human partner things on a symbios-canvas, as a
-//! library, so that tests and later an MCP server can run its commands as the binary does.
+//! library, so that tests and its MCP server ([`mcp`]) can run its commands as the binary does.
 //!
 //! Every command prints ONE JSON object on stdout, an [`Output`]; anything meant for a person goes to stderr. The
 //! exit code is 0 when the command worked and 1 when it did not. [`run`] runs one command line in the surroundings
@@ -9,15 +9,19 @@
 //!
 //! - [`client`] sends one call to the running canvas and reads its answer, or follows a watch.
 //! - [`launch`] starts, stops and restarts the canvas.
+//! - [`mcp`] serves the commands over MCP, `canvas mcp`, for a harness that gives its agent no shell.
 
 pub mod client;
 mod commands;
 mod content;
 mod document;
 mod env;
+mod export;
 mod kit;
 mod known;
 pub mod launch;
+pub mod mcp;
+mod pdf;
 mod words;
 
 pub use commands::{Output, run, run_os, run_os_to, run_to};

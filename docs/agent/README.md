@@ -11,13 +11,40 @@ there. This page is enough for a first board. The [topics](#topics) go deeper, o
 2. Name your desk: `export CANVAS_SESSION=<name>`, or `--session` on each command. A session is a lasting desk,
    named by its project or role, such as `hub`, not one run of your harness: its boards, notes, chats and events
    stay for the next agent session that uses the name. To pick a desk up, name it again: `canvas board list` lists
-   its boards. Two agents can share a desk, but the last write to a board wins unseen, and both hear the person's
-   chat ([boards.md](boards.md), "Setting up").
+   its boards, and `--search "<words>"` finds one by what it shows ([boards.md](boards.md), "Picking up a desk").
+   Two agents can share a desk, but the last write to a board wins unseen, and both hear the person's chat
+   ([boards.md](boards.md), "Setting up").
 
 Every command prints one JSON object, `{"ok": true, "result": ...}` or
 `{"ok": false, "error": {"code": ..., "message": ..., "hint": ...}}`, and exits with 0 or 1. An error's `hint` says
 what to do next. `canvas help` lists the commands and `canvas help <command>` gives one whole; `canvas kinds` lists
 the kinds of item and `canvas kinds <kind>` gives one's fields.
+
+## Without a shell
+
+A harness that runs your tools but gives you no shell starts `canvas mcp`: the same commands over MCP, on its stdin
+and stdout. Every command on these pages is then the tool `canvas`, with the words after `canvas` as a list:
+`canvas board list` is `{"args": ["board", "list"]}`, and what a command reads with `--stdin` is the call's `stdin`.
+Two more tools stand beside it:
+
+- `canvas_help` gives these pages by name, such as `boards` or `person`, a section of the protocol's reference, such
+  as `protocol board_apply`, and what `canvas help` prints for a command, such as `board apply`.
+- `canvas_wait` waits for the person's next event, 600 seconds unless `secs` says up to 1,200, and gives `next`, to
+  pass as `since` to the next wait.
+
+`"picture": true` on a call that writes a snapshot, `snapshot --out` or a change's `--snapshot`, adds the PNG as an
+image, up to 4 MiB. `watch` and `guitar quiz`, which print a line at a time, run from a shell only. The tools read and
+write the files the user may, as the commands do; a relative path is the server's working directory's, so give
+absolute ones. The person adds the server once, for Claude Code with
+`claude mcp add --env CANVAS_SESSION=hub --transport stdio canvas -- <path>/canvas mcp`, or in a project's
+`.mcp.json`:
+
+```json
+{"mcpServers": {"canvas": {"command": "<path>/canvas", "args": ["mcp"], "env": {"CANVAS_SESSION": "hub"}}}}
+```
+
+The three tools load with the harness's own rather than through its tool search, and a wait stays under the half
+hour after which Claude Code ends a call that answers nothing.
 
 ## Your first board
 
@@ -60,7 +87,9 @@ The person answers on the board: controls set its values, and notes, answers and
 given. A question and its answer take one call:
 `echo '{"question": "Go ahead?", "choices": ["Yes", "No"]}' | canvas ask go-ahead --stdin --wait 100`, which waits
 up to 100 seconds, the most one call waits.
-`canvas state get plan` reads what a board's controls hold.
+`canvas state get plan` reads what a board's controls hold. The person may also restore a board's past revision,
+archive a board or delete one, which reach you as `restored`, `archived` and `removed` events
+([boards.md](boards.md), step 7).
 
 ## What always holds
 
@@ -79,16 +108,16 @@ up to 100 seconds, the most one call waits.
 
 | Page | Read it before |
 | --- | --- |
-| [boards.md](boards.md) | more than a first board: documents, patches, layouts, state, controls, events, snapshots, a before and after |
+| [boards.md](boards.md) | more than a first board: documents, patches, layouts, state, controls, events, snapshots, a before and after, and what the person keeps |
 | [person.md](person.md) | asking the person which one, notes, a question, a chat, and whose words count |
 | [craft.md](craft.md) | composing a board: what helps a person see something |
 | [code.md](code.md) | showing code, diffs and words in colour |
 | [drawings.md](drawings.md) | drawing shapes and diagrams, and charts |
 | [3d.md](3d.md) | 3D views: models, solids, lights and cameras, and the Symbios family's avatars, plants, terrain and more |
-| [time.md](time.md) | clocks, tracks and transitions, and snapshots at a moment |
+| [time.md](time.md) | clocks, tracks and transitions, snapshots at a moment, and an animation exported as a video |
 | [sound.md](sound.md) | sounds, tones, the metronome, chimes and synth patches |
 | [guitar.md](guitar.md) | the guitar boards: chords, scales, the circle of fifths, songs, the metronome and the quiz |
-| [slides.md](slides.md) | decks of slides from Markdown |
+| [slides.md](slides.md) | decks of slides from Markdown, and a deck exported as PNGs and a PDF |
 | [helpers.md](helpers.md) | a process of yours that answers a board's events in milliseconds |
 | [../protocol.md](../protocol.md) | writing to the canvas's socket yourself, or reading an answer field by field |
 

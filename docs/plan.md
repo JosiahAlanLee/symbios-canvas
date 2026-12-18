@@ -130,7 +130,9 @@ the canvas performs it.
   read, at any moment of its clocks, and several moments side by side.
 - **The person changes state, never the document.** What the person does on a board (a slider moved, a shape
   dragged, a line written) changes the board's state, which the agent reads. Only the agent changes what the board
-  is, so there is one author and nothing to merge.
+  is, so there is one author and nothing to merge. One exception, since M7 (#32): the person may restore a revision
+  the agent authored, which becomes the board's next revision and reaches the agent as a `restored` event; the
+  person still writes no document of their own.
 - **Quiet when idle.** Nothing redraws unless something changed, the person is interacting, or a clock that a board
   runs is going. No sound unless the person allows it. The canvas never asks for the keyboard focus, and never
   raises its window over the person's work. On Linux an app cannot ask not to be focused, and KWin focuses a new
@@ -203,7 +205,7 @@ cannot drift apart. `canvas start` runs the app binary beside its own executable
   property to a new value, and a **cue** runs actions at a position.
 - **Store**: content-addressed copies of every file shown. A document names content by its hash, so content the
   store has is never sent twice. A picture, a sound or a model of up to 256 MiB goes in parts of 16 MiB (#60); the
-  store holds at most 16 GiB until #33 collects what no board uses.
+  store holds at most 16 GiB, and a collector deletes what no file names an hour after its last use (#33).
 - **Events**: a numbered log kept on disk, of what the agent should hear about: an answer, a line of chat, a pick,
   a point, a note, a press the board passes on. A slider's every move is state, not an event.
 
@@ -501,6 +503,37 @@ written down (#75), `help` as an index and `kinds` with a selector (#76), a quic
 agents (#77), and `canvas wait` (#78). M7's order after it: the export (#57) first or alongside, as it touches no
 foundation; retention (#33) together with history (#32), as both decide which revisions are kept; continuing (#34),
 small once a session is a desk; and the MCP server (#35) last, as it shows everything above.
+
+Choices made while building M7, each the recommended answer, as the owner asked on 2026-12-18 ("keep going on the
+recommended answer, and note each choice"):
+
+- **Retention (#33):** a board keeps its first revision, its latest and the newest 100 its agent authored; older
+  authored revisions and leftover refreshes go. The first stays as what a power cut leaves, as revisions are not
+  synced one by one. A board with a revision that does not read, or a file of a newer format, is left as it is.
+- **Collecting (#33):** a content no file under the boards' directory names, read as bytes, goes once nobody put,
+  checked, read or named it for an hour. A file the collector cannot read holds the collecting of contents up, and
+  `status` names it. A thread of its own runs a pass 10 minutes after the start, then hourly.
+- **Archive (#33):** an archived board has no tab and keeps everything; its clocks pause, its sounds stop and its
+  sound consent goes. `board show`, and a change with `show`, bring it back; a change without opens no tab. An
+  unpinned board left unused is archived after the time the person sets in the "Boards" menu, never by default,
+  kept as `archive_after_days` beside the chimes in the settings file.
+- **History (#32):** a band over the page steps through what the agent authored that the disk keeps, and the
+  latest; a past revision shows read-only, with the board's values. Restore applies it as a new authored
+  revision, values kept.
+- **Events:** `restored`, `archived` and `removed`, by the person; a pin, an archive for being unused and a board
+  brought back are none. Delete asks for the person's yes in a band over the page.
+- **After the critic (#33, #32):** what a glTF or a GLB names beside it is kept with the model; a revision cut
+  short that a board went on past is set aside as the canvas loads; an archived board plays no sound, whatever the
+  settings allow; the history lists revisions from the directory without reading them; a content found by
+  `content_has` keeps its hour across a restart.
+- **Search (#34):** `board list --search` matches every word, case aside, in names, titles, captions, notes and the
+  stored texts, as plain words; no index, as a desk holds tens of boards.
+- **MCP (#35):** `canvas mcp`, a subcommand of the command line, on stdio, with three tools: `canvas` (one command
+  line as a list of words), `canvas_help` (the guide's pages, the protocol's sections and the commands' help,
+  embedded in the build) and `canvas_wait` (the person's next event, at most 1,200 seconds a call). A pull, not a
+  push: an MCP server's own messages into a session are not dependable across harnesses yet. The tools load with
+  the harness's own, `watch` and `guitar quiz` stay with the shell, and the rules are the shell's: the session is
+  `CANVAS_SESSION`'s, and the commands read and write what the user may.
 
 ## Open decisions (the owner's)
 

@@ -25,6 +25,13 @@
 //! one picture, left to right in rows, each frame under a band that names its moment. Between two frames the context
 //! forgets its animations and what its widgets kept, as a new one would have nothing of them.
 //!
+//! A call may ask for the board as the full view draws it (`full`, canvas #57), as `canvas export` does for a deck: a
+//! board whose layout has a `pages` node that gives the size of its page shows that node alone ([`Shows::full_page`]),
+//! drawn by the full view's own [`crate::full::page`], with the picture's pixels a point fitted so that the page fills
+//! the picture as it fills the window there, on the full view's letterbox where the picture's shape is another; the
+//! band that asks the person to allow sound is theirs, not the page's, and is left out. Any other board is drawn as
+//! the normal view draws it.
+//!
 //! Pictures are taken one at a time, in the order they were asked for; one that cannot be read back within
 //! [`SNAPSHOT_WITHIN`] of being asked for is refused, as its call stops waiting soon after.
 //!
@@ -352,9 +359,30 @@ pub enum Shows {
         layout: Option<Node>,
         /// Its items, in the order they were put.
         items: Vec<HeldItem>,
+        /// Whether it is drawn as the full view draws it (canvas #57): the page of its `pages` node that gives the
+        /// size of its page alone, fitted to the picture ([`Shows::full_page`]).
+        full: bool,
     },
     /// One item alone, across the picture's width.
     Item(HeldItem),
+}
+
+impl Shows {
+    /// The `pages` node a picture drawn as the full view draws it shows alone, with the size of its page in points:
+    /// the one of the board's layout that gives the size of its page ([`Node::sized_pages`]), for a picture of the
+    /// whole board asked for with `full`; none for any other picture, which is drawn as the normal view draws it.
+    fn full_page(&self) -> Option<(&Node, [f64; 2])> {
+        match self {
+            Self::Board {
+                layout: Some(layout),
+                full: true,
+                ..
+            } => layout
+                .sized_pages()
+                .and_then(|node| node.size.map(|size| (node, size))),
+            _ => None,
+        }
+    }
 }
 
 /// How the window looks, which a picture follows: its size in pixels, its pixels per point, and its theme.
@@ -514,6 +542,7 @@ fn asked(world: &mut World, call: &Call) -> Result<Wanted, Failure> {
         item,
         size,
         moments,
+        full,
     } = &call.request
     else {
         return Err(Failure::new(
@@ -556,6 +585,7 @@ fn asked(world: &mut World, call: &Call) -> Result<Wanted, Failure> {
             title: found.title.clone(),
             layout: found.layout.clone(),
             items: found.items.clone(),
+            full: *full,
         },
     };
     if let Some(moments) = moments {
@@ -583,8 +613,18 @@ fn asked(world: &mut World, call: &Call) -> Result<Wanted, Failure> {
         asks_sound: world.resource::<Boards>().sounds.asks(session, board),
         shows,
     };
-    let look = Look::of_window(world);
+    let mut look = Look::of_window(world);
     let size = size.unwrap_or(look.size);
+    // Drawn as the full view draws it, the page fills the picture as it fills the window there (canvas #57): at a zoom
+    // of 1 a picture's points are its pixels.
+    if let Some((_, page_size)) = page.shows.full_page() {
+        look.pixels_per_point = crate::full::fitting_zoom(
+            1.0,
+            egui::vec2(size.width as f32, size.height as f32),
+            (0.0, 0.0),
+            page_size,
+        );
+    }
     let strip = Strip::of(size, band_pixels(look.pixels_per_point), page.moments.len())?;
     Ok(Wanted {
         page,
@@ -868,14 +908,21 @@ fn draw(
             .max_rect(room),
     );
     let (values, clocks) = page.at(taking.frame);
-    egui::CentralPanel::default().show(&mut root, |ui| match &page.shows {
+    let full_page = page.shows.full_page();
+    // The full view's page takes the whole room, as the window's does: its panel has no frame, whose margin would
+    // leave the page less room than the picture.
+    let panel = match full_page {
+        Some(_) => egui::CentralPanel::default().frame(egui::Frame::NONE),
+        None => egui::CentralPanel::default(),
+    };
+    panel.show(&mut root, |ui| match &page.shows {
         Shows::Board {
             title,
             layout,
             items,
-        } => ui::page(
-            ui,
-            &ui::Page {
+            ..
+        } => {
+            let shows = ui::Page {
                 heading: &tabs::heading(title, &page.board),
                 session: &page.session,
                 board: &page.board,
@@ -884,17 +931,28 @@ fn draw(
                 layout: layout.as_ref(),
                 // A snapshot draws the board as it is, not how it stands with its agent now (canvas #46).
                 heard: None,
-                asks_sound: page.asks_sound,
-            },
-            &mut taking.shown,
-            &taking.loader,
-            &mut Controls::still(values)
+                // The band that asks for sound is the person's, not the page's: a picture drawn as the full view draws
+                // it leaves it out (canvas #57).
+                asks_sound: page.asks_sound && full_page.is_none(),
+            };
+            let mut controls = Controls::still(values)
                 .with_clocks(clocks.clone())
                 .with_tracks(&page.tracks)
                 .with_notes(&page.notes)
                 .with_feeds(&page.session, &page.feeds)
-                .with_sounding(page.sounding.iter().cloned()),
-        ),
+                .with_sounding(page.sounding.iter().cloned());
+            match full_page {
+                Some(sized) => crate::full::page(
+                    ui,
+                    sized,
+                    &shows,
+                    &mut taking.shown,
+                    &taking.loader,
+                    &mut controls,
+                ),
+                None => ui::page(ui, &shows, &mut taking.shown, &taking.loader, &mut controls),
+            }
+        }
         // An item alone takes the room the picture leaves it below its band, not the screen's height, which holds the
         // band too: a feed so fits its picture, and a frame of a strip draws it as a picture of its size does.
         Shows::Item(item) => {
@@ -1375,6 +1433,7 @@ mod tests {
                 item: item.map(id),
                 size,
                 moments: None,
+                full: false,
             },
         )
     }
@@ -1388,6 +1447,7 @@ mod tests {
                 item: None,
                 size,
                 moments: Some(serde_json::from_value(moments).unwrap()),
+                full: false,
             },
         )
     }
@@ -1547,6 +1607,94 @@ mod tests {
         };
         assert_eq!(note.id, id("note"));
         assert!(matches!(note.content, HeldContent::Text { .. }));
+    }
+
+    #[test]
+    fn a_full_picture_of_a_board_with_a_sized_page_is_drawn_at_the_scale_that_fits_the_page_to_it()
+    {
+        let dir = TestDir::new("snap-full");
+        let mut world = world_with_board(&dir, true);
+        let held = world
+            .resource::<Boards>()
+            .find(&id("s1"), &id("plan"))
+            .unwrap()
+            .items
+            .clone();
+        let mut deck = crate::boards::document(
+            "The talk",
+            held,
+            Some(
+                serde_json::from_value(serde_json::json!({
+                    "pages": [{"item": "text"}, {"item": "note"}], "page": "slide", "size": [1280, 720]
+                }))
+                .unwrap(),
+            ),
+        );
+        deck.state = [(
+            id("slide"),
+            symbios_canvas_protocol::StateValue::Number(0.0),
+        )]
+        .into();
+        world
+            .resource_mut::<Boards>()
+            .apply(&id("s1"), &id("talk"), deck, false)
+            .unwrap();
+        let full = |board: &str, item: Option<&str>, size: Size| {
+            let Request::Snapshot {
+                board,
+                item,
+                size,
+                moments,
+                ..
+            } = call(Some("s1"), board, item, Some(size)).request
+            else {
+                unreachable!("a snapshot");
+            };
+            Call::new(
+                Some(id("s1")),
+                Request::Snapshot {
+                    board,
+                    item,
+                    size,
+                    moments,
+                    full: true,
+                },
+            )
+        };
+        let size = |width, height| Size { width, height };
+        for asked in [
+            full("talk", None, size(1920, 1080)),
+            full("talk", None, size(1920, 1440)),
+            full("talk", None, size(640, 720)),
+            full("plan", None, size(1920, 1080)),
+            full("talk", Some("note"), size(1920, 1080)),
+            call(Some("s1"), "talk", None, Some(size(1920, 1080))),
+        ] {
+            assert!(asked_at_once(&mut world, &asked).is_none(), "taken");
+        }
+
+        let snapshots = world.resource::<Snapshots>();
+        let scales: Vec<f32> = snapshots
+            .waiting
+            .iter()
+            .map(|asked| asked.look.pixels_per_point)
+            .collect();
+        // The page fills the picture on the side it reaches first; a board without a sized page, an item alone and a
+        // picture asked for without `full` keep the window's scale, here one pixel a point.
+        assert_eq!(scales, [1.5, 1.5, 0.5, 1.0, 1.0, 1.0]);
+        let (node, page) = snapshots.waiting[0]
+            .page
+            .shows
+            .full_page()
+            .expect("the sized page");
+        assert_eq!(page, [1280.0, 720.0]);
+        assert!(matches!(
+            node.part,
+            symbios_canvas_protocol::Part::Pages { .. }
+        ));
+        assert!(snapshots.waiting[5].page.shows.full_page().is_none());
+        // The frame keeps the size asked for: only the scale it is drawn at follows the page.
+        assert_eq!(snapshots.waiting[1].strip.frame, size(1920, 1440));
     }
 
     #[test]
@@ -1804,6 +1952,7 @@ mod tests {
                 title: "The plan".into(),
                 layout: None,
                 items: Vec::new(),
+                full: false,
             },
             moments: moments.to_vec(),
         };

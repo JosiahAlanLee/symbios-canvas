@@ -192,6 +192,32 @@ Making, changing, looking at and watching a board, in full: the [quick start](RE
    line of a watch, or a watch ending. When it does not, the subtitle says when it last looked, and either way how
    many of the person's sends on the board wait unread. So read your events when you come back to a board, and keep
    a watch open while you work with the person on one. `canvas status` shows each session's `listening`.
+7. The person keeps your boards too. From a tab's menu they pin a board, step through its history and restore a past
+   revision, archive it, or delete it once they say yes. You hear what changes a board: `restored`, with `from`, the
+   revision it went back to, and `revision`, the new one that holds it, so read the board again before you patch it;
+   `archived`, its tab gone and everything kept; and `removed`, the board gone as `canvas board remove` leaves it. A
+   pin is no event, nor is a board the canvas archived for being left unused, which the person may set in the
+   "Boards" menu. `canvas board list` marks `pinned` and `archived`; `canvas board show` brings an archived board
+   back, and so does `--show` on a change, while a change without it is taken and opens no tab. The canvas keeps a
+   board's first revision, its latest and the newest 100 you authored, so an older `--revision` is
+   `no_such_revision`; and it deletes a content that nothing names an hour after it was last put, checked or read, so
+   name what you put on a board within the hour, or put it again
+   ([../protocol.md](../protocol.md), "Keeping boards").
+
+## Picking up a desk
+
+A desk lasts: an agent session that names it later finds its boards, their notes, values and chats, and its event
+log, as the last one left them.
+
+1. `export CANVAS_SESSION=<the desk's name>`. Without the name, `canvas board list --all` lists every desk's boards
+   with their sessions. `--search "<words>"` keeps the boards that hold each word, case aside, in their names,
+   titles, items, notes or texts: `canvas board list --all --search "hair shine"`.
+2. Read a board before you change it: `canvas board get <board>` for what it holds, `canvas snapshot <board> --out
+   <board>.png` for how it looks, `canvas note list <board>` for the person's notes, and `canvas state get <board>`
+   for what its controls hold. A board marked `archived` has no tab: `canvas board show <board>` brings it back.
+3. Read what the person did while no agent listened: `canvas status` gives your desk's `read`, the last event an agent
+   was given, under `listening`, and `canvas events --since <read>` reads the events after it.
+4. Go on as the loop above does, with the same board ids: the person sees the boards they know move on.
 
 ## A canvas older than your command line
 

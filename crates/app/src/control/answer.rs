@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use symbios_canvas_protocol::{
     Answer, BoardShown, Call, ChimeKind, Code, Failure, Id, NoteAdded, PROTOCOL_VERSION, Request,
-    Said, Status, check_label, describe,
+    Said, Status, StoreStatus, check_label, describe, search_words,
 };
 
 use super::{Envelope, Kept, Waiting, Watch};
@@ -234,6 +234,9 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
                 *reset_state,
                 *transient,
             )?;
+            if *show {
+                bring_back(world, session, board);
+            }
             retab(world, session, board);
             if *show {
                 world.resource_mut::<Tabs>().show(session, board);
@@ -258,6 +261,9 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             let patched = world
                 .resource_mut::<Boards>()
                 .patch_marked(session, board, changes, kept, *transient)?;
+            if *show {
+                bring_back(world, session, board);
+            }
             retab(world, session, board);
             if *show {
                 world.resource_mut::<Tabs>().show(session, board);
@@ -343,13 +349,25 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
                 Instant::now(),
             )?)
         }
-        Request::BoardList { all } => {
+        Request::BoardList { all, search } => {
             let session = if *all {
                 None
             } else {
                 Some(call.require_session()?)
             };
-            Answer::done(world.resource::<Boards>().list(session))
+            let boards = world.resource::<Boards>();
+            let mut list = boards.list(session);
+            // Only the boards that hold each word searched for (canvas #34).
+            if let Some(search) = search {
+                let words = search_words(search)?;
+                let store = world.get_resource::<crate::store::Store>();
+                list.boards.retain(|summary| {
+                    boards
+                        .find(&summary.session, &summary.board)
+                        .is_some_and(|board| crate::search::matches(board, &words, store))
+                });
+            }
+            Answer::done(list)
         }
         Request::BoardGet { board, revision } => {
             let session = call.require_session()?;
@@ -368,6 +386,13 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             let session = call.require_session()?;
             if world.resource::<Boards>().find(session, board).is_none() {
                 return Err(no_such_board(board));
+            }
+            // An archived board is brought back, with its tab, at the end (canvas #33).
+            if world
+                .resource_mut::<Boards>()
+                .archive(session, board, false)?
+            {
+                retab(world, session, board);
             }
             let looked_at = looked_at(world, session, board);
             let mut tabs = world.resource_mut::<Tabs>();
@@ -525,12 +550,28 @@ fn chime(world: &mut World, kind: ChimeKind, looked_at: bool) {
         .ask(kind, looked_at);
 }
 
+/// Brings an archived board back, for a call that shows it once its change is made (canvas #33): best effort, as the
+/// change stands whatever comes of it.
+fn bring_back(world: &mut World, session: &Id, board: &Id) {
+    if let Err(failure) = world
+        .resource_mut::<Boards>()
+        .archive(session, board, false)
+    {
+        warn!(
+            "board {session}/{board} was shown, and stays archived: {}",
+            failure.message
+        );
+    }
+}
+
 /// Brings the board's tab up to date with the board: its title, and its revision, which marks the tab when it
-/// changed. A board that is not there has no tab to bring up to date.
+/// changed. A board that is not there has no tab to bring up to date, and an archived one has none (canvas #33): it
+/// changes where no one sees it, and shows as it is when it is brought back.
 fn retab(world: &mut World, session: &Id, board: &Id) {
     let Some((title, revision)) = world
         .resource::<Boards>()
         .find(session, board)
+        .filter(|found| !found.shelf.archived)
         .map(|found| (found.title.clone(), found.revision))
     else {
         return;
@@ -542,7 +583,7 @@ fn retab(world: &mut World, session: &Id, board: &Id) {
 
 /// The canvas's status, with the watches still open, those whose readers have gone dropped first, how each session
 /// whose log the canvas holds listens (canvas #46), what the window knows of its person (canvas #21), and the format of
-/// its files with the boards it held back as they loaded (canvas #74).
+/// its files with the boards it held back as they loaded (canvas #74), and its store (canvas #33).
 fn status(world: &mut World) -> Status {
     let (watchers, listening) = world
         .get_resource_mut::<EventLog>()
@@ -564,6 +605,17 @@ fn status(world: &mut World) -> Status {
         sound: Some(boards.sounds.status()),
         format: crate::format::FORMAT,
         held_back: boards.held_back().to_vec(),
+        // The store, and what the collector did last (canvas #33); none without a store, as in tests.
+        store: world.get_resource::<crate::store::Store>().map(|store| {
+            let (bytes, cap) = store.holds();
+            StoreStatus {
+                bytes,
+                cap,
+                collected: world
+                    .get_resource::<crate::collect::Collecting>()
+                    .and_then(crate::collect::Collecting::last),
+            }
+        }),
     }
 }
 
@@ -1052,6 +1104,7 @@ mod tests {
                 item: None,
                 size: None,
                 moments: None,
+                full: false,
             },
         );
         answer_calls(&mut world);
@@ -1074,6 +1127,7 @@ mod tests {
                 item: None,
                 size: None,
                 moments: None,
+                full: false,
             },
         );
         answer_calls(&mut world);
@@ -1119,7 +1173,10 @@ mod tests {
                 show: false,
                 transient: false,
             },
-            Request::BoardList { all: false },
+            Request::BoardList {
+                all: false,
+                search: None,
+            },
             Request::BoardGet {
                 board: id("plan"),
                 revision: None,
@@ -1171,6 +1228,7 @@ mod tests {
                 item: None,
                 size: None,
                 moments: None,
+                full: false,
             },
             Request::Events {
                 since: 0,
@@ -1785,9 +1843,35 @@ mod tests {
         let own = done(from(
             &mut world,
             Some("s1"),
-            Request::BoardList { all: false },
+            Request::BoardList {
+                all: false,
+                search: None,
+            },
         ));
-        let all = done(from(&mut world, None, Request::BoardList { all: true }));
+        let all = done(from(
+            &mut world,
+            None,
+            Request::BoardList {
+                all: true,
+                search: None,
+            },
+        ));
+        let found = done(from(
+            &mut world,
+            None,
+            Request::BoardList {
+                all: true,
+                search: Some("PLAN the".into()),
+            },
+        ));
+        let too_long = failed(from(
+            &mut world,
+            None,
+            Request::BoardList {
+                all: true,
+                search: Some("a".repeat(symbios_canvas_protocol::MAX_SEARCH_BYTES + 1)),
+            },
+        ));
         let status = done(from(&mut world, None, Request::Status));
 
         let boards = |list: &serde_json::Value| -> Vec<String> {
@@ -1805,6 +1889,12 @@ mod tests {
                 .collect()
         };
         assert_eq!(boards(&own), ["s1/plan", "s1/notes"]);
+        assert_eq!(
+            boards(&found),
+            ["s1/plan"],
+            "the words of a title, case aside"
+        );
+        assert_eq!(too_long.code, Code::TooLarge);
         assert_eq!(boards(&all), ["s1/plan", "s2/plan", "s1/notes"]);
         assert_eq!(
             (status["sessions"].as_u64(), status["boards"].as_u64()),
@@ -2208,7 +2298,10 @@ mod tests {
         let (mut world, _calls) = world_with_inbox();
         for request in [
             board_new("plan", "The plan"),
-            Request::BoardList { all: false },
+            Request::BoardList {
+                all: false,
+                search: None,
+            },
             Request::BoardGet {
                 board: id("plan"),
                 revision: None,
@@ -2232,7 +2325,17 @@ mod tests {
             assert_eq!(failure.code, Code::SessionRequired, "{command}");
             assert!(failure.hint.contains("CANVAS_SESSION"), "{}", failure.hint);
         }
-        assert!(from(&mut world, None, Request::BoardList { all: true }).is_ok());
+        assert!(
+            from(
+                &mut world,
+                None,
+                Request::BoardList {
+                    all: true,
+                    search: None,
+                }
+            )
+            .is_ok()
+        );
     }
 
     /// A world as [`world_with_inbox`] makes it, whose sounds play on `silent` with every chime on, and that takes the

@@ -69,9 +69,11 @@ fn describe_within(socket: &Path, within: Duration) -> Described {
 /// starting values; for a `board_patch`, each change's key, the same of each item it puts and each layout it sets, the
 /// fields each `set` gives, and the types of the starting values it declares; for a `layout_set`, the keys its nodes
 /// use; for a `state_set`, the types of its values; for a `snapshot` with `moments`, those, which a canvas that
-/// describes no `snapshot_moments` among its limits lacks (canvas #51); and the full view (canvas #52), which a canvas
-/// that describes no `page_points` among its limits lacks: a `board_show`'s `full`, and a layout's `pages` node that
-/// gives the size of its page ([`Node::sized_pages`]). Each is read from
+/// describes no `snapshot_moments` among its limits lacks (canvas #51), and its `full`, which a canvas that answers
+/// requests but describes no `full` among the fields of a `snapshot` lacks (canvas #57); and the full view (canvas
+/// #52), which a canvas that describes no `page_points` among its limits lacks: a `board_show`'s `full`, and a
+/// layout's `pages` node that gives the size of its page ([`Node::sized_pages`]); and a `board_list`'s `search`,
+/// which a canvas that describes no `search_bytes` among its limits lacks (canvas #34). Each is read from
 /// the call as it goes out, so nothing the canvas reads goes unchecked. A list the description leaves empty says
 /// nothing, as a description of another build may lack it, and is not checked against.
 ///
@@ -135,13 +137,29 @@ pub fn missing(call: &Call, canvas: &Description) -> Vec<String> {
             }
         }
         Request::StateSet { values, .. } => values_lack(values.values(), canvas, &mut lacks),
+        // A canvas from before the search of a board list describes no `search_bytes` among its limits (canvas #34).
+        Request::BoardList {
+            search: Some(_), ..
+        } if !canvas.limits.is_empty() && !canvas.limits.contains_key("search_bytes") => {
+            push_once(&mut lacks, "the field `search` of `board_list`".to_owned());
+        }
         Request::BoardShow { full: Some(_), .. } if lacks_full_view(canvas) => {
             push_once(&mut lacks, "the field `full` of `board_show`".to_owned());
         }
-        Request::Snapshot {
-            moments: Some(_), ..
-        } if !canvas.limits.is_empty() && !canvas.limits.contains_key("snapshot_moments") => {
-            push_once(&mut lacks, "the field `moments` of `snapshot`".to_owned());
+        Request::Snapshot { moments, full, .. } => {
+            if moments.is_some()
+                && !canvas.limits.is_empty()
+                && !canvas.limits.contains_key("snapshot_moments")
+            {
+                push_once(&mut lacks, "the field `moments` of `snapshot`".to_owned());
+            }
+            // A canvas from before a snapshot drawn as the full view describes no fields of a `snapshot` (canvas #57).
+            if *full
+                && !canvas.requests.is_empty()
+                && !canvas.snapshot.iter().any(|field| field.name == "full")
+            {
+                push_once(&mut lacks, "the field `full` of `snapshot`".to_owned());
+            }
         }
         Request::LayoutSet {
             layout: Some(layout),
@@ -273,8 +291,9 @@ fn lacks_full_view(canvas: &Description) -> bool {
     !canvas.limits.is_empty() && !canvas.limits.contains_key("page_points")
 }
 
-/// Whether `call` uses the full view (canvas #52): a `board_show` that gives `full`, or a layout with a `pages` node
-/// that gives the size of its page, in a `board_apply`, a `board_patch` or a `layout_set`. A canvas from before it
+/// Whether `call` uses the full view (canvas #52): a `board_show` that gives `full`, a `snapshot` drawn as the full
+/// view draws it (canvas #57), or a layout with a `pages` node that gives the size of its page, in a `board_apply`, a
+/// `board_patch` or a `layout_set`. A canvas from before it
 /// refuses the first as a call it cannot read, but the second as a bad layout, as it reads such a `size` as a child of
 /// layers' ([`older_before`]).
 fn uses_full_view(request: &Request) -> bool {
@@ -285,6 +304,7 @@ fn uses_full_view(request: &Request) -> bool {
     };
     match request {
         Request::BoardShow { full, .. } => full.is_some(),
+        Request::Snapshot { full, .. } => *full,
         Request::BoardApply { layout, .. } | Request::LayoutSet { layout, .. } => sized(layout),
         Request::BoardPatch { changes, .. } => changes
             .iter()
@@ -387,6 +407,19 @@ pub fn known_only_here(canvas: &Description) -> Vec<String> {
             if lacks_field(theirs, &field.name) {
                 lacks.push(format!("the {what} `{}` of `{command}`", field.name));
             }
+        }
+    }
+    // A canvas that answers requests but describes no fields of a `snapshot` is from before they were described, and
+    // lacks the one they came with (canvas #57).
+    let snapshot_described = !canvas.snapshot.is_empty() || canvas.requests.is_empty();
+    for field in &own.snapshot {
+        let lacked = if snapshot_described {
+            lacks_field(&canvas.snapshot, &field.name)
+        } else {
+            field.name == "full"
+        };
+        if lacked {
+            lacks.push(format!("the field `{}` of `snapshot`", field.name));
         }
     }
     for field in &own.values {
@@ -1039,6 +1072,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_snapshot_drawn_as_the_full_view_is_named_as_lacking_on_a_canvas_that_describes_no_snapshot_fields()
+     {
+        let mut before = describe::description();
+        before.snapshot.clear();
+        let snapshot = |full: bool| {
+            Call::new(
+                Some(Id::new("s1").unwrap()),
+                Request::Snapshot {
+                    board: Id::new("talk").unwrap(),
+                    item: None,
+                    size: None,
+                    moments: None,
+                    full,
+                },
+            )
+        };
+
+        assert!(uses_full_view(&snapshot(true).request));
+        assert!(!uses_full_view(&snapshot(false).request));
+        assert_eq!(
+            missing(&snapshot(true), &before),
+            ["the field `full` of `snapshot`"]
+        );
+        assert!(missing(&snapshot(false), &before).is_empty());
+        assert!(missing(&snapshot(true), &describe::description()).is_empty());
+        assert_eq!(known_only_here(&before), ["the field `full` of `snapshot`"]);
+        // A description that lists no requests says nothing of what a call uses.
+        before.requests.clear();
+        assert!(missing(&snapshot(true), &before).is_empty());
+    }
+
+    #[test]
     fn moments_of_a_snapshot_sent_to_a_canvas_from_before_them_are_named_as_lacking() {
         let mut before = describe::description();
         before.build = "0.0.9".into();
@@ -1051,6 +1116,7 @@ pub(crate) mod tests {
                     item: None,
                     size: None,
                     moments,
+                    full: false,
                 },
             )
         };
@@ -1062,6 +1128,29 @@ pub(crate) mod tests {
         // A description that gives no limits says nothing of them.
         before.limits.clear();
         assert!(missing(&at, &before).is_empty());
+    }
+
+    #[test]
+    fn a_search_sent_to_a_canvas_from_before_it_is_named_as_lacking() {
+        let mut before = describe::description();
+        before.build = "0.0.9".into();
+        before.limits.remove("search_bytes");
+        let list = |search: Option<&str>| {
+            Call::new(
+                None,
+                Request::BoardList {
+                    all: true,
+                    search: search.map(str::to_owned),
+                },
+            )
+        };
+
+        assert_eq!(
+            missing(&list(Some("hair")), &before),
+            ["the field `search` of `board_list`"]
+        );
+        assert!(missing(&list(None), &before).is_empty());
+        assert!(missing(&list(Some("hair")), &describe::description()).is_empty());
     }
 
     #[test]

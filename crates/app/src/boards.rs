@@ -37,7 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bevy::app::AppExit;
 use bevy::log::{debug, warn};
@@ -71,7 +71,7 @@ use crate::controls::ClockShown;
 use crate::feeds::Feeds;
 use crate::format::{self, FORMAT};
 use crate::notes::{Note, Notes, Spot};
-use crate::persist::{Disk, LAST_NOTE, Saved};
+use crate::persist::{Disk, LAST_NOTE, Saved, Shelf};
 use crate::sound::{Placing, PlayKey, Sounds};
 
 /// One board: whose it is, its document at its latest revision, and the values of its state now.
@@ -129,6 +129,13 @@ pub struct Board {
     /// `rate` step makes as well ([`Boards::rate`]): kept in memory only, so that the next revision, and the board read
     /// back after a restart, start with none (canvas #20).
     pub rated: Option<bool>,
+    /// Where the person put it (canvas #33): pinned, archived, and when it was last in use as its file beside its
+    /// revisions keeps it ([`Boards::pin`], [`Boards::archive`]).
+    pub shelf: Shelf,
+    /// When it was last in use, by the system's clock: when it got a revision, or was in front in the window as the
+    /// window looked for boards left unused (canvas #33); its shelf keeps it at most once an hour
+    /// ([`Boards::archive_unused`]).
+    pub used: SystemTime,
 }
 
 impl Board {
@@ -143,6 +150,8 @@ impl Board {
             title: self.title.clone(),
             revision: self.revision,
             items: u32::try_from(self.items.len()).unwrap_or(u32::MAX),
+            pinned: self.shelf.pinned,
+            archived: self.shelf.archived,
         }
     }
 
@@ -270,6 +279,8 @@ impl From<Saved> for Board {
             notes: Notes::default(),
             feeds: Feeds::new(),
             rated: None,
+            shelf: Shelf::default(),
+            used: SystemTime::now(),
         }
     }
 }
@@ -314,6 +325,9 @@ pub struct Boards {
 
 /// How long values the disk could not keep wait before they are written again.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// How much later a board's last use is than the one its shelf keeps before that is written again (canvas #33).
+const USE_KEPT_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// The least time between two writes of a board's values that the person's changes make: while the person keeps
 /// dragging a slider or typing, the values are written at most four times a second, and the last change always.
@@ -383,6 +397,15 @@ impl Boards {
             if let Some(feeds) = disk.load_feeds(&board.session, &board.id)? {
                 board.feeds = feeds;
             }
+            // In use when it last changed, or when its shelf says it was later (canvas #33); now when neither says.
+            board.shelf = disk.load_shelf(&board.session, &board.id)?;
+            let changed = disk.written_at(&board.session, &board.id, board.revision);
+            let kept = board.shelf.used.and_then(|secs| {
+                SystemTime::UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(secs).ok()?)
+            });
+            if let Some(used) = changed.into_iter().chain(kept).max() {
+                board.used = used;
+            }
         }
         let next_made = boards
             .iter()
@@ -398,6 +421,14 @@ impl Boards {
             waking: None,
             sounds: Sounds::default(),
         })
+    }
+
+    /// From now on, notes in `store` each content a revision names as it is written, and answers the boards' directory,
+    /// for the collector (canvas #33); none for boards kept in memory only.
+    pub fn collect_with(&mut self, store: crate::store::Store) -> Option<std::path::PathBuf> {
+        let disk = self.disk.as_mut()?;
+        disk.name_in(store);
+        Some(disk.dir().to_owned())
     }
 
     /// Every board, in the order the boards were made.
@@ -702,6 +733,8 @@ impl Boards {
             notes: Notes::default(),
             feeds: Feeds::new(),
             rated: None,
+            shelf: Shelf::default(),
+            used: SystemTime::now(),
         };
         if let Some(disk) = &self.disk {
             // A board made anew starts with no revisions on disk. A directory a board of its id left, whose
@@ -771,41 +804,21 @@ impl Boards {
 
     /// An earlier revision of a board, read back from the disk.
     fn past(&self, found: &Board, asked: u64) -> Result<BoardAnswer, Failure> {
-        let board = &found.id;
-        let read = match &self.disk {
-            Some(disk) => disk.read(&found.session, board, asked),
-            None => Ok(None),
-        };
-        match read {
-            Ok(Some(saved)) => Ok(BoardAnswer {
-                board: saved.board,
-                session: saved.session,
-                title: saved.title,
-                revision: saved.revision,
-                layout: saved.layout,
-                items: saved.items,
-                state: saved.state,
-                keys: saved.keys,
-                when: saved.when,
-                clocks: saved.clocks,
-                tracks: saved.tracks,
-                transitions: saved.transitions,
-                sound: None,
-            }),
-            Ok(None) => Err(Failure::new(
-                Code::NoSuchRevision,
-                format!(
-                    "board `{board}` no longer has revision {asked} on disk; its latest is {}",
-                    found.revision
-                ),
-                format!("run `canvas board get {board}` for the latest"),
-            )),
-            Err(error) => Err(Failure::new(
-                Code::Io,
-                format!("revision {asked} of board `{board}` does not read: {error}"),
-                format!("the latest revision reads as it is: run `canvas board get {board}`"),
-            )),
-        }
+        self.read_revision(found, asked).map(|saved| BoardAnswer {
+            board: saved.board,
+            session: saved.session,
+            title: saved.title,
+            revision: saved.revision,
+            layout: saved.layout,
+            items: saved.items,
+            state: saved.state,
+            keys: saved.keys,
+            when: saved.when,
+            clocks: saved.clocks,
+            tracks: saved.tracks,
+            transitions: saved.transitions,
+            sound: None,
+        })
     }
 
     /// [`Boards::put_item_marked`], its revision history, as most tests put an item.
@@ -1564,6 +1577,228 @@ impl Boards {
         })
     }
 
+    /// Pins the session's board, or unpins it (canvas #33), as the person does in the window: a pinned board is never
+    /// archived for being left unused ([`Boards::archive_unused`]). It is kept on disk before it holds: a disk that
+    /// cannot keep it changes nothing, and fails. Whether it changed.
+    pub fn pin(&mut self, session: &Id, board: &Id, pinned: bool) -> Result<bool, Failure> {
+        self.shelve(session, board, |shelf| shelf.pinned = pinned)
+    }
+
+    /// Archives the session's board, or brings it back (canvas #33). An archived board keeps everything, its revisions,
+    /// values, notes and feeds, and has no tab in the window; as no one sees it, its clocks pause and its sounds stop.
+    /// One brought back is in use from then. Kept on disk as [`Boards::pin`] is. Whether it changed.
+    pub fn archive(&mut self, session: &Id, board: &Id, archived: bool) -> Result<bool, Failure> {
+        if !self.shelve(session, board, |shelf| shelf.archived = archived)? {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if archived {
+            let playing: Vec<Id> = self
+                .find(session, board)
+                .map(|found| {
+                    found
+                        .runs
+                        .iter()
+                        .filter(|(_, run)| run.playing)
+                        .map(|(name, _)| name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for clock in playing {
+                // INTENTIONAL: the clock is the board's own, declared and running, so pausing it cannot fail.
+                let _ = self.move_clock(session, board, &clock, None, Some(Transport::Pause), now);
+            }
+            self.sounds.forget_board(session, board, now);
+        } else if let Some(index) = self.position(session, board) {
+            self.boards[index].used = SystemTime::now();
+        }
+        self.sounds.hush(session, board, archived);
+        Ok(true)
+    }
+
+    /// Plays the boards' sounds with `sounds` from now on, such as through the sound device once it opened, each board
+    /// the person archived hushed in it ([`Sounds::hush`]).
+    pub fn use_sounds(&mut self, mut sounds: Sounds) {
+        for board in self.boards.iter().filter(|board| board.shelf.archived) {
+            sounds.hush(&board.session, &board.id, true);
+        }
+        self.sounds = sounds;
+    }
+
+    /// Changes where the person put the session's board with `change`, kept on disk first; whether it changed.
+    fn shelve(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        change: impl FnOnce(&mut Shelf),
+    ) -> Result<bool, Failure> {
+        let index = self
+            .position(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        let mut shelf = self.boards[index].shelf;
+        change(&mut shelf);
+        if shelf == self.boards[index].shelf {
+            return Ok(false);
+        }
+        if let Some(disk) = &self.disk {
+            disk.save_shelf(session, board, &shelf).map_err(|error| {
+                Failure::new(
+                    Code::Io,
+                    format!("the canvas could not keep where board `{board}` is put: {error}"),
+                    "check that the disk has room; the canvas's log may say more",
+                )
+            })?;
+        }
+        self.boards[index].shelf = shelf;
+        Ok(true)
+    }
+
+    /// Archives each board left unused for longer than `after` (canvas #33), the time the person set, if any: one
+    /// neither pinned, nor archived, nor `in_front`, whose last use is more than `after` before `now`. The board in
+    /// front is in use now. A board whose last use is more than an hour past what its shelf keeps has it kept, best
+    /// effort, so that a restart does not make an unused board of one in use. Answers the boards it archived.
+    pub fn archive_unused(
+        &mut self,
+        after: Option<Duration>,
+        in_front: Option<(&Id, &Id)>,
+        now: SystemTime,
+    ) -> Vec<(Id, Id)> {
+        let mut unused = Vec::new();
+        for board in &mut self.boards {
+            if in_front.is_some_and(|(session, id)| board.session == *session && board.id == *id) {
+                board.used = board.used.max(now);
+            }
+            let used = board
+                .used
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            if board
+                .shelf
+                .used
+                .is_none_or(|kept| used - kept > USE_KEPT_EVERY.as_secs_f64())
+            {
+                let mut shelf = board.shelf;
+                shelf.used = Some(used);
+                match &self.disk {
+                    Some(disk) => match disk.save_shelf(&board.session, &board.id, &shelf) {
+                        Ok(()) => board.shelf = shelf,
+                        Err(error) => debug!(
+                            "board {}/{}: when it was last in use could not be kept, and is tried again later: {error}",
+                            board.session, board.id
+                        ),
+                    },
+                    None => board.shelf = shelf,
+                }
+            }
+            let Some(after) = after else {
+                continue;
+            };
+            if !board.shelf.pinned
+                && !board.shelf.archived
+                && now
+                    .duration_since(board.used)
+                    .is_ok_and(|unused| unused > after)
+            {
+                unused.push((board.session.clone(), board.id.clone()));
+            }
+        }
+        unused.retain(|(session, board)| match self.archive(session, board, true) {
+            Ok(changed) => changed,
+            Err(failure) => {
+                warn!(
+                    "board {session}/{board} was left unused for longer than the person allows, and could not be \
+                     archived: {}",
+                    failure.message
+                );
+                false
+            }
+        });
+        unused
+    }
+
+    /// Restores the session's board to its revision `from`, as the person does from its history in the window (canvas
+    /// #32): that revision's document, read back from the disk, applied as a new revision as `board_apply` applies one,
+    /// its values kept, and history, as the agent's are. Answers the new revision. A revision the disk no longer keeps
+    /// fails, and so does a document the board can no longer take, each saying why; the latest changes nothing.
+    pub fn restore(
+        &mut self,
+        session: &Id,
+        board: &Id,
+        from: u64,
+    ) -> Result<BoardApplied, Failure> {
+        let past = self.at_revision(session, board, from)?;
+        let document = Document {
+            title: past.title,
+            items: past.items,
+            layout: past.layout,
+            state: past.state,
+            keys: past.keys,
+            when: past.when,
+            clocks: past.clocks,
+            tracks: past.tracks,
+            transitions: past.transitions,
+        };
+        self.apply_marked(session, board, document, false, false)
+    }
+
+    /// The revisions of the session's board that are its history (canvas #32), oldest first: those the disk keeps
+    /// before its latest, which its agent authored, but for a refresh a crash left until the collector deletes it
+    /// ([`Disk::revisions`]), and its latest, a refresh or not; its latest alone for a board kept in memory only.
+    pub fn history(&self, session: &Id, board: &Id) -> Vec<u64> {
+        let Some(found) = self.find(session, board) else {
+            return Vec::new();
+        };
+        let mut history: Vec<u64> = match &self.disk {
+            Some(disk) => disk
+                .revisions(session, board)
+                .into_iter()
+                .filter(|revision| *revision < found.revision)
+                .collect(),
+            None => Vec::new(),
+        };
+        history.push(found.revision);
+        history
+    }
+
+    /// The session's board as its revision `revision` holds it, read back from the disk (canvas #32), as the person's
+    /// history shows it; the latest as the board holds it.
+    pub fn at_revision(&self, session: &Id, board: &Id, revision: u64) -> Result<Saved, Failure> {
+        let found = self
+            .find(session, board)
+            .ok_or_else(|| no_such_board(board))?;
+        if revision == found.revision {
+            return Ok(found.saved());
+        }
+        self.read_revision(found, revision)
+    }
+
+    /// An earlier revision of `found`, read back from the disk: one the disk no longer keeps, or that does not read,
+    /// fails, as [`Boards::get`] does.
+    fn read_revision(&self, found: &Board, asked: u64) -> Result<Saved, Failure> {
+        let board = &found.id;
+        let read = match &self.disk {
+            Some(disk) if asked < found.revision => disk.read(&found.session, board, asked),
+            _ => Ok(None),
+        };
+        match read {
+            Ok(Some(saved)) => Ok(saved),
+            Ok(None) => Err(Failure::new(
+                Code::NoSuchRevision,
+                format!(
+                    "board `{board}` no longer has revision {asked} on disk; its latest is {}",
+                    found.revision
+                ),
+                format!("run `canvas board get {board}` for the latest"),
+            )),
+            Err(error) => Err(Failure::new(
+                Code::Io,
+                format!("revision {asked} of board `{board}` does not read: {error}"),
+                format!("the latest revision reads as it is: run `canvas board get {board}`"),
+            )),
+        }
+    }
+
     /// Writes a note by `by` on the session's board, with `text`, at `spot`, or answering the board's note `to`, whose
     /// place it takes (canvas #19). It is checked in this order: its own shape ([`check_note`]); the board; what it
     /// names, a `to` that names no note of the board ([`Code::NoSuchNote`]), an item the board lacks
@@ -1976,6 +2211,9 @@ impl Boards {
             feeds: Feeds::new(),
             // A pick of the pair is of the revision it was made at: the next one starts with none.
             rated: None,
+            shelf: found.shelf,
+            // A change is a use (canvas #33).
+            used: SystemTime::now(),
         };
         if let Some(disk) = &self.disk {
             let prepared = if changes_values {
@@ -4206,9 +4444,29 @@ mod tests {
             .unwrap();
         assert_eq!(
             revisions_on_disk(&path, "live"),
-            [1, 11, 13],
-            "the copy of the first is a refresh, which the next one takes the place of; what does not read stays"
+            [1, 13],
+            "the copy of the first is a refresh, which the next one takes the place of; what does not read is set aside"
         );
+        let aside = fs::read_dir(path.join("s1").join("live"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".unread-revision-11-")
+            })
+            .count();
+        assert_eq!(aside, 1);
+    }
+
+    /// `board` but for when it was last in use, which a board loaded takes from the time of its latest revision's file,
+    /// and one in memory from the clock as the revision was made (canvas #33).
+    fn but_used(board: &Board) -> Board {
+        Board {
+            used: SystemTime::UNIX_EPOCH,
+            ..board.clone()
+        }
     }
 
     #[test]
@@ -4294,8 +4552,8 @@ mod tests {
         let remade = boards.make(&id("s1"), &id("gone"), "Back").unwrap();
 
         assert_eq!(
-            boards.all()[..2],
-            kept[..],
+            boards.all()[..2].iter().map(but_used).collect::<Vec<_>>(),
+            kept.iter().map(but_used).collect::<Vec<_>>(),
             "every board, at its latest revision, in the order they were made"
         );
         assert_eq!(kept[1].revision, 4);
@@ -4407,7 +4665,7 @@ mod tests {
         let boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
         let before = boards.get(&s1, &plan, Some(2)).unwrap();
 
-        assert_eq!(boards.find(&s1, &plan), Some(&kept));
+        assert_eq!(boards.find(&s1, &plan).map(but_used), Some(but_used(&kept)));
         assert_eq!(kept.revision, 3, "the whole document is one revision");
         assert_eq!(before.items, vec![held("old", "x")]);
     }
@@ -8249,6 +8507,251 @@ mod tests {
                 .remove_item(&s1, &song, &id("chime"))
                 .unwrap()
                 .removed
+        );
+    }
+
+    #[test]
+    fn a_pin_and_an_archive_are_kept_on_disk_and_read_again_and_a_board_brought_back_is_in_use() {
+        let dir = TestDir::new("boards-shelf");
+        let path = dir.join("boards");
+        let (s1, plan, talk) = (id("s1"), id("plan"), id("talk"));
+        {
+            let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+            boards
+                .apply(
+                    &s1,
+                    &plan,
+                    document("Plan", vec![held("intro", "a")], None),
+                    false,
+                )
+                .unwrap();
+            boards
+                .apply(
+                    &s1,
+                    &talk,
+                    document("Talk", vec![held("intro", "b")], None),
+                    false,
+                )
+                .unwrap();
+
+            assert!(boards.pin(&s1, &plan, true).unwrap());
+            assert!(!boards.pin(&s1, &plan, true).unwrap(), "pinned already");
+            assert!(boards.archive(&s1, &talk, true).unwrap());
+            assert!(
+                !boards.archive(&s1, &talk, true).unwrap(),
+                "archived already"
+            );
+            assert_eq!(
+                boards.pin(&s1, &id("gone"), true).unwrap_err().code,
+                Code::NoSuchBoard
+            );
+            let listed: Vec<(String, bool, bool)> = boards
+                .list(None)
+                .boards
+                .into_iter()
+                .map(|board| (board.board.to_string(), board.pinned, board.archived))
+                .collect();
+            assert_eq!(
+                listed,
+                [
+                    ("plan".to_owned(), true, false),
+                    ("talk".to_owned(), false, true)
+                ]
+            );
+        }
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        // Sound allowed on every board, but for one archived, which no one sees.
+        boards.use_sounds(Sounds::new(
+            Box::new(crate::sound::Silent::default()),
+            symbios_canvas_protocol::SoundSettings::Allowed,
+        ));
+        let shelf = |boards: &Boards, board: &Id| boards.find(&s1, board).unwrap().shelf;
+        assert!(shelf(&boards, &plan).pinned && !shelf(&boards, &plan).archived);
+        assert!(shelf(&boards, &talk).archived && !shelf(&boards, &talk).pinned);
+        assert!(boards.sounds.allowed(&s1, &plan) && !boards.sounds.allowed(&s1, &talk));
+        let before = SystemTime::now();
+        assert!(boards.archive(&s1, &talk, false).unwrap());
+        assert!(
+            boards.find(&s1, &talk).unwrap().used >= before,
+            "brought back, it is in use"
+        );
+        assert!(boards.sounds.allowed(&s1, &talk), "and may sound again");
+        assert!(boards.archive(&s1, &plan, true).unwrap());
+        assert!(!boards.sounds.allowed(&s1, &plan), "archived, it is hushed");
+        assert!(boards.archive(&s1, &plan, false).unwrap());
+        drop(boards);
+        let boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        assert!(!shelf(&boards, &talk).archived);
+        assert!(shelf(&boards, &plan).pinned);
+    }
+
+    #[test]
+    fn a_shelf_that_does_not_read_is_set_aside_and_one_of_a_newer_format_holds_its_board_back() {
+        let dir = TestDir::new("boards-shelf-unread");
+        let path = dir.join("boards");
+        let (s1, plan, talk) = (id("s1"), id("plan"), id("talk"));
+        {
+            let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+            for board in [&plan, &talk] {
+                boards
+                    .apply(
+                        &s1,
+                        board,
+                        document("A board", vec![held("intro", "a")], None),
+                        false,
+                    )
+                    .unwrap();
+                boards.pin(&s1, board, true).unwrap();
+            }
+        }
+        fs::write(
+            path.join("s1").join("plan").join("shelf.json"),
+            b"{\"format\": 1, \"pin",
+        )
+        .unwrap();
+        fs::write(
+            path.join("s1").join("talk").join("shelf.json"),
+            format!(
+                r#"{{"format": {}, "session": "s1", "board": "talk"}}"#,
+                FORMAT + 1
+            ),
+        )
+        .unwrap();
+
+        let boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+
+        let found = boards.find(&s1, &plan).expect("the board loads");
+        assert_eq!((found.shelf.pinned, found.shelf.archived), (false, false));
+        let aside: Vec<String> = fs::read_dir(path.join("s1").join("plan"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".unread-shelf-"))
+            .collect();
+        assert_eq!(aside.len(), 1, "what was there is kept");
+        assert!(boards.find(&s1, &talk).is_none(), "a newer build put it");
+    }
+
+    #[test]
+    fn a_board_left_unused_past_the_time_set_is_archived_unless_pinned_or_in_front_and_its_use_survives_a_restart()
+     {
+        let dir = TestDir::new("boards-unused");
+        let path = dir.join("boards");
+        let (s1, plan, talk, pinned) = (id("s1"), id("plan"), id("talk"), id("pinned"));
+        let day = Duration::from_secs(24 * 60 * 60);
+        let later = SystemTime::now() + 2 * day;
+        {
+            let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+            for board in [&plan, &talk, &pinned] {
+                boards
+                    .apply(
+                        &s1,
+                        board,
+                        document("A board", vec![held("intro", "a")], None),
+                        false,
+                    )
+                    .unwrap();
+            }
+            boards.pin(&s1, &pinned, true).unwrap();
+
+            // Never, the default, archives nothing, and keeps when the board in front was last in use.
+            assert!(
+                boards
+                    .archive_unused(None, Some((&s1, &talk)), later)
+                    .is_empty()
+            );
+        }
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+
+        let archived = boards.archive_unused(Some(day), None, later + day / 2);
+
+        assert_eq!(archived, [(s1.clone(), plan.clone())]);
+        assert!(boards.find(&s1, &plan).unwrap().shelf.archived);
+        assert!(
+            !boards.find(&s1, &talk).unwrap().shelf.archived,
+            "in use half a day ago"
+        );
+        assert!(!boards.find(&s1, &pinned).unwrap().shelf.archived, "pinned");
+        assert!(
+            boards
+                .archive_unused(Some(day), None, later + day / 2)
+                .is_empty(),
+            "archived once"
+        );
+    }
+
+    #[test]
+    fn a_board_restored_to_a_past_revision_takes_it_as_its_next_revision_and_its_history_is_what_its_agent_authored()
+     {
+        let dir = TestDir::new("boards-restore");
+        let path = dir.join("boards");
+        let (s1, plan) = (id("s1"), id("plan"));
+        let mut boards = Boards::open(Disk::open(&path, Duration::ZERO).unwrap()).unwrap();
+        for text in ["one", "two", "three"] {
+            boards
+                .apply(
+                    &s1,
+                    &plan,
+                    document("Plan", vec![held("intro", text)], None),
+                    false,
+                )
+                .unwrap();
+        }
+        boards
+            .apply_marked(
+                &s1,
+                &plan,
+                document("Plan", vec![held("intro", "a refresh")], None),
+                false,
+                true,
+            )
+            .unwrap();
+        boards
+            .apply(
+                &s1,
+                &plan,
+                document("Plan", vec![held("intro", "five")], None),
+                false,
+            )
+            .unwrap();
+        assert_eq!(boards.history(&s1, &plan), [1, 2, 3, 5]);
+        assert_eq!(
+            boards.at_revision(&s1, &plan, 2).unwrap().items,
+            [held("intro", "two")]
+        );
+
+        let restored = boards.restore(&s1, &plan, 2).unwrap();
+
+        assert_eq!((restored.revision, restored.changed), (6, true));
+        let found = boards.find(&s1, &plan).unwrap();
+        assert_eq!(found.items, [held("intro", "two")]);
+        assert_eq!(boards.history(&s1, &plan), [1, 2, 3, 5, 6]);
+        let again = boards.restore(&s1, &plan, 6).unwrap();
+        assert_eq!(
+            (again.revision, again.changed),
+            (6, false),
+            "the latest changes nothing"
+        );
+        fs::remove_file(path.join("s1").join("plan").join("1.json")).unwrap();
+        assert_eq!(
+            boards.restore(&s1, &plan, 1).unwrap_err().code,
+            Code::NoSuchRevision
+        );
+        // A board kept in memory only has its latest alone.
+        let mut memory = Boards::default();
+        for text in ["one", "two"] {
+            memory
+                .apply(
+                    &s1,
+                    &plan,
+                    document("Plan", vec![held("intro", text)], None),
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(memory.history(&s1, &plan), [2]);
+        assert_eq!(
+            memory.restore(&s1, &plan, 1).unwrap_err().code,
+            Code::NoSuchRevision
         );
     }
 }

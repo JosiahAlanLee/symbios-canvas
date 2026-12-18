@@ -171,6 +171,9 @@ pub enum Request {
         /// Every session's boards rather than the session's own.
         #[serde(default, skip_serializing_if = "is_false")]
         all: bool,
+        /// Since 0.1.0 (canvas #34): only the boards that hold each of these words, case aside ([`search_words`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<String>,
     },
     /// A board, at its latest revision or at `revision`: [`Board`](crate::Board).
     BoardGet {
@@ -328,6 +331,12 @@ pub enum Request {
             deserialize_with = "crate::moment::capped"
         )]
         moments: Option<Vec<crate::Moment>>,
+        /// Since 0.1.0 (canvas #57): whether to draw the board as the full view draws it. A board whose layout has a
+        /// `pages` node that gives the size of its page shows that node alone, its page fitted to the picture,
+        /// centred on the full view's letterbox, without the band that asks the person to allow sound; any other
+        /// board, and an item with `item`, as without it. False when not given.
+        #[serde(default, skip_serializing_if = "is_false")]
+        full: bool,
     },
     /// The session's events after `since`, waiting up to `wait_secs` for one when there are none:
     /// [`EventPage`](crate::EventPage).
@@ -532,7 +541,7 @@ impl Request {
             Self::Status
                 | Self::Stop
                 | Self::Describe
-                | Self::BoardList { all: true }
+                | Self::BoardList { all: true, .. }
                 | Self::ContentPut { .. }
                 | Self::ContentPart { .. }
                 | Self::ContentHas { .. }
@@ -627,6 +636,32 @@ impl FromStr for Size {
             None => Err(bad_size(text)),
         }
     }
+}
+
+/// The words of a `board_list`'s `search` (canvas #34), each lowercased, in order, each once: those its whitespace
+/// parts. None, for a search that is blank, which every board matches. One past [`MAX_SEARCH_BYTES`] bytes is
+/// refused with [`Code::TooLarge`].
+///
+/// [`MAX_SEARCH_BYTES`]: crate::MAX_SEARCH_BYTES
+pub fn search_words(search: &str) -> Result<Vec<String>, Failure> {
+    if search.len() > crate::MAX_SEARCH_BYTES {
+        return Err(Failure::new(
+            Code::TooLarge,
+            format!(
+                "a search of {} bytes is past the {} a board list takes",
+                search.len(),
+                crate::MAX_SEARCH_BYTES
+            ),
+            "search for fewer words: a board must hold each of them",
+        ));
+    }
+    let mut words: Vec<String> = Vec::new();
+    for word in search.split_whitespace().map(str::to_lowercase) {
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    Ok(words)
 }
 
 fn bad_size(text: &str) -> Failure {
@@ -1348,12 +1383,25 @@ mod tests {
             }),
         );
         round_trip(
-            Request::BoardList { all: false },
+            Request::BoardList {
+                all: false,
+                search: None,
+            },
             json!({ "command": "board_list" }),
         );
         round_trip(
-            Request::BoardList { all: true },
+            Request::BoardList {
+                all: true,
+                search: None,
+            },
             json!({ "command": "board_list", "all": true }),
+        );
+        round_trip(
+            Request::BoardList {
+                all: true,
+                search: Some("hair shine".into()),
+            },
+            json!({ "command": "board_list", "all": true, "search": "hair shine" }),
         );
         round_trip(
             Request::BoardGet {
@@ -1446,6 +1494,7 @@ mod tests {
                     height: 800,
                 }),
                 moments: None,
+                full: false,
             },
             json!({
                 "command": "snapshot",
@@ -1453,6 +1502,16 @@ mod tests {
                 "item": "intro",
                 "size": { "width": 1280, "height": 800 }
             }),
+        );
+        round_trip(
+            Request::Snapshot {
+                board: id("talk"),
+                item: None,
+                size: None,
+                moments: None,
+                full: true,
+            },
+            json!({ "command": "snapshot", "board": "talk", "full": true }),
         );
         round_trip(
             Request::Snapshot {
@@ -1470,6 +1529,7 @@ mod tests {
                     },
                     crate::Moment::default(),
                 ]),
+                full: false,
             },
             json!({
                 "command": "snapshot",
@@ -2014,7 +2074,10 @@ mod tests {
     fn a_request_names_its_command_as_the_wire_does() {
         let requests = [
             Request::Status,
-            Request::BoardList { all: true },
+            Request::BoardList {
+                all: true,
+                search: None,
+            },
             Request::LayoutSet {
                 board: id("b"),
                 layout: None,
@@ -2871,11 +2934,35 @@ mod tests {
     }
 
     #[test]
+    fn a_search_is_its_words_lowercased_each_once_and_one_too_long_is_refused() {
+        assert_eq!(
+            search_words("  Hair\tshine hair  SHINE\nÄrger ").unwrap(),
+            ["hair", "shine", "ärger"]
+        );
+        assert_eq!(search_words(" \n ").unwrap(), Vec::<String>::new());
+        let longest = "a".repeat(crate::MAX_SEARCH_BYTES);
+        assert_eq!(
+            search_words(&longest).unwrap(),
+            std::slice::from_ref(&longest)
+        );
+        assert_eq!(
+            search_words(&format!("{longest}a")).unwrap_err().code,
+            Code::TooLarge
+        );
+    }
+
+    #[test]
     fn every_request_but_six_needs_a_session() {
         assert!(!Request::Status.needs_session());
         assert!(!Request::Stop.needs_session());
         assert!(!Request::Describe.needs_session());
-        assert!(!Request::BoardList { all: true }.needs_session());
+        assert!(
+            !Request::BoardList {
+                all: true,
+                search: Some("plan".into())
+            }
+            .needs_session()
+        );
         assert!(
             !Request::ContentPut {
                 bytes: Bytes::default()
@@ -2883,7 +2970,13 @@ mod tests {
             .needs_session()
         );
         assert!(!Request::ContentHas { hashes: vec![] }.needs_session());
-        assert!(Request::BoardList { all: false }.needs_session());
+        assert!(
+            Request::BoardList {
+                all: false,
+                search: None
+            }
+            .needs_session()
+        );
         assert!(
             Request::BoardShow {
                 board: id("b"),

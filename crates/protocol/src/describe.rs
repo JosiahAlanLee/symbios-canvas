@@ -1,7 +1,8 @@
 //! What a canvas knows, for a client to learn it from rather than from a page: each kind of item with what it shows,
 //! its fields and their types, and its limits; the fields of an item and of a layout's node; the fields of a
-//! `board_apply`, the changes of a `board_patch`, and the types of a board's state; the fields of an event and the
-//! kinds of event it sends, each with its payload; the requests it answers and its limits by name ([`Description`]). A
+//! `board_apply`, the changes of a `board_patch`, and the types of a board's state; the fields of a `snapshot`
+//! ([`snapshot_fields`]); the fields of an event and the kinds of event it sends, each with its payload; the requests
+//! it answers and its limits by name ([`Description`]). A
 //! canvas describes too what a board does by itself: the keys of an action ([`action_fields`]), what runs a list of
 //! them ([`trigger_fields`]) and the keys a document may bind ([`bindable_key_names`]); and the operators of an
 //! expression ([`operator_fields`]), with each kind's live properties ([`live_fields`]); and the kinds of chime the
@@ -38,7 +39,8 @@ use crate::{
     MAX_SAY_SPANS, MAX_SHAPE_POINTS, MAX_SMALL_LINE_BYTES, MAX_SOUND_SECS, MAX_SOUNDS, MAX_SPANS,
     MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, MAX_TABLE_CELLS,
     MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS, MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS,
-    MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Step,
+    MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES, MAX_WHENS, Node, PROTOCOL_VERSION, Request, Size,
+    Step,
 };
 
 /// The build of the canvas this crate belongs to, as `status` reports a running canvas's in `app`.
@@ -205,6 +207,10 @@ pub struct Description {
     /// Since 0.1.0 (canvas #51): the fields of a moment of a `snapshot` ([`moment_fields`]).
     #[serde(default)]
     pub moments: Vec<FieldInfo>,
+    /// Since 0.1.0 (canvas #57): the fields a `snapshot` carries beside `command` and `board`
+    /// ([`snapshot_fields`]).
+    #[serde(default)]
+    pub snapshot: Vec<FieldInfo>,
     /// Since 0.1.0 (canvas #31): the kinds of chime, each with what sets it off ([`chime_fields`]): short sounds the
     /// canvas makes of its own as an agent's request asks for the person, each off until the person turns it on.
     #[serde(default)]
@@ -1083,6 +1089,49 @@ pub fn moment_fields() -> Vec<FieldInfo> {
     ]
 }
 
+/// The fields a `snapshot` carries beside `command` and `board` (canvas #57): `item`, `size`, `moments` and `full`.
+pub fn snapshot_fields() -> Vec<FieldInfo> {
+    vec![
+        field(
+            "item",
+            "id",
+            false,
+            "the one item to draw, alone across the picture; the whole board when left out",
+        ),
+        field(
+            "size",
+            "object",
+            false,
+            format!(
+                "{{\"width\", \"height\"}} in pixels, each {} to {}; the window's size when left out, and with two \
+                 moments or more the size of each frame",
+                Size::MIN,
+                Size::MAX
+            ),
+        ),
+        field(
+            "moments",
+            "array",
+            false,
+            format!(
+                "1 to {} moments to draw the board at, each its clocks at positions and its state with values in \
+                 place (see `moments`), without moving the board the person sees: one gives one picture, two or more \
+                 a frame for each, left to right in rows, each under a band that names its moment",
+                crate::MAX_MOMENTS
+            ),
+        ),
+        field(
+            "full",
+            "boolean",
+            false,
+            "whether to draw the board as the full view draws it: a board whose layout has a `pages` node that gives \
+             the size of its page shows that node alone, its page fitted to the picture, centred on the full view's \
+             letterbox, without the band that asks the person to allow sound; any other board, and an item, as \
+             without it; false when left out",
+        ),
+    ]
+}
+
 /// The fields a `board_apply` carries beside `command` and `board`: the document's `title`, `items`, `layout`,
 /// `state`, `keys` and `when`, and `show` and `reset_state`, which say what to do with it.
 pub fn apply_fields() -> Vec<FieldInfo> {
@@ -1542,6 +1591,39 @@ pub fn event_kinds() -> Vec<EventInfo> {
                     ),
                 ),
             ],
+        },
+        EventInfo {
+            kind: "restored".to_owned(),
+            means: "the person restored an earlier revision of the board from its history in the window: the board \
+                    is that revision's document again, as a new revision, its values kept as a `board_apply` keeps \
+                    them; read the board again before changing it"
+                .to_owned(),
+            since: FIRST.to_owned(),
+            payload: vec![
+                field("from", "number", true, "the revision restored"),
+                field(
+                    "revision",
+                    "number",
+                    true,
+                    "the board's new revision, which holds it",
+                ),
+            ],
+        },
+        EventInfo {
+            kind: "archived".to_owned(),
+            means: "the person archived the board: it is kept, with no tab in the window, until the person brings it \
+                    back or a `board_show` does; a board archived for being left unused makes none"
+                .to_owned(),
+            since: FIRST.to_owned(),
+            payload: Vec::new(),
+        },
+        EventInfo {
+            kind: "removed".to_owned(),
+            means: "the person deleted the board in the window, with its revisions, values, notes and feeds, as a \
+                    `board_remove` does"
+                .to_owned(),
+            since: FIRST.to_owned(),
+            payload: Vec::new(),
         },
     ]
 }
@@ -2719,6 +2801,8 @@ pub fn limits() -> BTreeMap<String, u64> {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         ("transition_secs", MAX_TRANSITION_SECS as u64),
         ("snapshot_moments", count(crate::MAX_MOMENTS)),
+        // The most bytes of a `board_list`'s search (canvas #34): a canvas that describes it searches.
+        ("search_bytes", count(crate::MAX_SEARCH_BYTES)),
         // The most points of a side of a `pages` node's page in the full view (canvas #52): a canvas that describes it
         // has the full view.
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -2778,6 +2862,7 @@ pub fn description_when(for_tests: bool) -> Description {
         targets: target_fields(),
         eases: ease_fields(),
         moments: moment_fields(),
+        snapshot: snapshot_fields(),
         chimes: chime_fields(),
         steps: if for_tests { step_fields() } else { Vec::new() },
         limits: limits(),
@@ -3603,6 +3688,18 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshots_fields_are_the_ones_the_crate_reads_with_their_types() {
+        let snapshot = json!({"command": "snapshot", "board": "talk", "item": "intro",
+            "size": {"width": 1280, "height": 720}, "moments": [{"state": {"slide": 2}}], "full": true});
+        check_fields::<Request>(
+            "a snapshot",
+            &snapshot,
+            &["command", "board"],
+            &snapshot_fields(),
+        );
+    }
+
+    #[test]
     fn a_moments_fields_are_the_ones_the_crate_reads_with_their_types() {
         let moment = json!({"clocks": {"song": 8}, "state": {"bar": 2}});
         check_fields::<crate::Moment>("a moment", &moment, &[], &moment_fields());
@@ -3832,7 +3929,7 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 78);
+        assert_eq!(described.limits.len(), 79);
         assert_eq!(described.limits["scene_nodes"], 1_000);
         assert_eq!(described.limits["scene_shadowed_lamps"], 4);
         assert_eq!(described.limits["board_shadowed_lamps"], 8);
@@ -3845,7 +3942,9 @@ mod tests {
         assert_eq!(described.limits["sound_secs"], 86_400);
         assert_eq!(described.limits["snapshot_moments"], 16);
         assert_eq!(described.limits["page_points"], 10_000);
+        assert_eq!(described.limits["search_bytes"], 1_024);
         assert_eq!(described.moments, moment_fields());
+        assert_eq!(described.snapshot, snapshot_fields());
         assert_eq!(described.chimes, chime_fields());
         assert_eq!(described.limits["tracks"], 256);
         assert_eq!(described.limits["track_keys"], 1_000);
@@ -3956,6 +4055,12 @@ mod tests {
                 entry: 2,
                 text: "Yes, go ahead.".into(),
             },
+            EventKind::Restored {
+                from: 3,
+                revision: 8,
+            },
+            EventKind::Archived {},
+            EventKind::Removed {},
             EventKind::Press {
                 item: item.clone(),
                 label: "Play".into(),
@@ -3988,6 +4093,9 @@ mod tests {
                 EventKind::Note { .. }
                 | EventKind::Rating { .. }
                 | EventKind::Chat { .. }
+                | EventKind::Restored { .. }
+                | EventKind::Archived {}
+                | EventKind::Removed {}
                 | EventKind::Press { .. }
                 | EventKind::Send { .. } => {}
             }
@@ -4048,7 +4156,9 @@ mod tests {
                 .iter()
                 .map(|info| info.kind.as_str())
                 .collect::<Vec<_>>(),
-            ["press", "send", "note", "rating", "chat"]
+            [
+                "press", "send", "note", "rating", "chat", "restored", "archived", "removed"
+            ]
         );
         // This build sends every kind, and a question's answer is a `send`: no list has a kind `answer` any more.
         assert_eq!(listed.len(), described.len(), "{EVENTS_LATER:?}");
