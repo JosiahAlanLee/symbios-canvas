@@ -1993,6 +1993,154 @@ impl HeldItem {
             },
         }
     }
+
+    /// The item as `item_put` carries it, to be put again (canvas #93): every field as it was put; a content the
+    /// store holds named by its kind and its hash, an image's with its `alt`; a sound by its file's hash, its tone or
+    /// its synth, with its label, its loop and its volume; a 3D view, a feed and a control as they were put. What the
+    /// canvas read of a content, its size and the facts beside it, is left out, as no content is put with them. Each
+    /// field is named, so that one added to [`HeldContent`] is added here too. A hash that is not one, and a sound
+    /// held with no file, tone or synth, or with more than one, which no canvas answers, are [`Code::Internal`].
+    pub fn into_put(self) -> Result<Item, Failure> {
+        let Self {
+            id,
+            title,
+            caption,
+            mark,
+            marks,
+            content,
+            actions,
+            links,
+            live,
+        } = self;
+        let stored = |kind: Kind, hash: String, alt: Option<String>| {
+            Ok::<_, Failure>(Content::Stored {
+                kind,
+                hash: held_hash(hash)?,
+                alt,
+            })
+        };
+        let content = match content {
+            HeldContent::Text { hash, size: _ } => stored(Kind::Text, hash, None)?,
+            HeldContent::Markdown { hash, size: _ } => stored(Kind::Markdown, hash, None)?,
+            HeldContent::Image {
+                hash,
+                format: _,
+                size: _,
+                width: _,
+                height: _,
+                alt,
+            } => stored(Kind::Image, hash, alt)?,
+            HeldContent::Table {
+                hash,
+                size: _,
+                columns: _,
+                rows: _,
+            } => stored(Kind::Table, hash, None)?,
+            HeldContent::Styled {
+                hash,
+                size: _,
+                spans: _,
+                links: _,
+            } => stored(Kind::Styled, hash, None)?,
+            HeldContent::Code {
+                hash,
+                size: _,
+                lines: _,
+                diff: _,
+            } => stored(Kind::Code, hash, None)?,
+            HeldContent::Draw {
+                hash,
+                size: _,
+                shapes: _,
+                view: _,
+                drawn: _,
+            } => stored(Kind::Draw, hash, None)?,
+            HeldContent::Sound {
+                hash,
+                size: _,
+                format: _,
+                tone,
+                synth,
+                secs: _,
+                rate: _,
+                channels: _,
+                label,
+                looped,
+                volume,
+            } => {
+                let source = match (hash, tone, synth) {
+                    (Some(hash), None, None) => SoundSource::Stored(held_hash(hash)?),
+                    (None, Some(tone), None) => SoundSource::Tone(tone),
+                    (None, None, Some(synth)) => SoundSource::Synth(synth),
+                    _ => {
+                        return Err(Failure::new(
+                            Code::Internal,
+                            format!(
+                                "the canvas answered the sound `{id}` with no file, tone or synth, or with more \
+                                 than one"
+                            ),
+                            HELD_BUG_HINT,
+                        ));
+                    }
+                };
+                Content::Sound(Sound {
+                    source,
+                    label,
+                    looped,
+                    volume,
+                })
+            }
+            HeldContent::Scene {
+                nodes,
+                camera,
+                size,
+                background,
+                ground,
+                ambient,
+                tonemapping,
+                orbit,
+                models: _,
+                bounds: _,
+            } => Content::Scene(Box::new(Scene {
+                nodes,
+                camera: camera.map(|camera| *camera),
+                size,
+                background,
+                ground: ground.map(|ground| *ground),
+                ambient,
+                tonemapping,
+                orbit,
+            })),
+            HeldContent::Feed { chat, entries: _ } => Content::Feed(Feed { chat }),
+            HeldContent::Control(control) => Content::Control(control),
+        };
+        Ok(Item {
+            id,
+            title,
+            caption,
+            mark,
+            marks,
+            content,
+            actions,
+            links,
+            live,
+        })
+    }
+}
+
+/// What a failure of the canvas's own answer is told to do.
+const HELD_BUG_HINT: &str = "this is a bug in the canvas: report it with the command";
+
+/// `hash` as a content's hash, as a held item names it: one that is not, which no canvas answers, is
+/// [`Code::Internal`].
+fn held_hash(hash: String) -> Result<ContentHash, Failure> {
+    ContentHash::new(hash).map_err(|error| {
+        Failure::new(
+            Code::Internal,
+            format!("the canvas answered a content's hash that is not one: {error}"),
+            HELD_BUG_HINT,
+        )
+    })
 }
 
 impl HeldContent {
@@ -3173,5 +3321,110 @@ mod tests {
             assert_eq!(serde_json::from_value::<HeldContent>(wire).unwrap(), held);
             assert_eq!(held.kind(), "feed");
         }
+    }
+
+    #[test]
+    fn a_held_item_of_every_kind_is_put_again_as_it_was_put_and_a_held_content_by_its_hash_alone() {
+        let hash = "4a7d1ed414474e40c3b2a19f0e5d6c7b";
+        // Each content as `board_get` answers it, and as it is put again.
+        let cases = [
+            (
+                json!({"kind": "text", "hash": hash, "size": 5}),
+                json!({"kind": "text", "hash": hash}),
+            ),
+            (
+                json!({"kind": "markdown", "hash": hash, "size": 36}),
+                json!({"kind": "markdown", "hash": hash}),
+            ),
+            (
+                json!({"kind": "image", "hash": hash, "format": "png", "size": 48213, "width": 1280,
+                       "height": 800, "alt": "the old hair"}),
+                json!({"kind": "image", "hash": hash, "alt": "the old hair"}),
+            ),
+            (
+                json!({"kind": "table", "hash": hash, "size": 40, "columns": ["a", "b"], "rows": 2}),
+                json!({"kind": "table", "hash": hash}),
+            ),
+            (
+                json!({"kind": "styled", "hash": hash, "size": 30, "spans": 2, "links": ["next"]}),
+                json!({"kind": "styled", "hash": hash}),
+            ),
+            (
+                json!({"kind": "code", "hash": hash, "size": 90, "lines": 3, "diff": true}),
+                json!({"kind": "code", "hash": hash}),
+            ),
+            (
+                json!({"kind": "draw", "hash": hash, "size": 70, "shapes": 2, "view": [0, 0, 100, 50],
+                       "drawn": [200, 100]}),
+                json!({"kind": "draw", "hash": hash}),
+            ),
+            (
+                json!({"kind": "sound", "hash": hash, "size": 1000, "format": "wav", "secs": 0.25,
+                       "rate": 8000, "channels": 1, "label": "The take", "loop": true, "volume": 0.5}),
+                json!({"kind": "sound", "hash": hash, "label": "The take", "loop": true, "volume": 0.5}),
+            ),
+            (
+                json!({"kind": "sound", "tone": {"shape": "sine", "hz": 440, "secs": 0.5}, "secs": 0.5,
+                       "label": "A"}),
+                json!({"kind": "sound", "tone": {"shape": "sine", "hz": 440, "secs": 0.5}, "label": "A"}),
+            ),
+            (
+                json!({"kind": "scene", "nodes": [{"box": [1, 1, 1], "id": "crate"}], "size": [320, 200],
+                       "background": "#102030", "ground": false, "ambient": 0.5, "orbit": true, "models": {},
+                       "bounds": [[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]]}),
+                json!({"kind": "scene", "nodes": [{"box": [1, 1, 1], "id": "crate"}], "size": [320, 200],
+                       "background": "#102030", "ground": false, "ambient": 0.5, "orbit": true}),
+            ),
+            (
+                json!({"kind": "feed", "chat": true, "entries": 4}),
+                json!({"kind": "feed", "chat": true}),
+            ),
+            (
+                json!({"kind": "slider", "value": "bpm", "min": 40, "max": 200, "label": "Tempo"}),
+                json!({"kind": "slider", "value": "bpm", "min": 40, "max": 200, "label": "Tempo"}),
+            ),
+        ];
+        for (held, put) in cases {
+            let what = put.to_string();
+            let item = |content: serde_json::Value| json!({"id": "a", "title": "As put", "caption": "kept", "mark": true, "content": content});
+            let held: HeldItem = serde_json::from_value(item(held)).expect(&what);
+            let again = held.into_put().expect(&what);
+            let wire = serde_json::to_value(&again).unwrap();
+            assert_eq!(
+                serde_json::from_value::<Item>(wire.clone()).expect(&what),
+                again,
+                "the item reads back as it is written: {what}"
+            );
+            // Numbers compare as written only when written alike, so a content with a number of its own is compared
+            // as read; one named by its hash is written exactly as it is put, without its size and facts.
+            if put.get("hash").is_some() {
+                assert_eq!(wire["content"], put, "{what}");
+            }
+            assert_eq!(
+                serde_json::from_value::<Item>(item(put)).expect(&what),
+                again,
+                "{what}"
+            );
+        }
+
+        let refused = |content: serde_json::Value| {
+            let held: HeldItem =
+                serde_json::from_value(json!({"id": "a", "content": content})).unwrap();
+            held.into_put().unwrap_err().code
+        };
+        assert_eq!(
+            refused(json!({"kind": "markdown", "hash": "not a hash", "size": 3})),
+            Code::Internal
+        );
+        assert_eq!(
+            refused(
+                json!({"kind": "sound", "hash": hash, "tone": {"shape": "click"}, "secs": 0.1})
+            ),
+            Code::Internal
+        );
+        assert_eq!(
+            refused(json!({"kind": "sound", "secs": 0.1})),
+            Code::Internal
+        );
     }
 }

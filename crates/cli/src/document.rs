@@ -11,22 +11,28 @@
 //! canvas's own checks ([`document_problems`], [`state_problems`]), so that it answers with every problem the document
 //! shows, each with its place, before anything goes out. What only the canvas can check, an image's pixels and a
 //! content named by its hash, the canvas checks, and answers so as well.
+//!
+//! And the other way (canvas #93): a board as `board_get` answers it ([`board_of`]), written as such a document
+//! ([`of_board`]), for `canvas board get --document`, so that a later session edits it and applies it again. A
+//! document that is what `board get` prints, or a command's whole answer, or that names a content as `board get`
+//! describes one, is told so.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
-use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use symbios_canvas_protocol::track::{Found, Listed, Track, Transition};
 use symbios_canvas_protocol::{
-    Action, Change, Clocks, Code, Content, ContentHash, Failure, Id, Item, ItemSet, Keys, Kind,
-    Links, Live, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_STATE_NAMES, Mark, Node,
-    Problem, SharedCells, Sound, SoundSource, State, StateType, StateValue, When, action_problems,
-    board_expression_problem, board_marks_problem, board_scenes_problem, check_label,
-    check_layouts_len, check_span_links, check_state_change, clock_problems, clock_use_problems,
-    content_cap_failure, control_problems, document_problems, doing_problems, live_problems,
-    page_problems, sound_use_problems, state_problems, track_problems,
+    Action, Board, Change, Clocks, Code, Content, ContentHash, Failure, HeldItem, Id, Item,
+    ItemSet, Keys, Kind, Links, Live, MAX_LAYOUT_NODES, MAX_LINE_BYTES, MAX_PATCH_CHANGES,
+    MAX_STATE_NAMES, Mark, Node, Problem, SharedCells, Sound, SoundSource, State, StateType,
+    StateValue, When, action_problems, board_expression_problem, board_marks_problem,
+    board_scenes_problem, check_label, check_layouts_len, check_span_links, check_state_change,
+    clock_problems, clock_use_problems, content_cap_failure, control_problems, document_problems,
+    doing_problems, live_problems, page_problems, sound_use_problems, state_problems,
+    track_problems,
 };
 
 use crate::Env;
@@ -190,14 +196,124 @@ struct Glance {
     content: Option<ContentGlance>,
 }
 
-/// What is read of a content first: whether it gives `file`, and its kind, which tells a sound item among those that
-/// do not read (canvas #30).
-#[derive(Deserialize)]
+/// What is read of a content first: whether it gives `file`; its kind, which tells a sound item among those that do
+/// not read (canvas #30); and the names of the fields it gives, each passed over unread but those two, which tell a
+/// content as `board get` describes it (canvas #93).
 struct ContentGlance {
-    #[serde(default)]
     file: Option<serde_json::Value>,
-    #[serde(default)]
     kind: Option<serde_json::Value>,
+    names: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for ContentGlance {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+
+        impl<'de> Visitor<'de> for Fields {
+            type Value = ContentGlance;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a content: an object of its kind and its fields")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut glance = ContentGlance {
+                    file: None,
+                    kind: None,
+                    names: Vec::new(),
+                };
+                while let Some(name) = map.next_key::<String>()? {
+                    match name.as_str() {
+                        "file" => glance.file = map.next_value()?,
+                        "kind" => glance.kind = map.next_value()?,
+                        // A content's own matter, which may be long, is passed over, not kept.
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    glance.names.push(name);
+                }
+                Ok(glance)
+            }
+        }
+
+        deserializer.deserialize_map(Fields)
+    }
+}
+
+/// The fields `board get` describes a content with that no content is put with (canvas #93): an image's format and
+/// pixels, a sound's length, rate and channels, the size a drawing is drawn at, a 3D view's models and bounds, a
+/// feed's count of entries, and the links a styled text's spans name.
+const HELD_ALWAYS: [&str; 11] = [
+    "secs", "models", "entries", "format", "width", "height", "rate", "channels", "drawn",
+    "bounds", "links",
+];
+
+/// The fields `board get` describes a content the store holds with beside its hash, which a content named by its
+/// hash is never put with (canvas #93): its size in bytes, and its counts and facts, whose names are those of its
+/// kind's own fields.
+const HELD_BESIDE_HASH: [&str; 8] = [
+    "size", "columns", "rows", "spans", "lines", "diff", "shapes", "view",
+];
+
+impl ContentGlance {
+    /// The field that tells it is a content as `board get` describes it rather than as it is put, if one does: one
+    /// that no content is put with, or one beside its `hash` that a content named by its hash is not put with.
+    fn described(&self) -> Option<&'static str> {
+        let given = |field: &str| self.names.iter().any(|name| name == field);
+        let beside_hash: &[&'static str] = if given("hash") {
+            &HELD_BESIDE_HASH
+        } else {
+            &[]
+        };
+        HELD_ALWAYS
+            .iter()
+            .chain(beside_hash)
+            .copied()
+            .find(|field| given(field))
+    }
+}
+
+/// What an item whose content gives `field`, which only `canvas board get` describes a content with, is told to do
+/// (canvas #93).
+fn described_hint(field: &str) -> String {
+    format!(
+        "`{field}` here is what `canvas board get` adds to describe a content: name a content the canvas holds by its \
+         kind and hash alone, such as {{\"kind\": \"image\", \"hash\": \"...\", \"alt\": \"...\"}}, and give a sound, \
+         a 3D view or a feed as it was put, without what the canvas read of it; `canvas board get <board> --document` \
+         prints a whole board so"
+    )
+}
+
+/// What a document that does not read is told when it is a command's answer rather than a document (canvas #93):
+/// what `canvas board get` prints, whole or its result, which describes the board's contents rather than carrying
+/// them; or another command's whole answer, such as what `canvas board get --document` prints, whose `result` is the
+/// document. None for anything else. What tells them is read alone, each value passed over unread.
+fn answer_hint(text: &str) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Told<'a> {
+        #[serde(default)]
+        board: Option<IgnoredAny>,
+        #[serde(default)]
+        items: Option<IgnoredAny>,
+        #[serde(default)]
+        ok: Option<IgnoredAny>,
+        #[serde(default, borrow)]
+        result: Option<&'a RawValue>,
+    }
+    let got = |told: &Told<'_>| told.board.is_some() && told.items.is_some();
+    let told: Told<'_> = serde_json::from_str(text).ok()?;
+    if got(&told) {
+        return Some(GOT_HINT);
+    }
+    let result = told.result.filter(|_| told.ok.is_some())?;
+    Some(
+        if serde_json::from_str::<Told<'_>>(result.get()).is_ok_and(|result| got(&result)) {
+            GOT_HINT
+        } else {
+            ANSWER_HINT
+        },
+    )
 }
 
 /// An item whose content names a file.
@@ -243,6 +359,17 @@ struct FileContent {
 const UNREAD_HINT: &str = "write the document as JSON: {\"title\": ..., \"items\": [...], \"layout\": ..., \"state\": \
                            {...}, \"keys\": {...}, \"when\": [...], \"clocks\": {...}, \"tracks\": [...], \"transitions\": [...]}, each item as `item_put` carries it, whose content may give \"file\" in place of its \
                            own field; `canvas help board apply` shows one, and `canvas kinds <kind>` gives a kind's fields";
+
+/// What a document that is what `canvas board get` prints is told to do (canvas #93).
+const GOT_HINT: &str = "this is what `canvas board get` prints, which describes a board's contents rather than \
+                        carrying them: `canvas board get <board> --document` prints the board as a document to edit \
+                        and apply again";
+
+/// What a document that is another command's whole answer is told to do, such as what `canvas board get --document`
+/// prints (canvas #93).
+const ANSWER_HINT: &str = "this is a command's whole answer, {\"ok\": true, \"result\": ...}, rather than a document: \
+                           apply its `result` alone, or have `canvas board get <board> --document --out <file>` write \
+                           the document alone to a file";
 
 /// What a document's `keys` or `when` that does not read is told to do.
 const KEYS_HINT: &str = "write `keys` as an object of key names, each with a list of actions, such as {\"ArrowRight\": \
@@ -358,8 +485,10 @@ pub fn by_hash(document: &mut Document) -> Result<(), Failure> {
 /// The document `text`, read and checked as [`read`] reads the text of a file: one a kit command wrote
 /// ([`crate::kit`]), for one.
 pub fn read_text(text: &str, env: &Env) -> Result<Document, Failure> {
-    let written: Written<'_> = serde_json::from_str(text)
-        .map_err(|error| Failure::document(vec![unread("document", UNREAD_HINT, &error)]))?;
+    let written: Written<'_> = serde_json::from_str(text).map_err(|error| {
+        let hint = answer_hint(text).unwrap_or(UNREAD_HINT);
+        Failure::document(vec![unread("document", hint, &error)])
+    })?;
 
     // A layout that does not read, or is longer as it travels than a layout may be, is the document's last problem.
     let (layout, layout_problem) = match written.layout {
@@ -1200,12 +1329,15 @@ fn glanced_id(glance: Option<&Glance>) -> Option<Id> {
 /// content names a file, with that file read as its kind and named by its content's hash, which comes with the
 /// kind and the path; a scene's nodes may each name a model's file in place of its hash ([`content::scene_files`]).
 fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Failure> {
+    let described = glance
+        .and_then(|glance| glance.content.as_ref())
+        .and_then(ContentGlance::described);
     let unread = |error: &serde_json::Error| {
         content_cap_failure(error).unwrap_or_else(|| {
             Failure::new(
                 Code::BadDocument,
                 format!("the item does not read: {}", without_place(error)),
-                UNREAD_HINT,
+                described.map_or_else(|| UNREAD_HINT.to_owned(), described_hint),
             )
         })
     };
@@ -1395,6 +1527,105 @@ fn item(text: &str, glance: Option<&Glance>, env: &Env) -> Result<ItemRead, Fail
     Ok(ItemRead {
         item,
         files: vec![(hash, kind, file)],
+    })
+}
+
+/// A board's document as `canvas board get --document` writes it (canvas #93): what [`read`] reads back, each field
+/// left out as a document leaves it out when it has none, and each written in the order a document is: its title
+/// first, its items, then its layout and the rest.
+#[derive(Debug, Serialize)]
+pub struct BoardDocument {
+    title: String,
+    items: Vec<Item>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layout: Option<Node>,
+    #[serde(skip_serializing_if = "State::is_empty")]
+    state: State,
+    #[serde(skip_serializing_if = "Keys::is_empty")]
+    keys: Keys,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    when: Vec<When>,
+    #[serde(skip_serializing_if = "Clocks::is_empty")]
+    clocks: Clocks,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tracks: Vec<Track>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    transitions: Vec<Transition>,
+}
+
+/// The fields of a board as `board_get` answers it, each a field of [`Board`], whose every field [`of_board`] names.
+pub const BOARD_FIELDS: [&str; 13] = [
+    "board",
+    "session",
+    "title",
+    "revision",
+    "layout",
+    "items",
+    "state",
+    "keys",
+    "when",
+    "clocks",
+    "tracks",
+    "transitions",
+    "sound",
+];
+
+/// The board a `board_get` answer's `result` gives, read for its document ([`of_board`]) (canvas #93). An answer is
+/// read leniently, as a canvas of a newer build may say more; but a field of the board that this command line does not
+/// know would be left out of the board's document, and taken off the board by its apply: such a board is refused.
+pub fn board_of(result: serde_json::Value) -> Result<Board, Failure> {
+    let unknown = result.as_object().and_then(|fields| {
+        fields
+            .keys()
+            .find(|name| !BOARD_FIELDS.contains(&name.as_str()))
+    });
+    if let Some(unknown) = unknown {
+        return Err(Failure::new(
+            Code::Internal,
+            format!(
+                "the canvas answered the board with `{unknown}`, which this command line does not know: its document \
+                 would leave it out, and an apply of the document take it off the board"
+            ),
+            "the canvas is of a newer build than this command line: use the canvas command from the build the \
+             running canvas came from",
+        ));
+    }
+    crate::client::read_answer("board_get", result)
+}
+
+/// `board`, as `board_get` answers it, written as the document `canvas board apply` takes (canvas #93): its title, its
+/// items as they were put, each content the store holds named by its kind and hash ([`HeldItem::into_put`]), its
+/// layout, and the state, keys, whens, clocks, tracks and transitions its document gives. Its id, its session, its
+/// revision and how its sound stands are no part of a document. Applied to the board as it is, it makes no revision.
+pub fn of_board(board: Board) -> Result<BoardDocument, Failure> {
+    let Board {
+        board: _,
+        session: _,
+        title,
+        revision: _,
+        layout,
+        items,
+        state,
+        keys,
+        when,
+        clocks,
+        tracks,
+        transitions,
+        sound: _,
+    } = board;
+    Ok(BoardDocument {
+        title,
+        items: items
+            .into_iter()
+            .map(HeldItem::into_put)
+            .collect::<Result<_, _>>()?,
+        layout,
+        state,
+        keys,
+        when,
+        clocks,
+        tracks,
+        transitions,
     })
 }
 
@@ -3036,5 +3267,234 @@ mod tests {
             "{}",
             not_a_patch.problems[0].message
         );
+    }
+
+    /// A hash as the canvas answers one.
+    const HASH: &str = "4a7d1ed414474e40c3b2a19f0e5d6c7b";
+
+    #[test]
+    fn a_board_as_board_get_answers_it_is_written_as_a_document_that_reads_back_as_it_was_put() {
+        use serde_json::json;
+        let got = json!({
+            "board": "plan", "session": "s1", "title": "The plan", "revision": 6,
+            "layout": {"column": [{"item": "intro"}, {"row": [{"item": "fig"}, {"item": "tempo"}]}]},
+            "items": [
+                {"id": "intro", "title": "Two ways to go",
+                 "content": {"kind": "markdown", "hash": HASH, "size": 36}},
+                {"id": "fig", "caption": "0.26.1", "content": {"kind": "image", "hash": HASH, "format": "png",
+                 "size": 48213, "width": 1280, "height": 800, "alt": "the old hair"}},
+                {"id": "tempo", "content": {"kind": "slider", "value": "bpm", "min": 40, "max": 200,
+                 "label": "Tempo"}},
+                {"id": "beep", "content": {"kind": "sound", "tone": {"shape": "click"}, "secs": 0.05,
+                 "label": "Tick"}},
+                {"id": "talk", "content": {"kind": "feed", "chat": true, "entries": 2}}
+            ],
+            "state": {"bpm": 90},
+            "keys": {"ArrowRight": [{"send": "next"}]},
+            "when": [{"changes": "bpm", "do": [{"send": "tempo", "values": ["bpm"]}]}],
+            "sound": {"allowed": false, "sounding": []}
+        });
+        let layout = got["layout"].clone();
+        let written = of_board(board_of(got).unwrap()).unwrap();
+        // It is written in the order a document is: its title first, then its items, each with its id first.
+        let line = serde_json::to_string(&written).unwrap();
+        assert!(
+            line.starts_with(
+                r#"{"title":"The plan","items":[{"id":"intro","title":"Two ways to go","content":"#
+            ),
+            "{line}"
+        );
+        let document = serde_json::to_value(&written).unwrap();
+
+        for gone in ["board", "session", "revision", "sound"] {
+            assert!(document.get(gone).is_none(), "{gone}: {document}");
+        }
+        assert_eq!(
+            document["items"][0],
+            json!({"id": "intro", "title": "Two ways to go", "content": {"kind": "markdown", "hash": HASH}})
+        );
+        assert_eq!(
+            document["items"][1]["content"],
+            json!({"kind": "image", "hash": HASH, "alt": "the old hair"})
+        );
+        assert_eq!(
+            document["items"][4]["content"],
+            json!({"kind": "feed", "chat": true})
+        );
+        assert_eq!(document["layout"], layout);
+        let read = read_text(&document.to_string(), &env()).unwrap();
+        assert_eq!(read.title.as_deref(), Some("The plan"));
+        assert!(read.files.is_empty(), "a content by its hash names no file");
+        assert_eq!(
+            serde_json::to_value(&read.items).unwrap(),
+            document["items"],
+            "each item reads back as it is written"
+        );
+        assert_eq!(
+            (
+                serde_json::to_value(&read.state).unwrap(),
+                serde_json::to_value(&read.keys).unwrap(),
+                read.when.len()
+            ),
+            (
+                json!({"bpm": 90}),
+                json!({"ArrowRight": [{"send": "next"}]}),
+                1
+            )
+        );
+        // A board of no items, layout or state is a title alone.
+        let bare = json!({"board": "b", "session": "s1", "title": "b", "revision": 1, "layout": null, "items": []});
+        assert_eq!(
+            serde_json::to_value(of_board(board_of(bare).unwrap()).unwrap()).unwrap(),
+            json!({"title": "b", "items": []})
+        );
+    }
+
+    /// The names of the fields [`Board`] reads, as its `Deserialize` names them to a deserializer.
+    fn board_fields() -> &'static [&'static str] {
+        /// A failure that carries the fields a struct named.
+        #[derive(Debug)]
+        struct Named(&'static [&'static str]);
+
+        impl fmt::Display for Named {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{:?}", self.0)
+            }
+        }
+
+        impl std::error::Error for Named {}
+
+        impl serde::de::Error for Named {
+            fn custom<T: fmt::Display>(_: T) -> Self {
+                Self(&[])
+            }
+        }
+
+        /// A deserializer that reads nothing, and fails with the fields a struct names to it.
+        struct Asked;
+
+        impl<'de> Deserializer<'de> for Asked {
+            type Error = Named;
+
+            fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Named> {
+                Err(Named(&[]))
+            }
+
+            fn deserialize_struct<V: Visitor<'de>>(
+                self,
+                _: &'static str,
+                fields: &'static [&'static str],
+                _: V,
+            ) -> Result<V::Value, Named> {
+                Err(Named(fields))
+            }
+
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+                unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
+            }
+        }
+
+        Board::deserialize(Asked).unwrap_err().0
+    }
+
+    #[test]
+    fn a_board_with_a_field_this_command_line_does_not_know_is_refused_rather_than_written_without_it()
+     {
+        use serde_json::json;
+        // The fields it knows are the board's own, all of them, so that one added to the board is known here too.
+        assert_eq!(board_fields(), BOARD_FIELDS);
+
+        let board = json!({"board": "plan", "session": "s1", "title": "The plan", "revision": 6, "layout": null,
+                           "items": [], "sound": {"allowed": false, "sounding": []}});
+        assert!(board_of(board.clone()).is_ok());
+        let mut newer = board;
+        newer["frames"] = json!({"each": 2});
+        let failure = board_of(newer).unwrap_err();
+        assert_eq!(failure.code, Code::Internal, "{failure:?}");
+        assert!(failure.message.contains("`frames`"), "{}", failure.message);
+        assert!(failure.hint.contains("newer build"), "{}", failure.hint);
+    }
+
+    #[test]
+    fn what_board_get_prints_given_as_a_document_is_told_to_take_the_board_as_a_document() {
+        use serde_json::json;
+        let hints = |document: serde_json::Value| {
+            let failure = read_text(&document.to_string(), &env()).unwrap_err();
+            assert_eq!(failure.code, Code::BadDocument, "{failure:?}");
+            failure
+                .problems
+                .into_iter()
+                .map(|problem| (problem.at, problem.hint))
+                .collect::<Vec<_>>()
+        };
+        let result = json!({"board": "plan", "session": "s1", "title": "The plan", "revision": 6, "layout": null,
+                            "items": []});
+        // A document that does not read has one problem, at its line and column.
+        let told = |document: serde_json::Value| {
+            let hints = hints(document);
+            assert_eq!(hints.len(), 1, "{hints:?}");
+            assert!(hints[0].0.starts_with("line 1, column "), "{hints:?}");
+            hints[0].1.clone()
+        };
+        assert_eq!(told(result.clone()), GOT_HINT, "its result");
+        assert_eq!(
+            told(json!({"ok": true, "result": result})),
+            GOT_HINT,
+            "its whole line"
+        );
+        // What `board get --document` prints, whole, is told to take its result alone.
+        let document = json!({"title": "The plan", "items": []});
+        assert!(read_text(&document.to_string(), &env()).is_ok());
+        assert_eq!(
+            told(json!({"ok": true, "result": document})),
+            ANSWER_HINT,
+            "the whole line of --document"
+        );
+        assert_eq!(
+            told(json!({"title": "x", "colour": "red"})),
+            UNREAD_HINT,
+            "any other document that does not read"
+        );
+
+        // Its items in a document of their own: each content as `board get` describes it is told so, by a field that
+        // only `board get` gives, and one that is wrong otherwise is not: a drawing's size, of two numbers or of one,
+        // and its view and shapes, are its own fields where it gives no hash.
+        let items = json!({"items": [
+            {"id": "a", "content": {"kind": "markdown", "hash": HASH, "size": 36}},
+            {"id": "b", "content": {"kind": "image", "hash": HASH, "format": "png", "size": 9, "width": 1,
+             "height": 1}},
+            {"id": "c", "content": {"kind": "sound", "tone": {"shape": "click"}, "secs": 0.05}},
+            {"id": "d", "content": {"kind": "scene", "nodes": [{"box": [1, 1, 1]}], "models": {}}},
+            {"id": "e", "content": {"kind": "feed", "entries": 2}},
+            {"id": "f", "content": {"kind": "code", "hash": HASH, "lines": 3}},
+            {"id": "g", "content": {"kind": "table", "hash": HASH, "rows": 2}},
+            {"id": "h", "content": {"kind": "markdown", "markdown": "x", "colour": "red"}},
+            {"id": "i", "content": {"kind": "draw", "view": [0, 0, 1, 1], "size": [2, 2], "shapes": [],
+             "colour": 1}},
+            {"id": "j", "content": {"kind": "draw", "view": [0, 0, 1, 1], "size": 400, "shapes": []}}
+        ]});
+        let told = hints(items);
+        let expected: Vec<(String, String)> = [
+            ("items[0]", Some("size")),
+            ("items[1]", Some("format")),
+            ("items[2]", Some("secs")),
+            ("items[3]", Some("models")),
+            ("items[4]", Some("entries")),
+            ("items[5]", Some("lines")),
+            ("items[6]", Some("rows")),
+            ("items[7]", None),
+            ("items[8]", None),
+            ("items[9]", None),
+        ]
+        .into_iter()
+        .map(|(at, field)| {
+            (
+                at.to_owned(),
+                field.map_or_else(|| UNREAD_HINT.to_owned(), described_hint),
+            )
+        })
+        .collect();
+        assert_eq!(told, expected);
     }
 }

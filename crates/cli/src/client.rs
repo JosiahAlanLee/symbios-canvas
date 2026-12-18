@@ -68,6 +68,20 @@ impl From<Failure> for Refusal {
     }
 }
 
+/// `result`, the canvas's answer to `command`, as `T`; a bug when it does not read as one.
+pub(crate) fn read_answer<T: serde::de::DeserializeOwned>(
+    command: &str,
+    result: Value,
+) -> Result<T, Failure> {
+    serde_json::from_value(result).map_err(|error| {
+        Failure::new(
+            Code::Internal,
+            format!("the canvas's answer to `{command}` does not read: {error}"),
+            "this is a bug in the canvas or in this command line: report it with the command",
+        )
+    })
+}
+
 /// Whether the canvas whose `status` result is `status` speaks this command line's protocol: a
 /// [`Code::ProtocolMismatch`] failure when it does not. Only the version is read, so that the status of a canvas of
 /// another build, whose other fields may have changed, still says which version it speaks.

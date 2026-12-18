@@ -217,7 +217,11 @@ log, as the last one left them.
    for what its controls hold. A board marked `archived` has no tab: `canvas board show <board>` brings it back.
 3. Read what the person did while no agent listened: `canvas status` gives your desk's `read`, the last event an agent
    was given, under `listening`, and `canvas events --since <read>` reads the events after it.
-4. Go on as the loop above does, with the same board ids: the person sees the boards they know move on.
+4. Go on as the loop above does, with the same board ids: the person sees the boards they know move on. To change a
+   board whose document you do not have, `canvas board get <board> --document --out <board>.json` writes it as the
+   document `board apply` takes, each content the store holds named by its hash, one key a line: edit the part that
+   changes, and apply the file. What `board get` prints without `--document` describes the contents, and does not
+   apply. For a change of a few items, `canvas board patch` needs no document at all.
 
 ## A canvas older than your command line
 

@@ -919,6 +919,192 @@ fn a_whole_board_goes_up_in_one_command_and_the_same_document_again_sends_no_fil
 }
 
 #[test]
+fn a_board_got_as_a_document_applies_back_as_it_is_whatever_wrote_it_and_an_edit_of_it_is_one_revision()
+ {
+    let place = Place::new("again");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let sources = place.dir.join("sources");
+    fs::create_dir_all(&sources).unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = sources.join(name);
+        fs::write(&path, bytes).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let talk = write(
+        "talk.md",
+        b"# The plan\n\nWhy we go.\n\n---\n\n## Steps\n\n- measure\n\n. . .\n\n- decide\n",
+    );
+    let notes = write("notes.md", b"# Notes\n\nkept as written");
+    let plot = write("plot.png", &png(32, 24));
+    let times = write("times.csv", b"build,seconds\n0.26.1,48\n0.26.2,41\n");
+    let cube = write(
+        "cube.glb",
+        &cube_glb(
+            &json!({"pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.3, 0.1, 1.0]}}),
+            &[],
+        ),
+    );
+    let main = write("main.rs", b"fn main() {\n    println!(\"hi\");\n}\n");
+    let ogg = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tone-440hz-0.5s.ogg");
+    let odds = write(
+        "odds.json",
+        json!({
+            "title": "Odds and ends",
+            "state": {"n": 0},
+            "items": [
+                {"id": "go", "content": {"kind": "styled", "spans": [{"text": "go", "link": "next"}]},
+                 "links": {"next": [{"send": "next"}]}},
+                {"id": "take", "content": {"kind": "sound", "file": ogg, "label": "The take", "volume": 0.5}}
+            ],
+            "when": [{"changes": "n", "do": [{"send": "turned", "values": ["n"]}]}]
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let in_s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    // Boards of every kind the kit writes, and a document of what it writes none of.
+    let made = [
+        ("talk", in_s1(&["slides", "talk", "--file", &talk])),
+        (
+            "files",
+            in_s1(&["show", &notes, &plot, &times, &cube, "--board", "files"]),
+        ),
+        (
+            "view",
+            in_s1(&["code", &main, "--mark", "2", "--board", "view"]),
+        ),
+        ("heard", in_s1(&["chat", "heard"])),
+        (
+            "song",
+            in_s1(&["guitar", "chord", "song", "A7", "D7", "E7"]),
+        ),
+        (
+            "blues",
+            in_s1(&[
+                "guitar",
+                "progression",
+                "blues",
+                "I7 | IV7 | V7 | I7",
+                "--key",
+                "A",
+                "--tempo",
+                "90",
+            ]),
+        ),
+        (
+            "builds",
+            in_s1(&[
+                "chart", "builds", "--file", &times, "--x", "build", "--y", "seconds",
+            ]),
+        ),
+        ("odds", in_s1(&["board", "apply", "odds", "--file", &odds])),
+    ];
+    let path = place.dir.join("document.json");
+    let apply = |board: &str, document: &Value| {
+        fs::write(&path, document.to_string()).unwrap();
+        in_s1(&["board", "apply", board, "--file", path.to_str().unwrap()])
+    };
+
+    for (board, made) in &made {
+        let board = *board;
+        assert!(made.is_ok(), "{board}: {:?}", made.answer());
+        let before = result(&in_s1(&["board", "get", board]))["revision"]
+            .as_u64()
+            .unwrap();
+        let document = result(&in_s1(&["board", "get", board, "--document"])).clone();
+        for gone in ["board", "session", "revision", "sound"] {
+            assert!(document.get(gone).is_none(), "{board}: {document}");
+        }
+        let again = apply(board, &document);
+        assert_eq!(
+            (
+                result(&again)["revision"].as_u64(),
+                result(&again)["changed"].as_bool()
+            ),
+            (Some(before), Some(false)),
+            "{board}: its document applied as it is makes no revision: {document}"
+        );
+    }
+    let kinds: Vec<String> = made
+        .iter()
+        .flat_map(|&(board, _)| {
+            let document = result(&in_s1(&["board", "get", board, "--document"])).clone();
+            document["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["content"]["kind"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for kind in [
+        "markdown", "image", "table", "scene", "code", "styled", "sound", "feed", "draw", "button",
+    ] {
+        assert!(kinds.iter().any(|seen| seen == kind), "{kind}: {kinds:?}");
+    }
+
+    // An edit of such a document, written to a file one key a line to edit in place, is one revision, which keeps
+    // every content as it was.
+    let held = result(&in_s1(&["board", "get", "files"])).clone();
+    let written = in_s1(&[
+        "board",
+        "get",
+        "files",
+        "--document",
+        "--out",
+        path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        (
+            &result(&written)["board"],
+            &result(&written)["revision"],
+            &result(&written)["path"]
+        ),
+        (&json!("files"), &held["revision"], &json!(path))
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.lines().count() > 20, "one key a line: {text}");
+    let mut document: Value = serde_json::from_str(&text).unwrap();
+    document["items"][1]["caption"] = json!("the plot, edited");
+    let edited = apply("files", &document);
+    let now = result(&in_s1(&["board", "get", "files"])).clone();
+    assert_eq!(
+        (
+            result(&edited)["revision"].as_u64(),
+            result(&edited)["changed"].as_bool()
+        ),
+        (Some(held["revision"].as_u64().unwrap() + 1), Some(true))
+    );
+    assert_eq!(now["items"][1]["caption"], "the plot, edited");
+    for (index, item) in held["items"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(now["items"][index]["content"], item["content"], "{index}");
+    }
+
+    // What `board get` prints, applied as a document, changes nothing and says what to take instead.
+    let refused = apply("files", &held);
+    match refused.answer() {
+        Answer::Failed(failure) => {
+            assert_eq!(failure.code, Code::BadDocument);
+            assert!(
+                failure.problems[0].hint.contains("--document"),
+                "{failure:?}"
+            );
+        }
+        other => panic!("applied: {other:?}"),
+    }
+    assert_eq!(
+        result(&in_s1(&["board", "get", "files"]))["revision"],
+        now["revision"]
+    );
+}
+
+#[test]
 fn a_second_canvas_beside_one_that_answers_ends_at_once_and_says_why() {
     let place = Place::new("second");
     let first = place.run(&["start"]);

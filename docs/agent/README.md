@@ -11,7 +11,9 @@ there. This page is enough for a first board. The [topics](#topics) go deeper, o
 2. Name your desk: `export CANVAS_SESSION=<name>`, or `--session` on each command. A session is a lasting desk,
    named by its project or role, such as `hub`, not one run of your harness: its boards, notes, chats and events
    stay for the next agent session that uses the name. To pick a desk up, name it again: `canvas board list` lists
-   its boards, and `--search "<words>"` finds one by what it shows ([boards.md](boards.md), "Picking up a desk").
+   its boards, `--search "<words>"` finds one by what it shows, and
+   `canvas board get <board> --document --out <file>` writes one as a document to edit and apply again
+   ([boards.md](boards.md), "Picking up a desk").
    Two agents can share a desk, but the last write to a board wins unseen, and both hear the person's chat
    ([boards.md](boards.md), "Setting up").
 

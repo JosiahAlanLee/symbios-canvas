@@ -27,7 +27,7 @@ use symbios_canvas_protocol::{
 };
 
 use crate::Env;
-use crate::client::Refusal;
+use crate::client::{Refusal, read_answer};
 use crate::commands::{SESSION, ask, named_values, sent, session, state_in_place, write_whole};
 use crate::kit::slides;
 use crate::pdf;
@@ -658,17 +658,6 @@ fn one_clock(name: &Id, board: &Board) -> Result<Id, Failure> {
             format!("name the clock, such as --clock {}", clocks[0]),
         )),
     }
-}
-
-/// `result`, the canvas's answer to `command`, as `T`; a bug when it does not read as one.
-fn read_answer<T: serde::de::DeserializeOwned>(command: &str, result: Value) -> Result<T, Failure> {
-    serde_json::from_value(result).map_err(|error| {
-        Failure::new(
-            Code::Internal,
-            format!("the canvas's answer to `{command}` does not read: {error}"),
-            "this is a bug in the canvas or in this command line: report it with the command",
-        )
-    })
 }
 
 /// Puts the `count` frames in `folder` together as the video `out` at `fps` a second, with the `ffmpeg` at `ffmpeg`:

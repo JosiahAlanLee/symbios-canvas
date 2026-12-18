@@ -15,7 +15,7 @@ use std::fmt::Display;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use symbios_canvas_protocol::clock::{MAX_BEATS, MAX_TEMPO, MIN_TEMPO};
 use symbios_canvas_protocol::draw::{GEOMETRIES, MAX_GROUP_DEPTH, SHAPE_FIELDS, TEXT_SIZE};
 use symbios_canvas_protocol::scene::{
@@ -547,9 +547,19 @@ fn every_example_on_the_page_is_one_the_crate_reads_and_answers_so() {
                 for line in block.lines {
                     let answer: Answer = serde_json::from_str(line)
                         .unwrap_or_else(|error| panic!("{line}: {error}"));
-                    // The one result the command line writes itself.
+                    // The results the command line writes itself: a snapshot's file; and a board as the document
+                    // `board apply` takes (canvas #93), which must read as that call does.
                     if let Answer::Done(result) = answer {
-                        fits::<SnapshotSaved>(&result);
+                        if result.get("items").is_some() {
+                            let mut request = result;
+                            request["command"] = json!("board_apply");
+                            request["board"] = json!("plan");
+                            let call = json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": request});
+                            read_call(&call.to_string())
+                                .unwrap_or_else(|failure| panic!("{line}: {failure:?}"));
+                        } else {
+                            fits::<SnapshotSaved>(&result);
+                        }
                     }
                     printed += 1;
                 }

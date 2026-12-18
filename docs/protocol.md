@@ -352,7 +352,8 @@ board's answer stays short: `hash` names the canvas's copy, 32 hexadecimal digit
 which an item can name in place of its content, and `size` is its length in bytes, a table's, a styled text's, a code
 view's and a drawing's as the JSON object the store keeps. An item's `do` and `links` come back as they were put, and the board's `keys`
 and `when` beside its items. The canvas keeps its own copy of everything its boards show, each content once, so that a
-board survives its source changing or going away.
+board survives its source changing or going away. Such an answer is no document to apply:
+`canvas board get <board> --document` writes the board as one ([board_get](#board_get)).
 
 | Kind | Fields in `board_get` |
 | --- | --- |
@@ -1736,7 +1737,7 @@ older than the field leaves it out.
 | --- | --- |
 | `bytes` | How many bytes the store's contents take. |
 | `cap` | The most they may take, 16 GiB ([Content and limits](#content-and-limits)). |
-| `collected` | What the collector's last pass did, left out before its first: `at`, when it ended, in seconds since the Unix epoch; `revisions`, how many revisions it deleted; `contents` and `bytes`, how many contents it deleted and how many bytes they took; and `held_up`, left out when empty, each file that held the collecting of contents up, with why. |
+| `collected` | What the collector's last pass did, `null` before its first: `at`, when it ended, in seconds since the Unix epoch; `revisions`, how many revisions it deleted; `contents` and `bytes`, how many contents it deleted and how many bytes they took; and `held_up`, left out when empty, each file that held the collecting of contents up, with why. |
 
 Since 0.1.0 (canvas #74), `format` is the format of the files the canvas writes on disk, the newest it reads; a
 canvas older than the field leaves it out, which reads as 0. Each file says its format, and so do the data and the
@@ -1972,6 +1973,25 @@ and `sounding`, the ids of its sound items that play, in the order they started 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "board_get", "board": "plan", "revision": 6}}
 {"ok": true, "result": {"board": "plan", "session": "s1", "title": "The plan", "revision": 6, "layout": {"column": [{"item": "intro"}, {"row": [{"item": "before"}, {"item": "after"}]}]}, "items": [{"id": "intro", "title": "Two ways to go", "content": {"kind": "markdown", "hash": "4a7d1ed414474e40c3b2a19f0e5d6c7b", "size": 36}}, {"id": "before", "caption": "0.26.1", "content": {"kind": "image", "hash": "b3c1f6e2a9d04c7e8f1a2b3c4d5e6f70", "format": "png", "size": 48213, "width": 1280, "height": 800, "alt": "the old hair, side view"}}, {"id": "after", "caption": "0.26.2", "content": {"kind": "image", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788", "format": "png", "size": 51022, "width": 1280, "height": 800}}]}}
+```
+
+Since 0.1.0, `canvas board get <board> --document`, with `--revision` if it likes, writes the board as the document
+`canvas board apply` reads (canvas #93), to edit and apply again, as a later session that picks a desk up does: its
+`title`, its `items` as they were put, each content the store holds named by its `kind` and `hash` alone, an image's
+with its `alt`, and a sound, a 3D view, a feed and a control as they were put, without what the canvas read of them;
+its `layout`, and the `state`, `keys`, `when`, `clocks`, `tracks` and `transitions` its document gives, each left out
+when it has none. The board's id, session, revision and `sound` are no part of it. The command line writes it from
+the canvas's answer, so a canvas of an older build gives it too; a board with a field the command line does not know,
+from a canvas of a newer build, is refused as `internal` rather than written without it, as an apply of the document
+would take that field off the board. Applied to the board as it is, the document sends no file and makes no revision.
+With `--out <path>` as well, it writes the document to that file whole, one key a line, so that an agent edits a part
+of it in place rather than writing it all again, and answers `path`, `board` and the `revision` the file holds;
+`--out` without `--document` is `bad_arguments`. A document that is `board_get`'s answer instead, or names a content
+as the answer describes it, is refused as `bad_document`, with a hint that names `--document`, and the whole answer of
+`--document` with one that says to apply its `result` alone:
+
+```json printed
+{"ok": true, "result": {"title": "The plan", "items": [{"id": "intro", "title": "Two ways to go", "content": {"kind": "markdown", "hash": "4a7d1ed414474e40c3b2a19f0e5d6c7b"}}, {"id": "before", "caption": "0.26.1", "content": {"kind": "image", "hash": "b3c1f6e2a9d04c7e8f1a2b3c4d5e6f70", "alt": "the old hair, side view"}}, {"id": "after", "caption": "0.26.2", "content": {"kind": "image", "hash": "0e7d91c4b2f35a6819e2d3c4b5a69788"}}], "layout": {"column": [{"item": "intro"}, {"row": [{"item": "before"}, {"item": "after"}]}]}}}
 ```
 
 ### board_remove

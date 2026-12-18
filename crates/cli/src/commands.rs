@@ -29,7 +29,8 @@ use crate::{content, document, export, launch};
 pub enum Output {
     /// An answer of the command line's own.
     Made(Answer),
-    /// The canvas's answer, printed as it came, so that whatever a canvas of another build says is passed on whole.
+    /// A line printed as it is: the canvas's answer as it came, so that whatever a canvas of another build says is
+    /// passed on whole; or one the command line wrote in an order of its own, such as a board's document (canvas #93).
     Passed(Reply),
 }
 
@@ -59,15 +60,23 @@ impl Output {
     }
 }
 
+impl From<Refusal> for Output {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Made(failure) => Self::Made(Answer::Failed(failure)),
+            Refusal::Passed { line, failure } => Self::Passed(Reply {
+                line,
+                answer: Answer::Failed(failure),
+            }),
+        }
+    }
+}
+
 impl From<Result<Value, Refusal>> for Output {
     fn from(result: Result<Value, Refusal>) -> Self {
         match result {
             Ok(value) => Self::Made(Answer::Done(value)),
-            Err(Refusal::Made(failure)) => Self::Made(Answer::Failed(failure)),
-            Err(Refusal::Passed { line, failure }) => Self::Passed(Reply {
-                line,
-                answer: Answer::Failed(failure),
-            }),
+            Err(refusal) => refusal.into(),
         }
     }
 }
@@ -454,15 +463,21 @@ static COMMANDS: [Command; 45] = [
     Command {
         takes: Takes {
             name: "board get",
-            usage: "canvas board get <board> [--revision <n>] [--session <session>]",
+            usage: "canvas board get <board> [--revision <n>] [--document [--out <path>]] [--session <session>]",
             arguments: &["<board>"],
-            values: &["revision", SESSION],
-            flags: &[],
+            values: &["revision", "out", SESSION],
+            flags: &["document"],
             repeats: &[],
         },
-        does: "print one of the session's boards: its title, revision, layout and items; with --revision, an older \
-               revision of it",
-        example: "canvas board get plan --revision 3",
+        does: "print one of the session's boards: its title, revision, layout and items, each content the store \
+               holds described by its hash, its size and what the canvas read of it rather than carried; with \
+               --revision, an older revision of it. With --document, the board as the document `board apply` takes, \
+               to edit and apply again: each content the store holds named by its kind and hash, an image's with its \
+               `alt`, and a sound, a 3D view, a feed and a control as it was put, without the board's id, revision \
+               or sound; applied as it is, it makes no revision. With --out <path> as well, the document is written \
+               to that file, one key a line, to edit in place, and the answer is the file's `path` with the board \
+               and its `revision`",
+        example: "canvas board get plan --document --out plan.json",
         runs: Runs::Board(OnBoard::Get),
     },
     Command {
@@ -970,6 +985,9 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
         Runs::Stop => launch::stop(env).into(),
         Runs::Restart => launch::restart(env).into(),
         Runs::Kit(kit) => from_kit(kit, &words, env).into(),
+        Runs::Board(OnBoard::Get) if words.flag("document") => {
+            board_document(&command.takes, &words, env).unwrap_or_else(Output::from)
+        }
         Runs::Board(on) => board(on, &command.takes, &words, env).into(),
         Runs::Apply => looked(apply(&command.takes, &words, env)),
         Runs::Patch => looked(patch(&command.takes, &words, env)),
@@ -1111,6 +1129,12 @@ fn board(on: OnBoard, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, 
                 None => None,
             },
         },
+        OnBoard::Get if words.value("out").is_some() && !words.flag("document") => {
+            return Err(refused(
+                takes,
+                "`--out` writes the board's document to a file: give --document with it".to_owned(),
+            ));
+        }
         OnBoard::Get => Request::BoardGet {
             board: board()?,
             revision: words
@@ -1160,6 +1184,49 @@ fn board(on: OnBoard, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, 
     };
     let socket = socket_path(|name| env.var(name))?;
     ask(&socket, &Call::new(session, request))
+}
+
+/// `canvas board get --document` (canvas #93): the board as `board get` gives it ([`document::board_of`]), written as
+/// the document `canvas board apply` takes ([`document::of_board`]), so that a later session edits it and applies it
+/// again: the answer's result, in the order a document is written; or, with `--out`, a file, one key a line, written
+/// whole ([`write_whole_as`]), so that an agent edits a part of it in place, and in the answer the file, the board and
+/// the revision the file holds. An `--out` no file can be written to is refused before any call.
+fn board_document(takes: &Takes, words: &Words, env: &Env) -> Result<Output, Refusal> {
+    let out = words
+        .value("out")
+        .map(|out| writable(out, "the document"))
+        .transpose()?;
+    let result = board(OnBoard::Get, takes, words, env)?.into_result()?;
+    let got = document::board_of(result)?;
+    let (board, revision) = (got.board.clone(), got.revision);
+    let document = document::of_board(got)?;
+    let unwritten = |error: serde_json::Error| {
+        Failure::new(
+            Code::Internal,
+            format!("the board's document does not write as JSON: {error}"),
+            "this is a bug in the command line: report it with the command",
+        )
+    };
+    let Some(out) = out else {
+        // Printed as it is written, in its order, which a value read from it would not keep.
+        let text = serde_json::to_string(&document).map_err(unwritten)?;
+        let result = serde_json::from_str(&text).map_err(unwritten)?;
+        return Ok(Output::Passed(Reply {
+            line: format!(r#"{{"ok":true,"result":{text}}}"#),
+            answer: Answer::Done(result),
+        }));
+    };
+    let mut text = serde_json::to_string_pretty(&document).map_err(unwritten)?;
+    text.push('\n');
+    write_whole_as(
+        &out,
+        text.as_bytes(),
+        "the document",
+        "check that the directory can be written to, then ask again",
+    )?;
+    Ok(Output::Made(Answer::Done(
+        json!({"path": out.to_string_lossy(), "board": board, "revision": revision}),
+    )))
 }
 
 /// `canvas board apply`: the document read and checked, with the files its items name ([`document::read`]), and
@@ -1217,7 +1284,7 @@ impl Look {
                     socket: socket.to_owned(),
                     session: session.clone(),
                     board: board.clone(),
-                    out: writable(out)?,
+                    out: writable(out, "the snapshot")?,
                 })
             })
             .transpose()
@@ -2022,7 +2089,7 @@ fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
         .into());
     }
     let full = words.flag("full");
-    let out = writable(out)?;
+    let out = writable(out, "the snapshot")?;
     let session = session(words, env)?;
     let socket = socket_path(|name| env.var(name))?;
     let request = Request::Snapshot {
@@ -2218,13 +2285,13 @@ fn picture(
     }))
 }
 
-/// The file `out` names, as an absolute path, once a file can be written there: its directory is there, and it is
-/// no directory itself.
-fn writable(out: &str) -> Result<PathBuf, Failure> {
+/// The file `out` names, as an absolute path, once `what`, such as "the snapshot", can be written there: its directory
+/// is there, and it is no directory itself.
+fn writable(out: &str, what: &str) -> Result<PathBuf, Failure> {
     let cannot = |why: &str| {
         Failure::new(
             Code::Io,
-            format!("cannot write the snapshot to `{out}`: {why}"),
+            format!("cannot write {what} to `{out}`: {why}"),
             "name a file in a directory that is there; a relative path starts in the directory the command runs in",
         )
     };
@@ -2241,9 +2308,20 @@ fn writable(out: &str) -> Result<PathBuf, Failure> {
     }
 }
 
-/// Writes `bytes` to `path` whole: to a file beside it first, which then takes its name, so that the file is never
-/// seen half written, and one there already is replaced only by a whole picture.
+/// Writes the picture `bytes`, a snapshot, to `path` whole ([`write_whole_as`]): the canvas keeps no copy of it.
 pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    write_whole_as(
+        path,
+        bytes,
+        "the snapshot",
+        "check that the directory can be written to, then ask again: the canvas keeps no copy",
+    )
+}
+
+/// Writes `bytes`, `what` such as "the snapshot", to `path` whole: to a file beside it first, which then takes its
+/// name, so that the file is never seen half written, and one there already is replaced only by a whole one. A file
+/// that cannot be written is told with `hint`.
+fn write_whole_as(path: &Path, bytes: &[u8], what: &str, hint: &str) -> Result<(), Failure> {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy())
@@ -2257,11 +2335,8 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     written.map_err(|error| {
         Failure::new(
             Code::Io,
-            format!(
-                "could not write the snapshot to {}: {error}",
-                path.display()
-            ),
-            "check that the directory can be written to, then ask again: the canvas keeps no copy",
+            format!("could not write {what} to {}: {error}", path.display()),
+            hint,
         )
     })
 }
@@ -3965,6 +4040,23 @@ mod tests {
                 &["board", "get", "plan", "--revision", "+3"][..],
                 Code::BadArguments,
                 "not `+3`",
+            ),
+            (
+                &["board", "get", "plan", "--out", "plan.json"][..],
+                Code::BadArguments,
+                "give --document with it",
+            ),
+            (
+                &[
+                    "board",
+                    "get",
+                    "plan",
+                    "--document",
+                    "--out",
+                    "/no/such/dir/plan.json",
+                ][..],
+                Code::Io,
+                "cannot write the document",
             ),
             (
                 &["board", "list", "--all", "--session", "a/b"][..],
