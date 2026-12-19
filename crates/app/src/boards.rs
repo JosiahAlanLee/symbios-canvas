@@ -324,6 +324,20 @@ pub struct Boards {
     /// stops the sounds of the items it removes or replaces, and a removed board its sounds ([`Boards::keep`],
     /// [`Boards::remove`]).
     pub sounds: Sounds,
+    /// The keys held down on the boards (canvas #97), which a `held` of an action reads ([`Boards::key_held`]).
+    held: HeldKeys,
+}
+
+/// The keys held down on the boards, by their names (canvas #97), as the last pass of each page found them
+/// ([`crate::controls::Controls::hold_keys`]): what an action that runs between two passes reads, a clock's cue first
+/// of all, which runs as a frame begins. Never on disk: a canvas that starts holds none.
+#[derive(Debug, Default)]
+struct HeldKeys {
+    /// The person's, on the board in front of the window: its session and its id, and the keys. None while the
+    /// person holds none, or no board is in front.
+    person: Option<((Id, Id), Vec<String>)>,
+    /// The stand-in's, by the session and the board whose page it holds them on, until a step of it lets them go.
+    stand_in: HashMap<(Id, Id), Vec<String>>,
 }
 
 /// How long values the disk could not keep wait before they are written again.
@@ -423,6 +437,7 @@ impl Boards {
             retry_at: None,
             waking: None,
             cued_at: None,
+            held: HeldKeys::default(),
             sounds: Sounds::default(),
         })
     }
@@ -1255,6 +1270,56 @@ impl Boards {
         }
     }
 
+    /// Takes `keys` as the keys `source` holds down on the session's board, by their names, as a pass of its page
+    /// found them (canvas #97): the person's in the window, where `board` is the board in front, or none, and the
+    /// stand-in's on its page of a board. The person holds keys on one board at a time, so that those of a board that
+    /// went behind are let go. Any other source holds none.
+    pub fn hold_keys(&mut self, source: Source, board: Option<(&Id, &Id)>, keys: Vec<String>) {
+        let held = board
+            .filter(|_| !keys.is_empty())
+            .map(|(session, board)| (session.clone(), board.clone()));
+        match source {
+            Source::Person => {
+                let next = held.map(|board| (board, keys));
+                if self.held.person != next {
+                    self.held.person = next;
+                }
+            }
+            Source::StandIn => {
+                let Some((session, board)) = board else {
+                    return;
+                };
+                let of = (session.clone(), board.clone());
+                match held {
+                    Some(_) => {
+                        self.held.stand_in.insert(of, keys);
+                    }
+                    None => {
+                        self.held.stand_in.remove(&of);
+                    }
+                }
+            }
+            Source::Agent | Source::Clock => {}
+        }
+    }
+
+    /// Whether the key named `key` is held down on the session's board (canvas #97): by the person, in the window
+    /// with the board in front, or by the stand-in on its page of the board, as the last pass of each found it.
+    pub fn key_held(&self, session: &Id, board: &Id, key: &str) -> bool {
+        let holds = |keys: &[String]| keys.iter().any(|held| held == key);
+        self.held
+            .person
+            .as_ref()
+            .is_some_and(|((of_session, of_board), keys)| {
+                of_session == session && of_board == board && holds(keys)
+            })
+            || self
+                .held
+                .stand_in
+                .get(&(session.clone(), board.clone()))
+                .is_some_and(|keys| holds(keys))
+    }
+
     /// Whether a clock of the session's board runs: it plays, with a tempo ([`Run::runs`]).
     pub fn runs_a_clock(&self, session: &Id, board: &Id) -> bool {
         self.find(session, board)
@@ -1600,6 +1665,12 @@ impl Boards {
         }
         self.boards.remove(index);
         self.sounds.forget_board(session, board, Instant::now());
+        // No key is held on a board that is gone (canvas #97).
+        let gone = (session.clone(), board.clone());
+        self.held.stand_in.remove(&gone);
+        if self.held.person.as_ref().is_some_and(|(of, _)| *of == gone) {
+            self.held.person = None;
+        }
         Ok(BoardRemoved {
             board: board.clone(),
             removed: true,

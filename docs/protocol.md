@@ -1080,7 +1080,7 @@ What runs them:
 | A field's `do` | As the person presses Enter in a field of one line, or Ctrl+Enter in a field of several, where Enter starts a new line. |
 | The `do` of a text, a Markdown, an image, a table, a styled text, a code view, a drawing or a 3D view | As the person clicks the item; a 3D view whose `orbit` is not `false`, as the person clicks its view, and once for a double-click ([3D views](#3d-views)). A `send` that a click on the image of an image item ran carries the pixel it fell on, `point` ([Events](#events)); one that a click on a drawing ran, the spot it fell on in the drawing's units, `point`, and the shape it fell on, `shape` ([Drawings](#drawings)); and since 0.1.0, one that a click on a 3D view ran, the point of the scene it hit, `point`, with `node`, `at`, `normal` and `mesh` ([3D views](#3d-views)). |
 | A styled text's link | `{"links": {"<name>": [<action>, ...]}}`: as the person clicks a span whose `link` names it, in place of the item's `do`. A `send` it runs carries the span's words as `label` and the link's name as `link` ([Styled text and code](#styled-text-and-code)). |
-| A key of `keys` | `{"<key>": [<action>, ...], ...}`: as the person presses the key while the board is in front and no widget has the keyboard, so that one press does not do two things: a field has it while the person types into it, a number's box while the person types a number, and a button or a slider the person reached with Tab, which takes Space, Enter or the arrows itself, until Escape or a click elsewhere. A click on a button gives it no keyboard. A key is named as egui names it, such as `ArrowRight`, `Enter`, `Space`, `A`, `Num1` or `F2`, with `Ctrl+`, `Shift+` or `Ctrl+Shift+` before it, in that order; [describe](#describe) lists the names in `key_names`. A key held down runs its actions once. |
+| A key of `keys` | `{"<key>": [<action>, ...], ...}`: as the person presses the key while the board is in front and no widget has the keyboard, so that one press does not do two things: a field has it while the person types into it, a number's box while the person types a number, and a button or a slider the person reached with Tab, which takes Space, Enter or the arrows itself, until Escape or a click elsewhere. A click on a button gives it no keyboard. A key is named as egui names it, such as `ArrowRight`, `Enter`, `Space`, `A`, `Num1` or `F2`, with `Ctrl+`, `Shift+` or `Ctrl+Shift+` before it, in that order; [describe](#describe) lists the names in `key_names`. A key held down runs its actions once; an expression's `held` says for how long it is down ([Held keys](#held-keys)). |
 | A `when` | `{"changes": "<name>", "do": [<action>, ...]}`: as the value `changes` names changes, whoever changed it: the person, the stand-in, an agent's [state_set](#state_set), or an action. The `when`s of the values that changed run after the frame's other actions, each once, in the document's order; a value that changed and changed back sets off none. A change the actions of a `when` make sets off no `when`, so that no loop can form. |
 | A clock's cue | `{"at": 4, "do": [<action>, ...]}` or `{"every": 1, "from": 0, "do": [<action>, ...]}` in a clock's `cues`, since 0.1.0: as the running clock passes the cue's position ([Clocks](#clocks)). |
 
@@ -1156,6 +1156,15 @@ an operator, whose value is what it works on:
 | `{"sub": [a, b]}`, `{"div": [a, b]}`, `{"mod": [a, b]}` | The first number less the second, divided by it, or the remainder of the division, from 0 up to the second's size; a division by 0 gives 0, and so does its remainder; a difference or a quotient past the largest number a number holds is that number, of its sign. |
 | `{"choose": [c, a, b]}` | `a` while `c`, a `true` or `false`, is `true`, and `b` while it is `false`; `a` and `b` of one type. |
 | `{"format": ["<template>", a, ...]}` | The template, a string, with each `{}` in it replaced by the next value after it: a whole number without a decimal point, a number with one as it is, `true` or `false`, and a string as it is. `{{` and `}}` write one brace. The template has as many `{}` as values follow it. |
+| `{"abs": a}`, `{"floor": a}`, `{"round": a}`, `{"sqrt": a}` | Since 0.1.0 (canvas #85), each of one number, not in a list: it without its sign; the whole number at or below it; the whole number nearest it, a half going away from 0; and its square root, 0 for a number below 0. |
+| `{"sin": a}`, `{"cos": a}` | Since 0.1.0 (canvas #85): the sine, or the cosine, of one number, not in a list, an angle in degrees; exactly 0, 1 or -1 at a multiple of 90. |
+| `{"atan2": [y, x]}` | Since 0.1.0 (canvas #85): the angle of the point in degrees, from -180 to 180, counted from the x axis toward the y axis; 0 for `[0, 0]`. |
+| `{"min": [a, b, ...]}`, `{"max": [a, b, ...]}` | Since 0.1.0 (canvas #85): the least, or the greatest, of two or more numbers. |
+| `{"clamp": [a, from, to]}` | Since 0.1.0 (canvas #85): the first number held from the second up to the third, `from` where it is below and `to` where it is above; `to` where `from` is above `to`. |
+| `{"lookup": [i, a, b, ...]}` | Since 0.1.0 (canvas #85): the one at place `i` among one or more expressions of one type, counted from 0, `a` at 0: the whole part of the number `i`, held to the first and the last, so that a place below 0 gives the first and one past the end the last. Only the one it gives is worked out. |
+| `{"len": a}` | Since 0.1.0 (canvas #85): how many characters a string holds; it takes one expression, not a list. |
+| `{"random": [a, ...]}` | Since 0.1.0 (canvas #85): a number from 0 up to 1, never 1, that follows from one or more numbers alone: the same for the same numbers in the same order, on any canvas, and unrelated for any others, spread evenly. An expression stays what the board's state makes it so: for another number give it one that changes, a count a `step` adds to or a clock's position. |
+| `{"held": "<key>"}` | Since 0.1.0 (canvas #97): `true` while the person holds the key down, and `false` while not ([Held keys](#held-keys)); not in a clock's `tempo`. |
 
 The properties, each of the type its expression must give:
 
@@ -1219,8 +1228,45 @@ a starting value of another type ([board_patch](#board_patch)).
 A [stand_in](#stand_in)'s step at an item not drawn fails as not drawn, and says that its `shown` gives `false`, or
 no value: the first step before any step runs, and a later one as it runs, so that a step before it can show it; a
 step at a control not enabled fails before it moves the pointer, and says so. A [snapshot](#snapshot)
-draws the live properties as the window does. [describe](#describe) lists the operators in `operators`, and each
-kind's live properties in its `live`.
+draws the live properties as the window does, but for `held`, which is `false` in a picture. [describe](#describe)
+lists the operators in `operators`, and each kind's live properties in its `live`.
+
+### Held keys
+
+Since 0.1.0 (canvas #97). `{"held": "<key>"}` says whether the person holds a key down as the expression is worked
+out, so that a board follows a key for as long as it is down: a clock's cue that moves a value on each of its ticks
+while an arrow is held ([Clocks](#clocks)), a caption that shows while Space is. The key is named as a key of `keys`
+is ([Actions](#actions)), and alone: with `Ctrl+` or `Shift+` before it, it is `bad_document`, as are a name egui
+gives no key, `Tab`, which egui takes for itself, the canvas's own `F5` and `F6`, and a modifier key, such as
+`ShiftLeft`, which reaches the canvas as no key of its own. [describe](#describe) lists the names in `key_names`. A
+key may be bound in `keys` and asked about as well: its press runs its actions once, and `held` is `true` until it is
+let go.
+
+A key counts as held where a key of `keys` would run: on the board in front of the window, while no widget has the
+keyboard and no menu is open, and Escape not in the full view, where it is the canvas's. It counts with Shift down or
+not; a digit or a punctuation key is the character it makes ([Actions](#actions)), so that the key of 1 pressed with
+Shift down is `Exclamationmark` where the layout makes "!" of it. A key keeps the name it went down with until it is
+let go, whatever Shift does meanwhile; as it repeats with Shift down, the name of the character it then makes counts
+as well. No key counts while Ctrl or Alt is down, which make the canvas's and the desktop's own keys of it, and every
+key is let go as the window loses the keyboard. A key that is down as its board comes to the front counts from then
+on. Everywhere else `held` is `false`: for a board behind another, in a [snapshot](#snapshot) and in an export.
+
+A live property reads the keys as its frame began. An action reads them as the last frame of its board found them,
+whatever set it off: a clock's cue runs as a frame begins, and finds the keys of the frame before. Nothing of a held
+key is kept: it is no value of the board's state, nothing of it is on disk, and it records no event, so that a canvas
+that starts holds none. A key going down and a key let go each draw a frame. A key held down draws one only as the
+desktop repeats it, often about 25 times a second, and only the key pressed last repeats: a board that moves while a
+key is held runs a clock, which draws every frame ([Clocks](#clocks)).
+
+On a canvas started for tests, a [stand_in](#stand_in)'s `key` step with `"hold": true` presses a key and keeps it
+down on the stand-in's page of the board, and one with `"hold": false` lets it go.
+
+A board whose clock moves `x` four times a second while the right arrow is held, started with Enter:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "walk", "title": "Walk", "items": [{"id": "where", "content": {"kind": "text", "text": ""}, "live": {"text": {"format": ["x is {}", {"value": "x"}]}}}], "state": {"x": 0}, "clocks": {"tick": {"tempo": 240, "cues": [{"every": 1, "do": [{"set": {"x": {"add": [{"value": "x"}, {"choose": [{"held": "ArrowRight"}, 1, 0]}]}}}]}]}}, "keys": {"Enter": [{"clock": "tick", "transport": "play"}]}}}
+{"ok": true, "result": {"board": "walk", "revision": 1, "created": true, "changed": true}}
+```
 
 ## Clocks
 
@@ -1229,7 +1275,7 @@ document declares its clocks in `clocks`, at most 16, each by a name, an id, as 
 
 | Field | What |
 | --- | --- |
-| `tempo`, optional | Beats a minute, from 1 to 1,000; 60 when not given, so that a clock without a tempo counts seconds. Or an [expression](#live-properties) of the board's state that gives one, such as `{"value": "bpm"}`: as the value changes, the clock goes on at the new tempo from where it stands. While it gives no value, or one outside 1 to 1,000, the clock is held where it stands, and runs on once it gives one again. A tempo follows the board's state alone: `clock`, `playing` and `sounding` in it are `bad_document`. |
+| `tempo`, optional | Beats a minute, from 1 to 1,000; 60 when not given, so that a clock without a tempo counts seconds. Or an [expression](#live-properties) of the board's state that gives one, such as `{"value": "bpm"}`: as the value changes, the clock goes on at the new tempo from where it stands. While it gives no value, or one outside 1 to 1,000, the clock is held where it stands, and runs on once it gives one again. A tempo follows the board's state alone: `clock`, `playing`, `sounding` and, since canvas #97, `held` in it are `bad_document`. |
 | `loop`, optional | `[from, to]` in beats, at least 1/64 of a beat long: a running clock at `to` or past it goes on from `from`, the overshoot kept, so that no time is lost at the wrap, wherever it was played or sought from; one before `from` runs into the loop. Without a loop a clock runs on. |
 | `cues`, optional | At most 256, each `{"at": <beat>, "do": [<action>, ...]}`, or `{"every": <beats>, "from": <beat>, "do": [<action>, ...]}`: the actions `do` runs, 1 to 32 ([Actions](#actions)), as the running clock passes the cue's position, `at` one beat, or each `every` beats from `from`, 0 when not given; `every` is at least 1/64 of a beat. |
 
@@ -2761,7 +2807,7 @@ scrolling region is scrolled.
 | `{"click": "<item>", "link": "<name>"}` | Clicks a styled text's link, as the person would: at the middle of the first character in sight of the spans that name it, which runs the link's actions in place of the item's `do` ([Styled text and code](#styled-text-and-code)). It takes no `at`. Since 0.1.0. |
 | `{"drag": "<item>", "from": [0.5, 0.5], "to": [0.9, 0.5]}` | Presses at the spot `from` of the item's control, moves to `to` with the button held, and lets go there. On a scene it orbits the camera as the person's drag does, and with `"shift": true` pans it; a camera field that names a value of the state sets it. Since 0.1.0 (canvas #56), a drag without `shift` that starts on a node with `drag`, or on what it holds, moves the node in place of the camera, writing the values of its `move` as the person's does ([3D views](#3d-views)). A `drag` on a scene whose `orbit` is `false` is `bad_request`. |
 | `{"type": "<text>"}` | Types the text into what has the keyboard focus. |
-| `{"key": "<name>"}` | Presses the key and lets it go, with `"ctrl": true` or `"shift": true` held down: a key as egui names it, such as `Enter`, `Tab`, `Backspace`, `ArrowLeft` or `A`, or as a board binds it, such as `Num1` ([Actions](#actions)). A key the board binds runs its actions unless a field has the keyboard. Since 0.1.0 the canvas's own keys do as they do in the window, and none of the three runs a binding: `F5` brings the step's board to the front and into the full view, or ends the full view when it shows that board; `Escape` leaves the full view that shows that board, when no field has the keyboard, as a board's `Escape` runs in the normal view; and `F6`, which opens the window's panel of notes, does nothing, as the stand-in's page has none ([board_show](#board_show)). `V` with `ctrl`, the canvas's own since 0.1.0 (canvas #81), runs no binding and hands nothing over: a stand-in hands a content over with a `hand` step. |
+| `{"key": "<name>"}` | Presses the key and lets it go, with `"ctrl": true` or `"shift": true` held down: a key as egui names it, such as `Enter`, `Tab`, `Backspace`, `ArrowLeft` or `A`, or as a board binds it, such as `Num1` ([Actions](#actions)). A key the board binds runs its actions unless a field has the keyboard. Since 0.1.0 the canvas's own keys do as they do in the window, and none of the three runs a binding: `F5` brings the step's board to the front and into the full view, or ends the full view when it shows that board; `Escape` leaves the full view that shows that board, when no field has the keyboard, as a board's `Escape` runs in the normal view; and `F6`, which opens the window's panel of notes, does nothing, as the stand-in's page has none ([board_show](#board_show)). `V` with `ctrl`, the canvas's own since 0.1.0 (canvas #81), runs no binding and hands nothing over: a stand-in hands a content over with a `hand` step. Since 0.1.0 (canvas #97), with `"hold": true` the step presses the key and keeps it down on the stand-in's page of the board, where a `held` of the board reads it ([Held keys](#held-keys)), through the steps after it and after the call, until a step lets it go with `"hold": false`. The press runs the key's binding once, as any press does. A `hold` takes neither `ctrl` nor `shift`, and a key a `held` cannot ask about, `Tab`, `F5`, `F6` or a modifier key, is `bad_request` with it. While a key is held so, a `key` step that presses it is `bad_request`, as it is down already; a `chat` step, which presses End and Enter itself, lets those two go. |
 | `{"note": "<text>", "on": "<item>", "at": [0.25, 0.5]}` | Writes a note as the person writes one in the window's panel of notes, by `stand_in`, which records its `note` event ([Notes](#notes)): on the board, or with `on` on that item, or with `at` as well at the pixel of the image `on` names that the spot falls on, two fractions of the image as it is drawn, read as a `click`'s `at`, whether the image has a `do` or not. While the image's picture is not there yet, the note is on the image. On a scene, `at` is a spot of the view, and the note is at the point of the scene the ray through it hits, in the space of the innermost node with an `id` round the surface hit, with `at` and `node`, as the person's pick of a spot in the panel puts it ([3D views](#3d-views)), and on the scene as a whole where the ray hits nothing; as for a `click` on a scene, once the page's view of the scene is built, and `bad_request` before then. Since 0.1.0. |
 | `{"rate": "helpful"}` | Rates the board as the person rates it with the pair in the window's tab bar ([Notes](#notes)), `helpful` or `not_helpful`, at its latest revision, by `stand_in`: the same pick as the last one at that revision records nothing, and any other records a `rating` event ([Events](#events)). Since 0.1.0. |
 | `{"chat": "<item>", "text": "<words>"}` | Sends a line in the field of a feed with `chat`, as the person sends one: clicks into the field, types the words at its end and presses Enter, by `stand_in`, which makes the feed's entry and records a `chat` event ([Chat](#chat)). A line that is blank once trimmed is not sent, as the field sends none. Since 0.1.0. |

@@ -77,11 +77,56 @@ pub enum Operator {
     Div,
     /// The remainder of the first number divided by the second, from 0 up to the second's size; 0 for a division by 0.
     Mod,
+    /// Since 0.1.0 (canvas #85): the least of two or more numbers.
+    Min,
+    /// Since 0.1.0 (canvas #85): the greatest of two or more numbers.
+    Max,
+    /// Since 0.1.0 (canvas #85): the angle of the point `[y, x]`, y first, in degrees from -180 to 180, counted from
+    /// the x axis toward the y axis; 0 for the point `[0, 0]`.
+    Atan2,
+    /// Since 0.1.0 (canvas #85): the first of three numbers held from the second up to the third; the third where the
+    /// second is above it.
+    Clamp,
+}
+
+/// How many expressions an operator's list holds ([`Operator::count`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Count {
+    /// Exactly two.
+    Two,
+    /// Exactly three.
+    Three,
+    /// Two or more.
+    TwoOrMore,
+    /// One or more.
+    OneOrMore,
+}
+
+impl Count {
+    /// As a message says it: "two", "three", "two or more", "one or more".
+    pub fn said(self) -> &'static str {
+        match self {
+            Self::Two => "two",
+            Self::Three => "three",
+            Self::TwoOrMore => "two or more",
+            Self::OneOrMore => "one or more",
+        }
+    }
+
+    /// Whether a list of `len` expressions is one of this many.
+    pub fn fits(self, len: usize) -> bool {
+        match self {
+            Self::Two => len == 2,
+            Self::Three => len == 3,
+            Self::TwoOrMore => len >= 2,
+            Self::OneOrMore => len >= 1,
+        }
+    }
 }
 
 impl Operator {
     /// Every operator, in the order the protocol page lists them.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 17] = [
         Self::Eq,
         Self::Ne,
         Self::Lt,
@@ -95,6 +140,10 @@ impl Operator {
         Self::Mul,
         Self::Div,
         Self::Mod,
+        Self::Min,
+        Self::Max,
+        Self::Atan2,
+        Self::Clamp,
     ];
 
     /// Its key on the wire.
@@ -113,6 +162,10 @@ impl Operator {
             Self::Sub => "sub",
             Self::Div => "div",
             Self::Mod => "mod",
+            Self::Min => "min",
+            Self::Max => "max",
+            Self::Atan2 => "atan2",
+            Self::Clamp => "clamp",
         }
     }
 
@@ -123,9 +176,21 @@ impl Operator {
             .find(|operator| operator.name() == name)
     }
 
-    /// Whether it takes exactly two expressions; the others, `and`, `or`, `add` and `mul`, take two or more.
+    /// Whether it takes exactly two expressions; of the others, `clamp` takes three, and `and`, `or`, `add`, `mul`,
+    /// `min` and `max` two or more ([`Operator::count`]).
     pub fn takes_two(self) -> bool {
-        !matches!(self, Self::And | Self::Or | Self::Add | Self::Mul)
+        self.count() == Count::Two
+    }
+
+    /// How many expressions its list holds.
+    pub fn count(self) -> Count {
+        match self {
+            Self::And | Self::Or | Self::Add | Self::Mul | Self::Min | Self::Max => {
+                Count::TwoOrMore
+            }
+            Self::Clamp => Count::Three,
+            _ => Count::Two,
+        }
     }
 
     /// The type each of its expressions gives; `None` for `eq` and `ne`, which take two of any one type.
@@ -140,10 +205,128 @@ impl Operator {
     /// The type it gives.
     pub fn gives(self) -> StateType {
         match self {
-            Self::Add | Self::Mul | Self::Sub | Self::Div | Self::Mod => StateType::Number,
+            Self::Add
+            | Self::Mul
+            | Self::Sub
+            | Self::Div
+            | Self::Mod
+            | Self::Min
+            | Self::Max
+            | Self::Atan2
+            | Self::Clamp => StateType::Number,
             _ => StateType::Bool,
         }
     }
+}
+
+/// A function of one expression, which gives a number (canvas #85): written with its expression as it is, not in a
+/// list, as `not` is, such as `{"sin": {"value": "yaw"}}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Function {
+    /// A number without its sign.
+    Abs,
+    /// The whole number at or below a number.
+    Floor,
+    /// The whole number nearest a number, a half going away from 0.
+    Round,
+    /// The square root of a number; 0 for a number below 0.
+    Sqrt,
+    /// The sine of an angle in degrees, as every angle of the canvas is in degrees: exactly 0, 1 or -1 at a multiple of
+    /// 90.
+    Sin,
+    /// The cosine of an angle in degrees: exactly 0, 1 or -1 at a multiple of 90.
+    Cos,
+    /// How many characters a text holds.
+    Len,
+}
+
+impl Function {
+    /// Every function, in the order the protocol page lists them.
+    pub const ALL: [Self; 7] = [
+        Self::Abs,
+        Self::Floor,
+        Self::Round,
+        Self::Sqrt,
+        Self::Sin,
+        Self::Cos,
+        Self::Len,
+    ];
+
+    /// Its key on the wire.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Abs => "abs",
+            Self::Floor => "floor",
+            Self::Round => "round",
+            Self::Sqrt => "sqrt",
+            Self::Sin => "sin",
+            Self::Cos => "cos",
+            Self::Len => "len",
+        }
+    }
+
+    /// The function whose key is `name`, if there is one.
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|function| function.name() == name)
+    }
+
+    /// The type its expression gives: text for `len`, a number for the others.
+    pub fn takes(self) -> StateType {
+        match self {
+            Self::Len => StateType::Text,
+            _ => StateType::Number,
+        }
+    }
+
+    /// What it gives of `number`; `len` takes no number, and gives it back.
+    fn of(self, number: f64) -> f64 {
+        match self {
+            Self::Abs => number.abs(),
+            Self::Floor => number.floor(),
+            Self::Round => number.round(),
+            Self::Sqrt => number.max(0.0).sqrt(),
+            Self::Sin => sine(number),
+            Self::Cos => sine(number + 90.0),
+            Self::Len => number,
+        }
+    }
+}
+
+/// The sine of `degrees`: exactly 0, 1 or -1 at a multiple of 90, where the sine of the angle in radians, which holds
+/// no multiple of a quarter turn exactly, would be a little off, so that a quarter turn moves something along one axis
+/// alone, and what an expression compares or shows is what the person expects.
+fn sine(degrees: f64) -> f64 {
+    let turned = degrees.rem_euclid(360.0);
+    if turned == 0.0 || turned == 180.0 {
+        0.0
+    } else if turned == 90.0 {
+        1.0
+    } else if turned == 270.0 {
+        -1.0
+    } else {
+        turned.to_radians().sin()
+    }
+}
+
+/// A number from 0 up to 1 that follows from `numbers` alone, in their order (canvas #85): the same numbers give the
+/// same number, on every machine and in every build, and numbers that differ give numbers that look unrelated, spread
+/// evenly. Each number's 64 bits are mixed in with the finalizer of SplitMix64, 0 and -0 alike, as they compare.
+fn scattered(numbers: impl IntoIterator<Item = f64>) -> f64 {
+    fn mixed(bits: u64) -> u64 {
+        let bits = (bits ^ (bits >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        bits ^ (bits >> 31)
+    }
+    const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut state = STEP;
+    for number in numbers {
+        let bits = if number == 0.0 { 0 } else { number.to_bits() };
+        state = mixed(state ^ bits).wrapping_add(STEP);
+    }
+    // The top 53 bits, which a 64-bit float holds exactly: from 0 up to 1, never 1.
+    (mixed(state) >> 11) as f64 / (1u64 << 53) as f64
 }
 
 /// An expression, which computes a value from the board's values: a literal, a value of the board's state, or an
@@ -162,6 +345,12 @@ impl Operator {
 /// - `{"choose": [condition, then, else]}`: `then` while the condition is true, `else` while it is false, of one type;
 /// - `{"format": ["<template>", x, ...]}`: text, each `{}` of the template taking the next value as text, a whole
 ///   number with no decimal point, `true` or `false`, or a string as it is; `{{` and `}}` write a brace.
+/// - since 0.1.0 (canvas #85), `{"abs": x}`, `{"floor": x}`, `{"round": x}`, `{"sqrt": x}`, `{"sin": x}` and
+///   `{"cos": x}`, of one number, not in a list, an angle in degrees; `{"len": x}`, the characters of a text;
+///   `{"min": [...]}` and `{"max": [...]}`, of two or more numbers; `{"atan2": [y, x]}`, an angle in degrees;
+///   `{"clamp": [x, from, to]}`; `{"lookup": [index, a, b, ...]}`, the one of those after the index at it, counted
+///   from 0; and `{"random": [seed, ...]}`, a number from 0 up to 1 that follows from its numbers alone.
+/// - since 0.1.0 (canvas #97), `{"held": "<key>"}`: true while the person holds the key down.
 ///
 /// What does not keep that shape does not read. What reads keeps its own rules ([`Expression::check`]), and the types
 /// its operators take ([`Expression::type_in`]), where its document or patch is checked.
@@ -188,6 +377,20 @@ pub enum Expression {
     /// Since 0.1.0 (canvas #30): whether the board's sound item of this id plays: true from the frame it starts to
     /// the frame it ends or is stopped ([`crate::sound`]).
     Sounding(Id),
+    /// Since 0.1.0 (canvas #85): a function of one expression, which gives a number.
+    Of(Function, Box<Expression>),
+    /// Since 0.1.0 (canvas #85): `[index, a, b, ...]`, the one of the expressions after the index that stands at it,
+    /// counted from 0: the index's whole part, held to the first and the last. They are of one type, which it gives,
+    /// and only the one it gives is worked out.
+    Lookup(Vec<Expression>),
+    /// Since 0.1.0 (canvas #85): a number from 0 up to 1 that follows from its numbers alone, one or more: the same
+    /// numbers give the same number, and others one that looks unrelated. So a board draws a number at random from a
+    /// number that changes, a count it steps or a clock's position, and stays a function of its values.
+    Random(Vec<Expression>),
+    /// Since 0.1.0 (canvas #97): whether the person holds this key down, as a document's `keys` names a key, without
+    /// `Ctrl+` or `Shift+` ([`crate::action::read_held_key`]): true while it is down, its board is in front and no
+    /// widget has the keyboard, and false everywhere else, in a picture as well.
+    Held(String),
 }
 
 /// A format's template ([`Expression::Format`]): as it was written, which it writes back, and read into its parts once,
@@ -232,10 +435,11 @@ impl PartialEq for Template {
 
 impl Expression {
     /// Every operator's key, as the protocol page lists them: `value`, the comparisons, `and`, `or`, `not`, the
-    /// arithmetic, `choose` and `format`.
-    pub const OPERATORS: [&'static str; 20] = [
+    /// arithmetic, `choose` and `format`, what reads a clock or a sound, the functions of canvas #85, and `held`.
+    pub const OPERATORS: [&'static str; 34] = [
         "value", "eq", "ne", "lt", "le", "gt", "ge", "and", "or", "not", "add", "sub", "mul",
-        "div", "mod", "choose", "format", "clock", "playing", "sounding",
+        "div", "mod", "choose", "format", "clock", "playing", "sounding", "abs", "floor", "round",
+        "sqrt", "sin", "cos", "atan2", "min", "max", "clamp", "lookup", "len", "random", "held",
     ];
 
     /// The expressions in it, in their order: an operator's, `not`'s one, `choose`'s three and the values of a
@@ -246,9 +450,13 @@ impl Expression {
             | Self::Value(_)
             | Self::Clock(_)
             | Self::Playing(_)
-            | Self::Sounding(_) => &[],
-            Self::Apply(_, children) | Self::Format(_, children) => children,
-            Self::Not(child) => std::slice::from_ref(&**child),
+            | Self::Sounding(_)
+            | Self::Held(_) => &[],
+            Self::Apply(_, children)
+            | Self::Format(_, children)
+            | Self::Lookup(children)
+            | Self::Random(children) => children,
+            Self::Not(child) | Self::Of(_, child) => std::slice::from_ref(&**child),
             Self::Choose(three) => &three[..],
         }
     }
@@ -265,6 +473,22 @@ impl Expression {
             Self::Clock(_) => Some("clock"),
             Self::Playing(_) => Some("playing"),
             Self::Sounding(_) => Some("sounding"),
+            Self::Of(function, _) => Some(function.name()),
+            Self::Lookup(_) => Some("lookup"),
+            Self::Random(_) => Some("random"),
+            Self::Held(_) => Some("held"),
+        }
+    }
+
+    /// Adds the keys of the operators it uses ([`Expression::key`]) to `found`, depth first, each once.
+    fn collect_keys(&self, found: &mut Vec<&'static str>) {
+        if let Some(key) = self.key()
+            && !found.contains(&key)
+        {
+            found.push(key);
+        }
+        for child in self.children() {
+            child.collect_keys(found);
         }
     }
 
@@ -311,10 +535,28 @@ impl Expression {
         }
     }
 
+    /// The keys it reads, by `held`, depth first, a key once for each place that names it (canvas #97).
+    pub fn held_keys(&self) -> Vec<&str> {
+        let mut found = Vec::new();
+        self.collect_held(&mut found);
+        found
+    }
+
+    fn collect_held<'a>(&'a self, found: &mut Vec<&'a str>) {
+        if let Self::Held(key) = self {
+            found.push(key);
+        }
+        for child in self.children() {
+            child.collect_held(found);
+        }
+    }
+
     /// Whether it keeps its own rules, whatever the board declares: at most [`MAX_EXPRESSION_NODES`] nodes and
     /// [`MAX_EXPRESSION_DEPTH`] deep, which are [`Code::TooLarge`]; each string at most [`MAX_STATE_TEXT_BYTES`],
-    /// [`Code::TooLarge`] too; and each format's template with one `{}` for each value, and no brace alone but in `{}`,
-    /// `{{` or `}}`, [`Code::BadDocument`]. A failure inside it names where, such as `at add[1].format`.
+    /// [`Code::TooLarge`] too; each format's template with one `{}` for each value, and no brace alone but in `{}`,
+    /// `{{` or `}}`, [`Code::BadDocument`]; and each `held` a key a board may ask about
+    /// ([`crate::action::read_held_key`]), [`Code::BadDocument`] too. A failure inside it names where, such as `at
+    /// add[1].format`.
     pub fn check(&self) -> Result<(), Failure> {
         let nodes = self.nodes();
         if nodes > MAX_EXPRESSION_NODES {
@@ -393,6 +635,15 @@ impl Expression {
                     ));
                 }
             }
+            Self::Held(key) => {
+                crate::action::read_held_key(key).map_err(|failure| {
+                    Failure::new(
+                        failure.code,
+                        format!("{}{}", failure.message, place(at)),
+                        failure.hint,
+                    )
+                })?;
+            }
             _ => {}
         }
         for (index, child) in self.children().iter().enumerate() {
@@ -405,6 +656,7 @@ impl Expression {
     fn child_at(&self, at: &str, index: usize) -> String {
         let here = match self {
             Self::Not(_) => "not".to_owned(),
+            Self::Of(function, _) => function.name().to_owned(),
             // A format's values follow its template, the first of its list.
             Self::Format(..) => format!("format[{}]", index + 1),
             _ => format!("{}[{index}]", self.key().unwrap_or_default()),
@@ -529,7 +781,64 @@ impl Expression {
             // The clock it names is checked against the board's clocks on its own ([`crate::clock`]).
             Self::Clock(_) => Ok(Some(StateType::Number)),
             // The sound it names is checked against the board's items on its own ([`crate::sound`]).
-            Self::Playing(_) | Self::Sounding(_) => Ok(Some(StateType::Bool)),
+            Self::Playing(_) | Self::Sounding(_) | Self::Held(_) => Ok(Some(StateType::Bool)),
+            Self::Of(function, _) => {
+                let takes = function.takes();
+                if let [(child, Some(gives))] = types.as_slice()
+                    && *gives != takes
+                {
+                    return Err(wrong(format!(
+                        "`{}`{} takes {}, and `{child}` gives {}",
+                        function.name(),
+                        place(at),
+                        takes.a_value(),
+                        gives.a_value()
+                    )));
+                }
+                Ok(Some(StateType::Number))
+            }
+            Self::Random(_) => {
+                if let Some((child, Some(gives))) = types
+                    .iter()
+                    .find(|(_, gives)| gives.is_some_and(|gives| gives != StateType::Number))
+                {
+                    return Err(wrong(format!(
+                        "`random`{} takes numbers, and `{child}` gives {}",
+                        place(at),
+                        gives.a_value()
+                    )));
+                }
+                Ok(Some(StateType::Number))
+            }
+            Self::Lookup(_) => {
+                let Some(((index, given), among)) = types.split_first() else {
+                    return Ok(None);
+                };
+                if let Some(given) = given
+                    && *given != StateType::Number
+                {
+                    return Err(wrong(format!(
+                        "`lookup`{} takes a number first, the place it looks at, and `{index}` gives {}",
+                        place(at),
+                        given.a_value()
+                    )));
+                }
+                let mut known = among
+                    .iter()
+                    .filter_map(|(child, gives)| gives.map(|gives| (child, gives)));
+                let first = known.next();
+                if let Some((first_at, first)) = first
+                    && let Some((other_at, other)) = known.find(|(_, gives)| *gives != first)
+                {
+                    return Err(wrong(format!(
+                        "`lookup`{} looks among expressions of one type, and `{first_at}` gives {} and `{other_at}` {}",
+                        place(at),
+                        first.a_value(),
+                        other.a_value()
+                    )));
+                }
+                Ok(first.map(|(_, gives)| gives))
+            }
         }
     }
 
@@ -545,36 +854,45 @@ impl Expression {
     /// Its value as [`Expression::eval`] gives it, with the board's clocks as `clock` gives them, by name: a clock's
     /// position in beats and whether it runs, as they stand as it is worked out; none for a clock the board does not
     /// have, which the checks keep a board from. Whether a sound item plays `sounding` gives, by its id; none for an
-    /// item that is no sound of the board's, which a `sounding` then has as false.
+    /// item that is no sound of the board's, which a `sounding` then has as false. Whether the person holds a key
+    /// down `held` gives, by the key's name (canvas #97).
     pub fn eval_with<'v>(
         &self,
         value: &dyn Fn(&Id) -> Option<&'v StateValue>,
         clock: &dyn Fn(&Id) -> Option<ClockNow>,
         sounding: &dyn Fn(&Id) -> Option<bool>,
+        held: &dyn Fn(&str) -> bool,
     ) -> Option<StateValue> {
-        self.evaluate_with(value, clock, sounding)
+        self.evaluate_with(value, clock, sounding, held)
             .map(Cow::into_owned)
     }
 
     /// Its value as [`Expression::eval`] gives it, borrowed where it can be: a literal, a value of the board's and
-    /// what a `choose` chooses are not copied, so only a `format` makes a new text, and evaluating it as a board is
-    /// drawn copies none of the values it reads.
+    /// what a `choose` or a `lookup` gives are not copied, so only a `format` makes a new text, and evaluating it as a
+    /// board is drawn copies none of the values it reads. No key is held.
     pub fn evaluate<'a, 'v: 'a>(
         &'a self,
         value: &dyn Fn(&Id) -> Option<&'v StateValue>,
     ) -> Option<Cow<'a, StateValue>> {
-        self.eval_within(value, &|_| None, &|_| None, MAX_EXPRESSION_DEPTH)
+        self.eval_within(
+            value,
+            &|_| None,
+            &|_| None,
+            &|_| false,
+            MAX_EXPRESSION_DEPTH,
+        )
     }
 
-    /// Its value as [`Expression::evaluate`] gives it, with the board's clocks as `clock` gives them and its sounds
-    /// as `sounding` gives them ([`Expression::eval_with`]).
+    /// Its value as [`Expression::evaluate`] gives it, with the board's clocks as `clock` gives them, its sounds as
+    /// `sounding` gives them and the keys the person holds as `held` gives them ([`Expression::eval_with`]).
     pub fn evaluate_with<'a, 'v: 'a>(
         &'a self,
         value: &dyn Fn(&Id) -> Option<&'v StateValue>,
         clock: &dyn Fn(&Id) -> Option<ClockNow>,
         sounding: &dyn Fn(&Id) -> Option<bool>,
+        held: &dyn Fn(&str) -> bool,
     ) -> Option<Cow<'a, StateValue>> {
-        self.eval_within(value, clock, sounding, MAX_EXPRESSION_DEPTH)
+        self.eval_within(value, clock, sounding, held, MAX_EXPRESSION_DEPTH)
     }
 
     fn eval_within<'a, 'v: 'a>(
@@ -582,10 +900,11 @@ impl Expression {
         value: &dyn Fn(&Id) -> Option<&'v StateValue>,
         clock: &dyn Fn(&Id) -> Option<ClockNow>,
         sounding: &dyn Fn(&Id) -> Option<bool>,
+        held: &dyn Fn(&str) -> bool,
         depth: usize,
     ) -> Option<Cow<'a, StateValue>> {
         let depth = depth.checked_sub(1)?;
-        let of = |child: &'a Expression| child.eval_within(value, clock, sounding, depth);
+        let of = |child: &'a Expression| child.eval_within(value, clock, sounding, held, depth);
         let number = |child: &'a Expression| match *of(child)? {
             StateValue::Number(number) => Some(number),
             _ => None,
@@ -601,7 +920,30 @@ impl Expression {
             Self::Clock(name) => made(StateValue::Number(clock(name)?.position)),
             Self::Playing(name) => made(StateValue::Bool(clock(name)?.playing)),
             Self::Sounding(item) => made(StateValue::Bool(sounding(item).unwrap_or(false))),
+            Self::Held(key) => made(StateValue::Bool(held(key))),
             Self::Not(child) => made(StateValue::Bool(!truth(child)?)),
+            Self::Of(Function::Len, child) => match &*of(child)? {
+                StateValue::Text(text) => made(StateValue::Number(text.chars().count() as f64)),
+                _ => None,
+            },
+            Self::Of(function, child) => {
+                made(StateValue::Number(saturated(function.of(number(child)?))?))
+            }
+            Self::Random(seeds) => {
+                let mut numbers = Vec::with_capacity(seeds.len());
+                for seed in seeds {
+                    numbers.push(number(seed)?);
+                }
+                made(StateValue::Number(scattered(numbers)))
+            }
+            Self::Lookup(list) => {
+                let (index, among) = list.split_first()?;
+                let last = among.len().checked_sub(1)?;
+                // The whole part of the index, held to the first and the last: a number past them, or one too large
+                // to count with, looks at the nearer end.
+                let at = number(index)?.floor().clamp(0.0, last as f64) as usize;
+                of(among.get(at)?)
+            }
             Self::Choose(three) => {
                 let [condition, then, otherwise] = &**three;
                 if truth(condition)? {
@@ -666,6 +1008,39 @@ impl Expression {
                     } else {
                         any
                     }))
+                }
+                Operator::Min | Operator::Max => {
+                    // Every one is read, so that one of no number gives none, whichever comes first.
+                    let mut found: Option<f64> = None;
+                    for child in children {
+                        let next = number(child)?;
+                        found = Some(match found {
+                            None => next,
+                            Some(so_far) if *operator == Operator::Min => so_far.min(next),
+                            Some(so_far) => so_far.max(next),
+                        });
+                    }
+                    made(StateValue::Number(found?))
+                }
+                Operator::Atan2 => {
+                    let [y, x] = children.as_slice() else {
+                        return None;
+                    };
+                    let (y, x) = (number(y)?, number(x)?);
+                    // The point at the origin has no angle: 0, whatever the signs of its zeros.
+                    let degrees = if y == 0.0 && x == 0.0 {
+                        0.0
+                    } else {
+                        y.atan2(x).to_degrees()
+                    };
+                    made(StateValue::Number(saturated(degrees)?))
+                }
+                Operator::Clamp => {
+                    let [one, from, to] = children.as_slice() else {
+                        return None;
+                    };
+                    let (one, from, to) = (number(one)?, number(from)?, number(to)?);
+                    made(StateValue::Number(one.max(from).min(to)))
                 }
                 Operator::Add | Operator::Mul => {
                     let mut total = if *operator == Operator::Add { 0.0 } else { 1.0 };
@@ -798,8 +1173,11 @@ impl Serialize for Expression {
             Self::Value(name) | Self::Clock(name) | Self::Playing(name) | Self::Sounding(name) => {
                 map.serialize_entry(key, name)?;
             }
-            Self::Apply(_, children) => map.serialize_entry(key, children)?,
-            Self::Not(child) => map.serialize_entry(key, child)?,
+            Self::Held(name) => map.serialize_entry(key, name)?,
+            Self::Apply(_, children) | Self::Lookup(children) | Self::Random(children) => {
+                map.serialize_entry(key, children)?;
+            }
+            Self::Not(child) | Self::Of(_, child) => map.serialize_entry(key, child)?,
             Self::Choose(three) => map.serialize_entry(key, &three[..])?,
             Self::Format(template, values) => {
                 map.serialize_entry(key, &FormatList(template.as_str(), values))?;
@@ -873,17 +1251,13 @@ impl<'de> Visitor<'de> for ExpressionVisitor {
                 "{AN_EXPRESSION}, and this object names none"
             )));
         };
-        let list = |list: Vec<Expression>, takes: &str| -> Result<Vec<Expression>, A::Error> {
-            let fits = match takes {
-                "two" => list.len() == 2,
-                "three" => list.len() == 3,
-                _ => list.len() >= 2,
-            };
-            if fits {
+        let list = |list: Vec<Expression>, takes: Count| -> Result<Vec<Expression>, A::Error> {
+            if takes.fits(list.len()) {
                 Ok(list)
             } else {
                 Err(de::Error::custom(format!(
-                    "`{key}` takes {takes} expressions in a list, and this one has {}",
+                    "`{key}` takes {} expressions in a list, and this one has {}",
+                    takes.said(),
                     list.len()
                 )))
             }
@@ -893,9 +1267,13 @@ impl<'de> Visitor<'de> for ExpressionVisitor {
             "clock" => Expression::Clock(map.next_value()?),
             "playing" => Expression::Playing(map.next_value()?),
             "sounding" => Expression::Sounding(map.next_value()?),
+            "held" => Expression::Held(map.next_value()?),
             "not" => Expression::Not(Box::new(map.next_value()?)),
+            // The place it looks at, then what it looks among: one or more.
+            "lookup" => Expression::Lookup(list(map.next_value()?, Count::TwoOrMore)?),
+            "random" => Expression::Random(list(map.next_value()?, Count::OneOrMore)?),
             "choose" => {
-                let three = list(map.next_value()?, "three")?;
+                let three = list(map.next_value()?, Count::Three)?;
                 let three: [Expression; 3] = three
                     .try_into()
                     .map_err(|_| de::Error::custom("`choose` takes three expressions"))?;
@@ -914,16 +1292,12 @@ impl<'de> Visitor<'de> for ExpressionVisitor {
                 };
                 Expression::Format(Template::new(template), values)
             }
-            name => match Operator::named(name) {
-                Some(operator) => {
-                    let takes = if operator.takes_two() {
-                        "two"
-                    } else {
-                        "two or more"
-                    };
-                    Expression::Apply(operator, list(map.next_value()?, takes)?)
+            name => match (Operator::named(name), Function::named(name)) {
+                (Some(operator), _) => {
+                    Expression::Apply(operator, list(map.next_value()?, operator.count())?)
                 }
-                None => {
+                (None, Some(function)) => Expression::Of(function, Box::new(map.next_value()?)),
+                (None, None) => {
                     return Err(de::Error::unknown_field(name, &Expression::OPERATORS));
                 }
             },
@@ -1245,6 +1619,16 @@ pub enum Holder<'a> {
 }
 
 impl<'a> Holder<'a> {
+    /// The operators its expressions use, by their keys on the wire ([`Expression::key`]), each once, in the order
+    /// they are met (canvas #85): what the command line holds against the operators a running canvas describes, to
+    /// say which of them an older canvas lacks. An expression that breaks its own rules is passed over, as it is a
+    /// problem of its own.
+    pub fn operators(self) -> Vec<&'static str> {
+        let mut found = Vec::new();
+        self.each(&mut |_, expression| expression.collect_keys(&mut found));
+        found
+    }
+
     /// Meets each expression it holds that keeps its own rules, in its order, with what makes its place in it: as
     /// `do[0].set.count`, then as `links.open[0].set.count`, then as `live.title`, in an item; the node's place, as
     /// `layout.column[2]`, in a layout; as `[0].set.count` in a list of actions. A list of actions past
@@ -1523,6 +1907,21 @@ mod tests {
             json!({"clock": "song"}),
             json!({"playing": "song"}),
             json!({"sounding": "chime"}),
+            json!({"abs": -2}),
+            json!({"floor": 2.5}),
+            json!({"round": 2.5}),
+            json!({"sqrt": 9}),
+            json!({"sin": {"value": "count"}}),
+            json!({"cos": 60}),
+            json!({"atan2": [1, 1]}),
+            json!({"min": [3, 1, 2]}),
+            json!({"max": [3, 1]}),
+            json!({"clamp": [5, 0, 3]}),
+            json!({"lookup": [1, "a", "b", "c"]}),
+            json!({"len": {"value": "name"}}),
+            json!({"random": [{"value": "count"}]}),
+            json!({"random": [1, 2, 3]}),
+            json!({"held": "W"}),
         ];
         let mut keys = vec![];
         for sample in samples {
@@ -1578,6 +1977,26 @@ mod tests {
             (json!({"value": 3}), "invalid type"),
             (json!({"add": 3}), "invalid type"),
             (json!({"not": [true]}), "not an array"),
+            (json!({"sin": [90]}), "not an array"),
+            (json!({"min": [1]}), "`min` takes two or more"),
+            (
+                json!({"atan2": [1, 2, 3]}),
+                "`atan2` takes two expressions in a list, and this one has 3",
+            ),
+            (
+                json!({"clamp": [1, 2]}),
+                "`clamp` takes three expressions in a list, and this one has 2",
+            ),
+            (
+                json!({"lookup": [1]}),
+                "`lookup` takes two or more expressions in a list, and this one has 1",
+            ),
+            (
+                json!({"random": []}),
+                "`random` takes one or more expressions in a list, and this one has 0",
+            ),
+            (json!({"random": 3}), "invalid type"),
+            (json!({"held": 3}), "invalid type"),
         ] {
             let error = read(wrong.clone()).unwrap_err();
             assert!(error.contains(says), "{wrong}: {error}");
@@ -1606,6 +2025,32 @@ mod tests {
                 StateType::Text,
             ),
             (json!({"format": ["{}", {"value": "on"}]}), StateType::Text),
+            (json!({"abs": {"value": "count"}}), StateType::Number),
+            (json!({"sin": {"value": "count"}}), StateType::Number),
+            (json!({"len": {"value": "name"}}), StateType::Number),
+            (
+                json!({"min": [{"value": "count"}, 2, 3]}),
+                StateType::Number,
+            ),
+            (json!({"atan2": [{"value": "count"}, 2]}), StateType::Number),
+            (
+                json!({"clamp": [{"value": "count"}, 0, 1]}),
+                StateType::Number,
+            ),
+            (
+                json!({"random": [{"value": "count"}, 2]}),
+                StateType::Number,
+            ),
+            (
+                json!({"lookup": [{"value": "count"}, "a", {"value": "name"}]}),
+                StateType::Text,
+            ),
+            (
+                json!({"lookup": [0, true, {"value": "on"}]}),
+                StateType::Bool,
+            ),
+            (json!({"lookup": [0, 1]}), StateType::Number),
+            (json!({"held": "W"}), StateType::Bool),
         ] {
             assert_eq!(type_of(wire.clone()), Ok(Some(gives)), "{wire}");
         }
@@ -1651,6 +2096,38 @@ mod tests {
             (
                 json!({"format": ["{}", {"add": [1, {"not": 2}]}]}),
                 "`not` at `format[1].add[1]` takes true or false, and `format[1].add[1].not` gives a number",
+            ),
+            (
+                json!({"sin": "a"}),
+                "`sin` takes a number, and `sin` gives text",
+            ),
+            (
+                json!({"len": {"value": "count"}}),
+                "`len` takes text, and `len` gives a number",
+            ),
+            (
+                json!({"add": [1, {"floor": true}]}),
+                "`floor` at `add[1]` takes a number, and `add[1].floor` gives true or false",
+            ),
+            (
+                json!({"max": [1, "2"]}),
+                "`max` takes numbers, and `max[1]` gives text",
+            ),
+            (
+                json!({"clamp": [1, 0, true]}),
+                "`clamp` takes numbers, and `clamp[2]` gives true or false",
+            ),
+            (
+                json!({"random": [1, {"value": "name"}]}),
+                "`random` takes numbers, and `random[1]` gives text",
+            ),
+            (
+                json!({"lookup": ["a", 1, 2]}),
+                "`lookup` takes a number first, the place it looks at, and `lookup[0]` gives text",
+            ),
+            (
+                json!({"lookup": [0, 1, "b", 3]}),
+                "`lookup` looks among expressions of one type, and `lookup[1]` gives a number and `lookup[2]` text",
             ),
         ] {
             let failure = type_of(wire.clone()).unwrap_err();
@@ -1732,8 +2209,79 @@ mod tests {
                 json!({"format": ["{}", 1e21]}),
                 text("1000000000000000000000"),
             ),
+            (
+                json!({"abs": {"sub": [1, {"value": "count"}]}}),
+                number(2.0),
+            ),
+            (json!({"abs": {"value": "half"}}), number(0.5)),
+            (json!({"floor": 2.75}), number(2.0)),
+            (json!({"floor": -2.25}), number(-3.0)),
+            (json!({"round": 2.5}), number(3.0)),
+            (json!({"round": -2.5}), number(-3.0)),
+            (json!({"round": 2.4}), number(2.0)),
+            (json!({"sqrt": 9}), number(3.0)),
+            (json!({"sqrt": -9}), number(0.0)),
+            // An angle is in degrees, and a multiple of 90 gives exactly 0, 1 or -1.
+            (json!({"sin": 0}), number(0.0)),
+            (json!({"sin": 90}), number(1.0)),
+            (json!({"sin": 180}), number(0.0)),
+            (json!({"sin": 270}), number(-1.0)),
+            (json!({"sin": -90}), number(-1.0)),
+            (json!({"sin": 450}), number(1.0)),
+            (json!({"cos": 0}), number(1.0)),
+            (json!({"cos": 90}), number(0.0)),
+            (json!({"cos": 180}), number(-1.0)),
+            (json!({"cos": -90}), number(0.0)),
+            (json!({"cos": 360}), number(1.0)),
+            (json!({"atan2": [0, 1]}), number(0.0)),
+            (json!({"atan2": [1, 0]}), number(90.0)),
+            (json!({"atan2": [0, -1]}), number(180.0)),
+            (json!({"atan2": [-1, 0]}), number(-90.0)),
+            (json!({"atan2": [0, 0]}), number(0.0)),
+            (json!({"atan2": [{"mul": [-1, 0]}, -1]}), number(-180.0)),
+            (json!({"min": [{"value": "count"}, 1, 2]}), number(1.0)),
+            (json!({"max": [{"value": "count"}, 1, 2]}), number(3.0)),
+            (json!({"max": [-1e308, {"value": "half"}]}), number(0.5)),
+            (json!({"clamp": [{"value": "count"}, 0, 1]}), number(1.0)),
+            (json!({"clamp": [-5, 0, 1]}), number(0.0)),
+            (json!({"clamp": [{"value": "half"}, 0, 1]}), number(0.5)),
+            // Where the second is above the third, the third.
+            (json!({"clamp": [0.5, 2, 1]}), number(1.0)),
+            (json!({"lookup": [0, "a", "b", "c"]}), text("a")),
+            (json!({"lookup": [1.9, "a", "b", "c"]}), text("b")),
+            (json!({"lookup": [2, "a", "b", "c"]}), text("c")),
+            // Past its ends, the nearer end.
+            (
+                json!({"lookup": [{"value": "count"}, "a", "b", "c"]}),
+                text("c"),
+            ),
+            (json!({"lookup": [-1, "a", "b", "c"]}), text("a")),
+            (json!({"lookup": [-0.5, "a", "b"]}), text("a")),
+            (json!({"lookup": [1e308, 10, 20]}), number(20.0)),
+            (json!({"lookup": [0, {"value": "on"}]}), truth(true)),
+            (json!({"len": {"value": "name"}}), number(3.0)),
+            (json!({"len": {"value": "empty"}}), number(0.0)),
+            // Characters, not bytes.
+            (json!({"len": "né 日本"}), number(5.0)),
+            // No key is held where nothing says one is.
+            (json!({"held": "W"}), truth(false)),
         ] {
             assert_eq!(eval(wire.clone()), gives, "{wire}");
+        }
+        // Between the multiples of 90, the sine and the cosine of the angle in degrees.
+        for (wire, near) in [
+            (json!({"sin": 30}), 0.5),
+            (json!({"cos": 60}), 0.5),
+            (json!({"sin": 45}), std::f64::consts::FRAC_1_SQRT_2),
+            (json!({"cos": 135}), -std::f64::consts::FRAC_1_SQRT_2),
+            (json!({"atan2": [1, 1]}), 45.0),
+            (json!({"atan2": [-1, -1]}), -135.0),
+            (json!({"sqrt": 2}), std::f64::consts::SQRT_2),
+        ] {
+            let Some(StateValue::Number(gives)) = eval(wire.clone()) else {
+                panic!("{wire} gives a number");
+            };
+            assert!((gives - near).abs() < 1e-12, "{wire}: {gives}");
         }
         // A name with none gives none.
         let state = state();
@@ -1743,6 +2291,142 @@ mod tests {
                 .eval(&|name| state.get(name)),
             None
         );
+    }
+
+    #[test]
+    fn a_lookup_works_out_only_the_one_it_gives_and_copies_no_value() {
+        let state = state();
+        let value = |name: &Id| state.get(name);
+        // The others are not read: one of them names a value the state lacks, which would give none.
+        let lookup = read(json!({"lookup": [1, {"value": "gone"}, {"value": "name"}]})).unwrap();
+        let Some(Cow::Borrowed(StateValue::Text(found))) = lookup.evaluate(&value) else {
+            panic!("a lookup's value is borrowed");
+        };
+        let Some(StateValue::Text(held)) = state.get(&id("name")) else {
+            unreachable!()
+        };
+        assert!(std::ptr::eq(found.as_str(), held.as_str()));
+        // The one it looks at has no value, or its index has none: none.
+        assert_eq!(
+            read(json!({"lookup": [0, {"value": "gone"}, 1]}))
+                .unwrap()
+                .eval(&value),
+            None
+        );
+        assert_eq!(
+            read(json!({"lookup": [{"value": "gone"}, 1, 2]}))
+                .unwrap()
+                .eval(&value),
+            None
+        );
+    }
+
+    #[test]
+    fn a_random_number_follows_from_its_numbers_alone_and_is_spread_evenly_from_0_up_to_1() {
+        let drawn = |seeds: serde_json::Value| -> f64 {
+            match eval(json!({"random": seeds})) {
+                Some(StateValue::Number(number)) => number,
+                other => panic!("a random number is a number: {other:?}"),
+            }
+        };
+        // The same numbers, the same number: these never change, as a board's game would play otherwise after an
+        // update.
+        assert_eq!(drawn(json!([0])), drawn(json!([0])));
+        assert_eq!(
+            drawn(json!([{"mul": [-1, 0]}])),
+            drawn(json!([0])),
+            "-0 is 0"
+        );
+        assert_eq!(drawn(json!([{"value": "count"}])), drawn(json!([3])));
+        assert_eq!(
+            [
+                drawn(json!([0])),
+                drawn(json!([1])),
+                drawn(json!([2, 3])),
+                drawn(json!([0.5]))
+            ]
+            .map(|number| format!("{number:.12}")),
+            GOLDEN
+        );
+        // Other numbers, and the same in another order, another number.
+        assert_ne!(drawn(json!([1])), drawn(json!([2])));
+        assert_ne!(drawn(json!([1, 2])), drawn(json!([2, 1])));
+        assert_ne!(drawn(json!([1])), drawn(json!([1, 0])));
+        // Spread evenly: of 10,000 from a count, each tenth of the range gets its share, and none is 1.
+        let mut tenths = [0usize; 10];
+        let mut sum = 0.0;
+        for count in 0..10_000 {
+            let number = drawn(json!([count]));
+            assert!((0.0..1.0).contains(&number), "{count}: {number}");
+            tenths[(number * 10.0) as usize] += 1;
+            sum += number;
+        }
+        assert!(
+            tenths.iter().all(|share| (900..1100).contains(share)),
+            "{tenths:?}"
+        );
+        assert!((sum / 10_000.0 - 0.5).abs() < 0.01, "{sum}");
+        // One after the other, they do not follow each other: as many rise as fall, about.
+        let rises = (0..10_000)
+            .filter(|count| drawn(json!([count + 1])) > drawn(json!([count])))
+            .count();
+        assert!((4_700..5_300).contains(&rises), "{rises}");
+    }
+
+    /// What `random` gives of `[0]`, `[1]`, `[2, 3]` and `[0.5]`, to 12 places.
+    const GOLDEN: [&str; 4] = [
+        "0.652448486374",
+        "0.413226753873",
+        "0.632513891048",
+        "0.450105705403",
+    ];
+
+    #[test]
+    fn held_reads_the_keys_the_pass_gives_and_names_a_key_a_board_may_ask_about() {
+        let held = read(json!({"and": [{"held": "W"}, {"not": {"held": "ArrowLeft"}}]})).unwrap();
+        assert_eq!(held.held_keys(), ["W", "ArrowLeft"]);
+        assert_eq!(held.check(), Ok(()));
+        let with = |down: &[&str]| {
+            held.eval_with(&|_| None, &|_| None, &|_| None, &|key| down.contains(&key))
+        };
+        assert_eq!(with(&["W"]), Some(StateValue::Bool(true)));
+        assert_eq!(with(&["W", "ArrowLeft"]), Some(StateValue::Bool(false)));
+        assert_eq!(with(&[]), Some(StateValue::Bool(false)));
+        for (key, says) in [
+            (
+                "Ctrl+W",
+                "`held` asks about `Ctrl+W`, and it takes a key's name alone",
+            ),
+            ("Shift+W", "`held` asks about `Shift+W`"),
+            ("w", "egui names no key `w`, which `held` asks about"),
+            (
+                "F5",
+                "`held` asks about F5, which the canvas takes for itself",
+            ),
+            ("Tab", "`held` asks about Tab"),
+            ("ShiftLeft", "`held` asks about ShiftLeft, a modifier key"),
+            (
+                "ControlRight",
+                "`held` asks about ControlRight, a modifier key",
+            ),
+        ] {
+            let failure = read(json!({"or": [false, {"held": key}]}))
+                .unwrap()
+                .check()
+                .unwrap_err();
+            assert_eq!(failure.code, Code::BadDocument, "{key}");
+            assert!(
+                failure.message.contains(says) && failure.message.ends_with(" at `or[1]`"),
+                "{key}: {}",
+                failure.message
+            );
+        }
+        // Every key a board binds, but egui's Tab and the modifier keys, is one it may ask about.
+        for key in crate::action::bindable_key_names()
+            .filter(|key| *key != "Tab" && !crate::action::MODIFIER_KEYS.contains(key))
+        {
+            assert_eq!(read(json!({"held": key})).unwrap().check(), Ok(()), "{key}");
+        }
     }
 
     #[test]

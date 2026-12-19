@@ -70,7 +70,9 @@ pub enum Step {
         /// The text.
         text: String,
     },
-    /// A key pressed and let go, with Ctrl or Shift held when they say so.
+    /// A key pressed and let go, with Ctrl or Shift held when they say so. Or, with `hold` (canvas #97), pressed and
+    /// kept down, or let go: a key the stand-in holds stays down on its page of the board, where a `held` of the board
+    /// reads it, through the steps after it and after the call, until a step lets it go.
     Key {
         /// The key's name, as egui names a key: such as `Enter`, `Tab`, `Backspace` or `ArrowLeft`.
         key: String,
@@ -78,6 +80,9 @@ pub enum Step {
         ctrl: bool,
         /// Whether Shift is held.
         shift: bool,
+        /// Since 0.1.0 (canvas #97): `true` presses the key and keeps it down, and `false` lets go of a key kept
+        /// down; without it the key is pressed and let go. Neither takes `ctrl` nor `shift`.
+        hold: Option<bool>,
     },
     /// The mouse wheel turned with the pointer over the item, at the centre of the part of it in sight, which moves
     /// the scrolling region under the pointer by `by` points, as far as it goes. Over a scene (canvas #22) it zooms the
@@ -156,9 +161,9 @@ impl Step {
     pub const MOST_SCROLL: f64 = 100_000.0;
 
     /// The keys a step may give, as its wire form reads them: the one that names it, and what it takes beside it.
-    pub const KEYS: [&'static str; 21] = [
-        "click", "at", "link", "drag", "from", "to", "type", "key", "ctrl", "shift", "scroll",
-        "by", "note", "on", "rate", "chat", "text", "allow", "hand", "what", "name",
+    pub const KEYS: [&'static str; 22] = [
+        "click", "at", "link", "drag", "from", "to", "type", "key", "ctrl", "shift", "hold",
+        "scroll", "by", "note", "on", "rate", "chat", "text", "allow", "hand", "what", "name",
     ];
 
     /// The most bytes the `name` of a `hand` step holds: as long as a file's name is on the person's disk.
@@ -202,6 +207,8 @@ struct StepWire {
     ctrl: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     shift: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scroll: Option<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -290,7 +297,7 @@ impl TryFrom<StepWire> for Step {
         let besides: &[&str] = match *name {
             "click" => &["at", "link"],
             "drag" => &["from", "to", "shift"],
-            "key" => &["ctrl", "shift"],
+            "key" => &["ctrl", "shift", "hold"],
             "scroll" => &["by", "ctrl"],
             "note" => &["on", "at"],
             "chat" => &["text"],
@@ -304,6 +311,7 @@ impl TryFrom<StepWire> for Step {
             ("to", wire.to.is_some()),
             ("ctrl", wire.ctrl),
             ("shift", wire.shift),
+            ("hold", wire.hold.is_some()),
             ("by", wire.by.is_some()),
             ("on", wire.on.is_some()),
             ("text", wire.text.is_some()),
@@ -433,11 +441,21 @@ impl TryFrom<StepWire> for Step {
                 shift: wire.shift,
             },
             (_, _, Some(text), _) => Self::Type { text },
-            (_, _, _, Some(key)) => Self::Key {
-                key,
-                ctrl: wire.ctrl,
-                shift: wire.shift,
-            },
+            (_, _, _, Some(key)) => {
+                if wire.hold.is_some() && (wire.ctrl || wire.shift) {
+                    return Err(
+                        "a `key` step with `hold` has neither `ctrl` nor `shift`: a key is held with Shift down or \
+                         not, and never while Ctrl is"
+                            .into(),
+                    );
+                }
+                Self::Key {
+                    key,
+                    ctrl: wire.ctrl,
+                    shift: wire.shift,
+                    hold: wire.hold,
+                }
+            }
             (None, None, None, None) => {
                 return Err(
                     "a step gives one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate`, `chat`, \
@@ -462,6 +480,7 @@ impl From<Step> for StepWire {
             key: None,
             ctrl: false,
             shift: false,
+            hold: None,
             scroll: None,
             by: None,
             note: None,
@@ -495,10 +514,16 @@ impl From<Step> for StepWire {
                 wire.shift = shift;
             }
             Step::Type { text } => wire.typed = Some(text),
-            Step::Key { key, ctrl, shift } => {
+            Step::Key {
+                key,
+                ctrl,
+                shift,
+                hold,
+            } => {
                 wire.key = Some(key);
                 wire.ctrl = ctrl;
                 wire.shift = shift;
+                wire.hold = hold;
             }
             Step::Scroll { item, by, ctrl } => {
                 wire.scroll = Some(item);
@@ -597,8 +622,27 @@ mod tests {
                     key: "Enter".into(),
                     ctrl: true,
                     shift: false,
+                    hold: None,
                 },
                 json!({"key": "Enter", "ctrl": true}),
+            ),
+            (
+                Step::Key {
+                    key: "W".into(),
+                    ctrl: false,
+                    shift: false,
+                    hold: Some(true),
+                },
+                json!({"key": "W", "hold": true}),
+            ),
+            (
+                Step::Key {
+                    key: "W".into(),
+                    ctrl: false,
+                    shift: false,
+                    hold: Some(false),
+                },
+                json!({"key": "W", "hold": false}),
             ),
             (
                 Step::Scroll {

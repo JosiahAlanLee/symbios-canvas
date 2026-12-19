@@ -9558,6 +9558,137 @@ fn the_stand_in_plays_and_pauses_a_clock_with_its_transports_button_and_seeks_it
     );
 }
 
+/// A board whose clock ticks ten times a second, each tick adding 1 to `x` while D is held on it and counting itself
+/// in `ticks`; Enter starts the clock, and C works the operators of canvas #85 out into `out` and `drawn`.
+fn held_board() -> Value {
+    json!({
+        "title": "Held",
+        "items": [{"id": "says", "content": {"kind": "text", "text": "D moves x"}}],
+        "state": {"x": 0, "ticks": 0, "out": "", "drawn": 0},
+        "clocks": {"tick": {"tempo": 600, "cues": [{"every": 1, "do": [
+            {"set": {"x": {"add": [{"value": "x"}, {"choose": [{"held": "D"}, 1, 0]}]}}},
+            {"step": "ticks"}
+        ]}]}},
+        "keys": {
+            "Enter": [{"clock": "tick", "transport": "play"}],
+            "C": [{"set": {
+                "out": {"format": [
+                    "{} {} {} {} {} {} {} {} {} {} {} {}",
+                    {"abs": -2}, {"floor": -1.5}, {"round": 2.5}, {"sqrt": 9}, {"sin": 90}, {"cos": 180},
+                    {"atan2": [1, 0]}, {"min": [3, 1, 2]}, {"max": [3, 1, 2]}, {"clamp": [5, 0, 1]},
+                    {"lookup": [1, "a", "b", "c"]}, {"len": "words"}
+                ]},
+                "drawn": {"random": [1]}
+            }}]
+        }
+    })
+}
+
+#[test]
+fn a_key_the_stand_in_holds_down_is_held_for_a_clocks_cues_on_its_board_alone_until_a_step_lets_it_go()
+ {
+    let place = Place::new("held");
+    place.watch(pid(result(&place.run(&["start"]))));
+    for board in ["held", "other"] {
+        let file = place.dir.join(format!("{board}.json"));
+        fs::write(&file, held_board().to_string()).unwrap();
+        let applied = place.run(&[
+            "board",
+            "apply",
+            board,
+            "--file",
+            file.to_str().unwrap(),
+            "--session",
+            "s1",
+        ]);
+        assert_eq!(result(&applied)["revision"], 1, "{:?}", applied.answer());
+    }
+    // The board's values once `holds` of them, read as the agent reads them, for at most 20 s.
+    let values_once = |board: &str, what: &str, holds: &dyn Fn(&Value) -> bool| {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = place.run(&["state", "get", board, "--session", "s1"]);
+            let values = result(&got)["state"].clone();
+            if holds(&values) {
+                return values;
+            }
+            assert!(Instant::now() < until, "{what} never came: {values}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let count = |values: &Value, name: &str| values[name].as_u64().unwrap();
+
+    // The operators work out in an action as they do anywhere, and a number drawn follows from its numbers alone.
+    let started = stand_in(&place, "held", json!([{"key": "C"}, {"key": "Enter"}]));
+    assert_eq!(started["out"], "2 -2 3 3 1 -1 90 1 3 1 b 5", "{started}");
+    let drawn = started["drawn"].as_f64().unwrap();
+    assert!((drawn - 0.413_226_753_873).abs() < 1e-11, "{started}");
+    stand_in(&place, "other", json!([{"key": "Enter"}]));
+
+    // No key is held: the clock ticks, and x stands.
+    let idle = values_once("held", "three ticks", &|values| count(values, "ticks") >= 3);
+    assert_eq!(idle["x"], 0, "{idle}");
+    // The stand-in presses D and keeps it down: the call is over, and each tick after it finds the key held.
+    stand_in(&place, "held", json!([{"key": "D", "hold": true}]));
+    let moved = values_once("held", "x moving", &|values| count(values, "x") >= 3);
+    assert!(count(&moved, "ticks") > count(&moved, "x"), "{moved}");
+    // A step between changes nothing of it, and a step lets it go: x stands from then on.
+    stand_in(&place, "held", json!([{"key": "C"}]));
+    let further = values_once("held", "x moving on", &|values| {
+        count(values, "x") >= count(&moved, "x") + 3
+    });
+    let let_go = stand_in(&place, "held", json!([{"key": "D", "hold": false}]));
+    assert!(count(&let_go, "x") >= count(&further, "x"), "{let_go}");
+    let after = values_once("held", "three ticks more", &|values| {
+        count(values, "ticks") >= count(&let_go, "ticks") + 3
+    });
+    assert_eq!(after["x"], let_go["x"], "let go at {let_go}: {after}");
+    // The key was held on the one board's page: the other board's clock ran all the while, and its x stood.
+    let other = values_once("other", "the other board's ticks", &|values| {
+        count(values, "ticks") >= 3
+    });
+    assert_eq!(other["x"], 0, "{other}");
+
+    // A board cannot ask about a key with Ctrl or Shift, about Tab or the canvas's own keys, or about one egui
+    // names none, nor may a clock's tempo read a key: told alike by both sides, each at its place.
+    let mut faulty = held_board();
+    faulty["items"][0]["live"] = json!({"text": {"choose": [{"held": "Tab"}, "a", "b"]}});
+    faulty["keys"]["A"] = json!([{"set": {"x": {"choose": [{"held": "Ctrl+W"}, 1, 0]}}}]);
+    faulty["keys"]["B"] = json!([{"set": {"x": {"choose": [{"held": "F5"}, 1, 0]}}}]);
+    faulty["keys"]["E"] = json!([{"set": {"x": {"choose": [{"held": "Fire"}, 1, 0]}}}]);
+    faulty["clocks"]["tick"]["tempo"] = json!({"choose": [{"held": "Space"}, 120, 60]});
+    let by_command_line = told_by_command_line(&place, "faulty", &faulty);
+    assert_eq!(by_command_line, told_by_canvas(&place, "faulty", &faulty));
+    let mut places: Vec<(&str, Code)> = by_command_line
+        .iter()
+        .map(|(at, _, code, _)| (at.as_str(), *code))
+        .collect();
+    places.sort_unstable_by_key(|(at, _)| *at);
+    assert_eq!(
+        places,
+        [
+            ("clocks.tick.tempo", Code::BadDocument),
+            ("items[0]", Code::BadDocument),
+            ("keys.A", Code::BadDocument),
+            ("keys.B", Code::BadDocument),
+            ("keys.E", Code::BadDocument),
+        ],
+        "{by_command_line:?}"
+    );
+    let about = |at: &str| {
+        let (_, _, _, message) = by_command_line
+            .iter()
+            .find(|(place, ..)| place == at)
+            .unwrap();
+        message.as_str()
+    };
+    assert!(about("items[0]").starts_with("live.text: `held` asks about Tab"));
+    assert!(about("keys.A").starts_with("keys.A[0]: set.x: `held` asks about `Ctrl+W`"));
+    assert!(about("keys.B").starts_with("keys.B[0]: set.x: `held` asks about F5"));
+    assert!(about("keys.E").starts_with("keys.E[0]: set.x: egui names no key `Fire`"));
+    assert!(about("clocks.tick.tempo").contains("reads a key"));
+}
+
 /// The columns of the middle row of `picture` that `holds` takes: the first and the last.
 fn columns_in_middle(
     picture: &image::RgbImage,

@@ -193,6 +193,7 @@ fn window(
     let notes: &[Note] = found.map_or(&[], |board| board.notes.list.as_slice());
     let mut tab_picked = None;
     let mut done = None;
+    let mut held = Vec::new();
     let mut moved = None;
     let mut spot = None;
     let mut asked = notes::Asked::default();
@@ -376,7 +377,8 @@ fn window(
                 Some(sized) => full::page(ui, sized, &shows, shown, loader, &mut controls),
                 None => page(ui, &shows, shown, loader, &mut controls),
             }
-            let drawn = controls.finish();
+            let mut drawn = controls.finish();
+            held = std::mem::take(&mut drawn.held);
             // The item the pointer is over as the person pastes, which the hand-over names (canvas #81).
             if handed::pasted(ui.ctx()) {
                 handed::note_over(ui.ctx(), &drawn.items);
@@ -473,6 +475,13 @@ fn window(
         // The transport shows where the clock stands now in the next frame.
         ctx.request_repaint();
     }
+    // The keys the person holds down on the board in front, as the pass found them, before its actions run, and for
+    // those that run before the next pass, a clock's cue first of all (canvas #97).
+    boards.hold_keys(
+        Source::Person,
+        front.as_ref().map(|(session, board)| (session, board)),
+        held,
+    );
     if let Some((session, board, changed, pressed, runs)) = done {
         let values = !changed.is_empty() || !runs.is_empty();
         take(
@@ -796,6 +805,8 @@ pub fn page(
     controls: &mut Controls<'_>,
 ) {
     let widget_has_keyboard = ui.ctx().memory(|memory| memory.focused()).is_some();
+    // First, so that every expression of the pass reads the same keys (canvas #97).
+    controls.hold_keys(ui.ctx(), !widget_has_keyboard);
     shown.on_board(page.session, page.board);
     ui.heading(page.heading);
     let mut from = format!(

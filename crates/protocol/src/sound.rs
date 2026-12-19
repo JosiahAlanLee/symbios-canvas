@@ -1393,11 +1393,11 @@ pub(crate) mod tests {
         );
         let playing = |item: &Id| (item.as_str() == "chime").then_some(true);
         assert_eq!(
-            expression.eval_with(&|_| None, &|_| None, &playing),
+            expression.eval_with(&|_| None, &|_| None, &playing, &|_| false),
             Some(StateValue::Bool(true))
         );
         assert_eq!(
-            expression.eval_with(&|_| None, &|_| None, &|_| Some(false)),
+            expression.eval_with(&|_| None, &|_| None, &|_| Some(false), &|_| false),
             Some(StateValue::Bool(false))
         );
         // Without the board's sounds, as a check works it out, a sound is quiet.

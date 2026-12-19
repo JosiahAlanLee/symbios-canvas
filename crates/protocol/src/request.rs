@@ -1904,6 +1904,7 @@ mod tests {
                         key: "Enter".into(),
                         ctrl: false,
                         shift: true,
+                        hold: None,
                     },
                     Step::Note {
                         text: "Less shine here.".into(),

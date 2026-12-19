@@ -967,6 +967,20 @@ pub const CANVAS_KEYS: [&str; 2] = ["F5", "F6"];
 /// to bind.
 pub const CANVAS_PASTE_KEY: &str = "V";
 
+/// The modifier keys among [`KEY_NAMES`] (canvas #97). The window passes none of them on as a key of its own: Shift,
+/// Ctrl and Alt reach a board only as part of another key, so that a binding of one never runs, and an expression's
+/// `held` cannot ask about one ([`read_held_key`]).
+pub const MODIFIER_KEYS: [&str; 8] = [
+    "ShiftLeft",
+    "ShiftRight",
+    "ControlLeft",
+    "ControlRight",
+    "AltLeft",
+    "AltRight",
+    "SuperLeft",
+    "SuperRight",
+];
+
 /// The names of [`KEY_NAMES`] a board may bind a key by, as `describe` lists them in `key_names`: all but the
 /// canvas's own ([`CANVAS_KEYS`]).
 pub fn bindable_key_names() -> impl Iterator<Item = &'static str> {
@@ -1061,6 +1075,53 @@ pub fn read_key(written: &str) -> Result<(bool, bool, &'static str), Failure> {
         None => Err(Failure::new(
             Code::BadDocument,
             format!("egui names no key `{name}`, which `{written}` binds"),
+            hint,
+        )),
+    }
+}
+
+/// The key an expression's `held` asks about as `written` (canvas #97), a key's name alone ([`KEY_NAMES`]); or the
+/// failure that says why a board cannot ask about it: `Ctrl+` or `Shift+` before it, as a key counts as held
+/// whether Shift is down or not, and never while Ctrl or Alt is, which make the canvas's and the desktop's own keys of
+/// it; a key egui names none; the canvas's own keys ([`CANVAS_KEYS`]); Tab, with which egui moves the keyboard
+/// from one widget to the next; and a modifier key ([`MODIFIER_KEYS`]), which is never down as a key of its own.
+pub fn read_held_key(written: &str) -> Result<&'static str, Failure> {
+    let hint = "name the key alone, as egui does, such as W, ArrowLeft or Space; `canvas kinds key_names` lists every \
+                name";
+    if written.starts_with("Ctrl+") || written.starts_with("Shift+") {
+        return Err(Failure::new(
+            Code::BadDocument,
+            format!(
+                "`held` asks about `{written}`, and it takes a key's name alone: a key counts as held with Shift \
+                 down or not, and not with Ctrl down"
+            ),
+            hint,
+        ));
+    }
+    match KEY_NAMES.iter().find(|known| **known == written) {
+        Some(known) if CANVAS_KEYS.contains(known) => Err(Failure::new(
+            Code::BadDocument,
+            format!("`held` asks about {known}, which the canvas takes for itself"),
+            "ask about another key; F5 and F6 stay the canvas's",
+        )),
+        Some(&"Tab") => Err(Failure::new(
+            Code::BadDocument,
+            "`held` asks about Tab, which egui takes to move the keyboard from one widget to the next",
+            "ask about another key; Tab stays egui's, for the person to reach the board's controls",
+        )),
+        Some(known) if MODIFIER_KEYS.contains(known) => Err(Failure::new(
+            Code::BadDocument,
+            format!(
+                "`held` asks about {known}, a modifier key, which reaches the canvas as no key of its own, and \
+                 would never count as held"
+            ),
+            "ask about another key: a key counts as held with Shift down or not, and none does while Ctrl or Alt \
+             is down",
+        )),
+        Some(known) => Ok(known),
+        None => Err(Failure::new(
+            Code::BadDocument,
+            format!("egui names no key `{written}`, which `held` asks about"),
             hint,
         )),
     }

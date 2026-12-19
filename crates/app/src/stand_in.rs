@@ -289,6 +289,14 @@ impl Pass<'_> {
         let mut drawn = controls.finish();
         let said = std::mem::take(&mut drawn.said);
         let moved = std::mem::take(&mut drawn.moved);
+        // The keys the stand-in holds down on its page, before the pass's actions run, and for those that run before
+        // its next pass (canvas #97).
+        let held = std::mem::take(&mut drawn.held);
+        world.resource_mut::<Boards>().hold_keys(
+            Source::StandIn,
+            Some((self.session, self.board)),
+            held,
+        );
         page.places = drawn.places;
         page.items = drawn.items;
         page.links = drawn.links;
@@ -587,8 +595,49 @@ impl Pass<'_> {
                     })
                     .map_err(|failure| at_step(index, failure))?;
             }
-            Step::Key { key, ctrl, shift } => {
+            // A key kept down, or let go (canvas #97): the page's egui context holds it down from pass to pass, as
+            // the window's holds the person's, and a `held` of the board reads it.
+            Step::Key {
+                key,
+                hold: Some(down),
+                ..
+            } => {
                 let named = key_named(index, key)?;
+                self.draw(
+                    world,
+                    page,
+                    vec![egui::Event::Key {
+                        key: named,
+                        physical_key: None,
+                        pressed: *down,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                )?;
+            }
+            Step::Key {
+                key,
+                ctrl,
+                shift,
+                hold: None,
+            } => {
+                let named = key_named(index, key)?;
+                // A key that a step before it holds down is down already (canvas #97): pressed again it would be
+                // a repeat to egui, which runs nothing, and its release would let the key go unasked.
+                if page.ctx.input(|input| input.keys_down.contains(&named)) {
+                    return Err(at_step(
+                        index,
+                        Failure::new(
+                            Code::BadRequest,
+                            format!(
+                                "the key `{key}` is held down, by a step with `hold` before it"
+                            ),
+                            format!(
+                                "let it go first, with {{\"key\": \"{key}\", \"hold\": false}}"
+                            ),
+                        ),
+                    ));
+                }
                 let keyboard_free = page.ctx.memory(|memory| memory.focused()).is_none();
                 let held = egui::Modifiers {
                     ctrl: *ctrl,
@@ -1405,8 +1454,23 @@ pub fn answer(
                 ));
             }
         }
-        if let Step::Key { key, .. } = step {
-            key_named(index, key)?;
+        if let Step::Key { key, hold, .. } = step {
+            let named = key_named(index, key)?;
+            // A key kept down is one a board's `held` may ask about (canvas #97), by the name a board gives it:
+            // neither the canvas's own, which would do nothing of what they do, nor egui's Tab, nor a modifier key.
+            if hold.is_some()
+                && let Err(failure) =
+                    symbios_canvas_protocol::action::read_held_key(&format!("{named:?}"))
+            {
+                return Err(Failure::new(
+                    Code::BadRequest,
+                    format!(
+                        "input[{index}]: `hold` keeps a key down for a board's `held`, and {}",
+                        failure.message
+                    ),
+                    failure.hint,
+                ));
+            }
         }
     }
     let store = world.resource::<Store>().clone();
@@ -1938,6 +2002,104 @@ mod tests {
             "each press of the button, and nothing the other controls changed"
         );
         assert!(page.events.iter().all(|event| event.board == id("song")));
+    }
+
+    #[test]
+    fn a_key_held_with_hold_stays_down_on_the_page_for_the_boards_held_until_a_step_lets_it_go() {
+        let dir = TestDir::new("stand-in-hold");
+        let mut world = made(
+            &dir,
+            Document {
+                keys: serde_json::from_value(json!({
+                    "W": [{"step": "plays"}],
+                    "Num1": [{"set": {"bpm": {"choose": [{"held": "ArrowLeft"}, 1, 2]}}}]
+                }))
+                .unwrap(),
+                when: Vec::new(),
+                title: "Song".into(),
+                items: controls(),
+                layout: None,
+                state: serde_json::from_value(start()).unwrap(),
+                clocks: Default::default(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
+            },
+        );
+        let held = |world: &World, key: &str| {
+            world
+                .resource::<Boards>()
+                .key_held(&id("s1"), &id("song"), key)
+        };
+        let plays = |values: &State| values[&id("plays")].clone();
+
+        // The press runs the key's binding once, as any press does, and the key stays down after the call; held
+        // again, it is a repeat, which runs nothing.
+        let pressed = run(&mut world, json!([{"key": "W", "hold": true}]), None).unwrap();
+        assert_eq!(plays(&pressed), StateValue::Number(1.0));
+        assert!(held(&world, "W") && !held(&world, "ArrowLeft"));
+        assert!(
+            !world
+                .resource::<Boards>()
+                .key_held(&id("s2"), &id("song"), "W")
+        );
+        let again = run(&mut world, json!([{"key": "W", "hold": true}]), None).unwrap();
+        assert_eq!(plays(&again), StateValue::Number(1.0));
+        // A key by a name egui reads for it is held by the name a board gives it, and an action that another key
+        // runs reads it.
+        let read = run(
+            &mut world,
+            json!([{"key": "Left", "hold": true}, {"key": "Num1"}]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(read[&id("bpm")], StateValue::Number(1.0));
+        assert!(held(&world, "W") && held(&world, "ArrowLeft"));
+        // A plain press of a key held down is refused: it is down already.
+        let down = run(&mut world, json!([{"key": "Num1"}, {"key": "W"}]), None).unwrap_err();
+        assert_eq!(
+            (down.code, down.message.as_str()),
+            (
+                Code::BadRequest,
+                "input[1]: the key `W` is held down, by a step with `hold` before it; the steps before it ran, and \
+                 what they changed stays"
+            )
+        );
+        assert!(
+            down.hint.contains(r#"{"key": "W", "hold": false}"#),
+            "{}",
+            down.hint
+        );
+        assert!(held(&world, "W"), "still held");
+        // Let go, each is held no more, the other still is, and a press of it runs its binding again.
+        let let_go = run(
+            &mut world,
+            json!([{"key": "ArrowLeft", "hold": false}, {"key": "Num1"}]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(let_go[&id("bpm")], StateValue::Number(2.0));
+        assert!(held(&world, "W") && !held(&world, "ArrowLeft"));
+        let free = run(
+            &mut world,
+            json!([{"key": "W", "hold": false}, {"key": "W"}]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plays(&free), StateValue::Number(2.0));
+        assert!(!held(&world, "W"));
+        // A modifier key is no key a board can ask about, so none is held for one.
+        let shift = run(
+            &mut world,
+            json!([{"key": "ShiftLeft", "hold": true}]),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(shift.code, Code::BadRequest);
+        assert!(
+            shift.message.contains("ShiftLeft, a modifier key"),
+            "{}",
+            shift.message
+        );
     }
 
     #[test]
@@ -2547,6 +2709,7 @@ mod tests {
             None,
         );
         let key = refused(json!([press, {"key": "Hyper"}]), None);
+        let kept = refused(json!([press, {"key": "F5", "hold": true}]), None);
         let many = refused(json!(vec![press.clone(); Step::MOST_IN_A_CALL + 1]), None);
         let tiny = refused(
             json!([press]),
@@ -2582,6 +2745,14 @@ mod tests {
         assert_eq!(
             (key.code, key.message.as_str()),
             (Code::BadRequest, "input[1]: egui names no key `Hyper`")
+        );
+        assert_eq!(
+            (kept.code, kept.message.as_str()),
+            (
+                Code::BadRequest,
+                "input[1]: `hold` keeps a key down for a board's `held`, and `held` asks about F5, which the canvas \
+                 takes for itself"
+            )
         );
         assert_eq!(many.code, Code::TooLarge);
         assert_eq!(

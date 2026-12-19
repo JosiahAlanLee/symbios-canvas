@@ -137,7 +137,9 @@ pub use control::{Control, Shows, TransportControl, control_problems, synth_show
 pub use document::document_problems;
 pub use draw::{Drawing, Geometry, Shape, read_draw};
 pub use event::{By, Event, EventKind, HandedHow, HandedWhat, Point};
-pub use expression::{Expression, Live, Operator, board_expression_problem, live_problems};
+pub use expression::{
+    Count, Expression, Function, Live, Operator, board_expression_problem, live_problems,
+};
 pub use feed::{Feed, check_chat_line, check_say};
 pub use hash::{ContentHash, ContentHasher, HashError};
 pub use id::{Id, IdError};

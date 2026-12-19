@@ -73,7 +73,8 @@ fn describe_within(socket: &Path, within: Duration) -> Described {
 /// requests but describes no `full` among the fields of a `snapshot` lacks (canvas #57); and the full view (canvas
 /// #52), which a canvas that describes no `page_points` among its limits lacks: a `board_show`'s `full`, and a
 /// layout's `pages` node that gives the size of its page ([`Node::sized_pages`]); and a `board_list`'s `search`,
-/// which a canvas that describes no `search_bytes` among its limits lacks (canvas #34). Each is read from
+/// which a canvas that describes no `search_bytes` among its limits lacks (canvas #34); and, first of all, the
+/// operators its expressions use that the canvas does not list among its own (canvas #85). Each is read from
 /// the call as it goes out, so nothing the canvas reads goes unchecked. A list the description leaves empty says
 /// nothing, as a description of another build may lack it, and is not checked against.
 ///
@@ -88,6 +89,7 @@ pub fn missing(call: &Call, canvas: &Description) -> Vec<String> {
     let stateless =
         !canvas.requests.is_empty() && !canvas.requests.iter().any(|known| known == "state_set");
     let mut lacks = Vec::new();
+    operators_lack(&call.request, canvas, &mut lacks);
     match &call.request {
         Request::ItemPut { item, .. } => item_lacks(item, canvas, &mut lacks),
         Request::BoardApply {
@@ -180,6 +182,65 @@ pub fn missing(call: &Call, canvas: &Description) -> Vec<String> {
         _ => {}
     }
     lacks
+}
+
+/// The operators the expressions of `request` use that `canvas` does not list among its own, added to `lacks`
+/// (canvas #85): those of an item's `do`, of its links, of a scene's nodes and of its live properties, in an
+/// `item_put`, a `board_apply` and a patch's put; of a layout's nodes; and of a document's keys, its `when`s and its
+/// clocks. A canvas of the same build number from before an operator cannot read the call, and says only that.
+fn operators_lack(request: &Request, canvas: &Description, lacks: &mut Vec<String>) {
+    use symbios_canvas_protocol::expression::Holder;
+
+    if canvas.operators.is_empty() {
+        return;
+    }
+    let of_item = |item: &'_ Item| -> Vec<&'static str> {
+        Holder::Item(&item.actions, item.lists(), &item.live).operators()
+    };
+    let of_layout = |layout: &Node| Holder::Layout(layout).operators();
+    let mut used = Vec::new();
+    match request {
+        Request::ItemPut { item, .. } => used.extend(of_item(item)),
+        Request::BoardApply {
+            items,
+            layout,
+            keys,
+            when,
+            clocks,
+            ..
+        } => {
+            used.extend(items.iter().flat_map(of_item));
+            used.extend(layout.iter().flat_map(of_layout));
+            for (_, actions) in &keys.0 {
+                used.extend(Holder::Actions(actions).operators());
+            }
+            for follows in when {
+                used.extend(Holder::Actions(&follows.actions).operators());
+            }
+            for (_, clock) in &clocks.0 {
+                used.extend(Holder::Clock(clock).operators());
+            }
+        }
+        Request::BoardPatch { changes, .. } => {
+            for change in changes {
+                match change {
+                    Change::Put(item) => used.extend(of_item(item)),
+                    Change::Layout(Some(layout)) => used.extend(of_layout(layout)),
+                    _ => {}
+                }
+            }
+        }
+        Request::LayoutSet {
+            layout: Some(layout),
+            ..
+        } => used.extend(of_layout(layout)),
+        _ => {}
+    }
+    for operator in used {
+        if !canvas.operators.iter().any(|known| known.name == operator) {
+            push_once(lacks, format!("the operator `{operator}`"));
+        }
+    }
 }
 
 /// What `item` uses that `canvas` lacks, added to `lacks`: its fields, its content's kind, that kind's fields, and the
@@ -1656,6 +1717,107 @@ pub(crate) mod tests {
             (lived_now, set_now),
             (None, None),
             "the canvas of this build has both, and its refusal stands"
+        );
+    }
+
+    #[test]
+    fn an_operator_sent_to_a_canvas_of_the_same_build_from_before_it_becomes_older_canvas_wherever_it_is()
+     {
+        use symbios_canvas_protocol::State;
+
+        let id = |name: &str| Id::new(name).unwrap();
+        // A canvas built before canvas #85 and #97, of the build number this command line has.
+        let mut before = describe::description();
+        before.operators.retain(|operator| {
+            !matches!(
+                operator.name.as_str(),
+                "abs" | "clamp" | "held" | "lookup" | "random" | "sin"
+            )
+        });
+        let text = |live: serde_json::Value, actions: serde_json::Value| Item {
+            links: Default::default(),
+            mark: false,
+            marks: Vec::new(),
+            actions: serde_json::from_value(actions).unwrap(),
+            live: serde_json::from_value(live).unwrap(),
+            id: id("note"),
+            title: None,
+            caption: None,
+            content: Content::Text { text: "a".into() },
+        };
+        let shown = json!({"shown": {"held": "Space"}});
+        let document = Call::new(
+            Some(id("s1")),
+            Request::BoardApply {
+                clocks: serde_json::from_value(json!({"tick": {"cues": [
+                    {"every": 1, "do": [{"set": {"x": {"sin": {"value": "x"}}}}]}
+                ]}}))
+                .unwrap(),
+                tracks: Vec::new(),
+                transitions: Vec::new(),
+                keys: serde_json::from_value(
+                    json!({"R": [{"set": {"x": {"random": [{"value": "x"}]}}}]}),
+                )
+                .unwrap(),
+                when: serde_json::from_value(json!([
+                    {"changes": "x", "do": [{"set": {"x": {"clamp": [{"value": "x"}, 0, 1]}}}]}
+                ]))
+                .unwrap(),
+                board: id("game"),
+                title: None,
+                items: vec![text(
+                    json!({"title": {"lookup": [{"value": "x"}, "a", "b"]}}),
+                    json!([{"set": {"x": {"abs": {"add": [{"value": "x"}, 1]}}}}]),
+                )],
+                layout: Some(
+                    serde_json::from_value(json!({"column": [{"item": "note", "live": shown}]}))
+                        .unwrap(),
+                ),
+                state: serde_json::from_value::<State>(json!({"x": 0})).unwrap(),
+                show: false,
+                reset_state: false,
+                transient: false,
+            },
+        );
+        let put = Call::new(
+            Some(id("s1")),
+            Request::ItemPut {
+                board: id("game"),
+                item: text(json!({"shown": {"held": "Space"}}), json!([])),
+                transient: false,
+            },
+        );
+        let unread = Failure::new(Code::BadRequest, "unknown variant `held`", "h");
+
+        let whole = lacking_from("lacks-operators", &before, &document, &unread).unwrap();
+        let one = lacking_from("lacks-held", &before, &put, &unread).unwrap();
+        let now = describe::description();
+
+        assert_eq!(
+            (whole.code, one.code),
+            (Code::OlderCanvas, Code::OlderCanvas)
+        );
+        assert!(
+            whole.message.contains(
+                "lacks what this call uses: the operator `abs`, the operator `lookup`, the operator `held`, the \
+                 operator `random`, the operator `clamp`, the operator `sin`; it answered: unknown variant `held`"
+            ),
+            "{}",
+            whole.message
+        );
+        assert!(
+            one.message
+                .contains("lacks what this call uses: the operator `held`; it answered"),
+            "{}",
+            one.message
+        );
+        assert_eq!(
+            (
+                lacking_from("has-operators", &now, &document, &unread),
+                lacking_from("has-held", &now, &put, &unread)
+            ),
+            (None, None),
+            "the canvas of this build has them, and its refusal stands"
         );
     }
 

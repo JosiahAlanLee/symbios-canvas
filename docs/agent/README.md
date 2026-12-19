@@ -128,7 +128,7 @@ you gave, so say it again when the work takes longer or moves on, and say it aft
 | [code.md](code.md) | showing code, diffs and words in colour |
 | [drawings.md](drawings.md) | drawing shapes and diagrams, and charts |
 | [3d.md](3d.md) | 3D views: models, solids, lights and cameras, and the Symbios family's avatars, plants, terrain and more |
-| [time.md](time.md) | clocks, tracks and transitions, snapshots at a moment, and an animation exported as a video |
+| [time.md](time.md) | clocks, tracks and transitions, snapshots at a moment, an animation exported as a video, and a board that plays by itself while the person holds keys down |
 | [sound.md](sound.md) | sounds, tones, the metronome, chimes and synth patches |
 | [guitar.md](guitar.md) | the guitar boards: chords, scales, the circle of fifths, songs, the metronome and the quiz |
 | [slides.md](slides.md) | decks of slides from Markdown, and a deck exported as PNGs and a PDF |

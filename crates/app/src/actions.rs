@@ -208,6 +208,7 @@ pub fn perform(
                                 &|name| values.get(name),
                                 &|clock| boards.clock_now(session, board, clock, acts_at),
                                 &|item| Some(boards.sounds.sounding(session, board, item)),
+                                &|key| boards.key_held(session, board, key),
                             );
                             if computed.is_none() {
                                 debug!(
@@ -346,6 +347,7 @@ pub fn perform(
                             &|name| values.get(name),
                             &|clock| boards.clock_now(session, board, clock, acts_at),
                             &|item| Some(boards.sounds.sounding(session, board, item)),
+                            &|key| boards.key_held(session, board, key),
                         );
                         match computed {
                             Some(StateValue::Number(beats)) if check_beats("seek", beats).is_ok() => Some(beats),

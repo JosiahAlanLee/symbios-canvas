@@ -598,9 +598,50 @@ Choices made while building #81, Claude's, each told to the owner with the chang
   left in memory alone does not keep its content past the hour; `canvas content get` killed mid-read leaves its
   `.part` file.
 
+A difficult wish, tried on the canvas (#98), the owner's in the chat the same day: a board with a simple 3D
+first-person shooter, and whatever the command line or the canvas needs for it added as general blocks, of use to
+many boards, not made for the demo. Choices made while building for it, Claude's, told to the owner in the chat
+before the building began:
+
+- **The game runs in the board,** a clock's cue as its tick and expressions as its rules, not in a helper ("How fast
+  each thing reacts"): a helper's `state_set` on every frame would stutter when the machine is busy and write the
+  state to disk each time.
+- **Two blocks were missing, and both are general.** The operators that had waited for a use (#85): `abs`, `floor`,
+  `round`, `sqrt`, `min`, `max`, `clamp`, `sin`, `cos`, `atan2`, `lookup`, `len` and `random`. And held keys (#97):
+  until then a board heard a key go down and never how long it stayed down.
+- **`held` is an expression,** not a value of the state that the canvas would write, nor an action on a key's
+  release. Nothing of a held key is kept, so none can stay down across a restart, and every place that takes an
+  expression reads it. It counts where a key of `keys` would run and nowhere else, a picture included.
+- **`random` is a function of its numbers,** a hash, so an expression stays what the board's state makes it, a
+  moment of a snapshot draws what the board draws, and no action draws anything. A board gives it a number that
+  changes.
+- **A function of one takes no list,** as `not` does, and angles are in degrees, as a node's `turn` and a camera's
+  `yaw` are, with `sin` and `cos` exact at the multiples of 90.
+- **Expressions get no loop, no variable and nothing a board can define.** A board with many things alike is a
+  document a script writes; the game's holds about 2,000 expression nodes of the 4,096 a board has.
+- **The canvas keeps egui's held keys true.** bevy_egui 0.43.1 tells egui nothing of a window that lost the
+  keyboard, and bevy_winit lets the keys go only a frame later, when one comes. And a key let go under another name
+  than it went down with, as 1 and "!" where Shift changed the character, or under no name at all, stayed down in
+  egui for good, which a bound key hardly showed and `held` would. The canvas follows each key by its key code, and
+  lets it go under every name it went down with.
+- **The stand-in holds a key** with `hold` on a `key` step, kept down on its page of the board until a step lets it
+  go, so that a board that plays by itself is tested without a window.
+- **Aiming is the pointer on a view that the keys turn.** A pointer the view captures, to turn with the mouse, would
+  be a new mode of a 3D view that takes the pointer from the person's desktop: it waits for the owner's word, below.
+- **After the critic,** who read the held keys: a key is followed by its key code, not by the place bevy_egui gives
+  it, which several keys share and some lack, and nothing is let go before the key is, so that a held key stays one
+  press when Shift is tapped; Escape in the full view is the canvas's for `held` as for a binding; `held` refuses
+  the modifier keys, which never reach a board as keys; the stand-in refuses to press a key it holds down, and holds
+  a key by the name a board gives it. Left as they are: a key that is down as its board comes to the front counts
+  for it from then on, as the rule is about the key and the board, not about the press; two keys under one name,
+  as Enter and the number pad's, are one key to egui, so that letting one go lets the name go; a modifier as a held
+  key, as Shift to run, waits for a use; and the command line does not tell an older canvas's refusal of a
+  stand-in's `hold` apart.
+
 ## Open decisions (the owner's)
 
-None open (2026-12-19).
+- **A 3D view that captures the pointer** (mouse look), asked in the chat on 2026-12-19 with #98. Recommended: play
+  the board with the pointer as the sight first, and decide then.
 
 ## Not planned, noted
 

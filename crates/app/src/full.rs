@@ -278,6 +278,8 @@ pub fn page(
     controls: &mut Controls<'_>,
 ) {
     let widget_has_keyboard = ui.ctx().memory(|memory| memory.focused()).is_some();
+    // First, so that every expression of the pass reads the same keys (canvas #97).
+    controls.hold_keys(ui.ctx(), !widget_has_keyboard);
     shown.on_board(page.session, page.board);
     let whole = ui.max_rect();
     ui.painter()

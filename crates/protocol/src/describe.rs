@@ -406,6 +406,74 @@ pub fn operator_fields() -> Vec<FieldInfo> {
             "a sound item of the board, by its id: true while it plays, from the frame it starts to the frame it ends \
              or is stopped, false while it is quiet and on a board that may not sound yet; not in a clock's `tempo`",
         ),
+        op(
+            "abs",
+            "expression",
+            "a number, not in a list: it without its sign",
+        ),
+        op(
+            "floor",
+            "expression",
+            "a number, not in a list: the whole number at or below it",
+        ),
+        op(
+            "round",
+            "expression",
+            "a number, not in a list: the whole number nearest it, a half going away from 0",
+        ),
+        op(
+            "sqrt",
+            "expression",
+            "a number, not in a list: its square root; 0 for a number below 0",
+        ),
+        op(
+            "sin",
+            "expression",
+            "a number, not in a list, an angle in degrees: its sine, exactly 0, 1 or -1 at a multiple of 90",
+        ),
+        op(
+            "cos",
+            "expression",
+            "a number, not in a list, an angle in degrees: its cosine, exactly 0, 1 or -1 at a multiple of 90",
+        ),
+        op(
+            "atan2",
+            "expression[]",
+            "two numbers, `[y, x]`: the angle of that point in degrees, from -180 to 180, counted from the x axis \
+             toward the y axis; 0 for `[0, 0]`",
+        ),
+        op("min", "expression[]", "two or more numbers: the least"),
+        op("max", "expression[]", "two or more numbers: the greatest"),
+        op(
+            "clamp",
+            "expression[]",
+            "three numbers: the first held from the second up to the third",
+        ),
+        op(
+            "lookup",
+            "expression[]",
+            "a number, then one or more of one type: the one at that place among them, counted from 0, the number's \
+             whole part held to the first and the last; only that one is worked out",
+        ),
+        op(
+            "len",
+            "expression",
+            "text, not in a list: how many characters it holds",
+        ),
+        op(
+            "random",
+            "expression[]",
+            "one or more numbers: a number from 0 up to 1 that follows from them alone, the same for the same \
+             numbers and unrelated for others; give it a number that changes, a count a `step` adds to or a clock's \
+             position, to draw another",
+        ),
+        op(
+            "held",
+            "string",
+            "a key, named as `keys` names one, without `Ctrl+` or `Shift+`: true while the person holds it down, \
+             the board is in front and no widget has the keyboard, false elsewhere and in a picture; not in a \
+             clock's `tempo`",
+        ),
     ]
 }
 
@@ -705,6 +773,14 @@ pub fn step_fields() -> Vec<FieldInfo> {
             "boolean",
             false,
             "with `key` or `drag`: whether Shift is held, with which a drag pans a scene's camera",
+        ),
+        field(
+            "hold",
+            "boolean",
+            false,
+            "with `key`, without `ctrl` or `shift`: `true` presses the key and keeps it down on the stand-in's page \
+             of the board, where a `held` of the board reads it, through the steps after it and after the call, \
+             until a step lets it go with `false`",
         ),
         field(
             "scroll",
@@ -3680,6 +3756,7 @@ mod tests {
             json!({"drag": "a", "from": [0, 0], "to": [1, 1]}),
             json!({"type": "words"}),
             json!({"key": "Enter", "ctrl": true, "shift": true}),
+            json!({"key": "W", "hold": true}),
             json!({"scroll": "feed", "by": [0, 400]}),
             json!({"note": "Less shine here.", "on": "photo", "at": [0.5, 0.25]}),
             json!({"rate": "not_helpful"}),
@@ -4319,7 +4396,27 @@ mod tests {
             json!({"format": ["{} of {}", 1, 2]}),
             json!({"clock": "song"}),
             json!({"playing": "song"}),
+            json!({"sounding": "chime"}),
+            json!({"abs": -1}),
+            json!({"floor": 1.5}),
+            json!({"round": 1.5}),
+            json!({"sqrt": 4}),
+            json!({"sin": 30}),
+            json!({"cos": 60}),
+            json!({"atan2": [1, 1]}),
+            json!({"min": [1, 2]}),
+            json!({"max": [1, 2]}),
+            json!({"clamp": [5, 0, 1]}),
+            json!({"lookup": [1, "a", "b"]}),
+            json!({"len": "words"}),
+            json!({"random": [1]}),
+            json!({"held": "W"}),
         ];
+        assert_eq!(
+            operators.len(),
+            samples.len(),
+            "every operator has a sample"
+        );
         for (field, sample) in operators.iter().zip(&samples) {
             assert!(
                 is_of(&sample[&field.name], &field.r#type),

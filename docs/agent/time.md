@@ -56,3 +56,62 @@ minute that loops every 8:
 `canvas snapshot plan --at flight=0 --at flight=2 --at flight=4 --at flight=6 --out flight.png` then shows four places
 on the path, side by side, and each animated model posed at its moment. A model is picked as it stands at rest, so a
 click on a part its animation has carried away picks where the part stood.
+
+## A board that plays by itself
+
+A board can move by its own rules while the person holds keys down, with you away: a marker steered with the arrows,
+a walk through a 3D view, a small game. Your turn is far too slow for it, and a helper's `state set` round the socket
+on every frame would stutter and write to disk each time ([helpers.md](helpers.md)). The board does it itself, with
+three blocks:
+
+- **A tick.** A clock's cue with `every` runs its actions each time the clock passes that many beats, down to 1/64 of
+  a beat: at a tempo of 60 that is 64 times a second, and at 150 it is 160. Each tick is one list of at most 32
+  actions, and with the `when`s it sets off at most 256. Work out how much time passed from the clock's own position,
+  and move by speed times that, so that the pace is the same on a slow machine, where one frame runs several ticks,
+  or passes some over when it comes very late: `"dt": {"clamp": [{"sub": [{"clock": "tick"}, {"value": "last"}]}, 0,
+  0.1]}` beside `"last": {"clock": "tick"}` in one `set`, as every expression of a `set` reads the values as they
+  were before it.
+- **Held keys.** `{"held": "ArrowLeft"}` is `true` while the person holds that key down, the board is in front and no
+  field has the keyboard, with Shift down or not; it is `false` in a picture. Name a key as `keys` does, alone:
+  `canvas kinds key_names` lists them, and Tab, F5, F6 and the modifier keys, Shift, Ctrl and Alt, are not yours. A
+  key you also bind in `keys` runs its actions once as it goes down. A held key alone does not keep a board moving:
+  the desktop repeats only the key pressed last, often about 25 times a second. The tick's clock does, so give the
+  person a key that starts it, and pause it when there is nothing to move, which lets the canvas rest.
+- **Arithmetic.** Beside `add`, `sub`, `mul`, `div`, `mod`, `choose` and `format`, an expression has `abs`, `floor`,
+  `round`, `sqrt`, `min`, `max` and `clamp`; `sin`, `cos` and `atan2` in degrees; `lookup`, the one at a place in a
+  list, for a table; `len`, a text's length; and `random`. `canvas kinds operators` says what each takes.
+  `{"random": [{"value": "rolls"}]}` gives a number from 0 up to 1 that follows from its numbers alone, so an
+  expression stays what the board's values make it: for another number give it one that changes, a count that a
+  `step` adds to, and more numbers, such as an id, for several at once. An expression has no loop and no variable: put
+  a part that several expressions need into a value with a `set` first, and write a document with many alike, one for
+  each thing that moves, with a script.
+
+A dot the arrows move at 3 units a second between -5 and 5, once Enter has started the tick:
+
+```json
+{
+  "title": "Walk",
+  "state": {"x": 0, "last": 0, "dt": 0},
+  "clocks": {"tick": {"tempo": 60, "cues": [{"every": 0.015625, "do": [
+    {"set": {"dt": {"clamp": [{"sub": [{"clock": "tick"}, {"value": "last"}]}, 0, 0.1]}, "last": {"clock": "tick"}}},
+    {"set": {"x": {"clamp": [{"add": [{"value": "x"}, {"mul": [{"value": "dt"}, 3, {"sub": [
+      {"choose": [{"held": "ArrowRight"}, 1, 0]}, {"choose": [{"held": "ArrowLeft"}, 1, 0]}]}]}]}, -5, 5]}}}
+  ]}]}},
+  "keys": {"Enter": [{"clock": "tick", "transport": "toggle"}]},
+  "items": [{"id": "where", "content": {"kind": "text", "text": ""},
+             "live": {"text": {"format": ["x is {}", {"round": {"value": "x"}}]}}}]
+}
+```
+
+The values a tick sets are the board's state: `canvas state get` reads them, a `when` on one runs as it changes, and
+they are written to disk a few times a second at most. What moves on the page names them: a live property, a
+drawing's track, or in a 3D view the camera's and a node's numbers ([3d.md](3d.md)), where a camera that names its
+`yaw` and `target` with `"distance": 0.001` and `"orbit": false` is a view through the eyes of whoever stands at the
+target, a click runs the `do` of the node it hits, and a node's `turn` of `{"atan2": [dx, dz]}` faces it toward a
+point that far away along x and z.
+
+You cannot press the person's keys, and a picture holds none. To try such a board, start a canvas of your own for
+tests, beside the person's, and send it `stand_in` steps over its socket: `{"key": "ArrowRight", "hold": true}` keeps
+a key down on the stand-in's page of the board until `{"key": "ArrowRight", "hold": false}`, and `canvas state get`
+between the two shows what the tick made of it ([../protocol.md](../protocol.md), "stand_in" and "Held keys"). How it
+feels is the person's to say: ask them to play it.

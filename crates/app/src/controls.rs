@@ -117,6 +117,9 @@ pub struct Controls<'v> {
     /// Whether the page is drawn in the full view (canvas #52), where Escape is the canvas's, which leaves it, and so
     /// runs no binding of the board.
     full: bool,
+    /// The keys held down as the pass began, by their names, which a `held` reads (canvas #97): none on a page that
+    /// takes no keys ([`Controls::hold_keys`]).
+    held: Vec<String>,
     /// The lists of actions set off in the pass, in order: items' `do` and keys'.
     runs: Vec<Run>,
     /// Where each control was drawn in the pass, by its item's id, and each other item with a `do`: an image's own
@@ -345,6 +348,9 @@ pub struct Drawn {
     pub pressed: Vec<Press>,
     /// The lists of actions set off, in order: items' `do` and keys'.
     pub runs: Vec<Run>,
+    /// The keys held down as the pass began, by their names, as its expressions read them (canvas #97): the board
+    /// keeps them for the actions that run before its next pass ([`crate::boards::Boards::hold_keys`]).
+    pub held: Vec<String>,
     /// Where each was drawn, by its item's id, and each other item with a `do`, which a click reaches as a control:
     /// for an image, the image as it is drawn, without its title and caption, so that the stand-in's spot of it is a
     /// spot of the image.
@@ -408,6 +414,7 @@ impl<'v> Controls<'v> {
             pressed: Vec::new(),
             keys: None,
             full: false,
+            held: Vec::new(),
             runs: Vec::new(),
             places: HashMap::new(),
             items: HashMap::new(),
@@ -721,6 +728,7 @@ impl<'v> Controls<'v> {
             changed: self.changed,
             pressed: self.pressed,
             runs: self.runs,
+            held: self.held,
             places: self.places,
             items: self.items,
             links: self.links,
@@ -884,6 +892,7 @@ impl<'v> Controls<'v> {
             &|name| self.value(name),
             &|clock| self.clocks.get(clock).map(|shown| shown.now),
             &|item| Some(self.sounding.contains(item)),
+            &|key| self.held.iter().any(|held| held == key),
         )
     }
 
@@ -1671,6 +1680,38 @@ impl<'v> Controls<'v> {
             }
             self.picked = Some(spot);
         }
+    }
+
+    /// Takes the keys held down as the pass begins, which a `held` of the page then reads (canvas #97), where a key
+    /// the board binds would run ([`Controls::press_keys`]): the controls are live and take keys, so not while the
+    /// person picks a spot or a menu is open, and `free` says that no widget has the keyboard. A key counts as held
+    /// with Shift down or not, and none does while Ctrl or Alt is, which make the canvas's and the desktop's own keys
+    /// of it; nor does Escape in the full view, which the canvas takes to leave it. egui lets go of every key as its
+    /// window loses the keyboard. The page's own caller asks first, before it
+    /// draws anything ([`crate::ui::page`]).
+    pub fn hold_keys(&mut self, ctx: &egui::Context, free: bool) {
+        self.held.clear();
+        if !self.live || self.keys.is_none() || !free {
+            return;
+        }
+        ctx.input(|input| {
+            let modifiers = input.modifiers;
+            if modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd {
+                return;
+            }
+            // Escape in the full view is the canvas's, which leaves the view with it, as for a binding
+            // ([`Controls::press_keys`]).
+            let full = self.full;
+            self.held.extend(
+                input
+                    .keys_down
+                    .iter()
+                    .filter(|key| !(full && **key == egui::Key::Escape))
+                    .map(|key| format!("{key:?}")),
+            );
+        });
+        // In one order whatever the set's, so that a pass that changes nothing gives what the last one gave.
+        self.held.sort_unstable();
     }
 
     /// Takes the keys the board binds that were pressed in the pass, in the order they were pressed, each with Ctrl
@@ -2708,6 +2749,113 @@ mod tests {
             names,
             symbios_canvas_protocol::action::KEY_NAMES,
             "the protocol's key names follow the egui this build has"
+        );
+    }
+
+    #[test]
+    fn a_held_reads_the_keys_down_as_the_pass_began_where_the_boards_keys_would_run() {
+        let values = State::new();
+        let keys = Keys::default();
+        let ctx = egui::Context::default();
+        let key = |key: egui::Key, pressed: bool| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // One pass of a page with `events`: the keys its controls hold, and what a `held` of W gives in it.
+        let pass = |events: Vec<egui::Event>, controls: Controls<'_>, free: bool| {
+            let mut controls = controls;
+            let raw = egui::RawInput {
+                events,
+                ..egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| controls.hold_keys(ui.ctx(), free));
+            output.textures_delta.clear();
+            let w: Expression = serde_json::from_value(serde_json::json!({"held": "W"})).unwrap();
+            let gives = controls.eval(&w).map(Cow::into_owned);
+            (controls.finish().held, gives)
+        };
+        let page = || Controls::live(&values, egui::Id::new("held")).with_keys(&keys);
+        let (yes, no) = (Some(StateValue::Bool(true)), Some(StateValue::Bool(false)));
+        assert_eq!(pass(Vec::new(), page(), true), (vec![], no.clone()));
+        // Down, and held in every pass until it comes up, in one order.
+        assert_eq!(
+            pass(
+                vec![key(egui::Key::W, true), key(egui::Key::ArrowLeft, true)],
+                page(),
+                true
+            ),
+            (vec!["ArrowLeft".to_owned(), "W".to_owned()], yes.clone())
+        );
+        assert_eq!(pass(Vec::new(), page(), true).1, yes);
+        // A key counts with Shift down or not.
+        let shift = egui::Modifiers {
+            shift: true,
+            ..egui::Modifiers::NONE
+        };
+        assert_eq!(
+            pass(vec![egui::Event::ModifiersChanged(shift)], page(), true).1,
+            yes
+        );
+        // None is held while Ctrl or Alt is down, which make other keys of it.
+        for other in [
+            egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..egui::Modifiers::NONE
+            },
+            egui::Modifiers {
+                alt: true,
+                ..egui::Modifiers::NONE
+            },
+        ] {
+            assert_eq!(
+                pass(vec![egui::Event::ModifiersChanged(other)], page(), true),
+                (vec![], no.clone()),
+                "{other:?}"
+            );
+        }
+        let plain = egui::Event::ModifiersChanged(egui::Modifiers::NONE);
+        assert_eq!(pass(vec![plain], page(), true).1, yes);
+        // Nor where the board's keys do not run: a widget has the keyboard, the page takes no keys, as while a menu
+        // is open, or it is a picture's.
+        assert_eq!(pass(Vec::new(), page(), false), (vec![], no.clone()));
+        assert_eq!(
+            pass(
+                Vec::new(),
+                Controls::live(&values, egui::Id::new("held")),
+                true
+            ),
+            (vec![], no.clone())
+        );
+        assert_eq!(
+            pass(Vec::new(), Controls::still(&values).with_keys(&keys), true),
+            (vec![], no.clone())
+        );
+        // Let go, it is held no more; the other key still is.
+        assert_eq!(
+            pass(vec![key(egui::Key::W, false)], page(), true),
+            (vec!["ArrowLeft".to_owned()], no.clone())
+        );
+        // Escape is a key as any other, but in the full view, where the canvas takes it to leave the view.
+        assert_eq!(
+            pass(vec![key(egui::Key::Escape, true)], page(), true).0,
+            ["ArrowLeft", "Escape"]
+        );
+        assert_eq!(
+            pass(Vec::new(), page().in_full_view(true), true).0,
+            ["ArrowLeft"]
+        );
+        assert_eq!(
+            pass(vec![key(egui::Key::Escape, false)], page(), true).0,
+            ["ArrowLeft"]
+        );
+        // The window that lost the keyboard lets go of every key (`egui_hears_the_focus_go`).
+        assert_eq!(
+            pass(vec![egui::Event::WindowFocused(false)], page(), true),
+            (vec![], no)
         );
     }
 

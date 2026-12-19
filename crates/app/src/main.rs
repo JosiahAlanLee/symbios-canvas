@@ -57,6 +57,7 @@ use std::time::{Duration, Instant};
 
 use bevy::app::{PluginsState, TaskPoolPlugin, TerminalCtrlCHandlerPlugin};
 use bevy::asset::{AssetMetaCheck, AssetPlugin};
+use bevy::input::keyboard::KeyboardInput;
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
@@ -313,6 +314,9 @@ fn with_window(
     )
     // egui's clock read as the frame's input reaches it, so that a press after a rest is a click (canvas #92).
     .add_plugins(clock_for_egui)
+    // egui's held keys kept those the person holds: none stays down that was let go while another window had the
+    // keyboard, or under another name than it went down with (canvas #97).
+    .add_plugins(held_keys_for_egui)
     .add_systems(EguiPrimaryContextPass, ui::draw)
     .add_plugins((
         window_state::plugin,
@@ -525,6 +529,96 @@ fn clock_for_egui(app: &mut App) {
     );
 }
 
+/// Keeps the keys egui holds down in the window's context those the person holds (canvas #97), which a board's
+/// `held` reads. egui holds a key down by its name, from a press of that name to a release of it, and two things
+/// would leave one down that the person let go:
+///
+/// - The window loses the keyboard with a key down. bevy_winit lets every key go itself then, but a frame later,
+///   when one comes, and not at all where the keyboard goes and comes back between two frames; and bevy_egui tells
+///   egui nothing of the focus. So egui is told here, in the frame the keyboard goes, and lets go of every key and
+///   modifier at once.
+/// - A key is let go under another name than it went down with. bevy_egui names a key by the character it makes, so
+///   that one key has two names where Shift or AltGr makes another character of it, as `Num1` and `Exclamationmark`,
+///   and for some characters it has no name, and passes no release on. So each key is followed here by its place on
+///   the keyboard, its key code, with the names it went down with, a repeat under another name adding one. As it is
+///   let go, a release of each of those names that its own release does not carry goes into the frame's input,
+///   unless another key still holds that name down.
+///
+/// Until a key is let go nothing is added, so that a key held down stays one press to egui, whatever Shift does
+/// meanwhile.
+fn egui_holds_the_keys_the_person_holds(
+    mut down: Local<std::collections::HashMap<KeyCode, Vec<bevy_egui::egui::Key>>>,
+    mut keys: MessageReader<KeyboardInput>,
+    mut focus: MessageReader<WindowFocused>,
+    modifiers: Res<bevy_egui::input::ModifierKeysState>,
+    mut inputs: Query<&mut EguiInput, With<PrimaryEguiContext>>,
+) {
+    use bevy_egui::egui;
+    use bevy_egui::helpers::{bevy_to_egui_key, bevy_to_egui_physical_key};
+
+    // The names to let go, of the keys let go in this frame.
+    let mut let_go: Vec<egui::Key> = Vec::new();
+    for key in keys.read() {
+        // The name bevy_egui gave egui for it, when it gave one.
+        let named =
+            bevy_to_egui_key(&key.logical_key).or_else(|| bevy_to_egui_physical_key(&key.key_code));
+        if key.state.is_pressed() {
+            if let Some(named) = named {
+                let names = down.entry(key.key_code).or_default();
+                if !names.contains(&named) {
+                    names.push(named);
+                }
+            }
+        } else if let Some(names) = down.remove(&key.key_code) {
+            for name in names {
+                if Some(name) != named && !let_go.contains(&name) {
+                    let_go.push(name);
+                }
+            }
+        }
+    }
+    // Every one is read, so that none is left for the next frame.
+    let left = focus.read().filter(|event| !event.focused).count() > 0;
+    if left {
+        // egui lets go of every key, and those bevy_winit lets go a frame later find none.
+        down.clear();
+    } else {
+        let_go.retain(|name| !down.values().any(|names| names.contains(name)));
+    }
+    if !left && let_go.is_empty() {
+        // The input is left as it is, and not marked as changed.
+        return;
+    }
+    for mut input in &mut inputs {
+        if left {
+            input.events.push(egui::Event::WindowFocused(false));
+            continue;
+        }
+        let modifiers = modifiers.to_egui_modifiers();
+        input
+            .events
+            .extend(let_go.iter().map(|name| egui::Event::Key {
+                key: *name,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            }));
+    }
+}
+
+/// Keeps the keys egui holds down in the window's context those the person holds
+/// ([`egui_holds_the_keys_the_person_holds`]) in `PreUpdate`, after bevy_egui has written the frame's input and
+/// before egui runs on it.
+fn held_keys_for_egui(app: &mut App) {
+    app.add_systems(
+        PreUpdate,
+        egui_holds_the_keys_the_person_holds
+            .after(EguiPreUpdateSet::ProcessInput)
+            .before(EguiPreUpdateSet::BeginPass),
+    );
+}
+
 /// The camera the canvas's panels are drawn through. It draws only egui, which draws one sample a pixel whatever the
 /// camera's multisampling, so it has none: a texture of four samples a pixel would only be cleared and resolved, and,
 /// while pictures are taken and the camera draws only every so often, made again each time (canvas #91).
@@ -559,6 +653,8 @@ fn say_frames(mut exits: MessageReader<AppExit>, frames: Res<Frames>) {
 
 #[cfg(test)]
 mod tests {
+    use bevy::input::keyboard::Key as Logical;
+
     use super::*;
 
     #[test]
@@ -716,5 +812,218 @@ mod tests {
         assert!(clicked(true));
         // Without the canvas's clock egui takes the press as held for the whole rest, and no click.
         assert!(!clicked(false));
+    }
+
+    /// One frame of the window, in which the `events` reach egui through bevy_egui, and the window loses the keyboard
+    /// when `leaves`: the keys egui holds down after it, in the order of their names.
+    fn keys_after(
+        (app, context, ctx, _): &mut (App, Entity, bevy_egui::egui::Context, Instant),
+        events: Vec<bevy_egui::egui::Event>,
+        leaves: bool,
+    ) -> Vec<bevy_egui::egui::Key> {
+        use bevy_egui::input::EguiInputEvent;
+
+        for event in events {
+            app.world_mut().write_message(EguiInputEvent {
+                context: *context,
+                event,
+            });
+        }
+        if leaves {
+            app.world_mut().write_message(WindowFocused {
+                window: *context,
+                focused: false,
+            });
+        }
+        app.update();
+        let input = app
+            .world_mut()
+            .get_mut::<EguiInput>(*context)
+            .unwrap()
+            .take();
+        let mut output = ctx.run_ui(input, |_| {});
+        output.textures_delta.clear();
+        let mut down: Vec<bevy_egui::egui::Key> =
+            ctx.input(|input| input.keys_down.iter().copied().collect());
+        // By their names, in one order whatever the set's.
+        down.sort_by_key(|key| format!("{key:?}"));
+        down
+    }
+
+    /// A key event as bevy_egui writes one: the key by the character it makes, and where it is on the keyboard.
+    fn key_event(
+        key: bevy_egui::egui::Key,
+        place: Option<bevy_egui::egui::Key>,
+        pressed: bool,
+    ) -> bevy_egui::egui::Event {
+        bevy_egui::egui::Event::Key {
+            key,
+            physical_key: place,
+            pressed,
+            repeat: false,
+            modifiers: bevy_egui::egui::Modifiers::NONE,
+        }
+    }
+
+    /// The window's egui context as [`clock_app`] has it, in an app that hears of the keyboard's keys and of the
+    /// window's focus, and, when `keeps`, keeps egui's held keys those the person holds ([`held_keys_for_egui`]).
+    fn keys_app(keeps: bool) -> (App, Entity, bevy_egui::egui::Context, Instant) {
+        let mut app = clock_app(true);
+        app.0
+            .add_message::<WindowFocused>()
+            .add_message::<KeyboardInput>();
+        if keeps {
+            app.0.add_plugins(held_keys_for_egui);
+        }
+        app
+    }
+
+    /// One frame of the window in which the keyboard's `keys` reach it, each its key code, the key by the character
+    /// it makes, and whether it went down, and in which the window loses the keyboard when `leaves`: the keys egui
+    /// holds down after it ([`keys_after`]). Each reaches egui as bevy_egui passes it on: under the name of its
+    /// character, or of its place where the character has none, and not at all where neither has one.
+    fn keyboard_after(
+        app: &mut (App, Entity, bevy_egui::egui::Context, Instant),
+        keys: &[(KeyCode, Logical, bool)],
+        leaves: bool,
+    ) -> Vec<bevy_egui::egui::Key> {
+        use bevy::input::ButtonState;
+        use bevy_egui::helpers::{bevy_to_egui_key, bevy_to_egui_physical_key};
+
+        let mut events = Vec::new();
+        for (code, logical, pressed) in keys {
+            let place = bevy_to_egui_physical_key(code);
+            if let Some(key) = bevy_to_egui_key(logical).or(place) {
+                events.push(key_event(key, place, *pressed));
+            }
+            let window = app.1;
+            app.0.world_mut().write_message(KeyboardInput {
+                key_code: *code,
+                logical_key: logical.clone(),
+                state: if *pressed {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                },
+                text: None,
+                repeat: false,
+                window,
+            });
+        }
+        keys_after(app, events, leaves)
+    }
+
+    /// The key that makes the character `makes`.
+    fn makes(makes: &str) -> Logical {
+        Logical::Character(makes.into())
+    }
+
+    #[test]
+    fn a_key_held_as_the_window_loses_the_keyboard_is_let_go_in_egui() {
+        use bevy_egui::egui::Key;
+
+        let w = |pressed: bool| (KeyCode::KeyW, makes("w"), pressed);
+        let held = |keeps: bool| {
+            let mut app = keys_app(keeps);
+            assert_eq!(keyboard_after(&mut app, &[w(true)], false), [Key::W]);
+            assert_eq!(keyboard_after(&mut app, &[], false), [Key::W], "held");
+            // The window loses the keyboard with the key down.
+            let after = keyboard_after(&mut app, &[], true);
+            // bevy_winit lets the key go a frame later, which finds nothing to let go; back in the window, a key
+            // pressed is held as any is.
+            assert_eq!(keyboard_after(&mut app, &[w(false)], false), []);
+            assert_eq!(keyboard_after(&mut app, &[w(true)], false), [Key::W]);
+            assert_eq!(keyboard_after(&mut app, &[w(false)], false), []);
+            after
+        };
+        assert_eq!(held(true), []);
+        // Without it egui holds the key down until bevy_winit's release, a frame later, when one comes.
+        assert_eq!(held(false), [Key::W]);
+    }
+
+    #[test]
+    fn a_key_let_go_under_another_name_than_it_went_down_with_is_let_go_in_egui_under_each_of_its_names()
+     {
+        use bevy_egui::egui::Key;
+
+        // The key of 1, which makes "!" with Shift; the key of 2 beside it; the 1 and the 4 of the number pad, the
+        // 4 an arrow while NumLock is off; and the key of the quote, whose character with Shift, the double quote,
+        // egui has no name for, nor bevy_egui one for its place.
+        let one = |pressed: bool| (KeyCode::Digit1, makes("1"), pressed);
+        let bang = |pressed: bool| (KeyCode::Digit1, makes("!"), pressed);
+        let two = |pressed: bool| (KeyCode::Digit2, makes("2"), pressed);
+        let four = |pressed: bool| (KeyCode::Digit4, makes("4"), pressed);
+        let pad_one = |pressed: bool| (KeyCode::Numpad1, makes("1"), pressed);
+        let pad_left = |pressed: bool| (KeyCode::Numpad4, Logical::ArrowLeft, pressed);
+        let quote = |pressed: bool| (KeyCode::Quote, makes("'"), pressed);
+        let double_quote = |pressed: bool| (KeyCode::Quote, makes("\""), pressed);
+        let held = |keeps: bool| {
+            let mut app = keys_app(keeps);
+            let mut frame =
+                |keys: &[(KeyCode, Logical, bool)]| keyboard_after(&mut app, keys, false);
+            vec![
+                // Pressed without Shift, and let go with it; the key beside it is held on.
+                frame(&[one(true), two(true)]),
+                frame(&[bang(false)]),
+                frame(&[two(false)]),
+                // Pressed with Shift, and let go without it.
+                frame(&[bang(true)]),
+                frame(&[one(false)]),
+                // Held while Shift goes down and comes up: its repeats come under the other name and then under
+                // its own again, and nothing is let go meanwhile, so that it stays one press; let go, both names go.
+                frame(&[one(true)]),
+                frame(&[bang(true)]),
+                frame(&[one(true)]),
+                frame(&[one(false)]),
+                // A key whose release has no name at all.
+                frame(&[quote(true)]),
+                frame(&[double_quote(false)]),
+                // Two keys that bevy_egui gives one place, each under its own name: one let go leaves the other.
+                frame(&[pad_left(true), four(true)]),
+                frame(&[four(false)]),
+                frame(&[pad_left(false)]),
+                // Two keys down under one name: the one let go under another name leaves it to the other.
+                frame(&[one(true), pad_one(true)]),
+                frame(&[bang(false)]),
+                frame(&[pad_one(false)]),
+                // Let go and pressed again within one frame, it is down.
+                frame(&[one(true)]),
+                frame(&[bang(false), one(true)]),
+                frame(&[one(false)]),
+            ]
+        };
+        let none: Vec<Key> = Vec::new();
+        assert_eq!(
+            held(true),
+            [
+                vec![Key::Num1, Key::Num2],
+                vec![Key::Num2],
+                none.clone(),
+                vec![Key::Exclamationmark],
+                none.clone(),
+                vec![Key::Num1],
+                vec![Key::Exclamationmark, Key::Num1],
+                vec![Key::Exclamationmark, Key::Num1],
+                none.clone(),
+                vec![Key::Quote],
+                none.clone(),
+                vec![Key::ArrowLeft, Key::Num4],
+                vec![Key::ArrowLeft],
+                none.clone(),
+                vec![Key::Num1],
+                vec![Key::Num1],
+                none.clone(),
+                vec![Key::Num1],
+                vec![Key::Num1],
+                none.clone(),
+            ]
+        );
+        // Without it egui holds a key down under each name it went down with and was not let go under.
+        let without = held(false);
+        assert_eq!(without[1], [Key::Num1, Key::Num2]);
+        assert_eq!(without[4], [Key::Exclamationmark]);
+        assert_eq!(without[8], [Key::Exclamationmark]);
+        assert_eq!(without[10], [Key::Exclamationmark, Key::Quote]);
+        assert_eq!(without[19], [Key::Quote]);
     }
 }

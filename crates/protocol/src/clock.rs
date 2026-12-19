@@ -212,6 +212,8 @@ impl Clock {
                         Some("a clock")
                     } else if !expression.sounds().is_empty() {
                         Some("a sound")
+                    } else if !expression.held_keys().is_empty() {
+                        Some("a key")
                     } else {
                         None
                     };
@@ -909,7 +911,8 @@ mod tests {
                     "a": {"tempo": "fast"},
                     "b": {"tempo": {"value": "name"}},
                     "c": {"tempo": {"value": "gone"}},
-                    "d": {"tempo": {"clock": "a"}}
+                    "d": {"tempo": {"clock": "a"}},
+                    "e": {"tempo": {"choose": [{"held": "Space"}, 120, 60]}}
                 })),
                 json!({"name": "x"})
             ),
@@ -917,7 +920,8 @@ mod tests {
                 at("clocks.a.tempo", Code::BadDocument),
                 at("clocks.b.tempo", Code::BadDocument),
                 at("clocks.c.tempo", Code::NoSuchState),
-                at("clocks.d.tempo", Code::BadDocument)
+                at("clocks.d.tempo", Code::BadDocument),
+                at("clocks.e.tempo", Code::BadDocument)
             ]
         );
     }

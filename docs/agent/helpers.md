@@ -23,8 +23,9 @@ subtitle says "... is not listening, last looked ...", with how many of the pers
 used keeps its ring: sent, never read. Read its board with its session: `canvas snapshot chords --session <its session>
 --out quiz.png`. A second quiz on the same session is refused while one runs.
 
-A helper of your own follows the same pattern. This one rolls two dice when the person presses Roll, which no board can
-do itself, as no expression draws a number at random:
+A helper of your own follows the same pattern. This one rolls two dice when the person presses Roll, and says what
+they came to. A board can draw a number by itself, with `random` ([time.md](time.md), "A board that plays by itself"),
+and a helper is for what a board cannot hold: a file to follow, a program to ask, a rule too long for expressions:
 
 ```python
 #!/usr/bin/env python3
