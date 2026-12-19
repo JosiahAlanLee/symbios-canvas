@@ -91,7 +91,7 @@ places:
 
 | Place | Reacts | What belongs there |
 | --- | --- | --- |
-| The canvas | within a frame: a clock's cue runs at most 15.5 ms after its beat while the window is shown at 60 Hz, and at most 41.5 ms while it is minimized (ten minutes at 90 beats a minute, #49) | movement, sound on the beat, a control's own change, pages, everything else a board's document describes |
+| The canvas | within a frame: a clock's cue runs at most 15.5 ms after its beat while the window is shown at 60 Hz, and at most 41.5 ms while it is minimized (ten minutes at 90 beats a minute, #49); while frames follow one another the picture follows the person's input by a few frames of the display, 2.5 to 3.5 by the frame order (#99) | movement, sound on the beat, a control's own change, pages, everything else a board's document describes |
 | A helper: a process on the CLI's side that holds a connection | within milliseconds: a press reaches a watcher's stdout in about 1.4 ms, and an apply from the command line is drawn about 40 to 50 ms after it starts (medians of 20 runs on a debug build, idle and beside a build, #47); the chord quiz's helper has its mark for an answer in the canvas 3 to 5 ms after the press (medians of 20 on a debug build, with the desktop in use, #54) | logic a board cannot hold: checking an answer, choosing the next question, following a file |
 | An agent's turn | within seconds | judgment: what to show next, an answer in words |
 
@@ -637,6 +637,52 @@ before the building began:
   as Enter and the number pad's, are one key to egui, so that letting one go lets the name go; a modifier as a held
   key, as Shift to run, waits for a use; and the command line does not tell an older canvas's refusal of a
   stand-in's `hold` apart.
+
+### The joint test of #98: the frames between input and picture (#99)
+
+The owner played the game and found a delay in walking and turning, at the press and at the release alike, with a
+smooth picture; with the window on the 60 Hz display it was markedly less than on the 30 Hz one. So the delay is
+counted in frames; how many, the comparison does not say. By the frame order, while a clock of the board in front
+runs:
+
+| Where | Frames before | Since #99 |
+| --- | --- | --- |
+| The key waits for the next frame to begin | 0.5 on average | as before |
+| A cue runs as a frame begins and read the keys the pass before had found | 1 | 0: the frame's key events are read before its cues |
+| Bevy's pipelined rendering: a frame read its input, then waited for the frame before to be rendered | 1 | 0: each frame is rendered as it is computed |
+| A rendered frame waits for the display's turn | 1 to 2, not known | 1 to 2: the shortest queue the window system grants, not known |
+| The desktop shows it | 1, not known | as before |
+
+That is 4.5 to 5.5 frames before and 2.5 to 3.5 since: two fewer by the sources of bevy_winit 0.20.1 and
+bevy_render 0.20.1, and a third where a queue of two frames becomes one. At 30 Hz a frame is 33 ms.
+
+- **Counted, not measured.** No test and no tool here sees the screen. Where the owner's driver waits for the
+  display, and what the desktop adds, was not found out.
+- **A key ahead of the pass.** The window's pass still says which keys are held, as every pass does. Before the
+  cues, the frame's key events are applied to what the last pass said: a key down is held where that pass took held
+  keys, a key up is let go, Ctrl or Alt down as the frame begins lets all go and takes none until a pass says so
+  again, as the window losing the keyboard lets all go. Where the two differ the pass is right, and the cues of one
+  frame read wrongly: where the page stops taking held keys between two passes, as a key pressed in the frame a
+  field takes the keyboard or after a menu opened, and a key let go under another name than it went down with.
+  Where a page begins to take held keys, a key counts a frame later, as before.
+- **No pipelined rendering,** in the window and in a canvas that renders without one, so that tests render as the
+  window does. Its price, measured on 2026-12-19: a call that comes while a frame is rendered waits for it. The
+  second of two calls 5 ms apart took 1.1 ms with pipelined rendering (the owner's canvas, release build) and 7.1 ms
+  without (a test window, debug build, so the build is in that figure too). Calls back to back took a frame of the
+  display each, 16.5 ms at 60 Hz, with it and without, and a call by itself 1.6 ms and 3.6 ms (release and debug).
+  And a frame is computed and rendered one after the other, so that both must fit in a frame of the display: the
+  game's frames came 33.0 ms apart on the 30 Hz display (a median, debug build); at 60 Hz it was not measured.
+- **The shortest queue to the display** is a wish (`desired_maximum_frame_latency` 1, where Bevy asks for 2): the
+  renderer holds it to what the window system allows, and makes the swapchain one image larger than it, which need
+  not be the depth of the queue. Whether the owner's driver grants two images was not found out.
+- **The figures above this section that were measured before #99** stand as they were measured: a cue's lateness
+  (#49), an apply drawn in 40 to 50 ms (#47), a picture's frames (#91). None was measured again.
+- **Not done, each waits for a use:** reading the input after the wait for the display and not before it, which
+  would take a frame more off; it needs the window system's frame callback, which winit gives only where Bevy tells
+  it of each present, and a window that is hidden gets none, so the canvas would have to keep itself running there.
+  And presenting without waiting for the display (`Mailbox`), which draws more frames than the display shows.
+- **The display's rate is the person's:** a frame of a 30 Hz display is 33 ms, so the same count of frames is twice
+  the delay it is at 60 Hz.
 
 ## Open decisions (the owner's)
 

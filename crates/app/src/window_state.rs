@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::io::{self, Write};
+use std::num::NonZero;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -64,6 +65,11 @@ impl Geometry {
                 WindowPosition::At(IVec2::new(x, y))
             }),
             focused: false,
+            // A wish for the shortest queue of frames to the display, as each frame that waits there is a frame
+            // between the person's input and the picture (canvas #99). Bevy asks for two. The renderer holds the
+            // wish to what the window system allows and makes the swapchain one image larger than it, so what it
+            // gains depends on the driver, and may be nothing.
+            desired_maximum_frame_latency: NonZero::new(1),
             ..default()
         }
     }

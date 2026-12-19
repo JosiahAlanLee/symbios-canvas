@@ -194,6 +194,7 @@ fn window(
     let mut tab_picked = None;
     let mut done = None;
     let mut held = Vec::new();
+    let mut takes_held = None;
     let mut moved = None;
     let mut spot = None;
     let mut asked = notes::Asked::default();
@@ -379,6 +380,7 @@ fn window(
             }
             let mut drawn = controls.finish();
             held = std::mem::take(&mut drawn.held);
+            takes_held = drawn.takes_held;
             // The item the pointer is over as the person pastes, which the hand-over names (canvas #81).
             if handed::pasted(ui.ctx()) {
                 handed::note_over(ui.ctx(), &drawn.items);
@@ -481,6 +483,14 @@ fn window(
         Source::Person,
         front.as_ref().map(|(session, board)| (session, board)),
         held,
+    );
+    // And where a key that goes down before the next pass counts as held at once, so that a cue reads it in the frame
+    // it goes down in (canvas #99).
+    boards.keys_ahead(
+        front
+            .as_ref()
+            .zip(takes_held)
+            .map(|((session, board), full)| (session, board, full)),
     );
     if let Some((session, board, changed, pressed, runs)) = done {
         let values = !changed.is_empty() || !runs.is_empty();

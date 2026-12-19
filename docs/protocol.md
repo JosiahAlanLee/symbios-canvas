@@ -1252,7 +1252,11 @@ key is let go as the window loses the keyboard. A key that is down as its board 
 on. Everywhere else `held` is `false`: for a board behind another, in a [snapshot](#snapshot) and in an export.
 
 A live property reads the keys as its frame began. An action reads them as the last frame of its board found them,
-whatever set it off: a clock's cue runs as a frame begins, and finds the keys of the frame before. Nothing of a held
+whatever set it off. A clock's cue runs as a frame begins, before the page is drawn, and for it the keys that went
+down or were let go since then count as well: on a page that took held keys as it was last drawn, a key that goes
+down counts for the cues of the next frame, and one let go no longer does, so that a clock moves with a key in the
+frame the key reaches the canvas. Where a page only begins to take them, as its board comes to the front or a field
+gives the keyboard back, a key counts a frame later. Nothing of a held
 key is kept: it is no value of the board's state, nothing of it is on disk, and it records no event, so that a canvas
 that starts holds none. A key going down and a key let go each draw a frame. A key held down draws one only as the
 desktop repeats it, often about 25 times a second, and only the key pressed last repeats: a board that moves while a

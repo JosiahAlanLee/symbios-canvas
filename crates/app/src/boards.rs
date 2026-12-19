@@ -329,13 +329,19 @@ pub struct Boards {
 }
 
 /// The keys held down on the boards, by their names (canvas #97), as the last pass of each page found them
-/// ([`crate::controls::Controls::hold_keys`]): what an action that runs between two passes reads, a clock's cue first
+/// ([`crate::controls::Controls::hold_keys`]), and for the person's, as the window's key events since then changed
+/// them ([`Boards::press_ahead`], canvas #99): what an action that runs between two passes reads, a clock's cue first
 /// of all, which runs as a frame begins. Never on disk: a canvas that starts holds none.
 #[derive(Debug, Default)]
 struct HeldKeys {
     /// The person's, on the board in front of the window: its session and its id, and the keys. None while the
     /// person holds none, or no board is in front.
     person: Option<((Id, Id), Vec<String>)>,
+    /// Where a key the person presses counts as held from the frame it goes down in, before a pass has found it down
+    /// (canvas #99, [`Boards::press_ahead`]): the board in front as the window's last pass began, where its page
+    /// took held keys then, and whether it was drawn in the full view, where Escape is the canvas's. None where the
+    /// page took none.
+    ahead: Option<((Id, Id), bool)>,
     /// The stand-in's, by the session and the board whose page it holds them on, until a step of it lets them go.
     stand_in: HashMap<(Id, Id), Vec<String>>,
 }
@@ -1303,8 +1309,67 @@ impl Boards {
         }
     }
 
+    /// Takes where a key the person presses counts as held at once (canvas #99), as the window's pass found it: on
+    /// the session's board, the one in front, whose page takes held keys now, with `full` where it is drawn in the
+    /// full view; nowhere with `board` None, where no page takes them, or a widget has the keyboard, or Ctrl or Alt
+    /// is down ([`crate::controls::Controls::hold_keys`]).
+    pub fn keys_ahead(&mut self, board: Option<(&Id, &Id, bool)>) {
+        let next = board.map(|(session, board, full)| ((session.clone(), board.clone()), full));
+        if self.held.ahead != next {
+            self.held.ahead = next;
+        }
+    }
+
+    /// Takes the key named `key` as held by the person from now on, as the window's input says that it went down,
+    /// before a pass has found it down (canvas #99): where the last pass took held keys ([`Boards::keys_ahead`]),
+    /// and nowhere else. The next pass says what is held, as every pass does; this only lets what runs before it, a
+    /// clock's cue first of all, read the key a frame sooner. Escape is left out in the full view, as a pass leaves
+    /// it out.
+    pub fn press_ahead(&mut self, key: &str) {
+        let Some((of, full)) = &self.held.ahead else {
+            return;
+        };
+        if *full && key == "Escape" {
+            return;
+        }
+        match &mut self.held.person {
+            Some((board, keys)) if board == of => {
+                // In the order a pass gives them, so that the pass that finds the same keys changes nothing.
+                if let Err(at) = keys.binary_search_by(|held| held.as_str().cmp(key)) {
+                    keys.insert(at, key.to_owned());
+                }
+            }
+            person => *person = Some((of.clone(), vec![key.to_owned()])),
+        }
+    }
+
+    /// Takes the key named `key` as let go by the person, as the window's input says, before a pass has found it up
+    /// (canvas #99).
+    pub fn release_ahead(&mut self, key: &str) {
+        let Some((_, keys)) = &mut self.held.person else {
+            return;
+        };
+        keys.retain(|held| held != key);
+        if keys.is_empty() {
+            self.held.person = None;
+        }
+    }
+
+    /// Lets go of every key the person holds, before a pass has found them up (canvas #99): the window lost the
+    /// keyboard, or Ctrl or Alt went down, with which no key counts as held. With `closed` no key pressed counts as
+    /// held either until the next pass says where they do, as with Ctrl or Alt down.
+    pub fn let_go_ahead(&mut self, closed: bool) {
+        if self.held.person.is_some() {
+            self.held.person = None;
+        }
+        if closed && self.held.ahead.is_some() {
+            self.held.ahead = None;
+        }
+    }
+
     /// Whether the key named `key` is held down on the session's board (canvas #97): by the person, in the window
-    /// with the board in front, or by the stand-in on its page of the board, as the last pass of each found it.
+    /// with the board in front, or by the stand-in on its page of the board, as the last pass of each found it, and
+    /// for the person as the window's key events since then say ([`Boards::press_ahead`], canvas #99).
     pub fn key_held(&self, session: &Id, board: &Id, key: &str) -> bool {
         let holds = |keys: &[String]| keys.iter().any(|held| held == key);
         self.held
@@ -1670,6 +1735,9 @@ impl Boards {
         self.held.stand_in.remove(&gone);
         if self.held.person.as_ref().is_some_and(|(of, _)| *of == gone) {
             self.held.person = None;
+        }
+        if self.held.ahead.as_ref().is_some_and(|(of, _)| *of == gone) {
+            self.held.ahead = None;
         }
         Ok(BoardRemoved {
             board: board.clone(),
@@ -3857,6 +3925,78 @@ mod tests {
             boards.find(&id("s1"), &id("plan")).unwrap().title,
             "The plan, v2"
         );
+    }
+
+    #[test]
+    fn a_key_pressed_ahead_of_a_pass_is_held_where_the_last_pass_took_keys_and_as_a_pass_would_find_it()
+     {
+        let mut boards = Boards::default();
+        boards.make(&id("s1"), &id("game"), "Game").unwrap();
+        boards.make(&id("s1"), &id("notes"), "Notes").unwrap();
+        let held = |boards: &Boards, key: &str| boards.key_held(&id("s1"), &id("game"), key);
+
+        // No pass has said that a page takes held keys.
+        boards.press_ahead("W");
+        assert!(!held(&boards, "W"));
+
+        boards.keys_ahead(Some((&id("s1"), &id("game"), false)));
+        boards.press_ahead("W");
+        boards.press_ahead("A");
+        boards.press_ahead("W");
+        assert!(held(&boards, "W") && held(&boards, "A") && !held(&boards, "D"));
+        assert!(
+            !boards.key_held(&id("s1"), &id("notes"), "W"),
+            "on the board in front alone"
+        );
+        // The pass that finds the same keys, in its order, changes nothing; one that finds others is right.
+        let (s1, game) = (id("s1"), id("game"));
+        assert_eq!(
+            boards.held.person,
+            Some((
+                (s1.clone(), game.clone()),
+                vec!["A".to_owned(), "W".to_owned()]
+            ))
+        );
+        boards.hold_keys(Source::Person, Some((&s1, &game)), vec!["A".into()]);
+        assert!(held(&boards, "A") && !held(&boards, "W"));
+        boards.release_ahead("A");
+        boards.release_ahead("A");
+        assert!(!held(&boards, "A"));
+        assert_eq!(
+            boards.held.person, None,
+            "as a pass that finds no key leaves it"
+        );
+
+        // Escape in the full view is the canvas's.
+        boards.press_ahead("Escape");
+        assert!(held(&boards, "Escape"));
+        boards.release_ahead("Escape");
+        boards.keys_ahead(Some((&s1, &game, true)));
+        boards.press_ahead("Escape");
+        boards.press_ahead("W");
+        assert!(!held(&boards, "Escape") && held(&boards, "W"));
+
+        // Another board comes to the front: a key pressed counts there, and those of the board behind are let go.
+        boards.keys_ahead(Some((&s1, &id("notes"), false)));
+        boards.press_ahead("D");
+        assert!(!held(&boards, "W") && !held(&boards, "D"));
+        assert!(boards.key_held(&s1, &id("notes"), "D"));
+
+        // Let go of at once; and with the page closed no key counts until a pass opens it.
+        boards.let_go_ahead(false);
+        assert!(!boards.key_held(&s1, &id("notes"), "D"));
+        boards.press_ahead("D");
+        assert!(boards.key_held(&s1, &id("notes"), "D"));
+        boards.let_go_ahead(true);
+        boards.press_ahead("D");
+        assert!(!boards.key_held(&s1, &id("notes"), "D"));
+
+        // A board that is removed takes no key any more.
+        boards.keys_ahead(Some((&s1, &game, false)));
+        boards.remove(&s1, &game).unwrap();
+        boards.press_ahead("W");
+        assert_eq!(boards.held.person, None);
+        assert_eq!(boards.held.ahead, None);
     }
 
     #[test]

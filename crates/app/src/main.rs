@@ -57,10 +57,11 @@ use std::time::{Duration, Instant};
 
 use bevy::app::{PluginsState, TaskPoolPlugin, TerminalCtrlCHandlerPlugin};
 use bevy::asset::{AssetMetaCheck, AssetPlugin};
-use bevy::input::keyboard::KeyboardInput;
+use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
+use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::view::Msaa;
 use bevy::window::{ExitCondition, ExitSystems, WindowFocused};
 use bevy::winit::{UpdateMode, WinitPlugin, WinitSettings};
@@ -296,7 +297,14 @@ fn with_window(
                 primary_window: Some(geometry.window()),
                 ..default()
             })
-            .set(assets()),
+            .set(assets())
+            // Each frame is rendered as it is computed, and not while the next one is (canvas #99): with Bevy's
+            // pipelined rendering a frame reads its input, then waits for the frame before to be rendered, a whole
+            // frame of the display, before it is rendered itself. That is a frame between the person's input and
+            // the picture, wherever frames follow one another: while a clock runs, a slider is dragged, a view
+            // turned. The price: a frame is computed and rendered one after the other, so both must fit in a frame
+            // of the display, and a call or a cue that comes while a frame waits for the display waits with it.
+            .disable::<PipelinedRenderingPlugin>(),
     )
     .add_plugins(EguiPlugin::default())
     .insert_resource(remembered)
@@ -317,6 +325,9 @@ fn with_window(
     // egui's held keys kept those the person holds: none stays down that was let go while another window had the
     // keyboard, or under another name than it went down with (canvas #97).
     .add_plugins(held_keys_for_egui)
+    // The keys the frame's input pressed and let go, held and let go for the frame's cues, which run before its pass
+    // finds them (canvas #99).
+    .add_plugins(keys_before_cues)
     .add_systems(EguiPrimaryContextPass, ui::draw)
     .add_plugins((
         window_state::plugin,
@@ -372,6 +383,8 @@ fn without_window(app: &mut App, renders: bool, store: &Store) -> control::Waker
                     synchronous_pipeline_compilation: true,
                     ..default()
                 })
+                // As the window renders: each frame as it is computed (canvas #99).
+                .disable::<PipelinedRenderingPlugin>()
                 .disable::<WinitPlugin>(),
         )
         .add_plugins(EguiPlugin::default())
@@ -529,6 +542,80 @@ fn clock_for_egui(app: &mut App) {
     );
 }
 
+/// The name egui has for the key of `key`, as bevy_egui gives it to egui: by the character the key makes, and by its
+/// place on the keyboard where that character has no name.
+fn egui_key_of(key: &KeyboardInput) -> Option<bevy_egui::egui::Key> {
+    use bevy_egui::helpers::{bevy_to_egui_key, bevy_to_egui_physical_key};
+
+    bevy_to_egui_key(&key.logical_key).or_else(|| bevy_to_egui_physical_key(&key.key_code))
+}
+
+/// Takes the keys the frame's input pressed and let go into what the person holds on the board in front, before the
+/// frame's cues run (canvas #99). The window's pass says which keys are held ([`controls::Controls::hold_keys`]), but
+/// it runs late in a frame and the cues early ([`clocks::run_cues`]): a cue read the keys of the pass before, a
+/// frame between a key and what a clock makes of it, as it goes down and as it is let go. So the frame's key events
+/// are read here first, under the names bevy_egui gives egui for them ([`egui_key_of`]), which are those the pass
+/// finds:
+///
+/// - A key that goes down is held at once, where the last pass took held keys
+///   ([`boards::Boards::keys_ahead`]): on the board in front, its page live, no widget at the keyboard, neither Ctrl
+///   nor Alt down. A repeat of a key held down changes nothing.
+/// - A key let go is let go at once.
+/// - With Ctrl or Alt down once the frame's events are read, every key is let go, and none pressed counts until a
+///   pass says so again; one pressed and let go between two frames changes nothing, as the pass never sees it down.
+///   The window losing the keyboard lets every key go.
+///
+/// The pass of the same frame then says what is held, as every pass does, and where the two differ the pass is right
+/// and the cues of that one frame read wrongly. They differ where the page stops taking held keys between the pass
+/// before and this one, which this step cannot know: a key pressed in the frame a field takes the keyboard, or after
+/// a pass in which a menu opened or another tab was picked; and where a key is let go under another name than it
+/// went down with, which egui learns of in this frame ([`egui_holds_the_keys_the_person_holds`]). And a key counts a
+/// frame later, as before this step, where the page begins to take held keys: in the frame after Ctrl or Alt is let
+/// go, or a field gives the keyboard back, or the board comes to the front.
+fn keys_held_before_the_cues(
+    mut keys: MessageReader<KeyboardInput>,
+    mut focus: MessageReader<WindowFocused>,
+    mut boards: ResMut<Boards>,
+) {
+    // Every one is read, so that none is left for the next frame.
+    let left = focus.read().filter(|event| !event.focused).count() > 0;
+    if keys.is_empty() && !left {
+        // The boards are left as they are, and not marked as changed.
+        return;
+    }
+    // Whether Ctrl, and Alt, is down once the events are read, where one of them says.
+    let (mut ctrl, mut alt) = (None, None);
+    for key in keys.read() {
+        let pressed = key.state.is_pressed();
+        match key.logical_key {
+            Key::Control => ctrl = Some(pressed),
+            Key::Alt => alt = Some(pressed),
+            _ => {
+                let Some(name) = egui_key_of(key) else {
+                    continue;
+                };
+                let name = format!("{name:?}");
+                if !pressed {
+                    boards.release_ahead(&name);
+                } else if !key.repeat {
+                    boards.press_ahead(&name);
+                }
+            }
+        }
+    }
+    if ctrl == Some(true) || alt == Some(true) {
+        boards.let_go_ahead(true);
+    } else if left {
+        boards.let_go_ahead(false);
+    }
+}
+
+/// Takes the frame's keys before its cues run ([`keys_held_before_the_cues`]): in `First`, ahead of
+/// [`clocks::run_cues`].
+fn keys_before_cues(app: &mut App) {
+    app.add_systems(First, keys_held_before_the_cues.before(clocks::run_cues));
+}
+
 /// Keeps the keys egui holds down in the window's context those the person holds (canvas #97), which a board's
 /// `held` reads. egui holds a key down by its name, from a press of that name to a release of it, and two things
 /// would leave one down that the person let go:
@@ -554,14 +641,12 @@ fn egui_holds_the_keys_the_person_holds(
     mut inputs: Query<&mut EguiInput, With<PrimaryEguiContext>>,
 ) {
     use bevy_egui::egui;
-    use bevy_egui::helpers::{bevy_to_egui_key, bevy_to_egui_physical_key};
 
     // The names to let go, of the keys let go in this frame.
     let mut let_go: Vec<egui::Key> = Vec::new();
     for key in keys.read() {
         // The name bevy_egui gave egui for it, when it gave one.
-        let named =
-            bevy_to_egui_key(&key.logical_key).or_else(|| bevy_to_egui_physical_key(&key.key_code));
+        let named = egui_key_of(key);
         if key.state.is_pressed() {
             if let Some(named) = named {
                 let names = down.entry(key.key_code).or_default();
@@ -1025,5 +1110,233 @@ mod tests {
         assert_eq!(without[8], [Key::Exclamationmark]);
         assert_eq!(without[10], [Key::Exclamationmark, Key::Quote]);
         assert_eq!(without[19], [Key::Quote]);
+    }
+
+    /// An app of the two systems that matter to a key a clock's cue reads (canvas #99): the frame's keys taken
+    /// before the cues, when `ahead`, as the window has them ([`keys_before_cues`]), and the cues. Its board `walk` of
+    /// the session `s1` counts its cues in `n`, sixty-four of them a second, and in `x` those that found `W` held;
+    /// its page takes held keys, as a pass of the window found.
+    fn cue_app(ahead: bool) -> App {
+        use symbios_canvas_protocol::{Id, Keys, Transport};
+
+        use crate::boards::Document;
+
+        let id = |name: &str| Id::new(name).unwrap();
+        let (s1, walk) = (id("s1"), id("walk"));
+        let cue = serde_json::json!({"every": 0.015625, "do": [{"set": {
+            "n": {"add": [{"value": "n"}, 1]},
+            "x": {"add": [{"value": "x"}, {"choose": [{"held": "W"}, 1, 0]}]},
+        }}]});
+        let mut boards = Boards::default();
+        boards
+            .apply(
+                &s1,
+                &walk,
+                Document {
+                    title: "Walk".into(),
+                    items: Vec::new(),
+                    layout: None,
+                    state: serde_json::from_value(serde_json::json!({"n": 0, "x": 0})).unwrap(),
+                    keys: Keys::default(),
+                    when: Vec::new(),
+                    clocks: serde_json::from_value(
+                        serde_json::json!({"walk": {"tempo": 60, "cues": [cue]}}),
+                    )
+                    .unwrap(),
+                    tracks: Vec::new(),
+                    transitions: Vec::new(),
+                },
+                false,
+            )
+            .unwrap();
+        boards
+            .move_clock(
+                &s1,
+                &walk,
+                &walk,
+                None,
+                Some(Transport::Play),
+                Instant::now(),
+            )
+            .unwrap();
+        boards.keys_ahead(Some((&s1, &walk, false)));
+        let mut app = App::new();
+        app.add_message::<WindowFocused>()
+            .add_message::<KeyboardInput>()
+            .insert_resource(boards)
+            .insert_resource(events::EventLog::default())
+            .add_systems(First, clocks::run_cues);
+        if ahead {
+            app.add_plugins(keys_before_cues);
+        }
+        app
+    }
+
+    /// The cues the board of [`cue_app`] has run, and those of them that found `W` held.
+    fn cues_run(app: &App) -> (f64, f64) {
+        use symbios_canvas_protocol::{Id, StateValue};
+
+        let id = |name: &str| Id::new(name).unwrap();
+        let read = app
+            .world()
+            .resource::<Boards>()
+            .state(&id("s1"), &id("walk"), &[])
+            .unwrap();
+        let number = |name: &str| match read.state[&id(name)] {
+            StateValue::Number(number) => number,
+            ref other => panic!("{other:?}"),
+        };
+        (number("n"), number("x"))
+    }
+
+    /// One frame of [`cue_app`], a sixteenth of a second after the one before, so that cues are due in it, in which
+    /// `keys` reach the window, each its key code, the key by what it makes, and whether it went down, and in which
+    /// the window loses the keyboard when `leaves`: whether its cues found `W` held, every one of them `Some(true)`,
+    /// none `Some(false)`, and None where some did and some did not. At least one cue runs in it.
+    fn cues_found_held(
+        app: &mut App,
+        keys: &[(KeyCode, Logical, bool)],
+        leaves: bool,
+    ) -> Option<bool> {
+        use bevy::input::ButtonState;
+
+        let window = Entity::PLACEHOLDER;
+        for (code, logical, pressed) in keys {
+            app.world_mut().write_message(KeyboardInput {
+                key_code: *code,
+                logical_key: logical.clone(),
+                state: if *pressed {
+                    ButtonState::Pressed
+                } else {
+                    ButtonState::Released
+                },
+                text: None,
+                repeat: false,
+                window,
+            });
+        }
+        if leaves {
+            app.world_mut().write_message(WindowFocused {
+                window,
+                focused: false,
+            });
+        }
+        let (cues_before, held_before) = cues_run(app);
+        std::thread::sleep(Duration::from_millis(62));
+        app.update();
+        let (cues, held) = cues_run(app);
+        let (cues, held) = (cues - cues_before, held - held_before);
+        assert!(cues >= 1.0, "a cue ran in the frame: {cues}");
+        if held == cues {
+            Some(true)
+        } else if held == 0.0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn a_key_that_goes_down_or_up_before_a_frame_is_held_or_let_go_for_every_cue_of_that_frame() {
+        let w = |pressed: bool| (KeyCode::KeyW, makes("w"), pressed);
+        let (all, none) = (Some(true), Some(false));
+        // Without the step, a cue reads what the last pass found: nothing, as no pass runs here.
+        let mut before = cue_app(false);
+        assert_eq!(cues_found_held(&mut before, &[w(true)], false), none);
+        assert_eq!(cues_found_held(&mut before, &[], false), none);
+
+        // With it, as the window has it: every cue of the frame the key went down before finds it held, and of
+        // the frames after it.
+        let mut app = cue_app(true);
+        assert_eq!(
+            cues_found_held(&mut app, &[], false),
+            none,
+            "no key is down"
+        );
+        assert_eq!(cues_found_held(&mut app, &[w(true)], false), all);
+        assert_eq!(cues_found_held(&mut app, &[], false), all);
+        // And none of the frame it was let go before.
+        assert_eq!(cues_found_held(&mut app, &[w(false)], false), none);
+        assert_eq!(cues_found_held(&mut app, &[], false), none);
+        // Pressed and let go between two frames, it was held in none; let go and pressed, in every one.
+        assert_eq!(cues_found_held(&mut app, &[w(true), w(false)], false), none);
+        assert_eq!(cues_found_held(&mut app, &[w(true)], false), all);
+        assert_eq!(cues_found_held(&mut app, &[w(false), w(true)], false), all);
+    }
+
+    #[test]
+    fn a_key_counts_ahead_of_the_pass_only_where_the_last_pass_took_held_keys() {
+        use symbios_canvas_protocol::Id;
+
+        let id = |name: &str| Id::new(name).unwrap();
+        let w = |pressed: bool| (KeyCode::KeyW, makes("w"), pressed);
+        let ctrl = |pressed: bool| (KeyCode::ControlLeft, Logical::Control, pressed);
+        let alt = |pressed: bool| (KeyCode::AltLeft, Logical::Alt, pressed);
+        let (all, none) = (Some(true), Some(false));
+        // What a pass of the window says of the page: whether it takes held keys.
+        let takes = |app: &mut App, takes: bool| {
+            let (s1, walk) = (id("s1"), id("walk"));
+            app.world_mut()
+                .resource_mut::<Boards>()
+                .keys_ahead(takes.then_some((&s1, &walk, false)));
+        };
+
+        // The page took none as the last pass found it: a widget had the keyboard, or Ctrl or Alt was down.
+        let mut app = cue_app(true);
+        takes(&mut app, false);
+        assert_eq!(cues_found_held(&mut app, &[w(true)], false), none);
+        assert_eq!(cues_found_held(&mut app, &[w(false)], false), none);
+
+        for modifier in [ctrl, alt] {
+            // Ctrl or Alt down as a frame begins lets the key go, and none counts until a pass says so again.
+            let mut app = cue_app(true);
+            assert_eq!(cues_found_held(&mut app, &[w(true)], false), all);
+            assert_eq!(cues_found_held(&mut app, &[modifier(true)], false), none);
+            assert_eq!(cues_found_held(&mut app, &[w(false), w(true)], false), none);
+            assert_eq!(cues_found_held(&mut app, &[modifier(false)], false), none);
+            // The pass after it finds the key down and the page taking keys again: here it only opens the page.
+            takes(&mut app, true);
+            assert_eq!(cues_found_held(&mut app, &[w(false)], false), none);
+            assert_eq!(cues_found_held(&mut app, &[w(true)], false), all);
+            // One pressed and let go between two frames, which no pass sees down, lets nothing go; nor does a key
+            // pressed with it then count for less.
+            assert_eq!(
+                cues_found_held(&mut app, &[modifier(true), modifier(false)], false),
+                all
+            );
+            assert_eq!(cues_found_held(&mut app, &[w(false)], false), none);
+            assert_eq!(
+                cues_found_held(&mut app, &[modifier(true), w(true), modifier(false)], false),
+                all
+            );
+            // A key pressed in the frame the modifier goes down, and stays down, counts in none.
+            assert_eq!(cues_found_held(&mut app, &[w(false)], false), none);
+            assert_eq!(
+                cues_found_held(&mut app, &[w(true), modifier(true)], false),
+                none
+            );
+        }
+
+        // The window losing the keyboard lets every key go.
+        let mut app = cue_app(true);
+        assert_eq!(cues_found_held(&mut app, &[w(true)], false), all);
+        assert_eq!(cues_found_held(&mut app, &[], true), none);
+        assert_eq!(cues_found_held(&mut app, &[], false), none);
+
+        // A repeat of a key that was down as the page began to take keys does not count before a pass finds it.
+        let mut app = cue_app(true);
+        takes(&mut app, false);
+        assert_eq!(cues_found_held(&mut app, &[w(true)], false), none);
+        takes(&mut app, true);
+        let window = Entity::PLACEHOLDER;
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyW,
+            logical_key: makes("w"),
+            state: bevy::input::ButtonState::Pressed,
+            text: None,
+            repeat: true,
+            window,
+        });
+        assert_eq!(cues_found_held(&mut app, &[], false), none);
     }
 }

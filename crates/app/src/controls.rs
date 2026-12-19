@@ -120,6 +120,9 @@ pub struct Controls<'v> {
     /// The keys held down as the pass began, by their names, which a `held` reads (canvas #97): none on a page that
     /// takes no keys ([`Controls::hold_keys`]).
     held: Vec<String>,
+    /// Whether a key that goes down counts as held on the page at once (canvas #99): as the pass began the page took
+    /// held keys, with neither Ctrl nor Alt down ([`Controls::hold_keys`]).
+    takes_held: bool,
     /// The lists of actions set off in the pass, in order: items' `do` and keys'.
     runs: Vec<Run>,
     /// Where each control was drawn in the pass, by its item's id, and each other item with a `do`: an image's own
@@ -351,6 +354,10 @@ pub struct Drawn {
     /// The keys held down as the pass began, by their names, as its expressions read them (canvas #97): the board
     /// keeps them for the actions that run before its next pass ([`crate::boards::Boards::hold_keys`]).
     pub held: Vec<String>,
+    /// Whether a key that goes down before the next pass counts as held on the page at once (canvas #99,
+    /// [`crate::boards::Boards::keys_ahead`]): None where the page takes no held keys now, and else whether it is
+    /// drawn in the full view, where Escape is the canvas's.
+    pub takes_held: Option<bool>,
     /// Where each was drawn, by its item's id, and each other item with a `do`, which a click reaches as a control:
     /// for an image, the image as it is drawn, without its title and caption, so that the stand-in's spot of it is a
     /// spot of the image.
@@ -415,6 +422,7 @@ impl<'v> Controls<'v> {
             keys: None,
             full: false,
             held: Vec::new(),
+            takes_held: false,
             runs: Vec::new(),
             places: HashMap::new(),
             items: HashMap::new(),
@@ -729,6 +737,7 @@ impl<'v> Controls<'v> {
             pressed: self.pressed,
             runs: self.runs,
             held: self.held,
+            takes_held: self.takes_held.then_some(self.full),
             places: self.places,
             items: self.items,
             links: self.links,
@@ -1689,8 +1698,12 @@ impl<'v> Controls<'v> {
     /// of it; nor does Escape in the full view, which the canvas takes to leave it. egui lets go of every key as its
     /// window loses the keyboard. The page's own caller asks first, before it
     /// draws anything ([`crate::ui::page`]).
+    ///
+    /// Where the page takes held keys so, a key that goes down before the next pass counts as held at once
+    /// ([`Drawn::takes_held`], canvas #99).
     pub fn hold_keys(&mut self, ctx: &egui::Context, free: bool) {
         self.held.clear();
+        self.takes_held = false;
         if !self.live || self.keys.is_none() || !free {
             return;
         }
@@ -1699,6 +1712,7 @@ impl<'v> Controls<'v> {
             if modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd {
                 return;
             }
+            self.takes_held = true;
             // Escape in the full view is the canvas's, which leaves the view with it, as for a binding
             // ([`Controls::press_keys`]).
             let full = self.full;

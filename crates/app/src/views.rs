@@ -316,9 +316,9 @@ fn in_order<M>(
 }
 
 /// What the render world says of the frames it rendered, each by the [`FrameCount`] it extracted for it: the last it
-/// rendered, and the last after which pipelines still waited to compile, which that frame drew without. With
-/// pipelined rendering the render world renders one frame while the main world runs the next, so a word without its
-/// frame could be a frame old.
+/// rendered, and the last after which pipelines still waited to compile, which that frame drew without. Each word
+/// carries its frame, so that it is read rightly however the render world runs: after each frame of the main world,
+/// as the canvas has it (canvas #99), or a frame behind it, as with Bevy's pipelined rendering.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Note {
     rendered: Option<u32>,
