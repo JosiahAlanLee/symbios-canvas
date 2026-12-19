@@ -317,6 +317,9 @@ pub struct Boards {
     /// The time a thread waits to wake the canvas at, for values that wait ([`Boards::wake_when_due`]), so that one
     /// waits at a time.
     waking: Option<Instant>,
+    /// The instant the frame's cues ran at, at which the frame reads every clock it tells of or shows
+    /// ([`Boards::clock_time`]); none before the first cues ran.
+    cued_at: Option<Instant>,
     /// The boards' sounds (canvas #30): what plays, and where the person allowed sound ([`Sounds`]). A new revision
     /// stops the sounds of the items it removes or replaces, and a removed board its sounds ([`Boards::keep`],
     /// [`Boards::remove`]).
@@ -419,6 +422,7 @@ impl Boards {
             held_back: loaded.held_back,
             retry_at: None,
             waking: None,
+            cued_at: None,
             sounds: Sounds::default(),
         })
     }
@@ -719,7 +723,7 @@ impl Boards {
             transient,
             layout,
             items,
-            runs: standing(&clocks, &state, &BTreeMap::new(), Instant::now()),
+            runs: standing(&clocks, &state, &BTreeMap::new(), self.clock_time()),
             values: state.clone(),
             state,
             keys,
@@ -927,9 +931,10 @@ impl Boards {
         })
     }
 
-    /// The values of the session's board's state now: every one, with where each of its clocks stands, or those
-    /// `names` names, without the clocks. A name the board's document does not declare fails, with every such name
-    /// asked for, each once. The request that names them names at most [`MAX_STATE_NAMES`], as it is read.
+    /// The values of the session's board's state now: every one, with where each of its clocks stands as the frame
+    /// reads them ([`Boards::clock_time`]), or those `names` names, without the clocks. A name the board's document
+    /// does not declare fails, with every such name asked for, each once. The request that names them names at most
+    /// [`MAX_STATE_NAMES`], as it is read.
     pub fn state(&self, session: &Id, board: &Id, names: &[Id]) -> Result<StateRead, Failure> {
         let found = self
             .find(session, board)
@@ -938,7 +943,7 @@ impl Boards {
             return Ok(StateRead {
                 board: board.clone(),
                 state: found.values.clone(),
-                clocks: found.clocks_now(Instant::now()),
+                clocks: found.clocks_now(self.clock_time()),
             });
         }
         let mut unknown: Vec<&Id> = Vec::new();
@@ -974,6 +979,26 @@ impl Boards {
                 .collect(),
             clocks: BTreeMap::new(),
         })
+    }
+
+    /// The instant at which a frame reads and moves every clock (canvas #89): the one its cues ran at, first in the
+    /// frame ([`crate::clocks::run_cues`]). The answers to its calls, its snapshots, the window's draw, the stand-in's
+    /// and the expressions of its actions so agree with the cues that ran: a read later in the frame, past the end of a
+    /// loop whose wrap runs a cue that seeks, would otherwise say where the clock stands past the wrap, until the next
+    /// frame's cues sought it. So do its moves: a play, a pause or a new declaration made there would start the clock
+    /// again from past the wrap, and the cue would never run, and a change of tempo would carry it past the wrap. A
+    /// clock moved in the frame reads as the move left it, and a board made in it starts its clocks then. Where the
+    /// clocks stand is kept on disk as of it too, and a run of actions plays and stops its sounds at it
+    /// ([`crate::actions::perform`]); every other sound keeps the time it is played at. Before any cues ran, as in a
+    /// test that runs none, the time it is read.
+    pub fn clock_time(&self) -> Instant {
+        self.cued_at.unwrap_or_else(Instant::now)
+    }
+
+    /// Marks `now` as the instant the frame's cues run at, and so the one it reads and moves its clocks at
+    /// ([`Boards::clock_time`]).
+    pub fn cue_at(&mut self, now: Instant) {
+        self.cued_at = Some(now);
     }
 
     /// Where the session's board's clock `clock` stands at `now`: none when the board or the clock is not there.
@@ -1273,6 +1298,7 @@ impl Boards {
             .position(session, board)
             .ok_or_else(|| no_such_board(board))?;
         let next = self.with_values(index, values)?;
+        let clocks_at = self.clock_time();
         let found = &mut self.boards[index];
         if next == found.values {
             return Ok(false);
@@ -1284,9 +1310,8 @@ impl Boards {
         );
         found.values = next;
         found.unsaved = true;
-        let now = Instant::now();
-        found.follow_tempo(now);
-        self.settle_sounds(index, now);
+        found.follow_tempo(clocks_at);
+        self.settle_sounds(index, Instant::now());
         Ok(true)
     }
 
@@ -1314,6 +1339,7 @@ impl Boards {
         let Some(index) = self.position(session, board) else {
             return false;
         };
+        let clocks_at = self.clock_time();
         let found = &mut self.boards[index];
         if next == found.values {
             return false;
@@ -1329,9 +1355,8 @@ impl Boards {
         );
         found.values = next;
         found.unsaved = true;
-        let now = Instant::now();
-        found.follow_tempo(now);
-        self.settle_sounds(index, now);
+        found.follow_tempo(clocks_at);
+        self.settle_sounds(index, Instant::now());
         true
     }
 
@@ -1394,12 +1419,12 @@ impl Boards {
             disk.save_values(&found.session, &found.id, &values)
                 .map_err(|error| values_not_kept(&found.id, &error))?;
         }
+        let clocks_at = self.clock_time();
         let board = &mut self.boards[index];
         board.values = values;
         board.unsaved = false;
-        let now = Instant::now();
-        board.follow_tempo(now);
-        self.settle_sounds(index, now);
+        board.follow_tempo(clocks_at);
+        self.settle_sounds(index, Instant::now());
         Ok(())
     }
 
@@ -1431,7 +1456,7 @@ impl Boards {
     /// chance to keep them.
     pub fn save_at_exit(&mut self) {
         self.retry_at = None;
-        self.write_unsaved(Instant::now(), true);
+        self.write_unsaved(self.clock_time(), true);
     }
 
     /// Marks, as the canvas ends, where every clock that plays stands as waiting to be kept, so that it stands still
@@ -1591,7 +1616,7 @@ impl Boards {
         if !self.shelve(session, board, |shelf| shelf.archived = archived)? {
             return Ok(false);
         }
-        let now = Instant::now();
+        let (now, clocks_at) = (Instant::now(), self.clock_time());
         if archived {
             let playing: Vec<Id> = self
                 .find(session, board)
@@ -1606,7 +1631,14 @@ impl Boards {
                 .unwrap_or_default();
             for clock in playing {
                 // INTENTIONAL: the clock is the board's own, declared and running, so pausing it cannot fail.
-                let _ = self.move_clock(session, board, &clock, None, Some(Transport::Pause), now);
+                let _ = self.move_clock(
+                    session,
+                    board,
+                    &clock,
+                    None,
+                    Some(Transport::Pause),
+                    clocks_at,
+                );
             }
             self.sounds.forget_board(session, board, now);
         } else if let Some(index) = self.position(session, board) {
@@ -2182,7 +2214,13 @@ impl Boards {
             .filter(|revision| *revision > 1);
         let changes_values = values != found.values;
         let now = Instant::now();
-        let runs = carried(&found.clocks, &found.runs, &clocks, &values, now);
+        let runs = carried(
+            &found.clocks,
+            &found.runs,
+            &clocks,
+            &values,
+            self.clock_time(),
+        );
         let clocks_unsaved = found.clocks_unsaved
             || runs.len() != found.runs.len()
             || runs.keys().any(|name| !found.runs.contains_key(name));
@@ -2313,7 +2351,8 @@ pub fn keep_values(
         return;
     }
     if boards.has_unsaved() {
-        let now = Instant::now();
+        // Where its clocks stand is kept as the frame read them (canvas #89).
+        let now = boards.clock_time();
         boards.save_values(now);
         if boards.has_unsaved() {
             boards.wake_when_due(now, &waker);

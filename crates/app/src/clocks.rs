@@ -13,6 +13,13 @@
 //! their time with no frame to draw ([`wake_for_cues`]). A cue's actions run as the person's do, but `by` the clock,
 //! and an event a cue sends says which clock and which beat ran it.
 //!
+//! What a frame tells of a clock or shows of it, in the answers to its calls, its snapshots, the window's draw, the
+//! stand-in's and the expressions of its actions, is where the clock stood at the instant the frame's cues ran
+//! ([`Boards::clock_time`], canvas #89), so that it agrees with them: a clock read later in the frame, past the end of
+//! its loop, would stand past the wrap before the cue the wrap runs had sought it. Every move the frame makes of a
+//! clock, by the person, the agent, an action or a new document, it makes at that instant too, as a move made past
+//! the wrap would start the clock again from there, and the cue would never run.
+//!
 //! A cue's own plays of a sound are not left to that frame (canvas #55): at the end of each frame, and of each wake,
 //! the canvas looks [`LOOK_AHEAD`] along every playing clock of every board where sound is allowed, and places each
 //! play of a cue in that time on the sound device, at the instant of its beat ([`place_cues`],
@@ -582,8 +589,10 @@ pub fn run_cues(mut boards: ResMut<Boards>, mut events: ResMut<EventLog>) {
     cue(&mut boards, &mut events, Instant::now());
 }
 
-/// Runs the cues every playing clock passed up to `now`, as [`run_cues`] says.
+/// Runs the cues every playing clock passed up to `now`, as [`run_cues`] says; the rest of the frame reads and moves
+/// every clock at `now` ([`Boards::clock_time`], canvas #89).
 fn cue(boards: &mut Boards, events: &mut EventLog, now: Instant) {
+    boards.cue_at(now);
     for (session, board, clock, due) in boards.due_cues(now) {
         if due.passed_over > 0 {
             warn!(
@@ -1149,6 +1158,133 @@ mod tests {
         assert_eq!(boards.next_cue(), None);
     }
 
+    /// Plays the turnaround of a song of 48 beats on the session `s1`'s board `song`, looped by a cue at beat 0, which
+    /// the wrap runs, seeking to 32: the loop of a part that ends where the song does, as the guitar kit makes it
+    /// (canvas #89). It plays from 47.5, ten seconds ago at a beat a second: by the clock on the wall it is past the
+    /// end of its loop, in bar 3, and no frame has run the cue there yet. Answers the instant it started.
+    fn turnaround(boards: &mut Boards) -> Instant {
+        use symbios_canvas_protocol::Keys;
+
+        use crate::boards::Document;
+
+        let id = |name: &str| Id::new(name).unwrap();
+        let (s1, song) = (id("s1"), id("song"));
+        boards
+            .apply(
+                &s1,
+                &song,
+                Document {
+                    title: "Song".into(),
+                    items: Vec::new(),
+                    layout: None,
+                    state: State::new(),
+                    keys: Keys::default(),
+                    when: Vec::new(),
+                    clocks: serde_json::from_value(json!({"song": {"tempo": 60, "loop": [0, 48],
+                        "cues": [{"at": 0, "do": [{"clock": "song", "seek": 32}]}]}}))
+                    .unwrap(),
+                    tracks: Vec::new(),
+                    transitions: Vec::new(),
+                },
+                false,
+            )
+            .unwrap();
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .expect("the machine has run for ten seconds");
+        boards
+            .move_clock(
+                &s1,
+                &song,
+                &id("song"),
+                Some(47.5),
+                Some(Transport::Play),
+                start,
+            )
+            .unwrap();
+        start
+    }
+
+    /// Where the clock of [`turnaround`] stands as the frame answers it, and whether it plays.
+    fn turned(boards: &Boards) -> (f64, bool) {
+        let id = |name: &str| Id::new(name).unwrap();
+        let read = &boards.state(&id("s1"), &id("song"), &[]).unwrap().clocks[&id("song")];
+        (read.position, read.playing)
+    }
+
+    #[test]
+    fn a_frame_reads_its_clocks_where_its_cues_left_them_and_never_past_a_wrap_whose_cue_has_not_run()
+     {
+        let id = |name: &str| Id::new(name).unwrap();
+        let mut boards = Boards::default();
+        let mut events = EventLog::default();
+        let start = turnaround(&mut boards);
+
+        // A frame whose cues ran just before the end: all it says of the clock is where it stood then.
+        cue(&mut boards, &mut events, secs(start, 0.4));
+        assert!(close(turned(&boards).0, 47.9), "{:?}", turned(&boards));
+        assert!(close(
+            boards
+                .find(&id("s1"), &id("song"))
+                .unwrap()
+                .clocks_shown(boards.clock_time())[&id("song")]
+                .now
+                .position,
+            47.9
+        ));
+        // The next frame's cues ran the wrap's cue, which sought the turnaround's start.
+        cue(&mut boards, &mut events, secs(start, 0.6));
+        assert!(close(turned(&boards).0, 32.0), "{:?}", turned(&boards));
+    }
+
+    #[test]
+    fn a_frame_moves_its_clocks_where_its_cues_left_them_and_a_move_in_the_frame_of_a_wrap_loses_no_cue()
+     {
+        let id = |name: &str| Id::new(name).unwrap();
+        let (s1, song) = (id("s1"), id("song"));
+        let mut boards = Boards::default();
+        let mut events = EventLog::default();
+        let start = turnaround(&mut boards);
+        let toggle = |boards: &mut Boards| {
+            crate::ui::move_clocks(
+                Source::Person,
+                &s1,
+                &song,
+                vec![(id("song"), crate::controls::ClockMove::Toggle)],
+                boards,
+            );
+        };
+
+        // The person pauses it in the frame of the wrap, after the frame's cues ran and before the wrap's cue did: it
+        // stands where the frame showed it, before the wrap, and not past it, where the cue would never run.
+        cue(&mut boards, &mut events, secs(start, 0.4));
+        toggle(&mut boards);
+        assert!(!turned(&boards).1);
+        assert!(close(turned(&boards).0, 47.9), "{:?}", turned(&boards));
+        cue(&mut boards, &mut events, secs(start, 2.0));
+        assert!(close(turned(&boards).0, 47.9), "{:?}", turned(&boards));
+        // Played again, it passes the wrap, and the cue there seeks the turnaround's start.
+        toggle(&mut boards);
+        cue(&mut boards, &mut events, secs(start, 2.2));
+        assert!(turned(&boards).1);
+        assert!(close(turned(&boards).0, 32.0), "{:?}", turned(&boards));
+        // So does an archive, which pauses the board's clocks, in the frame of the next wrap.
+        boards
+            .move_clock(
+                &s1,
+                &song,
+                &id("song"),
+                Some(47.5),
+                None,
+                boards.clock_time(),
+            )
+            .unwrap();
+        cue(&mut boards, &mut events, secs(start, 2.6));
+        assert!(boards.archive(&s1, &song, true).unwrap());
+        assert!(!turned(&boards).1);
+        assert!(close(turned(&boards).0, 47.9), "{:?}", turned(&boards));
+    }
+
     /// The pieces of a board that sounds: the session `s1`'s board `song`, with the sound items `tick`, a click, and
     /// `accent`, a click at 3,000 Hz, the clock `song` of `wire`, whose tempo may follow the value `bpm`, which starts
     /// at `bpm`, its sounds played by `output`, sound allowed on it by the settings when `allowed`.
@@ -1636,8 +1772,8 @@ mod tests {
     }
 
     /// A board whose clock plays `tick` at each beat at 120 beats a minute from 1 s before `now` and `ahead`, so that
-    /// its third beat, at 1 s, comes `ahead` after `now`, and the frame at `now` has placed it: the board, its output,
-    /// and that beat's instant.
+    /// its third beat, at 1 s, comes `ahead` after `now`: a frame between its second beat and its third has run the
+    /// first two, and the frame at `now` has placed the third. The board, its output, and that beat's instant.
     fn beat_ahead(
         dir: &crate::control::tests::TestDir,
         wire: &serde_json::Value,
@@ -1660,6 +1796,10 @@ mod tests {
                 start,
             )
             .unwrap();
+        // The first two beats run late in a frame of their own, and play at once. Run in the frame at `now`, they would
+        // play at its instant (canvas #89), which at `ahead` 0 is the third beat's, and the third would be their
+        // sound ([`crate::sound::Placing::Same`]).
+        frame(&mut boards, &mut events, start + Duration::from_millis(700));
         frame(&mut boards, &mut events, now);
         let beat = start + Duration::from_secs(1);
         assert_eq!(output.instants(), [beat], "the third beat placed");

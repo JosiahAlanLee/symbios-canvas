@@ -332,7 +332,8 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             }
             Answer::done(written)
         }
-        // Where a clock stands is no revision either; the agent's move of it is no event.
+        // Where a clock stands is no revision either; the agent's move of it is no event. It moves at the instant the
+        // frame reads its clocks, as every move in a frame does (canvas #89).
         Request::Clock {
             board,
             clock,
@@ -340,14 +341,9 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             seek,
         } => {
             let session = call.require_session()?;
-            Answer::done(world.resource_mut::<Boards>().move_clock(
-                session,
-                board,
-                clock,
-                *seek,
-                *transport,
-                Instant::now(),
-            )?)
+            let mut boards = world.resource_mut::<Boards>();
+            let at = boards.clock_time();
+            Answer::done(boards.move_clock(session, board, clock, *seek, *transport, at)?)
         }
         Request::BoardList { all, search } => {
             let session = if *all {

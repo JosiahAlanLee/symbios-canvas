@@ -167,7 +167,8 @@ pub fn before(boards: &Boards, session: &Id, board: &Id) -> Option<State> {
 /// takes once they ran ([`Boards::take_values`]), and each `send` is an event of the session, by `source`, with the
 /// values it names as they stand after the actions before it. An action the board refuses, as one that would take its
 /// text past its caps, changes nothing, is told of in the log, and leaves the actions after it to run. Once the budget
-/// meets a cap, no action more runs, and the log says so; the actions before it keep what they did.
+/// meets a cap, no action more runs, and the log says so; the actions before it keep what they did. They act at the
+/// instant the frame reads its clocks ([`Boards::clock_time`]).
 pub fn perform(
     source: Source,
     session: &Id,
@@ -184,7 +185,11 @@ pub fn perform(
         return;
     };
     let mut values = found.values.clone();
-    let now = Instant::now();
+    // It acts at the instant the frame reads its clocks, so that it agrees with the cues that ran (canvas #89): its
+    // expressions read the clocks then, its `clock`s move them then, and its `sound`s play and stop then, so that a
+    // press that plays a sound and starts the clock whose first beat plays it sounds it once
+    // ([`crate::sound::Placing::Same`]).
+    let acts_at = boards.clock_time();
     'runs: for run in runs {
         for action in &run.actions {
             if let Err(cap) = budget.action() {
@@ -201,7 +206,7 @@ pub fn perform(
                         SetTo::Expression(expression) => {
                             let computed = expression.eval_with(
                                 &|name| values.get(name),
-                                &|clock| boards.clock_now(session, board, clock, now),
+                                &|clock| boards.clock_now(session, board, clock, acts_at),
                                 &|item| Some(boards.sounds.sounding(session, board, item)),
                             );
                             if computed.is_none() {
@@ -339,7 +344,7 @@ pub fn perform(
                     let to = seek.as_ref().and_then(|seek| {
                         let computed = seek.eval_with(
                             &|name| values.get(name),
-                            &|clock| boards.clock_now(session, board, clock, now),
+                            &|clock| boards.clock_now(session, board, clock, acts_at),
                             &|item| Some(boards.sounds.sounding(session, board, item)),
                         );
                         match computed {
@@ -355,7 +360,7 @@ pub fn perform(
                         }
                     });
                     let moves = boards.clock_moves(session, board, clock);
-                    if let Err(failure) = boards.move_clock(session, board, clock, to, *transport, now) {
+                    if let Err(failure) = boards.move_clock(session, board, clock, to, *transport, acts_at) {
                         debug!(
                             "board {session}/{board}: a `clock` action {} set off is not taken: {}",
                             source.who(),
@@ -392,7 +397,7 @@ pub fn perform(
                                 (session, board),
                                 (&held, &values),
                                 *transport,
-                                now,
+                                acts_at,
                                 beat,
                             );
                             debug!(

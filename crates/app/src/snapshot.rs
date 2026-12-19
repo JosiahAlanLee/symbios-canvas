@@ -35,6 +35,13 @@
 //! Pictures are taken one at a time, in the order they were asked for; one that cannot be read back within
 //! [`SNAPSHOT_WITHIN`] of being asked for is refused, as its call stops waiting soon after.
 //!
+//! A picture takes several frames: those its context needs to have its size and its contents, [`SETTLED_FRAMES`], and
+//! those its readback takes. A frame that draws the window waits for the screen, which shows a frame at its own pace;
+//! one that does not draw it waits for nothing. So while a picture is under way or waits its turn, and while the GPU's
+//! copies of the last go, the window draws only every [`WINDOW_EVERY`] (canvas #91): a picture is taken at the pace its
+//! frames are drawn, not the screen's, while the window still takes the person's input in every frame and shows it at
+//! that pace.
+//!
 //! A canvas without a renderer (`CANVAS_HEADLESS=1`, for tests) draws nothing, and refuses every snapshot ([`ask`]).
 //! One rendering without a window (`CANVAS_HEADLESS=render`, for tests that look at pixels) takes them as the canvas
 //! with a window does, at [`FALLBACK_SIZE`] when the call names no size, or at the size `CANVAS_RENDER_SIZE` gives
@@ -89,6 +96,13 @@ const SETTLED_FRAMES: u32 = 3;
 /// next frame's extraction. Without them an idle canvas would hold them until something woke it, up to hundreds of
 /// MiB after a picture of the largest size.
 const RELEASE_FRAMES: u32 = 12;
+
+/// How often at most the window draws while pictures are taken (canvas #91): 20 times a second, often enough that a
+/// person sees the window follow them, and seldom enough that the screen has taken the frame before by then, so that
+/// it seldom holds a frame up. A frame that draws the window waits until the screen has taken the frame before: on a
+/// window canvas, measured for canvas #91, the nine frames of a picture went at 30 a second when each drew the window,
+/// 270 ms a picture, and at a few milliseconds a frame when they did not.
+const WINDOW_EVERY: Duration = Duration::from_millis(50);
 
 /// The size of a picture taken while the window reports none, as a minimized window may, or by a canvas that renders
 /// without a window.
@@ -146,7 +160,7 @@ struct SnapshotCamera;
 pub fn plugin(app: &mut App) {
     app.init_resource::<Snapshots>()
         .add_systems(SnapshotPass, draw)
-        .add_systems(Last, advance);
+        .add_systems(Last, (advance, pace_the_window).chain());
 }
 
 /// What a picture shows, as it was when the picture was asked for.
@@ -591,7 +605,7 @@ fn asked(world: &mut World, call: &Call) -> Result<Wanted, Failure> {
     if let Some(moments) = moments {
         check_moments_on(moments, board, &found.clocks, &found.state, &found.values)?;
     }
-    let clocks = found.clocks_shown(Instant::now());
+    let clocks = found.clocks_shown(world.resource::<Boards>().clock_time());
     let page = Page {
         session: session.clone(),
         board: board.clone(),
@@ -737,6 +751,36 @@ fn advance(world: &mut World) {
     if wake {
         world.resource::<Waker>().wake();
     }
+}
+
+/// Every frame, after [`advance`]: has the window's camera draw in the frame or not, as [`window_draws`] says, as of
+/// the frame's real time ([`Time<Real>`]): in the window, the instant the renderer sent as it finished an earlier
+/// frame, and otherwise the frame's start. A canvas that renders without a window has no such camera.
+fn pace_the_window(
+    snapshots: Res<Snapshots>,
+    time: Res<Time<Real>>,
+    mut window: Query<&mut Camera, With<PrimaryEguiContext>>,
+    mut drawn: Local<Option<Instant>>,
+) {
+    let busy = snapshots.taking.is_some() || !snapshots.waiting.is_empty() || snapshots.release > 0;
+    let now = time.last_update().unwrap_or_else(Instant::now);
+    let draws = window_draws(busy, *drawn, now);
+    if draws {
+        *drawn = Some(now);
+    }
+    for mut camera in &mut window {
+        if camera.is_active != draws {
+            camera.is_active = draws;
+        }
+    }
+}
+
+/// Whether the window draws in the frame of `now`, its last frame having been drawn at `drawn` (canvas #91): in every
+/// frame while the canvas is not `busy` with pictures, one under way, one waiting its turn or the copies of the last
+/// still going, and while it is, only once [`WINDOW_EVERY`] has passed since. So the frame in which the canvas is no
+/// longer busy draws the window, and the window never rests on a frame it skipped.
+fn window_draws(busy: bool, drawn: Option<Instant>, now: Instant) -> bool {
+    !busy || drawn.is_none_or(|at| now.saturating_duration_since(at) >= WINDOW_EVERY)
 }
 
 /// Takes a frame's pixels and begins the next frame, when the picture under way has a moment more to draw: its
@@ -1326,6 +1370,89 @@ mod tests {
             .map(|frame| usize::from(frame < RELEASE_FRAMES))
             .collect();
         assert_eq!(woken, expected);
+    }
+
+    #[test]
+    fn while_pictures_are_taken_the_window_draws_every_50_ms_and_at_any_other_time_in_every_frame()
+    {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        assert!(window_draws(false, Some(at(0)), at(1)));
+        assert!(window_draws(true, None, at(0)));
+        assert!(!window_draws(true, Some(at(0)), at(49)));
+        assert!(window_draws(true, Some(at(0)), at(50)));
+        // A frame that began before the one drawn last, as no clock should give, draws nothing either.
+        assert!(!window_draws(true, Some(at(10)), at(0)));
+
+        // In the app: the window's camera, whose context is the person's, and not a picture's.
+        let mut world = World::new();
+        world.insert_resource(Snapshots {
+            release: RELEASE_FRAMES,
+            ..Snapshots::default()
+        });
+        world.insert_resource(Time::<Real>::new(start));
+        let window = world.spawn((Camera::default(), PrimaryEguiContext)).id();
+        let picture = world.spawn((Camera::default(), SnapshotCamera)).id();
+        let pace = world.register_system(pace_the_window);
+        let frame = |world: &mut World, ms: u64| {
+            world
+                .resource_mut::<Time<Real>>()
+                .update_with_instant(at(ms));
+            world.run_system(pace).unwrap();
+            world.get::<Camera>(window).unwrap().is_active
+        };
+        let drawn: Vec<bool> = [0, 16, 33, 50, 66, 99, 100]
+            .into_iter()
+            .map(|ms| frame(&mut world, ms))
+            .collect();
+        assert_eq!(drawn, [true, false, false, true, false, false, true]);
+        assert!(world.get::<Camera>(picture).unwrap().is_active);
+        // No longer busy: the window draws in the next frame, and in every frame after it.
+        world.resource_mut::<Snapshots>().release = 0;
+        assert!(frame(&mut world, 101));
+        assert!(frame(&mut world, 102));
+    }
+
+    #[test]
+    fn a_frame_that_skips_the_window_wakes_the_next_and_the_canvas_rests_only_on_one_that_drew_it()
+    {
+        // The frames as the plugin runs them, while the GPU's copies of the last picture go (canvas #91).
+        let mut world = World::new();
+        let (wake, wakes) = mpsc::channel();
+        world.insert_resource(Waker::Headless(wake));
+        world.insert_resource(Snapshots {
+            release: RELEASE_FRAMES,
+            ..Snapshots::default()
+        });
+        let start = Instant::now();
+        world.insert_resource(Time::<Real>::new(start));
+        let window = world.spawn((Camera::default(), PrimaryEguiContext)).id();
+        let mut frames = Schedule::default();
+        frames.add_systems((advance, pace_the_window).chain());
+
+        let mut rested = None;
+        let mut skipped = 0;
+        for frame in 0..u64::from(RELEASE_FRAMES) * 2 {
+            // A frame every 5 ms, as a picture's frames go.
+            world
+                .resource_mut::<Time<Real>>()
+                .update_with_instant(start + Duration::from_millis(frame * 5));
+            frames.run(&mut world);
+            let drawn = world.get::<Camera>(window).unwrap().is_active;
+            let woke = wakes.try_iter().count() > 0;
+            assert!(
+                drawn || woke,
+                "frame {frame} skipped the window and woke nothing"
+            );
+            skipped += usize::from(!drawn);
+            if !woke {
+                rested = Some((frame, drawn));
+                break;
+            }
+        }
+        assert!(skipped > 0);
+        // It rests once the copies went, on a frame that drew the window.
+        assert_eq!(rested, Some((u64::from(RELEASE_FRAMES), true)));
     }
 
     #[test]

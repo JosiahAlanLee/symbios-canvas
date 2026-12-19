@@ -268,7 +268,7 @@ impl Pass<'_> {
             egui::Id::new(("board", self.session, self.board)),
         )
         .with_starts(&found.state)
-        .with_clocks(found.clocks_shown(Instant::now()))
+        .with_clocks(found.clocks_shown(boards.clock_time()))
         .with_tracks(&found.tracks)
         .with_keys(&found.keys)
         .in_full_view(full)
@@ -1467,10 +1467,10 @@ pub fn answer(
         }
         Ok::<(), Failure>(())
     })?;
-    let (state, clocks) = world
-        .resource::<Boards>()
+    let boards = world.resource::<Boards>();
+    let (state, clocks) = boards
         .find(session, board)
-        .map(|found| (found.values.clone(), found.clocks_now(Instant::now())))
+        .map(|found| (found.values.clone(), found.clocks_now(boards.clock_time())))
         .unwrap_or_default();
     Ok(StateRead {
         board: board.clone(),

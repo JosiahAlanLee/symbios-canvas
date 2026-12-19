@@ -59,6 +59,7 @@ use bevy::asset::{AssetMetaCheck, AssetPlugin};
 use bevy::log::LogPlugin;
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
+use bevy::render::view::Msaa;
 use bevy::window::{ExitCondition, ExitSystems, WindowFocused};
 use bevy::winit::{UpdateMode, WinitPlugin, WinitSettings};
 use bevy_egui::{
@@ -516,9 +517,11 @@ fn clock_for_egui(app: &mut App) {
     );
 }
 
-/// The camera the canvas's panels are drawn through.
+/// The camera the canvas's panels are drawn through. It draws only egui, which draws one sample a pixel whatever the
+/// camera's multisampling, so it has none: a texture of four samples a pixel would only be cleared and resolved, and,
+/// while pictures are taken and the camera draws only every so often, made again each time (canvas #91).
 fn spawn_camera(mut commands: Commands) {
-    commands.spawn(Camera2d);
+    commands.spawn((Camera2d, Msaa::Off));
 }
 
 /// How many frames the app has drawn since it started, which it says when it ends: the measure of "quiet when

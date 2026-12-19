@@ -311,7 +311,7 @@ fn window(
                 .with_starts(found.map_or(&none, |board| &board.state))
                 .with_clocks(
                     found
-                        .map(|board| board.clocks_shown(Instant::now()))
+                        .map(|board| board.clocks_shown(boards.clock_time()))
                         .unwrap_or_default(),
                 )
                 .with_tracks(found.map_or(&[], |board| board.tracks.as_slice()))
@@ -567,9 +567,9 @@ pub fn move_clocks(
             ClockMove::Toggle => (None, Some(Transport::Toggle)),
             ClockMove::Seek(beats) => (Some(beats), None),
         };
-        if let Err(failure) =
-            boards.move_clock(session, board, &clock, seek, transport, Instant::now())
-        {
+        // At the instant the frame reads its clocks, as every move in a frame is (canvas #89).
+        let at = boards.clock_time();
+        if let Err(failure) = boards.move_clock(session, board, &clock, seek, transport, at) {
             debug!(
                 "board {session}/{board}: a move of the clock `{clock}` {} made is not taken: {}",
                 source.who(),

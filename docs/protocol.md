@@ -1236,22 +1236,25 @@ answers where each clock stands in `clocks`, beside the values: `playing`, `posi
 while the clock is held.
 
 A clock keeps to the system's clock, not to frames: each play, pause, seek and change of tempo takes where the clock
-stands, and when, as its new start, and its position is worked out from that start as it is read, so that a frame that
-comes late loses no time. A cue runs as the running clock passes its position, from where it stood at the frame before,
-its own position counted, up to where it stands, once each pass, and again each time its loop brings it round. A seek or
-a play passes nothing: a clock that plays from a cue's position, or that a seek brings to one, runs that cue as it
-starts, and no cue between where it stood and where it was sought to; but a cue whose own actions play or seek its clock
-does not run again where they leave it, though the clock's other cues there do. The canvas wakes for the next cue when
-it is due, or a quarter of a second before it when it plays a sound on a board where sound is allowed, to place its play
-on the sound device ([Sound](#sound)), and no sooner than a millisecond after its last frame, whether its window is in
-front or not, and runs it at the start of the first frame after. A frame that comes late runs the cues it passed in
+stands, and when, as its new start, and its position is worked out from that start, so that a frame that comes late
+loses no time. A frame reads and moves every clock at the instant its cues ran, first in the frame, so that what it
+answers, draws or computes of a clock, and where a play, a pause, a seek or a change of tempo in it starts the clock
+from, agree with them: nothing says where a clock stands past the end of its loop, or starts it from there, before the
+cue there has run (canvas #89). A cue runs as the running clock passes its position, from where it stood at the frame
+before, its own position counted, up to where it stands, once each pass, and again each time its loop brings it round. A
+seek or a play passes nothing: a clock that plays from a cue's position, or that a seek brings to one, runs that cue as
+it starts, and no cue between where it stood and where it was sought to; but a cue whose own actions play or seek its
+clock does not run again where they leave it, though the clock's other cues there do. The canvas wakes for the next cue
+when it is due, or a quarter of a second before it when it plays a sound on a board where sound is allowed, to place its
+play on the sound device ([Sound](#sound)), and no sooner than a millisecond after its last frame, whether its window is
+in front or not, and runs it at the start of the first frame after. A frame that comes late runs the cues it passed in
 their order, at most 32 a clock, so 512 a board, and the canvas's log counts those it passes over; once a cue plays,
 pauses or seeks its own clock, the cues of that clock after it in that frame do not run. Each cue's actions are a
 trigger of their own, with the `when`s they set off ([Actions](#actions)), and the events they record say `by` `clock`:
-a `send` carries `clock`, the clock, and `beat`, the cue's beat, in place of an item, a key or a `when`, and a `send` of a
-`when` that a cue set off carries that `when` ([Events](#events)). Neither marks anything unread. While a clock of the
-board in front runs, the window draws every frame the screen shows, so that what follows a clock moves smoothly; once
-every one stands, it draws only as anything else changes.
+a `send` carries `clock`, the clock, and `beat`, the cue's beat, in place of an item, a key or a `when`, and a `send` of
+a `when` that a cue set off carries that `when` ([Events](#events)). Neither marks anything unread. While a clock of the
+board in front runs, the window draws every frame the screen shows, so that what follows a clock moves smoothly, save
+while a picture is taken ([snapshot](#snapshot)); once every one stands, it draws only as anything else changes.
 
 In a window, a frame comes when the window system gives one, so that a cue runs up to a frame after its beat while
 the window draws every frame, and later while it is minimized, when it is given fewer frames; the events the cue
@@ -2248,17 +2251,19 @@ was when the call came, and it works while the window is covered or minimized. I
 how the board stands with its agent: no word on listening under the title, no ring or check, and no "sent" or "read"
 ([Sent and read](#sent-and-read)).
 
-Pictures are taken one at a time, in the order they came. One that cannot be drawn within 20 s of its call is
-refused with `internal`, and one whose PNG would pass the content cap with `too_large`. A canvas without a window
-or a renderer (`CANVAS_HEADLESS=1`, which is for tests) draws nothing and refuses every snapshot with `internal`,
-saying so. One started with `CANVAS_HEADLESS=render`, for tests that look at pixels, renders without a window: its
-pictures are what a window of their size would show, at 1 pixel per point and in the dark theme, and 1280x800 when
-the call names no size, or the size that `CANVAS_RENDER_SIZE` gave it, such as `320x200`. The canvas keeps no copy.
-The answer carries the PNG, shortened here, the revision it shows, and, since 0.1.0, `drawn_at`: when the picture's
-pixels came back from the GPU, before the PNG was written, in microseconds since the Unix epoch by the system's
-real-time clock. It is when the frame that shows the board was drawn, which a client on the same machine can hold
-against its own clock to tell how long a change took to be seen (canvas #47); a canvas from before it leaves it
-out.
+Pictures are taken one at a time, in the order they came. While one is taken, the window draws at most 20 times a
+second, so that the picture's frames go at the pace the machine draws them, not the screen's (canvas #91). One that
+cannot be drawn within 20 s of its call is refused with `internal`, and one whose PNG would pass the content cap with
+`too_large`. A canvas without a window or a renderer (`CANVAS_HEADLESS=1`, which is for tests) draws nothing and refuses
+every snapshot with `internal`, saying so. One started with `CANVAS_HEADLESS=render`, for tests that look at pixels,
+renders without a window: its pictures are what a window of their size would show, at 1 pixel per point and in the dark
+theme, and 1280x800 when the call names no size, or the size that `CANVAS_RENDER_SIZE` gave it, such as `320x200`. The
+canvas keeps no copy. The answer carries the PNG, shortened here, the revision it shows, and, since 0.1.0, `drawn_at`:
+when the picture's pixels came back from the GPU, before the PNG was written, in microseconds since the Unix epoch by
+the system's real-time clock. It is when the frame that shows the board was drawn, which a client on the same machine
+can hold against its own clock to tell how long a change took to be seen (canvas #47); a canvas from before it leaves it
+out. While pictures are taken, the window itself draws only every 50 ms, and may show a change up to that much later
+than its picture does.
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "snapshot", "board": "plan", "size": {"width": 1280, "height": 800}}}
