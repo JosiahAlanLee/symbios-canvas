@@ -2,13 +2,13 @@
 //! deletes it, steps through its history and restores a revision, and sets how long an unpinned board may be left
 //! unused before it is archived.
 //!
-//! A tab's menu, opened with a right click, pins or unpins its board, opens its history, archives it, or deletes it
-//! after the person says yes in a band over the page ([`tab_menu`]). The "Boards" menu in the tab bar lists the
-//! archived boards, each brought back with a click, and the time after which an unpinned board left unused is
-//! archived, kept in the settings file as `archive_after_days`, never when it leaves it out ([`boards_menu`]). The band
-//! of a board's history, over its page, steps through the revisions its agent authored, the latest last, and shows
-//! the one picked in place of the board, to look at, not to use; "Restore" makes it the board's new revision
-//! ([`Curation::band`]).
+//! A tab's menu, "…" at the end of the tab's line in the pulldown of its session (canvas #94), pins or unpins its
+//! board, opens its history, archives it, or deletes it after the person says yes in a band over the page
+//! ([`tab_menu`]). The "Boards" menu in the tab bar lists the archived boards, each brought back with a click, and the
+//! time after which an unpinned board left unused is archived, kept in the settings file as `archive_after_days`,
+//! never when it leaves it out ([`boards_menu`]). The band of a board's history, over its page, steps through the
+//! revisions its agent authored, the latest last, and shows the one picked in place of the board, to look at, not to
+//! use; "Restore" makes it the board's new revision ([`Curation::band`]).
 //!
 //! What the person does to the board itself is told to its agent, as only the agent changes what a board is otherwise:
 //! a restore is a `restored` event, an archive an `archived` one and a delete a `removed` one, each by the person. A
@@ -136,62 +136,76 @@ pub enum TabAsk {
     Delete,
 }
 
-/// The menu of the tab whose button is `tab`, the tab of the session's board titled `title`, opened with a right
-/// click: the board's title and session at its head, then "Pin" or "Unpin" as the board is `pinned`, "History",
-/// "Archive" and "Delete". Whether it is open is kept by the board it is of, not by the place of its tab, so that a
-/// menu open as tabs come and go stays the menu of its board. What the person picked.
+/// The menu of the tab of the session's board titled `title`, in `ui`, the line of the tab in the pulldown of its
+/// session (canvas #94): "…", which opens as the pointer rests on it, as a menu in a menu does, with the board's title
+/// and session at its head, then "Pin" or "Unpin" as the board is `pinned`, "History", "Archive" and "Delete...". A
+/// right click on the line would close the pulldown, and the line's own click brings its board to the front. Whether
+/// it is open is kept by the board it is of, not by the place of its tab, so that a menu open as tabs come and go
+/// stays the menu of its board: the button is drawn in a `Ui` whose id is the board's alone, as an id salt would still
+/// give the widgets in it ids by their place among the parent's. What the person picked.
 pub fn tab_menu(
-    tab: &egui::Response,
+    ui: &mut egui::Ui,
     (title, session, board): (&str, &Id, &Id),
     pinned: bool,
 ) -> Option<TabAsk> {
     let mut asked = None;
-    let menu = egui::Popup::context_menu(tab).id(egui::Id::new(("tab-menu", session, board)));
-    menu.show(|ui| {
-        ui.horizontal(|ui| {
-            ui.strong(title);
-            ui.weak(session.as_str());
-        });
-        ui.separator();
-        let (words, hover) = if pinned {
-            (
-                "Unpin",
-                "let the board be archived once it is left unused for the time set in \"Boards\"",
-            )
-        } else {
-            (
-                "Pin",
-                "keep the board from being archived, however long it is left unused",
-            )
-        };
-        if ui.button(words).on_hover_text(hover).clicked() {
-            asked = Some(TabAsk::Pin(!pinned));
-        }
-        if ui
-            .button("History")
-            .on_hover_text(
-                "step through the revisions of the board its agent made, and restore one",
-            )
-            .clicked()
-        {
-            asked = Some(TabAsk::History);
-        }
-        if ui
-            .button("Archive")
-            .on_hover_text("put the board away: its tab goes, and \"Boards\" brings it back")
-            .clicked()
-        {
-            asked = Some(TabAsk::Archive);
-        }
-        if ui
-            .button("Delete...")
-            .on_hover_text("delete the board for good, once you say yes")
-            .clicked()
-        {
-            asked = Some(TabAsk::Delete);
-        }
+    let of_the_board = egui::UiBuilder::new().id(egui::Id::new(("tab-menu", session, board)));
+    ui.scope_builder(of_the_board, |ui| {
+        ui.menu_button("…", |ui| {
+            menu_of(ui, (title, session), pinned, &mut asked)
+        })
     });
     asked
+}
+
+/// The items of a tab's menu ([`tab_menu`]), in `ui`, for the board titled `title` of `session`, `pinned` or not;
+/// what the person picked goes into `asked`.
+fn menu_of(
+    ui: &mut egui::Ui,
+    (title, session): (&str, &Id),
+    pinned: bool,
+    asked: &mut Option<TabAsk>,
+) {
+    ui.horizontal(|ui| {
+        ui.strong(title);
+        ui.weak(session.as_str());
+    });
+    ui.separator();
+    let (words, hover) = if pinned {
+        (
+            "Unpin",
+            "let the board be archived once it is left unused for the time set in \"Boards\"",
+        )
+    } else {
+        (
+            "Pin",
+            "keep the board from being archived, however long it is left unused",
+        )
+    };
+    if ui.button(words).on_hover_text(hover).clicked() {
+        *asked = Some(TabAsk::Pin(!pinned));
+    }
+    if ui
+        .button("History")
+        .on_hover_text("step through the revisions of the board its agent made, and restore one")
+        .clicked()
+    {
+        *asked = Some(TabAsk::History);
+    }
+    if ui
+        .button("Archive")
+        .on_hover_text("put the board away: its tab goes, and \"Boards\" brings it back")
+        .clicked()
+    {
+        *asked = Some(TabAsk::Archive);
+    }
+    if ui
+        .button("Delete...")
+        .on_hover_text("delete the board for good, once you say yes")
+        .clicked()
+    {
+        *asked = Some(TabAsk::Delete);
+    }
 }
 
 /// What the person did in the "Boards" menu.
@@ -231,7 +245,7 @@ pub fn boards_menu(
         .show(|ui| {
             ui.label("Archived");
             if archived.is_empty() {
-                ui.weak("None. A tab's menu archives its board.");
+                ui.weak("None. A board's \"…\", in the pulldown of its session, archives it.");
             }
             for (session, board, title) in archived {
                 let title = crate::tabs::heading(title, board);

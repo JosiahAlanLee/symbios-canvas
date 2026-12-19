@@ -136,8 +136,9 @@ canvas's disk, which is why they leave no room for a path.
 ## Sessions
 
 A session reaches only its own boards, and reads only its own boards' events. Two sessions can each have a board
-named `plan`; each sees its own. The person sees every board, one tab each. The command line takes the session from
-`--session` or `CANVAS_SESSION`.
+named `plan`; each sees its own. The person sees every board, one tab each: a line in the pulldown of its session in
+the window's tab bar, whose button carries a tab's mark too, so that a closed pulldown shows it (canvas #94). The
+command line takes the session from `--session` or `CANVAS_SESSION`.
 
 ## Content and limits
 
@@ -1635,9 +1636,11 @@ the window to draw it.
 
 ## Keeping boards
 
-Since 0.1.0 (canvas #32, #33), the person keeps boards in the window, from a tab's menu, which a right click opens:
+Since 0.1.0 (canvas #32, #33), the person keeps boards in the window, from a tab's menu, the "…" at the end of the
+tab's line in the pulldown of its session (canvas #94):
 
-- **Pin** keeps the board from being archived for being left unused; its tab shows a pin. A pin is no event.
+- **Pin** keeps the board from being archived for being left unused; its tab, its line in the pulldown of its session,
+  shows a pin. A pin is no event.
 - **History** opens a band over the page with a slider over the board's history: the revisions its agent authored that
   the disk keeps, oldest first, and its latest last, a refresh or not; a refresh that a crash left shows among them
   until the collector deletes it. A past revision shows in place of the board, to

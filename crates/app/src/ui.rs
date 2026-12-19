@@ -1,7 +1,8 @@
-//! What the window draws: a tab per board, and the board in front, whose controls the person operates; the panel of
-//! the board's notes, where the person writes one (canvas #19); and the pair with which the person rates the board,
-//! Helpful or Not helpful (canvas #20). The board in front shows how it stands with the agent of its session (canvas
-//! #46): whether it listens, on the line under its title, and whether what the person sent was read ([`crate::heard`]).
+//! What the window draws: a tab per board, a line in the pulldown of its session in the tab bar (canvas #94), and the
+//! board in front, whose controls the person operates; the panel of the board's notes, where the person writes one
+//! (canvas #19); and the pair with which the person rates the board, Helpful or Not helpful (canvas #20). The board in
+//! front shows how it stands with the agent of its session (canvas #46): whether it listens, on the line under its
+//! title, and whether what the person sent was read ([`crate::heard`]).
 //! In the full view (canvas #52) the board in front fills the window, without the tab bar ([`crate::full`]). The
 //! "Chimes" menu at the right end of the tab bar, and alone at the top of a window with no board, turns the chimes on
 //! and off and plays each (canvas #31, [`crate::chimes`]).
@@ -18,7 +19,7 @@ use crate::actions::{self, Run};
 use crate::boards::{Boards, Source, keep_or_start};
 use crate::chimes;
 use crate::controls::{ClockMove, Controls, Press};
-use crate::curation::{self, ArchiveAfter, BandAsk, Curation};
+use crate::curation::{self, ArchiveAfter, BandAsk, Curation, TabAsk};
 use crate::events::EventLog;
 use crate::feeds::{self, Feeds};
 use crate::full::{self, CanvasKeys};
@@ -69,16 +70,17 @@ pub fn draw(
     );
 }
 
-/// One pass of the window in `ctx`: the tabs, with the toggle of the panel of notes at the right end of their bar and
-/// the pair that rates the board in front left of it ([`rating::pair`]), the panel at the window's right while it is
-/// open ([`Panel::draw`]), and the board in front; then, after the pass, the person's pick of a tab, what the person
-/// did through the board's controls ([`take`]), the spot the person picked for a note on the board, the note the
-/// person wrote, or removed, in the panel, and the person's press of the pair. A note the person writes is kept on
-/// disk, and then recorded as a `note` event by the person ([`notes::write`]); one that is not kept is no event, and
-/// the panel says why. A press of the pair records a `rating` event by the person, unless it is the board's pick at
-/// its revision already ([`rating::rate`]). A line the person sends in a feed's field is kept as the feed's entry, and
-/// then recorded as a `chat` event by the person in the log of the board's session ([`feeds::send`]); one that is not
-/// kept goes back into the field, which says why ([`feeds::not_sent`]).
+/// One pass of the window in `ctx`: the tabs, in a pulldown per session ([`session_menu`]), with the toggle of the
+/// panel of notes at the right end of their bar and the pair that rates the board in front left of it
+/// ([`rating::pair`]), the panel at the window's right while it is open ([`Panel::draw`]), and the board in front;
+/// then, after the pass, the person's pick of a tab, what the person did through the board's controls ([`take`]), the
+/// spot the person picked for a note on the board, the note the person wrote, or removed, in the panel, and the
+/// person's press of the pair. A note the person writes is kept on disk, and then recorded as a `note` event by the
+/// person ([`notes::write`]); one that is not kept is no event, and the panel says why. A press of the pair records a
+/// `rating` event by the person, unless it is the board's pick at its revision already ([`rating::rate`]). A line the
+/// person sends in a feed's field is kept as the feed's entry, and then recorded as a `chat` event by the person in
+/// the log of the board's session ([`feeds::send`]); one that is not kept goes back into the field, which says why
+/// ([`feeds::not_sent`]).
 ///
 /// The board's keys run only when no widget has the keyboard as the pass begins, before the panel's line takes it or
 /// gives it up, so that a key typed into the line, or the Enter that writes from it, runs none of them; not while
@@ -118,8 +120,8 @@ fn window(
         panel.flip();
     }
     let picking = panel.picking();
-    // Nor while a menu is open, the "Chimes" or the "Boards" menu or a tab's, whose Escape, or a key pressed in it,
-    // does only what it does there.
+    // Nor while a menu is open, the "Chimes" or the "Boards" menu, a session's pulldown or a tab's menu, whose Escape,
+    // or a key pressed in it, does only what it does there.
     let keys_run = !picking
         && !egui::Popup::is_any_open(ctx)
         && ctx.memory(|memory| memory.focused()).is_none();
@@ -170,7 +172,8 @@ fn window(
     let mut said = None;
     let mut allowed = None;
     let mut full_asked = false;
-    // The person's curation (canvas #32, #33): a tab's menu, the "Boards" menu, and the bands over the page.
+    // The person's curation (canvas #32, #33): a tab's menu, at its line in its session's pulldown (canvas #94), the
+    // "Boards" menu, and the bands over the page.
     let mut tab_asked = None;
     let mut menu_asked = curation::MenuAsk::default();
     let mut band_asked = BandAsk::default();
@@ -220,18 +223,12 @@ fn window(
                         .max_rect(room)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                // A pulldown per session, whose lines are its boards' tabs (canvas #94).
                 left.horizontal_wrapped(|ui| {
-                    for (index, tab) in tabs.tabs().iter().enumerate() {
-                        let is_pinned = pinned(&tab.session, &tab.board);
-                        let button = tab_button(ui, tab, tabs.front() == Some(index), is_pinned);
-                        if button.clicked() {
-                            tab_picked = Some(index);
-                        }
-                        let title = tab.label();
-                        let named = (title.as_str(), &tab.session, &tab.board);
-                        if let Some(ask) = curation::tab_menu(&button, named, is_pinned) {
-                            tab_asked = Some((tab.session.clone(), tab.board.clone(), ask));
-                        }
+                    for (session, places) in tabs.by_session() {
+                        let (picked, asked) = session_menu(ui, session, (tabs, &places), &pinned);
+                        tab_picked = picked.or(tab_picked);
+                        tab_asked = asked.or(tab_asked.take());
                     }
                 });
                 ui.advance_cursor_after_rect(left.min_rect().union(toggle));
@@ -582,39 +579,110 @@ pub fn move_clocks(
     }
 }
 
-/// One tab: the board's title, then its session in small type, with a dot in the corner while it is marked.
-fn tab_button(ui: &mut egui::Ui, tab: &Tab, in_front: bool, pinned: bool) -> egui::Response {
-    let mut label = egui::text::LayoutJob::default();
-    let words = egui::TextFormat::simple(
-        egui::TextStyle::Button.resolve(ui.style()),
-        ui.visuals().text_color(),
-    );
-    if pinned {
-        // A pinned board is never archived for being left unused (canvas #33).
-        label.append("\u{1f4cc} ", 0.0, words.clone());
+/// The room left under a session's list, in points, so that its frame and shadow stay in the window.
+const LIST_MARGIN: f32 = 24.0;
+
+/// The least height of a session's list, in points, in a window too short to leave it more.
+const LIST_LEAST: f32 = 120.0;
+
+/// The pulldown of a session in the tab bar (canvas #94): a button with the session's name, selected while one of its
+/// boards is in front, with a dot at its edge while one of their tabs is marked, so that news shows on a closed
+/// pulldown too. A click opens and closes the list of the session's tabs, `places` among `tabs`, left to right, each
+/// a line ([`tab_line`]) with its board's menu at its end ([`curation::tab_menu`]); a click on a line brings its
+/// board to the front, and closes the list, as a click anywhere else does. A list longer than the room under the
+/// button scrolls, so that every board stays in reach, as a desk holds tens of boards. Whether the list is open is
+/// kept by the session, not by the place of its button. The place of the tab the person picked, and what the person
+/// asked of a board's menu, with the board's session and id.
+fn session_menu(
+    ui: &mut egui::Ui,
+    session: &Id,
+    (tabs, places): (&Tabs, &[usize]),
+    pinned: &impl Fn(&Id, &Id) -> bool,
+) -> (Option<usize>, Option<(Id, Id, TabAsk)>) {
+    let in_front = tabs.front().is_some_and(|front| places.contains(&front));
+    let marked = places.iter().any(|&place| tabs.tabs()[place].is_marked());
+    let button = ui
+        .selectable_label(in_front, format!("{session} \u{23f7}"))
+        .on_hover_text(format!(
+            "the boards of session `{session}`, {}: a click lists them{}",
+            places.len(),
+            if marked {
+                "; the dot: one of them changed, or its agent asks you to look"
+            } else {
+                ""
+            }
+        ));
+    if marked {
+        mark(ui, &button);
     }
-    label.append(&tab.label(), 0.0, words);
-    label.append(
-        tab.session.as_str(),
-        8.0,
-        egui::TextFormat::simple(
-            egui::TextStyle::Small.resolve(ui.style()),
-            ui.visuals().weak_text_color(),
-        ),
-    );
-    let response = ui.selectable_label(in_front, label).on_hover_text(format!(
-        "board `{}` of session `{}`, revision {}{}; a right click opens its menu",
+    let (mut picked, mut asked) = (None, None);
+    let room =
+        (ui.ctx().viewport_rect().bottom() - button.rect.bottom() - LIST_MARGIN).max(LIST_LEAST);
+    egui::Popup::menu(&button)
+        .id(session_menu_id(session))
+        .show(|ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("session-scroll", session))
+                .max_height(room)
+                .show(ui, |ui| {
+                    egui::Grid::new(("session-tabs", session))
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            for &place in places {
+                                let tab = &tabs.tabs()[place];
+                                let is_pinned = pinned(&tab.session, &tab.board);
+                                let in_front = tabs.front() == Some(place);
+                                if tab_line(ui, tab, in_front, is_pinned).clicked() {
+                                    picked = Some(place);
+                                }
+                                let title = tab.label();
+                                let named = (title.as_str(), &tab.session, &tab.board);
+                                if let Some(ask) = curation::tab_menu(ui, named, is_pinned) {
+                                    asked = Some((tab.session.clone(), tab.board.clone(), ask));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+        });
+    (picked, asked)
+}
+
+/// The id of the pulldown of `session` in the tab bar ([`session_menu`]), by which it stays open from one pass to the
+/// next.
+fn session_menu_id(session: &Id) -> egui::Id {
+    egui::Id::new(("session-menu", session))
+}
+
+/// A tab, a line in the pulldown of its session (canvas #94): the board's title, after a pin while the board is
+/// pinned, selected while the board is in front, with a dot at its edge while the tab is marked.
+fn tab_line(ui: &mut egui::Ui, tab: &Tab, in_front: bool, pinned: bool) -> egui::Response {
+    let title = tab.label();
+    let words = if pinned {
+        // A pinned board is never archived for being left unused (canvas #33).
+        format!("\u{1f4cc} {title}")
+    } else {
+        title
+    };
+    let response = ui.selectable_label(in_front, words).on_hover_text(format!(
+        "board `{}` of session `{}`, revision {}{}",
         tab.board,
         tab.session,
         tab.revision,
         if pinned { ", pinned" } else { "" }
     ));
     if tab.is_marked() {
-        let corner = response.rect.right_top() + egui::vec2(-4.0, 4.0);
-        ui.painter()
-            .circle_filled(corner, 3.5, ui.visuals().warn_fg_color);
+        mark(ui, &response);
     }
     response
+}
+
+/// The dot that marks a tab, or the pulldown of a session one of whose tabs is marked: at the top of the right edge
+/// of `response`'s rect, in the button's padding and the space after it, clear of its words.
+fn mark(ui: &egui::Ui, response: &egui::Response) {
+    let corner = response.rect.right_top() + egui::vec2(0.0, 3.5);
+    ui.painter()
+        .circle_filled(corner, 3.5, ui.visuals().warn_fg_color);
 }
 
 /// Draws `saved`, a past revision of the session's board in front, in place of the board while its history shows it
@@ -5867,23 +5935,14 @@ mod tests {
     }
 
     impl Windowed {
-        /// A right click on the words `words`, where the last pass drew them, as the person's.
-        fn right_click_words(&mut self, words: &str) {
-            let drawn = self.pass(Vec::new());
-            let (_, rect) = drawn
-                .iter()
-                .find(|(text, _)| text == words)
-                .unwrap_or_else(|| panic!("`{words}` is drawn: {drawn:?}"));
-            let spot = rect.center();
-            let button = |pressed| egui::Event::PointerButton {
-                pos: spot,
-                button: egui::PointerButton::Secondary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            self.pass(vec![egui::Event::PointerMoved(spot)]);
-            self.pass(vec![button(true)]);
-            self.pass(vec![button(false)]);
+        /// The menu of the tab of the session whose pulldown's button reads `session`, opened as the person opens it,
+        /// the session's only tab: a click on the button, which opens the pulldown, and one on the "…" at the end of
+        /// the tab's line (canvas #94). The words the pass before the second click drew, with the pulldown open.
+        fn open_tab_menu(&mut self, session: &str) -> Vec<(String, egui::Rect)> {
+            self.click_words(session);
+            let open = self.pass(Vec::new());
+            self.click_words("…");
+            open
         }
     }
 
@@ -5896,8 +5955,8 @@ mod tests {
             (json!({}), json!({})),
         );
         let (s1, board) = (id("s1"), id("board"));
-        // The tab's words: its title, and its session.
-        let tab = "Boards1";
+        // The button of the tab's session (canvas #94).
+        let session = "s1 \u{23f7}";
         let kinds = |windowed: &mut Windowed| -> Vec<(By, EventKind)> {
             windowed
                 .events()
@@ -5906,11 +5965,11 @@ mod tests {
                 .collect()
         };
 
-        windowed.right_click_words(tab);
+        windowed.open_tab_menu(session);
         windowed.click_words("Pin");
         let pinned = windowed.boards.find(&s1, &board).unwrap().shelf.pinned;
-        let pin_drawn = windowed.pass(Vec::new());
-        windowed.right_click_words(&format!("\u{1f4cc} {tab}"));
+        let closed = windowed.pass(Vec::new());
+        let pin_drawn = windowed.open_tab_menu(session);
         windowed.click_words("Archive");
         let archived = windowed.boards.find(&s1, &board).unwrap().shelf.archived;
         let tabs_archived = windowed.tabs.tabs().len();
@@ -5919,20 +5978,22 @@ mod tests {
         windowed.click_words("Board  (s1)");
         let back = !windowed.boards.find(&s1, &board).unwrap().shelf.archived;
         let tabs_back = windowed.tabs.tabs().len();
-        windowed.right_click_words(&format!("\u{1f4cc} {tab}"));
+        windowed.open_tab_menu(session);
         windowed.click_words("Delete...");
         windowed.click_words("Keep");
         let kept = windowed.boards.find(&s1, &board).is_some();
-        windowed.right_click_words(&format!("\u{1f4cc} {tab}"));
+        windowed.open_tab_menu(session);
         windowed.click_words("Delete...");
         let asked = windowed.boards.find(&s1, &board).is_some();
         windowed.click_words("Delete");
 
         assert!(pinned, "a pin is no event");
         assert!(
-            pin_drawn
-                .iter()
-                .any(|(text, _)| text == &format!("\u{1f4cc} {tab}")),
+            closed.iter().all(|(text, _)| text != "…" && text != "Pin"),
+            "a pick in the tab's menu closes it and the pulldown: {closed:?}"
+        );
+        assert!(
+            pin_drawn.iter().any(|(text, _)| text == "\u{1f4cc} Board"),
             "{pin_drawn:?}"
         );
         assert!(
@@ -5955,5 +6016,338 @@ mod tests {
             ],
             "a board brought back is no event"
         );
+    }
+
+    /// Whether `shapes` hold a tab's mark ([`mark`]) at the top right of the words `words` drawn in them: a dot whose
+    /// centre lies at the right edge of their button, in its padding past their end, above their middle.
+    fn marked_at(shapes: &[egui::epaint::ClippedShape], words: &str) -> bool {
+        let drawn = texts(shapes);
+        let (_, rect) = drawn
+            .iter()
+            .find(|(text, _)| text == words)
+            .unwrap_or_else(|| panic!("`{words}` is drawn: {drawn:?}"));
+        shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Circle(dot) => {
+                (dot.radius - 3.5).abs() < 0.01
+                    && (rect.right()..=rect.right() + 6.0).contains(&dot.center.x)
+                    && (rect.top() - 4.0..=rect.center().y).contains(&dot.center.y)
+            }
+            _ => false,
+        })
+    }
+
+    /// The window of [`Windowed::new`], `s1`'s `board` in front and seen, with two boards more, `s2`'s `other` and
+    /// `s1`'s `more`, kept from the canvas's last run and so unmarked. Its menus show as they stand once open, not
+    /// part way through the fade with which they open, so that what they draw is in egui's own colours.
+    fn two_sessions(name: &str) -> Windowed {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new(name),
+            json!([]),
+            (json!({}), json!({})),
+        );
+        windowed
+            .ctx
+            .all_styles_mut(|style| style.animation_time = 0.0);
+        for (session, board, title) in [("s2", "other", "Other"), ("s1", "more", "More")] {
+            let (session, board) = (id(session), id(board));
+            windowed
+                .boards
+                .apply(
+                    &session,
+                    &board,
+                    crate::boards::document(title, Vec::new(), None),
+                    false,
+                )
+                .unwrap();
+            windowed.tabs.restore(&session, &board, title, 1);
+        }
+        windowed.tabs.look();
+        windowed
+    }
+
+    /// Where the words `words` are drawn in `drawn`, the first place.
+    fn drawn_at(drawn: &[(String, egui::Rect)], words: &str) -> Option<egui::Rect> {
+        drawn
+            .iter()
+            .find(|(text, _)| text == words)
+            .map(|(_, rect)| *rect)
+    }
+
+    /// Where `drawn` holds the "…" of a tab's menu ([`curation::tab_menu`]), top to bottom.
+    fn menus_in(drawn: &[(String, egui::Rect)]) -> Vec<egui::Rect> {
+        drawn
+            .iter()
+            .filter(|(text, _)| text == "…")
+            .map(|(_, rect)| *rect)
+            .collect()
+    }
+
+    /// Whether the words `words` are drawn selected in `shapes`, on `fill`, the fill egui gives a selected button: at
+    /// their last place, as a pulldown draws over the page, whose heading may hold the same words.
+    fn selected_at(
+        shapes: &[egui::epaint::ClippedShape],
+        words: &str,
+        fill: egui::Color32,
+    ) -> bool {
+        let drawn = texts(shapes);
+        let (_, rect) = drawn
+            .iter()
+            .rev()
+            .find(|(text, _)| text == words)
+            .unwrap_or_else(|| panic!("`{words}` is drawn: {drawn:?}"));
+        shapes.iter().any(|clipped| match &clipped.shape {
+            egui::Shape::Rect(back) => back.fill == fill && back.rect.contains(rect.center()),
+            _ => false,
+        })
+    }
+
+    /// The board in front in `windowed`, as `session/board`.
+    fn front_of(windowed: &Windowed) -> Option<String> {
+        windowed
+            .tabs
+            .front_tab()
+            .map(|tab| format!("{}/{}", tab.session, tab.board))
+    }
+
+    #[test]
+    fn the_tab_bar_holds_a_pulldown_per_session_whose_lines_bring_their_boards_to_the_front() {
+        let mut windowed = two_sessions("ui-sessions");
+        let (s1, s2) = ("s1 \u{23f7}", "s2 \u{23f7}");
+        let fill = windowed.ctx.global_style().visuals.selection.bg_fill;
+
+        // Closed: a button for each session, in the order of its first tab, the one of the board in front selected,
+        // and no tab's line.
+        let closed = windowed.shapes(Vec::new());
+        let words = texts(&closed);
+        let (first, second) = (drawn_at(&words, s1), drawn_at(&words, s2));
+        assert!(
+            first.zip(second).is_some_and(|(a, b)| a.left() < b.left()),
+            "{words:?}"
+        );
+        assert!(selected_at(&closed, s1, fill) && !selected_at(&closed, s2, fill));
+        assert!(drawn_at(&words, "More").is_none() && drawn_at(&words, "Other").is_none());
+        assert!(menus_in(&words).is_empty());
+
+        // Open: the session's tabs alone, in their order, each a line with its menu at its end, the board in front
+        // selected.
+        windowed.click_words(s1);
+        let open = windowed.shapes(Vec::new());
+        let words = texts(&open);
+        let ends = menus_in(&words);
+        let more = drawn_at(&words, "More").expect("s1's second tab is listed");
+        assert_eq!(ends.len(), 2, "{words:?}");
+        assert!(ends[0].center().y < ends[1].center().y, "{ends:?}");
+        assert!(
+            (more.center().y - ends[1].center().y).abs() < 2.0,
+            "{more:?} {ends:?}"
+        );
+        assert!(ends[1].left() > more.right(), "the menu at the line's end");
+        assert!(
+            drawn_at(&words, "Other").is_none(),
+            "s2's tab is not in s1's list"
+        );
+        assert!(selected_at(&open, "Board", fill) && !selected_at(&open, "More", fill));
+
+        // A click on a line brings its board to the front, as the person's look, and closes the list.
+        windowed.click_words("More");
+        assert_eq!(front_of(&windowed).as_deref(), Some("s1/more"));
+        assert!(
+            menus_in(&windowed.pass(Vec::new())).is_empty(),
+            "the list closed"
+        );
+        windowed.click_words(s2);
+        windowed.click_words("Other");
+        assert_eq!(front_of(&windowed).as_deref(), Some("s2/other"));
+        let moved = windowed.shapes(Vec::new());
+        assert!(selected_at(&moved, s2, fill) && !selected_at(&moved, s1, fill));
+
+        // A pick in the menu of a tab of the first session, which the bar draws before the second, is taken.
+        windowed.click_words(s1);
+        let ends = menus_in(&windowed.pass(Vec::new()));
+        windowed.click_at(ends[1].center());
+        windowed.click_words("Pin");
+        let more = windowed.boards.find(&id("s1"), &id("more")).unwrap();
+        assert!(more.shelf.pinned, "More, s1's second tab, is pinned");
+    }
+
+    #[test]
+    fn a_marked_tab_marks_its_sessions_pulldown_closed_and_its_line_open_until_the_person_picks_it()
+    {
+        let mut windowed = two_sessions("ui-sessions-marked");
+        let (s1, s2) = ("s1 \u{23f7}", "s2 \u{23f7}");
+        windowed.click_words(s2);
+        windowed.click_words("Other");
+        let unmarked = windowed.shapes(Vec::new());
+
+        // An agent changes `s1`'s `more`, not in front and not its session's first tab.
+        windowed.tabs.put(&id("s1"), &id("more"), "More", 2);
+        let closed = windowed.shapes(Vec::new());
+        windowed.click_words(s1);
+        let open = windowed.shapes(Vec::new());
+        windowed.click_words("More");
+        let seen = windowed.shapes(Vec::new());
+
+        assert!(!marked_at(&unmarked, s1) && !marked_at(&unmarked, s2));
+        assert!(
+            marked_at(&closed, s1) && !marked_at(&closed, s2),
+            "the mark shows on the closed pulldown of its session alone"
+        );
+        assert!(marked_at(&open, "More") && !marked_at(&open, "Board"));
+        assert!(!marked_at(&seen, s1), "picked, the tab is seen");
+        assert_eq!(front_of(&windowed).as_deref(), Some("s1/more"));
+    }
+
+    #[test]
+    fn an_open_pulldown_and_a_tabs_open_menu_stay_with_their_session_and_board_as_tabs_come_and_go()
+    {
+        let mut windowed = two_sessions("ui-sessions-moving");
+        assert!(windowed.tabs.pick_board(&id("s2"), &id("other")));
+        windowed.click_words("s1 \u{23f7}");
+        let ends = menus_in(&windowed.pass(Vec::new()));
+        windowed.click_at(ends[1].center());
+        // The pointer leaves the menus for the page, as egui closes a menu in a menu while the pointer rests on another
+        // line of the list, which the tabs that move would bring under it.
+        let before = windowed.pass(vec![egui::Event::PointerMoved(egui::pos2(600.0, 400.0))]);
+
+        // An agent removes `s1`'s first tab: `s2` comes first in the bar, and `More` first in `s1`'s list.
+        assert!(windowed.tabs.remove(&id("s1"), &id("board")));
+        let after = windowed.pass(Vec::new());
+
+        let count = |drawn: &[(String, egui::Rect)], words: &str| {
+            drawn.iter().filter(|(text, _)| text == words).count()
+        };
+        assert!(
+            drawn_at(&before, "History").is_some(),
+            "More's menu is open"
+        );
+        assert!(
+            drawn_at(&after, "History").is_some() && count(&after, "More") == 2,
+            "the menu stays More's, its line and its heading: {after:?}"
+        );
+        assert!(
+            drawn_at(&after, "Other").is_some() && count(&after, "Other") == 1,
+            "s1's list stays open, not s2's: Other only as the page's heading: {after:?}"
+        );
+    }
+
+    #[test]
+    fn a_session_of_more_boards_than_the_window_holds_scrolls_its_list_so_that_each_stays_in_reach()
+    {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-sessions-long"),
+            json!([]),
+            (json!({}), json!({})),
+        );
+        let s1 = id("s1");
+        for n in 1..=40 {
+            let (board, title) = (id(&format!("b{n}")), format!("Board {n}"));
+            windowed
+                .boards
+                .apply(
+                    &s1,
+                    &board,
+                    crate::boards::document(&title, Vec::new(), None),
+                    false,
+                )
+                .unwrap();
+            windowed.tabs.restore(&s1, &board, &title, 1);
+        }
+        let pixels = egui::vec2(1000.0, 400.0);
+        // Whether the words are drawn whole inside the window and their clip, where the person sees them.
+        let seen = |shapes: &[egui::epaint::ClippedShape], words: &str| {
+            shapes.iter().any(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == words => {
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    clipped.clip_rect.contains_rect(rect)
+                        && egui::Rect::from_min_size(egui::Pos2::ZERO, pixels).contains_rect(rect)
+                }
+                _ => false,
+            })
+        };
+        windowed.click_words_in(pixels, "s1 \u{23f7}");
+        let (_, open) = windowed.window_frame(pixels, Vec::new());
+        assert!(seen(&open, "Board 1") && !seen(&open, "Board 40"));
+
+        // The wheel over the list scrolls it, and the last board comes into reach.
+        let over = drawn_at(&texts(&open), "Board 2").unwrap().center();
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -5000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        windowed.window_frame(pixels, vec![egui::Event::PointerMoved(over), wheel]);
+        for _ in 0..60 {
+            windowed.window_frame(pixels, Vec::new());
+        }
+        let (_, scrolled) = windowed.window_frame(pixels, Vec::new());
+        assert!(seen(&scrolled, "Board 40"), "{:?}", texts(&scrolled));
+        windowed.click_words_in(pixels, "Board 40");
+        assert_eq!(front_of(&windowed).as_deref(), Some("s1/b40"));
+    }
+
+    /// The tab bar of two sessions with boards as the owner's canvas holds them (canvas #94), a board pinned and one
+    /// marked, drawn to pictures in the dark and the light theme for a person to look at in the directory
+    /// `CANVAS_EXPORT` names: closed, and with the second session's pulldown open. Run it by hand:
+    /// `CANVAS_EXPORT=$PWD/exports/94 cargo test -p symbios-canvas --bin symbios-canvas -- --ignored
+    /// tab_bar_painted`.
+    #[test]
+    #[ignore = "draws pictures for a person to look at, by hand"]
+    fn the_tab_bar_painted_closed_and_with_a_session_open() {
+        let Some(dir) = std::env::var_os("CANVAS_EXPORT").map(std::path::PathBuf::from) else {
+            panic!("CANVAS_EXPORT names the directory the pictures go to");
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-tab-bar-painted"),
+            json!([]),
+            (json!({}), json!({})),
+        );
+        windowed.boards.remove(&id("s1"), &id("board")).unwrap();
+        windowed.tabs = Tabs::default();
+        let (hub, guitar) = (id("hub"), id("guitar"));
+        for (session, board, title) in [
+            (&hub, "milestones", "Canvas milestones"),
+            (&hub, "chat", "Chat with Claude"),
+            (&hub, "architecture", "Architecture"),
+            (&guitar, "beginner", "Beginner progressions"),
+            (&guitar, "intermediate", "Intermediate progressions"),
+            (&guitar, "song", "A song"),
+            (&guitar, "another", "Another song"),
+        ] {
+            let board = id(board);
+            windowed
+                .boards
+                .apply(
+                    session,
+                    &board,
+                    crate::boards::document(title, Vec::new(), None),
+                    false,
+                )
+                .unwrap();
+            windowed.tabs.restore(session, &board, title, 1);
+        }
+        windowed.boards.pin(&guitar, &id("song"), true).unwrap();
+        windowed
+            .tabs
+            .put(&guitar, &id("another"), "Another song", 2);
+        for (name, theme, open) in [
+            ("tab-bar-dark.png", egui::Theme::Dark, None),
+            ("tab-bar-light.png", egui::Theme::Light, None),
+            (
+                "tab-bar-open-dark.png",
+                egui::Theme::Dark,
+                Some(session_menu_id(&guitar)),
+            ),
+            (
+                "tab-bar-open-light.png",
+                egui::Theme::Light,
+                Some(session_menu_id(&guitar)),
+            ),
+        ] {
+            painted_open(&mut windowed, theme, 1.0, egui::vec2(1000.0, 300.0), open)
+                .save(dir.join(name))
+                .unwrap();
+        }
     }
 }

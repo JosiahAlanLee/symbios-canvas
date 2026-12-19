@@ -1,5 +1,7 @@
 //! The tabs: one per board, in the order the boards were made, with the tab in front and the marks the person has
 //! not yet seen; and whether the window shows the board in front in the full view (canvas #52), without its tabs.
+//! The tab bar groups them by session (canvas #94): a pulldown per session, whose lines are its boards' tabs
+//! ([`Tabs::by_session`]).
 
 use std::borrow::Cow;
 
@@ -102,6 +104,22 @@ impl Tabs {
     /// The tab in front.
     pub fn front_tab(&self) -> Option<&Tab> {
         self.front.and_then(|front| self.tabs.get(front))
+    }
+
+    /// The tabs grouped by session, as the tab bar shows them (canvas #94): each session once, in the order of its
+    /// first tab, with the places of its tabs, left to right.
+    pub fn by_session(&self) -> Vec<(&Id, Vec<usize>)> {
+        let mut sessions: Vec<(&Id, Vec<usize>)> = Vec::new();
+        for (place, tab) in self.tabs.iter().enumerate() {
+            match sessions
+                .iter_mut()
+                .find(|(session, _)| **session == tab.session)
+            {
+                Some((_, places)) => places.push(place),
+                None => sessions.push((&tab.session, vec![place])),
+            }
+        }
+        sessions
     }
 
     /// Whether the window shows the board in front in the full view (canvas #52).
@@ -257,6 +275,40 @@ mod tests {
             )
         );
         assert_eq!(tabs.front_tab().unwrap().session, id("s1"));
+    }
+
+    #[test]
+    fn the_tab_bar_groups_the_tabs_by_session_in_the_order_of_each_sessions_first_tab() {
+        let mut tabs = Tabs::default();
+        assert!(tabs.by_session().is_empty());
+        tabs.put(&id("hub"), &id("milestones"), "Milestones", 1);
+        tabs.put(&id("guitar"), &id("beginner"), "Beginner", 1);
+        tabs.put(&id("hub"), &id("chat"), "Chat", 1);
+        tabs.put(&id("guitar"), &id("songs"), "Songs", 1);
+        tabs.put(&id("hub"), &id("architecture"), "Architecture", 1);
+        let grouped = |tabs: &Tabs| -> Vec<(String, Vec<usize>)> {
+            tabs.by_session()
+                .into_iter()
+                .map(|(session, places)| (session.as_str().to_owned(), places))
+                .collect()
+        };
+
+        assert_eq!(
+            grouped(&tabs),
+            [
+                ("hub".to_owned(), vec![0, 2, 4]),
+                ("guitar".to_owned(), vec![1, 3])
+            ]
+        );
+        // The places follow the tabs as one goes; a session whose first tab goes moves after one that came before.
+        assert!(tabs.remove(&id("hub"), &id("milestones")));
+        assert_eq!(
+            grouped(&tabs),
+            [
+                ("guitar".to_owned(), vec![0, 2]),
+                ("hub".to_owned(), vec![1, 3])
+            ]
+        );
     }
 
     #[test]

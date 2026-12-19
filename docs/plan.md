@@ -183,7 +183,8 @@ cannot drift apart. `canvas start` runs the app binary beside its own executable
 
 - **Session**: the agent session a command comes from, named by `--session` or `CANVAS_SESSION`. A session changes
   only its own boards and reads only its own boards' events.
-- **Board**: a page with a title and its session. The person sees every board, one tab each. A board is three
+- **Board**: a page with a title and its session. The person sees every board, one tab each: a line in the pulldown
+  of its session in the window's tab bar (#94). A board is three
   things: its document, its state and its clocks. What it looks like at a moment follows from those three and
   nothing else, which is what lets the canvas draw it for any moment.
 - **Document**: what the agent wrote: the items, the layout, and what the board does by itself (the names and
