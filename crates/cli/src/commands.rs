@@ -696,7 +696,7 @@ static COMMANDS: [Command; 48] = [
                the content's size are printed: the bytes never pass through the agent's context. Without --out a \
                text of at most 65,536 bytes is printed as `text`; anything else asks for --out. A content of any \
                size is read, in parts of 16 MiB. The store keeps what the person handed over while the session's \
-               log keeps the event, and as long as a board names it",
+               log keeps the event, the newest 2 GiB of what only events name, and as long as a board names it",
         example: "canvas content get 4a7d1ed414474e40c3b2a19f0e5d6c7b --out handed/photo.png",
         runs: Runs::Content(OnContent::Get),
     },

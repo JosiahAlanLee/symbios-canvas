@@ -117,8 +117,9 @@ printed as `text`. To show a picture of the person's on a board, name it by its 
 
 - Nothing asks the person again before a content is handed over, and the board does not change. Tell them, in the
   chat or on the board, that you have it and what you do with it.
-- The canvas keeps a content handed over while your log keeps its event, and as long as a board names it. Read it
-  into a file of your own when you need it later.
+- The canvas keeps a content handed over while your log keeps its event, and as long as a board names it. Of what
+  no board names it keeps the newest 2 GiB, so read a content into a file of your own when you need it later: for
+  one that went, `content get` answers `no_such_content`, and the person hands it over again.
 - A text or a picture holds at most 16 MiB, a file 256 MiB, and one paste hands over at most 64 files and 1 GiB. A
   folder and an empty file are not taken: the window tells the person why.
 - Ctrl+V is the canvas's own key: a board's `keys` cannot bind it. `V` alone is yours to bind.

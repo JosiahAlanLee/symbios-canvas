@@ -1706,6 +1706,7 @@ as it checks any content ([Items](#items)).
 | The files of one paste or one drop | 64, and 1 GiB together | the rest are not handed over |
 | Pastes and drops being read at once | 4 | a further one is not read: the line says to wait |
 | How long the clipboard's owner has to give what it offers | 20 seconds | not handed over |
+| What the store keeps of contents that only events name, and no board | 2 GiB | the oldest go, as the collector runs |
 | A text of the clipboard typed into a field | 65,536 bytes | cut there |
 
 A text's 16 MiB are counted as the UTF-8 the store keeps. A folder is not taken, nor what is no regular file, an empty
@@ -1723,8 +1724,11 @@ a board are not in this build.
 
 The store keeps a content handed over while its session's log keeps the event that names it, the newest 10,000 events
 of the session and 8 MiB of them ([Events](#events)), and for as long as a board names it
-([Keeping boards](#keeping-boards)). An agent that needs one for longer reads it into a file of its own, with
-`canvas content get <hash> --out <path>`, or puts it on a board by its hash.
+([Keeping boards](#keeping-boards)). Of the contents that only events name, and no board, it keeps at most 2 GiB
+together (canvas #96): past that the oldest go as the collector runs, by when each was last put, which handing it
+over again renews, and none within an hour of that. The event of a content that went stays in the log, and
+[content_get](#content_get) answers `no_such_content` for it. An agent that needs one for longer reads it into a file
+of its own, with `canvas content get <hash> --out <path>`, or puts it on a board by its hash.
 
 ## Keeping boards
 
@@ -1769,7 +1773,8 @@ and then every hour, off every frame:
    and that nobody put, asked about with [content_has](#content_has), read or used within the last hour, is deleted.
    Every file counts: revisions, values, notes, feeds, and what the canvas set aside for the person to look into; and
    since 0.1.0 (canvas #81) every file beside the sessions' logs, so that what the person handed over stays while a
-   `handed` event names it ([Content from the person](#content-from-the-person)). A content named so that is a model keeps
+   `handed` event names it ([Content from the person](#content-from-the-person)); of what only those files name, the
+   newest 2 GiB count as named, and the older contents go (canvas #96). A content a board's file names that is a model keeps
    what it names in turn, the buffers and images beside a glTF and those a GLB's JSON names. So a client has an hour
    from its [content_put](#content_put), or from a [content_has](#content_has) that found the content, to name it on a
    board, and the hour holds when the canvas starts again in between.

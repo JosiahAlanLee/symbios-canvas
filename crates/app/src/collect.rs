@@ -12,14 +12,18 @@
 //!    ([`names_in`]): revisions, the files beside them, and what was set aside for the person to look into; a file
 //!    longer than any the canvas writes is read a piece at a time, for its names alone, and a link is passed over.
 //!    So is every file of the events' directory (canvas #81): a content the person handed over is kept as long as a
-//!    session's log keeps the event that names it, and a log set aside keeps what it names. A
+//!    session's log keeps the event that names it, and a log set aside keeps what it names. Of the contents that only
+//!    those files name, and no file of a board, the newest [`KEEP_HANDED_BYTES`] are kept, by when each was last put,
+//!    and the older ones are no longer named (canvas #96, [`Store::newest_within`]): a log that gets no further
+//!    events would keep what it names for good, and the person's files fill the store. A
 //!    file being written is passed over, as what it names was noted as used before it was written
 //!    ([`crate::persist::Disk::save`]), and so is a board being removed; a board's directory that moves as the pass
 //!    reads, as one set aside or removed does, keeps the pass from deleting any content. A revision of a board that
 //!    does not read as JSON, any file of a format newer than this build reads, and any file that cannot be read hold
 //!    the collecting of contents up: the pass deletes no content, and says which files and why, in the log and in
-//!    `status`. Then each content so named that can name others in its turn, a model, is read for them, and so on:
-//!    the buffers and images a glTF or a GLB names beside it ([`Store::names_within`]).
+//!    `status`. Then each content a board's file names that can name others in its turn, a model, is read for
+//!    them, and so on: the buffers and images a glTF or a GLB names beside it ([`Store::names_within`]). A content
+//!    that only an event names keeps no other: the person's file is kept as it came, and never read.
 //! 3. **Contents.** Each content of the store that no file names, and that nobody put, asked about or used within
 //!    [`GRACE`], is deleted ([`Store::collect`]).
 //!
@@ -48,6 +52,10 @@ pub const KEEP_AUTHORED: usize = 100;
 /// How long a content that was put, asked about or used is kept, named by no file or not, and a revision written
 /// by the system's clock.
 pub const GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// The most bytes of contents that only a session's log names, and no file of a board, that the store keeps (canvas
+/// #96): what the person handed over and no board shows. Past them the oldest go first.
+pub const KEEP_HANDED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// How long after the canvas starts the first pass runs: once the boards loaded and the agents that were waiting for
 /// the canvas have put what they show.
@@ -135,7 +143,7 @@ pub fn start(
             loop {
                 let done = pass(
                     &boards,
-                    events.as_deref(),
+                    events.as_deref().map(|dir| (dir, KEEP_HANDED_BYTES)),
                     &store,
                     times.grace,
                     KEEP_AUTHORED,
@@ -168,11 +176,12 @@ pub fn start(
     }
 }
 
-/// One pass over the boards in `boards` and the contents of `store`, keeping `keep` authored revisions a board and
-/// contents used within `grace` (see the module's documentation). What it did.
+/// One pass over the boards in `boards`, the sessions' logs in the directory `events` names, with the most bytes
+/// kept of the contents that only they name, and the contents of `store`, keeping `keep` authored revisions a board
+/// and contents used within `grace` (see the module's documentation). What it did.
 pub fn pass(
     boards: &Path,
-    events: Option<&Path>,
+    events: Option<(&Path, u64)>,
     store: &Store,
     grace: Duration,
     keep: usize,
@@ -193,12 +202,20 @@ pub fn pass(
     let mut held_up = Vec::new();
     let mut moved = false;
     read_names(boards, (0, false), &mut named, &mut held_up, &mut moved);
-    if let Some(events) = events {
-        read_event_names(events, &mut named, &mut held_up);
+    let mut handed = HashSet::new();
+    if let Some((events, _)) = events {
+        read_event_names(events, &mut handed, &mut held_up);
     }
     // What a model names beside it, its buffers and images, is kept as long as the model is.
     if held_up.is_empty() {
         held_up.extend(store.names_within(&mut named));
+    }
+    // Of what only the logs name, the newest are kept, up to so many bytes together (canvas #96); what a board
+    // names as well is the board's, and counts for nothing here.
+    if let Some((_, most)) = events {
+        let only_handed = handed.difference(&named).map(String::as_str);
+        let kept = store.newest_within(only_handed, most);
+        named.extend(kept);
     }
     // A board's directory that moved as the pass read the boards, as one set aside does, may be where it went
     // unread: the next pass collects.
@@ -553,19 +570,88 @@ mod tests {
         fs::write(events.join(".unread-s2-1.jsonl"), line(&aside)).unwrap();
 
         // What a log names is kept, a log set aside too, and what nothing names goes.
-        let done = pass(&boards, Some(&events), &store, Duration::ZERO, 0);
+        let logs = Some((events.as_path(), KEEP_HANDED_BYTES));
+        let done = pass(&boards, logs, &store, Duration::ZERO, 0);
         assert_eq!((done.contents, done.held_up.len()), (1, 0), "{done:?}");
         assert!(store.has(&handed) && store.has(&aside) && !store.has(&forgotten));
 
         // The log written anew without the event, as its oldest events go, lets the content go.
         fs::write(events.join("s1.jsonl"), b"").unwrap();
-        let done = pass(&boards, Some(&events), &store, Duration::ZERO, 0);
+        let done = pass(&boards, logs, &store, Duration::ZERO, 0);
         assert_eq!(done.contents, 1, "{done:?}");
         assert!(!store.has(&handed) && store.has(&aside));
 
         // A directory that is not there holds nothing up: a canvas that keeps its events in memory has none.
-        let done = pass(&boards, Some(&dir.join("none")), &store, Duration::ZERO, 0);
+        let none = dir.join("none");
+        let logs = Some((none.as_path(), KEEP_HANDED_BYTES));
+        let done = pass(&boards, logs, &store, Duration::ZERO, 0);
         assert_eq!((done.contents, done.held_up.len()), (1, 0), "{done:?}");
+    }
+
+    #[test]
+    fn of_the_contents_only_a_log_names_the_newest_are_kept_up_to_a_cap_and_what_a_board_names_stays()
+     {
+        let dir = TestDir::new("collect-handed-cap");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        // Handed over one after another, an hour apart, the oldest first: ten bytes each but the small one.
+        let [shown, small, old, newer, newest] = [
+            b"shown, 10b".as_slice(),
+            b"s",
+            b"old, 10 b.",
+            b"newer, 10b",
+            b"newest 10b",
+        ]
+        .map(|bytes| store.put(bytes).unwrap());
+        let hour = Duration::from_secs(60 * 60);
+        for (age, hash) in [
+            (6, &shown),
+            (5, &small),
+            (4, &old),
+            (3, &newer),
+            (2, &newest),
+        ] {
+            File::options()
+                .write(true)
+                .open(store.dir().join(hash.as_str()))
+                .unwrap()
+                .set_modified(SystemTime::now() - age * hour)
+                .unwrap();
+        }
+        // Looked for on the disk: asking the store would mark what it finds as put now.
+        let kept = |hash: &ContentHash| store.dir().join(hash.as_str()).is_file();
+        let boards = dir.join("boards");
+        // A board shows the oldest of them.
+        revision(&boards.join("s1").join("plan"), 1, false, &[&shown]);
+        let events = dir.join("events");
+        fs::create_dir_all(&events).unwrap();
+        let log: String = [&shown, &small, &old, &newer, &newest]
+            .iter()
+            .map(|hash| format!("{{\"what\":{{\"handed\":{{\"hash\":\"{hash}\"}}}}}}\n"))
+            .collect();
+        fs::write(events.join("s1.jsonl"), log).unwrap();
+
+        // Within the cap all stay, to the byte.
+        let done = pass(&boards, Some((&events, 31)), &store, Duration::ZERO, 0);
+        assert_eq!((done.contents, done.held_up.len()), (0, 0), "{done:?}");
+
+        // Room for the newest two: the third passes the cap and goes, and so does the small one before it, which
+        // would fit, as the oldest go first. What the board shows is the board's: it stays, and takes none of the
+        // room.
+        let done = pass(&boards, Some((&events, 25)), &store, Duration::ZERO, 0);
+        assert_eq!((done.contents, done.bytes), (2, 11), "{done:?}");
+        assert!(kept(&shown) && kept(&newer) && kept(&newest));
+        assert!(!kept(&old) && !kept(&small));
+
+        // An event whose content went holds nothing up, and a content handed over again is the newest again.
+        store.put(b"old, 10 b.").unwrap();
+        let done = pass(&boards, Some((&events, 25)), &store, Duration::ZERO, 0);
+        assert_eq!((done.contents, done.held_up.len()), (1, 0), "{done:?}");
+        assert!(kept(&shown) && kept(&old) && kept(&newest) && !kept(&newer));
+
+        // Room for none: only what the board shows is left.
+        let done = pass(&boards, Some((&events, 0)), &store, Duration::ZERO, 0);
+        assert_eq!(done.contents, 2, "{done:?}");
+        assert!(kept(&shown) && !kept(&old) && !kept(&newest));
     }
 
     #[test]

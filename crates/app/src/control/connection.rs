@@ -453,8 +453,9 @@ fn read_content(store: &Store, hash: &ContentHash, offset: u64) -> Answer {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Failure::new(
             Code::NoSuchContent,
             format!("the canvas's store holds no content {hash}"),
-            "a content is kept while a board or an event of a session's log names it, and for an hour after it \
-             was put or used: read what a `handed` event names while the log keeps the event",
+            "a content is kept while a board names it, and for an hour after it was put or used; of what only \
+             `handed` events name, the newest 2 GiB are kept: read what the person hands over into a file of your \
+             own, or ask them to hand it over again",
         )
         .into(),
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => Failure::new(

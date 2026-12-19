@@ -352,6 +352,36 @@ impl Store {
         collected
     }
 
+    /// Of the contents `names`, those that take at most `most` bytes together when the newest are kept first (canvas
+    /// #96): newest by when each was last written, which a put of it and a `content_has` that found it renew
+    /// ([`written_now`]), a name breaking a tie. From the first that passes `most` on, every older one is left out, so
+    /// that the oldest go first. A name the store holds no file under takes no room and is left out. Nothing is
+    /// noted as used, and nothing is deleted: [`Store::collect`] deletes what no name keeps.
+    pub fn newest_within<'n>(
+        &self,
+        names: impl IntoIterator<Item = &'n str>,
+        most: u64,
+    ) -> HashSet<String> {
+        let mut kept: Vec<(SystemTime, &str, u64)> = names
+            .into_iter()
+            .filter(|name| is_content_hash(name))
+            .filter_map(|name| {
+                let found = fs::symlink_metadata(self.0.dir.join(name)).ok()?;
+                // A file whose time cannot be read counts as the oldest.
+                let written = found.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                found.is_file().then_some((written, name, found.len()))
+            })
+            .collect();
+        kept.sort_unstable_by(|one, other| other.0.cmp(&one.0).then(one.1.cmp(other.1)));
+        let mut room = most;
+        kept.into_iter()
+            .map_while(|(_, name, size)| {
+                room = room.checked_sub(size)?;
+                Some(name.to_owned())
+            })
+            .collect()
+    }
+
     /// How many bytes the store's contents take, and the most they may.
     pub fn holds(&self) -> (u64, u64) {
         let bytes = self

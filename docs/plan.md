@@ -557,8 +557,16 @@ Content from the person (#81), each the answer recommended in the chat and agree
 4. **The sketch waits,** an issue of its own, until a use needs it.
 5. **What is handed over stays** in the store while its event is in the session's log, and for good once a board
    names it.
+6. **A cap on what is handed over and shown on no board** (#96, agreed in the chat the same day, after the joint
+   test of #81). A content stays while its event is in its session's log, as decided, and a log that gets no further
+   events would keep it for good, until the person's files fill the store's 16 GiB and every later put is refused.
+   So the store keeps at most 2 GiB of the contents that only events name, the oldest going first as the collector
+   runs, by when each was last put; a board that names a content keeps it, as before, and what a board names takes
+   none of that room. Claude's choices in it: the order is by the file's time, which a put and a `content_has`
+   renew and a read does not; from the first content past the cap every older one goes, though a small one would
+   fit; and a content that only an event names keeps no other, as the person's file is never read.
 
-Choices made while building it, Claude's, each told to the owner with the change:
+Choices made while building #81, Claude's, each told to the owner with the change:
 
 - **Ctrl+V is the main way.** Under Wayland the window system tells this build's window of no dropped file (winit
   0.30), so Ctrl+V reads the files copied in a file manager too, and a drop goes the same way where the window hears
@@ -592,11 +600,7 @@ Choices made while building it, Claude's, each told to the owner with the change
 
 ## Open decisions (the owner's)
 
-- **How long a content handed over stays** (#81, found by the critic on 2026-12-19). It stays while its event is in
-  its session's log, as decided, and a log that gets no further events keeps it for good: a person who hands over
-  many large files fills the store's 16 GiB, and every later put is refused until the store is cleared by hand.
-  One hand-over is capped at 1 GiB, which slows it and does not bound it. Recommended: a cap on what the contents
-  that only events name may hold together, 2 GiB, the oldest going first, as the collector runs.
+None open (2026-12-19).
 
 ## Not planned, noted
 
