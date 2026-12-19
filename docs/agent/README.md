@@ -78,8 +78,10 @@ For titles, captions and a layout, write the board as one document and apply it:
   `[{"set": {"item": "after", "caption": "0.26.3"}}]`.
 - A board you refresh often, as a live view a loop keeps up to date, takes `--transient` on `board apply` and
   `board patch`: such a refresh is no history, and the next revision replaces it.
-- Look before the person does: `canvas snapshot plan --out plan.png`, then read the picture. A table cut off or a
-  picture shrunk to a stamp shows there.
+- Look before the person does. `canvas look plan` says in words where each item is drawn, which of them the first
+  screen shows, and what is cut or scaled, for far fewer tokens than a picture; the answer of a change says by
+  itself, as `cut`, when a table or a text it put is shown in part. `canvas snapshot plan --out plan.png` is the
+  picture, to read when how it looks matters.
 - Tell the person, where you talk with them, what is on the board and what to look at.
 
 ## Waiting for the person

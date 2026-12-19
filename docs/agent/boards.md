@@ -171,6 +171,14 @@ Making, changing, looking at and watching a board, in full: the [quick start](RE
    size. It prints the file's `path` and the `revision` it shows, never the picture's bytes. `--snapshot plan.png` on
    `board apply`, `board patch` or `show` takes the picture in the same command as the change: the answer adds
    `snapshot`, which holds what `canvas snapshot` prints. Check its `ok`: a picture can fail where the change did not.
+
+   Where words are enough, ask for them and spare the picture: `canvas look plan` prints, for each item, `at`, where
+   it is drawn in the picture's pixels, `seen`, whether the first screen shows `all`, `part` or `none` of it, `cut`,
+   what a long content leaves out, and for an image `drawn` beside its file's `pixels`. An item shows the first 500
+   rows of a table, fewer of a wide one, and the first 100,000 characters of a text: `"cut": {"rows": [500, 10000]}`
+   says that the person sees 500 of 10,000 rows, and the answer of `board apply`, `board patch` and `item put` says
+   the same of what it put, without a look. The whole content stays in the store; show less at once, or split it
+   over items or pages, when the person should see the rest.
 5. Tell the person, where you talk with them, what is on the board and what to look at. `canvas board show plan`
    brings its tab to the front inside the canvas, and `--show` on `board apply` or `board patch` does so in the same
    call as the change. Whether the person is there: `canvas status` answers `window`, `null` for a canvas without
@@ -214,8 +222,8 @@ log, as the last one left them.
 1. `export CANVAS_SESSION=<the desk's name>`. Without the name, `canvas board list --all` lists every desk's boards
    with their sessions. `--search "<words>"` keeps the boards that hold each word, case aside, in their names,
    titles, items, notes or texts: `canvas board list --all --search "hair shine"`.
-2. Read a board before you change it: `canvas board get <board>` for what it holds, `canvas snapshot <board> --out
-   <board>.png` for how it looks, `canvas note list <board>` for the person's notes, and `canvas state get <board>`
+2. Read a board before you change it: `canvas board get <board>` for what it holds, `canvas look <board>` for
+   where its items are and what is cut, `canvas snapshot <board> --out <board>.png` for how it looks, `canvas note list <board>` for the person's notes, and `canvas state get <board>`
    for what its controls hold. A board marked `archived` has no tab: `canvas board show <board>` brings it back.
 3. Read what the person did while no agent listened: `canvas status` gives your desk's `read`, the last event an agent
    was given, under `listening`, and `canvas events --since <read>` reads the events after it.

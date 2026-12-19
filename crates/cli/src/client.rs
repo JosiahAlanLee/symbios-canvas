@@ -536,6 +536,7 @@ pub(crate) mod tests {
                     size: None,
                     moments: Some(vec![moment.clone(); moments]),
                     full: false,
+                    look: false,
                 },
             )
         };

@@ -516,6 +516,7 @@ impl Boards {
                 revision: 1,
                 created: true,
                 changed: true,
+                cut: Vec::new(),
             });
         }
         let draft = Draft::new(board, document);
@@ -525,6 +526,7 @@ impl Boards {
             revision,
             created: false,
             changed,
+            cut: Vec::new(),
         })
     }
 
@@ -672,6 +674,7 @@ impl Boards {
             board: board.clone(),
             revision,
             changed,
+            cut: Vec::new(),
         })
     }
 
@@ -880,6 +883,7 @@ impl Boards {
             item: id,
             revision,
             replaced,
+            cut: Vec::new(),
         })
     }
 
@@ -4668,6 +4672,7 @@ mod tests {
             revision,
             created,
             changed,
+            cut: Vec::new(),
         };
         assert_eq!(made, answer(1, true, true));
         assert_eq!(again, answer(1, false, false));
@@ -4959,6 +4964,7 @@ mod tests {
             board: plan.clone(),
             revision,
             changed,
+            cut: Vec::new(),
         };
         assert_eq!(patched, answer(2, true), "six changes are one revision");
         assert_eq!(again, answer(2, false));

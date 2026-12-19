@@ -1089,7 +1089,8 @@ pub fn moment_fields() -> Vec<FieldInfo> {
     ]
 }
 
-/// The fields a `snapshot` carries beside `command` and `board` (canvas #57): `item`, `size`, `moments` and `full`.
+/// The fields a `snapshot` carries beside `command` and `board` (canvas #57): `item`, `size`, `moments`, `full` and
+/// `look`.
 pub fn snapshot_fields() -> Vec<FieldInfo> {
     vec![
         field(
@@ -1128,6 +1129,14 @@ pub fn snapshot_fields() -> Vec<FieldInfo> {
              the size of its page shows that node alone, its page fitted to the picture, centred on the full view's \
              letterbox, without the band that asks the person to allow sound; any other board, and an item, as \
              without it; false when left out",
+        ),
+        field(
+            "look",
+            "boolean",
+            false,
+            "whether the answer also says in words what the picture shows of each item, in `items`: where the item \
+             is in the picture, how much of it is in sight, what of its content the item leaves out, and how large \
+             an image is drawn; of one picture, so not with two moments or more; false when left out",
         ),
     ]
 }
@@ -3694,7 +3703,8 @@ mod tests {
     #[test]
     fn a_snapshots_fields_are_the_ones_the_crate_reads_with_their_types() {
         let snapshot = json!({"command": "snapshot", "board": "talk", "item": "intro",
-            "size": {"width": 1280, "height": 720}, "moments": [{"state": {"slide": 2}}], "full": true});
+            "size": {"width": 1280, "height": 720}, "moments": [{"state": {"slide": 2}}], "full": true,
+            "look": true});
         check_fields::<Request>(
             "a snapshot",
             &snapshot,

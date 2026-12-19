@@ -146,7 +146,12 @@ pub fn missing(call: &Call, canvas: &Description) -> Vec<String> {
         Request::BoardShow { full: Some(_), .. } if lacks_full_view(canvas) => {
             push_once(&mut lacks, "the field `full` of `board_show`".to_owned());
         }
-        Request::Snapshot { moments, full, .. } => {
+        Request::Snapshot {
+            moments,
+            full,
+            look,
+            ..
+        } => {
             if moments.is_some()
                 && !canvas.limits.is_empty()
                 && !canvas.limits.contains_key("snapshot_moments")
@@ -159,6 +164,13 @@ pub fn missing(call: &Call, canvas: &Description) -> Vec<String> {
                 && !canvas.snapshot.iter().any(|field| field.name == "full")
             {
                 push_once(&mut lacks, "the field `full` of `snapshot`".to_owned());
+            }
+            // A canvas from before the look in words describes no `look` among a snapshot's fields (canvas #82).
+            if *look
+                && !canvas.requests.is_empty()
+                && !canvas.snapshot.iter().any(|field| field.name == "look")
+            {
+                push_once(&mut lacks, "the field `look` of `snapshot`".to_owned());
             }
         }
         Request::LayoutSet {
@@ -416,7 +428,8 @@ pub fn known_only_here(canvas: &Description) -> Vec<String> {
         let lacked = if snapshot_described {
             lacks_field(&canvas.snapshot, &field.name)
         } else {
-            field.name == "full"
+            // And the one that came after it (canvas #82).
+            matches!(field.name.as_str(), "full" | "look")
         };
         if lacked {
             lacks.push(format!("the field `{}` of `snapshot`", field.name));
@@ -1085,6 +1098,7 @@ pub(crate) mod tests {
                     size: None,
                     moments: None,
                     full,
+                    look: false,
                 },
             )
         };
@@ -1097,10 +1111,48 @@ pub(crate) mod tests {
         );
         assert!(missing(&snapshot(false), &before).is_empty());
         assert!(missing(&snapshot(true), &describe::description()).is_empty());
-        assert_eq!(known_only_here(&before), ["the field `full` of `snapshot`"]);
+        assert_eq!(
+            known_only_here(&before),
+            [
+                "the field `full` of `snapshot`",
+                "the field `look` of `snapshot`"
+            ]
+        );
         // A description that lists no requests says nothing of what a call uses.
         before.requests.clear();
         assert!(missing(&snapshot(true), &before).is_empty());
+    }
+
+    #[test]
+    fn a_look_of_a_snapshot_is_named_as_lacking_on_a_canvas_from_before_it() {
+        // The canvas from before the look in words (canvas #82) describes a snapshot's fields, `look` not among them.
+        let mut before = describe::description();
+        before.snapshot.retain(|field| field.name != "look");
+        let mut older = describe::description();
+        older.snapshot.clear();
+        let snapshot = |look: bool| {
+            Call::new(
+                Some(Id::new("s1").unwrap()),
+                Request::Snapshot {
+                    board: Id::new("plan").unwrap(),
+                    item: None,
+                    size: None,
+                    moments: None,
+                    full: false,
+                    look,
+                },
+            )
+        };
+
+        for canvas in [&before, &older] {
+            assert_eq!(
+                missing(&snapshot(true), canvas),
+                ["the field `look` of `snapshot`"]
+            );
+            assert!(missing(&snapshot(false), canvas).is_empty());
+        }
+        assert!(missing(&snapshot(true), &describe::description()).is_empty());
+        assert_eq!(known_only_here(&before), ["the field `look` of `snapshot`"]);
     }
 
     #[test]
@@ -1117,6 +1169,7 @@ pub(crate) mod tests {
                     size: None,
                     moments,
                     full: false,
+                    look: false,
                 },
             )
         };

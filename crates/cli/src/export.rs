@@ -193,6 +193,7 @@ pub fn run(words: &Words, env: &Env) -> Result<Value, Refusal> {
                         size,
                         moments: Some(vec![moment]),
                         full: true,
+                        look: false,
                     },
                     &numbered("page", 3, page + 1, count),
                     (page + 1, count, "page"),
@@ -281,6 +282,7 @@ pub fn run(words: &Words, env: &Env) -> Result<Value, Refusal> {
                         size: asked.size,
                         moments: Some(vec![moment]),
                         full: false,
+                        look: false,
                     },
                     &numbered("frame", 5, frame + 1, count),
                     (frame + 1, count, "frame"),
@@ -781,6 +783,7 @@ mod tests {
             drawn_at: None,
             moments: Some(1),
             frames: Vec::new(),
+            items: None,
         }))
         .unwrap()
     }

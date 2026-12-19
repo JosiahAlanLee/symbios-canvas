@@ -37,8 +37,8 @@ use symbios_canvas_protocol::track::{
 use symbios_canvas_protocol::{
     Answer, Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
     By, ClockRead, Code, Content, ContentKept, ContentLacking, ContentPartKept, Event, EventKind,
-    EventPage, Id, ItemRemoved, ItemWritten, LayoutWritten, MAX_ACTION_NAMES, MAX_ACTIONS,
-    MAX_ANSWER_SECS, MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS,
+    EventPage, Id, ItemRemoved, ItemWritten, LayoutWritten, LookTaken, MAX_ACTION_NAMES,
+    MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS,
     MAX_CHAT_LINE_BYTES, MAX_CLOCKS, MAX_CODE_LINES, MAX_CONTENT_BYTES, MAX_CUES, MAX_CUES_A_FRAME,
     MAX_DRAW_POINTS, MAX_DRAW_SHAPES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
     MAX_EVENTS_PAGE_BYTES, MAX_EXPRESSION_DEPTH, MAX_EXPRESSION_NODES, MAX_FEED_ENTRIES,
@@ -549,10 +549,15 @@ fn every_example_on_the_page_is_one_the_crate_reads_and_answers_so() {
                 for line in block.lines {
                     let answer: Answer = serde_json::from_str(line)
                         .unwrap_or_else(|error| panic!("{line}: {error}"));
-                    // The results the command line writes itself: a snapshot's file; and a board as the document
-                    // `board apply` takes (canvas #93), which must read as that call does.
+                    // The results the command line writes itself: a snapshot's file; a look in words, which has a
+                    // picture's size and no file (canvas #82); and a board as the document `board apply` takes
+                    // (canvas #93), which must read as that call does.
                     if let Answer::Done(result) = answer {
-                        if result.get("items").is_some() {
+                        if result.get("path").is_some() {
+                            fits::<SnapshotSaved>(&result);
+                        } else if result.get("width").is_some() {
+                            fits::<LookTaken>(&result);
+                        } else if result.get("items").is_some() {
                             let mut request = result;
                             request["command"] = json!("board_apply");
                             request["board"] = json!("plan");

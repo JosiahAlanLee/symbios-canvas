@@ -1161,6 +1161,7 @@ mod tests {
                 size: None,
                 moments: None,
                 full: false,
+                look: false,
             },
         );
         answer_calls(&mut world);
@@ -1184,6 +1185,7 @@ mod tests {
                 size: None,
                 moments: None,
                 full: false,
+                look: false,
             },
         );
         answer_calls(&mut world);
@@ -1285,6 +1287,7 @@ mod tests {
                 size: None,
                 moments: None,
                 full: false,
+                look: false,
             },
             Request::Events {
                 since: 0,

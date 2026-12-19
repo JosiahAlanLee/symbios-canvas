@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
     Answer, By, Bytes, Call, Code, Content, ContentHash, ContentKept, ContentLacking,
-    ContentPartKept, Failure, Id, Item, Kind, Listening, MAX_CONTENT_BYTES, MAX_EVENTS_PAGE,
-    MAX_MOMENTS, MAX_NOTE_BYTES, MAX_SAY_BYTES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Moment,
-    NotePlace, PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved, SnapshotTaken, Span, State,
-    StateRead, StateType, StateValue, Transport, check_label, check_moments, check_note, check_say,
-    socket_path,
+    ContentPartKept, Failure, Id, Item, Kind, Listening, LookTaken, MAX_CONTENT_BYTES,
+    MAX_EVENTS_PAGE, MAX_MOMENTS, MAX_NOTE_BYTES, MAX_SAY_BYTES, MAX_SMALL_LINE_BYTES,
+    MAX_WAIT_SECS, Moment, NotePlace, PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved,
+    SnapshotTaken, Span, State, StateRead, StateType, StateValue, Transport, check_label,
+    check_moments, check_note, check_say, socket_path,
 };
 
 use crate::Env;
@@ -108,6 +108,7 @@ enum Runs {
     Clock,
     Content(OnContent),
     Snapshot,
+    Look,
     Export,
     Events,
     Wait,
@@ -176,7 +177,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 46] = [
+static COMMANDS: [Command; 47] = [
     Command {
         takes: Takes {
             name: "help",
@@ -683,10 +684,11 @@ static COMMANDS: [Command; 46] = [
         takes: Takes {
             name: "snapshot",
             usage: "canvas snapshot <board> --out <path> [--item <item>] [--size <width>x<height>] \
-                    [--at <clock>=<beats>]... [--state <name>=<value>]... [--full] [--session <session>]",
+                    [--at <clock>=<beats>]... [--state <name>=<value>]... [--full] [--look] \
+                    [--session <session>]",
             arguments: &["<board>"],
             values: &["out", "item", "size", "at", "state", SESSION],
-            flags: &["full"],
+            flags: &["full", "look"],
             repeats: &["at", "state"],
         },
         does: "draw one of the session's boards, or with --item one item of it, off screen as the window draws the \
@@ -709,9 +711,41 @@ static COMMANDS: [Command; 46] = [
                --full, a board whose layout has a `pages` node that gives the size of its page, as a deck of `canvas \
                slides`, is drawn as the full view draws it: that page alone, fitted to the picture, centred on the \
                full view's letterbox where the picture's shape is another, without the band that asks for sound; \
-               any other board, and an item, as without it. `canvas export` takes each page of a deck so",
+               any other board, and an item, as without it. `canvas export` takes each page of a deck so. With \
+               --look, the answer adds `items`, what the picture shows of each item, as `canvas look` prints it; \
+               not with two --at or more",
         example: "canvas snapshot plan --out plan.png --size 1280x800",
         runs: Runs::Snapshot,
+    },
+    Command {
+        takes: Takes {
+            name: "look",
+            usage: "canvas look <board> [--item <item>] [--size <width>x<height>] [--at <clock>=<beats>] \
+                    [--state <name>=<value>]... [--full] [--session <session>]",
+            arguments: &["<board>"],
+            values: &["item", "size", "at", "state", SESSION],
+            flags: &["full"],
+            repeats: &["state"],
+        },
+        does: "say in words what the person sees of one of the session's boards, where `board get` says what was \
+               put: the canvas draws the board as `canvas snapshot` does, with the same options, and in place of a \
+               picture the command prints the picture's `width` and `height`, the board's `revision`, and for \
+               each item, in the board's order, or for the one of --item: `at`, where it is drawn, x and y of its \
+               top left corner and its width and height in the picture's pixels, its title and caption with it; \
+               `seen`, how much of that place is in the picture, `all`, `part` or `none`, so `none` for an item \
+               further down than the first screen, and with no `at` for an item the board does not draw, as its \
+               `shown` is false or its page of a `pages` node is not the one in front; `cut`, when the item leaves \
+               out some of its content, as a long one is shown in part: `rows`, how many of a table's rows it \
+               shows and how many the table has, `chars`, how many characters of a text, a Markdown document or a \
+               styled text it shows, with `more_bytes`, how many bytes follow them, and `blocks`, how many of a \
+               document's blocks it draws and how many there are; and for an image `drawn`, the width and height \
+               its picture is drawn at, beside `pixels`, its file's, which say how far it is scaled. The store \
+               keeps every content whole, and `canvas board get` reads it. The answer of `board apply`, `board \
+               patch` and `item put` says the same `cut` of what it put, with each item's id as `item`, so a \
+               look is not needed to learn that a table is cut. No file is written, and the look costs the \
+               canvas a picture, so ask for it when the places matter",
+        example: "canvas look plan --size 1280x800",
+        runs: Runs::Look,
     },
     Command {
         takes: export::TAKES,
@@ -1035,6 +1069,7 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
         Runs::Clock => clock(&command.takes, &words, env).into(),
         Runs::Content(on) => in_store(on, &command.takes, &words, env).into(),
         Runs::Snapshot => snapshot(&command.takes, &words, env).into(),
+        Runs::Look => look(&command.takes, &words, env).into(),
         Runs::Export => export::run(&words, env).into(),
         Runs::Events => events(&command.takes, &words, env).into(),
         Runs::Wait => wait(&command.takes, &words, env).into(),
@@ -1347,6 +1382,7 @@ impl Look {
             size: None,
             moments: None,
             full: false,
+            look: false,
         };
         match picture(&self.socket, Some(self.session.clone()), request, &self.out) {
             Ok(saved) => json!(Answer::Done(saved)),
@@ -2102,16 +2138,80 @@ fn in_store(on: OnContent, takes: &Takes, words: &Words, env: &Env) -> Result<Re
 
 /// `canvas snapshot`: the picture the canvas takes of one of the session's boards, or of one item of it, for the
 /// session that `--session` or `CANVAS_SESSION` names, written to the file `--out` names; and, in place of the
-/// canvas's answer, which carries the picture, the file it was written to ([`SnapshotSaved`]). A command line the
-/// request cannot be made from, or an `--out` no file can be written to, is refused before any call.
+/// canvas's answer, which carries the picture, the file it was written to ([`SnapshotSaved`]), with what the picture
+/// shows of each item for `--look` (canvas #82). A command line the request cannot be made from, or an `--out` no
+/// file can be written to, is refused before any call.
 fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
-    let board = id("board", words.argument(0))?;
-    let out = words.value("out").ok_or_else(|| {
-        refused(
-            takes,
-            "`snapshot` needs --out, the file to write the PNG to".to_owned(),
+    let asked = pictured(takes, words, env, words.flag("look"), true)?;
+    let out = asked.out.ok_or_else(|| {
+        Failure::new(
+            Code::Internal,
+            "`snapshot` came to its call without the file to write to",
+            "this is a bug in this command line: report it with the command",
         )
     })?;
+    picture(&asked.socket, asked.session, asked.request, &out)
+}
+
+/// `canvas look` (canvas #82): what a picture of one of the session's boards shows of each item, in words
+/// ([`LookTaken`]). The canvas is asked for a `snapshot` with `look`, as `canvas snapshot --look` asks it, and the
+/// picture it answers with is dropped unread: only a drawn board says where its items are.
+fn look(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
+    let asked = pictured(takes, words, env, true, false)?;
+    let board = id("board", words.argument(0))?;
+    let result = ask(&asked.socket, &Call::new(asked.session, asked.request))?.into_result()?;
+    let taken: SnapshotTaken = serde_json::from_value(result).map_err(unread_snapshot)?;
+    // A canvas that reads `look` answers the items; one from before it refuses the call as one it cannot read.
+    let items = taken.items.ok_or_else(|| {
+        Failure::new(
+            Code::Internal,
+            "the canvas answered a snapshot with `look` without what it shows of the items",
+            "this is a bug in the canvas: report it with the command",
+        )
+    })?;
+    Ok(json!(LookTaken {
+        board,
+        revision: taken.revision,
+        width: taken.width,
+        height: taken.height,
+        items,
+    }))
+}
+
+/// What the words of `canvas snapshot` or `canvas look` ask the canvas for ([`pictured`]).
+struct Pictured {
+    /// The canvas's socket.
+    socket: PathBuf,
+    /// The session the call is for.
+    session: Option<Id>,
+    /// The `snapshot` request.
+    request: Request,
+    /// The file the picture is to be written to, for a command that writes one.
+    out: Option<PathBuf>,
+}
+
+/// The `snapshot` request the words of `canvas snapshot` or `canvas look` ask for, with `look` or without, the
+/// socket it goes to and its session; and for a command that writes its picture, as `with_out` says, the file
+/// `--out` names, which it needs, checked before any call is made ([`writable`]). The board's state is asked for
+/// first where `--at` or `--state` need it ([`moments`]). A look is of one picture, so with `look` two `--at` or
+/// more are refused here.
+fn pictured(
+    takes: &Takes,
+    words: &Words,
+    env: &Env,
+    look: bool,
+    with_out: bool,
+) -> Result<Pictured, Refusal> {
+    let board = id("board", words.argument(0))?;
+    let out = match with_out {
+        true => Some(words.value("out").ok_or_else(|| {
+            refused(
+                takes,
+                "`snapshot` needs --out, the file to write the PNG to".to_owned(),
+            )
+        })?),
+        false => None,
+    };
     let item = words
         .value("item")
         .map(|name| id("item", name))
@@ -2136,8 +2236,18 @@ fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
         )
         .into());
     }
+    if look && ats.len() > 1 {
+        return Err(refused(
+            takes,
+            format!(
+                "--look says where one picture shows each item, and {} --at ask for a frame each",
+                ats.len()
+            ),
+        )
+        .into());
+    }
     let full = words.flag("full");
-    let out = writable(out, "the snapshot")?;
+    let out = out.map(|out| writable(out, "the snapshot")).transpose()?;
     let session = session(words, env)?;
     let socket = socket_path(|name| env.var(name))?;
     let request = Request::Snapshot {
@@ -2146,22 +2256,25 @@ fn snapshot(takes: &Takes, words: &Words, env: &Env) -> Result<Value, Refusal> {
         size,
         moments: None,
         full,
+        look,
     };
     // Nothing is asked without a session, which the canvas would refuse the picture for.
     Call::new(session.clone(), request).require_session()?;
     let moments = moments(&socket, session.as_ref(), &board, ats, named)?;
-    picture(
-        &socket,
+    let request = Request::Snapshot {
+        board,
+        item,
+        size,
+        moments,
+        full,
+        look,
+    };
+    Ok(Pictured {
+        socket,
         session,
-        Request::Snapshot {
-            board,
-            item,
-            size,
-            moments,
-            full,
-        },
-        &out,
-    )
+        request,
+        out,
+    })
 }
 
 /// One `--at` of `canvas snapshot`: `<clock>=<beats>`, or bare `<beats>` for the board's one clock, `None` in place
@@ -2314,13 +2427,7 @@ fn picture(
     out: &Path,
 ) -> Result<Value, Refusal> {
     let result = ask(socket, &Call::new(session, request))?.into_result()?;
-    let taken: SnapshotTaken = serde_json::from_value(result).map_err(|error| {
-        Failure::new(
-            Code::Internal,
-            format!("the canvas's answer to `snapshot` does not read: {error}"),
-            "this is a bug in the canvas or in this command line: report it with the command",
-        )
-    })?;
+    let taken: SnapshotTaken = serde_json::from_value(result).map_err(unread_snapshot)?;
     write_whole(out, &taken.png.0)?;
     Ok(json!(SnapshotSaved {
         path: out.to_string_lossy().into_owned(),
@@ -2330,7 +2437,17 @@ fn picture(
         drawn_at: taken.drawn_at,
         moments: taken.moments,
         frames: taken.frames,
+        items: taken.items,
     }))
+}
+
+/// The failure of an answer to `snapshot` that does not read as one, for the `error` serde gave.
+fn unread_snapshot(error: serde_json::Error) -> Failure {
+    Failure::new(
+        Code::Internal,
+        format!("the canvas's answer to `snapshot` does not read: {error}"),
+        "this is a bug in the canvas or in this command line: report it with the command",
+    )
 }
 
 /// The file `out` names, as an absolute path, once `what`, such as "the snapshot", can be written there: its directory
@@ -3484,6 +3601,7 @@ mod tests {
                     "content put",
                     "content has",
                     "snapshot",
+                    "look",
                     "export",
                     "events",
                     "wait",
@@ -5337,6 +5455,7 @@ mod tests {
             drawn_at: Some(1_765_400_000_125_000),
             moments: None,
             frames: Vec::new(),
+            items: None,
         }))
         .unwrap()
     }
@@ -6777,6 +6896,7 @@ mod tests {
                 frame(320, "song 4, bar=2, key=A minor"),
                 frame(640, "song -4, bar=2, key=A minor"),
             ],
+            items: None,
         }))
         .unwrap();
         let canvas = canvas_by_command(&socket, 2, move |call| {
@@ -6858,6 +6978,7 @@ mod tests {
                     drawn_at: None,
                     moments: Some(1),
                     frames: Vec::new(),
+                    items: None,
                 }))
                 .unwrap(),
                 other => panic!("the command line sent `{other}`"),
@@ -7051,6 +7172,7 @@ mod tests {
             drawn_at: None,
             moments: None,
             frames: Vec::new(),
+            items: None,
         }))
         .unwrap();
         let canvas = stand_in(&socket, &line);
@@ -7100,6 +7222,156 @@ mod tests {
             names.iter().all(|name| !name.ends_with(".part")),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn look_asks_for_a_snapshot_with_look_and_prints_what_it_shows_of_each_item_and_writes_no_file()
+    {
+        use symbios_canvas_protocol::{Cut, Looked, Seen};
+
+        let dir = TestDir::new("look");
+        let items = vec![
+            Looked {
+                id: Id::new("builds").unwrap(),
+                at: Some([8, 40, 1264, 9000]),
+                seen: Seen::Part,
+                cut: Some(Cut {
+                    rows: Some([500, 10_000]),
+                    ..Cut::default()
+                }),
+                drawn: None,
+                pixels: None,
+            },
+            Looked {
+                id: Id::new("photo").unwrap(),
+                at: None,
+                seen: Seen::None,
+                cut: None,
+                drawn: None,
+                pixels: None,
+            },
+        ];
+        let taken = |items: Option<Vec<Looked>>| {
+            serde_json::to_string(&Answer::done(SnapshotTaken {
+                png: Bytes(b"\x89PNG not really".to_vec()),
+                width: 1280,
+                height: 800,
+                revision: 3,
+                drawn_at: Some(1),
+                moments: None,
+                frames: Vec::new(),
+                items,
+            }))
+            .unwrap()
+        };
+        // Each command line to a canvas of its own, which answers one call.
+        let asked = |name: &str, answer: &str, words: &[&str]| {
+            let socket = dir.join(name);
+            let canvas = stand_in(&socket, answer);
+            let env = Env::new(
+                [
+                    ("CANVAS_SOCKET", socket.into_os_string()),
+                    ("CANVAS_SESSION", "s1".into()),
+                ],
+                None,
+            );
+            let output = run(&args(words), &env);
+            let sent: Value = serde_json::from_str(&canvas.join().unwrap()).unwrap();
+            (output, sent)
+        };
+
+        let (looked, sent) = asked(
+            "a.sock",
+            &taken(Some(items)),
+            &["look", "plan", "--size", "1280x800"],
+        );
+        // With the picture's file, the answer says the same of the items beside where the file is.
+        let out = dir.join("plan.png");
+        let (saved, sent_saving) = asked(
+            "b.sock",
+            &taken(Some(Vec::new())),
+            &["snapshot", "plan", "--out", out.to_str().unwrap(), "--look"],
+        );
+        // A canvas that answers no items to a look it was asked for is not printed as a board without items.
+        let (without, _) = asked("c.sock", &taken(None), &["look", "plan"]);
+
+        assert_eq!(
+            sent,
+            json!({"protocol": PROTOCOL_VERSION, "session": "s1", "request": {"command": "snapshot", "board": "plan", "size": {"width": 1280, "height": 800}, "look": true}})
+        );
+        let Answer::Done(printed) = looked.answer() else {
+            panic!("no look: {looked:?}");
+        };
+        assert_eq!(
+            printed,
+            &json!({"board": "plan", "revision": 3, "width": 1280, "height": 800, "items": [
+                {"id": "builds", "at": [8, 40, 1264, 9000], "seen": "part", "cut": {"rows": [500, 10000]}},
+                {"id": "photo", "seen": "none"},
+            ]})
+        );
+        assert_eq!(sent_saving["request"]["look"], true, "{sent_saving}");
+        let Answer::Done(saved) = saved.answer() else {
+            panic!("not saved: {saved:?}");
+        };
+        assert_eq!(saved["items"], json!([]), "{saved}");
+        let Answer::Failed(failure) = without.answer() else {
+            panic!("printed: {without:?}");
+        };
+        assert_eq!(failure.code, Code::Internal);
+        let names: Vec<String> = std::fs::read_dir(&*dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with(".sock"))
+            .collect();
+        assert_eq!(names, ["plan.png"], "a look writes no file of its own");
+    }
+
+    #[test]
+    fn a_look_of_two_moments_is_refused_before_any_call() {
+        let dir = TestDir::new("look-moments");
+        let out = dir.join("song.png");
+        let env = Env::new(
+            [
+                ("CANVAS_SOCKET", dir.join("no.sock").into_os_string()),
+                ("CANVAS_SESSION", "s1".into()),
+            ],
+            None,
+        );
+
+        let strip = run(
+            &args(&[
+                "snapshot",
+                "song",
+                "--out",
+                out.to_str().unwrap(),
+                "--look",
+                "--at",
+                "song=0",
+                "--at",
+                "song=8",
+            ]),
+            &env,
+        );
+        let twice = run(
+            &args(&["look", "song", "--at", "song=0", "--at", "song=8"]),
+            &env,
+        );
+
+        for output in [&strip, &twice] {
+            let Answer::Failed(failure) = output.answer() else {
+                panic!("asked: {output:?}");
+            };
+            assert_eq!(failure.code, Code::BadArguments, "{failure:?}");
+        }
+        let Answer::Failed(failure) = strip.answer() else {
+            unreachable!()
+        };
+        assert!(
+            failure.message.contains("--look") && failure.message.contains("2 --at"),
+            "{}",
+            failure.message
+        );
+        assert!(!out.exists());
     }
 
     #[test]

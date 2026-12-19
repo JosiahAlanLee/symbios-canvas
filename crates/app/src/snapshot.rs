@@ -69,8 +69,9 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::{EguiContext, EguiManagedTextures, EguiSchedule, PrimaryEguiContext, egui};
 use image::{ExtendedColorType, ImageEncoder};
 use symbios_canvas_protocol::{
-    Answer, Bytes, Call, Clocks, Code, Failure, HeldItem, Id, MAX_CONTENT_BYTES, Moment, Node,
-    Request, Size, SnapshotFrame, SnapshotTaken, State, Track, check_moments, check_moments_on,
+    Answer, Bytes, Call, Clocks, Code, Failure, HeldContent, HeldItem, Id, Looked,
+    MAX_CONTENT_BYTES, Moment, Node, Request, Seen, Size, SnapshotFrame, SnapshotTaken, State,
+    Track, check_moments, check_moments_on,
 };
 
 use crate::boards::{Boards, no_such_board};
@@ -465,6 +466,8 @@ struct Asked {
     strip: Strip,
     /// Whether the call asked for moments, so that the answer says how many.
     with_moments: bool,
+    /// Whether the call asked what the picture shows of each item (canvas #82).
+    with_items: bool,
     reply: mpsc::Sender<Answer>,
     at: Instant,
 }
@@ -486,6 +489,8 @@ struct Taking {
     fresh: bool,
     /// The colour the frames' bands are drawn in, which fills what of the picture no frame takes.
     ground: [u8; 3],
+    /// What the last pass drew of each item, for a call that asked for it ([`looked_at`]).
+    looked: Option<Vec<Looked>>,
 }
 
 /// How far a picture has come.
@@ -524,12 +529,14 @@ pub fn ask(world: &mut World, call: &Call, reply: mpsc::Sender<Answer>) {
             look,
             strip,
             with_moments,
+            with_items,
         }) => {
             world.resource_mut::<Snapshots>().waiting.push_back(Asked {
                 page,
                 look,
                 strip,
                 with_moments,
+                with_items,
                 reply,
                 at: Instant::now(),
             });
@@ -544,12 +551,14 @@ struct Wanted {
     look: Look,
     strip: Strip,
     with_moments: bool,
+    with_items: bool,
 }
 
 /// What a `snapshot` call asks for: its page, its size, the window's look and how its frames lie in its picture; or
 /// why it cannot be taken. The session is checked first, as for every request; then the size, the moments' own shape
-/// ([`check_moments`]), the board and the item, the moments against the board ([`check_moments_on`]), and last
-/// whether a strip of them fits the largest picture ([`Strip::of`]): all before anything is drawn.
+/// ([`check_moments`]), that a call with `look` asks for one frame (canvas #82), the board and the item, the moments
+/// against the board ([`check_moments_on`]), and last whether a strip of them fits the largest picture
+/// ([`Strip::of`]): all before anything is drawn.
 fn asked(world: &mut World, call: &Call) -> Result<Wanted, Failure> {
     let Request::Snapshot {
         board,
@@ -557,6 +566,7 @@ fn asked(world: &mut World, call: &Call) -> Result<Wanted, Failure> {
         size,
         moments,
         full,
+        look: with_items,
     } = &call.request
     else {
         return Err(Failure::new(
@@ -581,6 +591,17 @@ fn asked(world: &mut World, call: &Call) -> Result<Wanted, Failure> {
     let moments = moments.as_deref();
     if let Some(moments) = moments {
         check_moments(moments)?;
+    }
+    if *with_items && moments.is_some_and(|moments| moments.len() > 1) {
+        return Err(Failure::new(
+            Code::BadRequest,
+            format!(
+                "`look` says where one picture shows each item, and this call asks for {} moments, each a frame \
+                 of its own",
+                moments.map_or(0, <[Moment]>::len)
+            ),
+            "ask for the look of one moment a call, or leave `look` out",
+        ));
     }
     let found = world
         .resource::<Boards>()
@@ -645,6 +666,7 @@ fn asked(world: &mut World, call: &Call) -> Result<Wanted, Failure> {
         look,
         strip,
         with_moments: moments.is_some(),
+        with_items: *with_items,
     })
 }
 
@@ -731,11 +753,12 @@ fn advance(world: &mut World) {
                     asked,
                     mut drawn,
                     ground,
+                    looked,
                     ..
                 } = taking;
                 let drawn_at = landed.drawn_at;
                 drawn.push(landed.data);
-                finish(asked, drawn, drawn_at, ground);
+                finish(asked, (drawn, looked), drawn_at, ground);
             }
         }
     }
@@ -864,6 +887,7 @@ fn start(world: &mut World, asked: Asked) -> Option<Taking> {
         drawn: Vec::new(),
         fresh: false,
         ground: [0; 3],
+        looked: None,
     })
 }
 
@@ -959,7 +983,8 @@ fn draw(
         Some(_) => egui::CentralPanel::default().frame(egui::Frame::NONE),
         None => egui::CentralPanel::default(),
     };
-    panel.show(&mut root, |ui| match &page.shows {
+    let with_items = taking.asked.with_items;
+    let looked = panel.show(&mut root, |ui| match &page.shows {
         Shows::Board {
             title,
             layout,
@@ -996,32 +1021,109 @@ fn draw(
                 ),
                 None => ui::page(ui, &shows, &mut taking.shown, &taking.loader, &mut controls),
             }
+            with_items
+                .then(|| looked_at(items, &taking.shown, controls, viewport, pixels_per_point))
         }
         // An item alone takes the room the picture leaves it below its band, not the screen's height, which holds the
         // band too: a feed so fits its picture, and a frame of a strip draws it as a picture of its size does.
         Shows::Item(item) => {
             let room = ui.available_height();
             taking.shown.on_board(&page.session, &page.board);
-            taking.shown.draw_alone(
-                ui,
-                item,
-                Some(room),
-                &taking.loader,
-                &mut Controls::still(values)
-                    .with_clocks(clocks.clone())
-                    .with_tracks(&page.tracks)
-                    .with_notes(&page.notes)
-                    .with_feeds(&page.session, &page.feeds)
-                    .with_sounding(page.sounding.iter().cloned()),
-            );
+            let mut controls = Controls::still(values)
+                .with_clocks(clocks.clone())
+                .with_tracks(&page.tracks)
+                .with_notes(&page.notes)
+                .with_feeds(&page.session, &page.feeds)
+                .with_sounding(page.sounding.iter().cloned());
+            taking
+                .shown
+                .draw_alone(ui, item, Some(room), &taking.loader, &mut controls);
+            with_items.then(|| {
+                looked_at(
+                    std::slice::from_ref(item),
+                    &taking.shown,
+                    controls,
+                    viewport,
+                    pixels_per_point,
+                )
+            })
         }
     });
+    // As the pass that is read back drew it: each pass says it anew, and the last one is the picture's.
+    taking.looked = looked.inner;
     // Its scenes' stages too, rendered since their models came (canvas #22).
     let ready =
         !taking.shown.waiting() && taking.loader.views().is_none_or(crate::views::all_ready);
     if let Stage::Drawing { settled } = &mut taking.stage {
         *settled = if ready { *settled + 1 } else { 0 };
     }
+}
+
+/// What a pass shows of each of `items`, in their order (canvas #82): where it drew it, in the picture's pixels, a
+/// point of the pass being `pixels_per_point` of them and the picture's top left corner the `picture`'s; how much of
+/// that place is inside the picture and inside the region that scrolls it, if one does; what the item leaves out of
+/// its content, as `shown` has it ready ([`Shown::cut_of`]); and for an image, the size its picture is drawn at beside
+/// the size of its file. `controls` are the pass's, which noted each place as it drew.
+fn looked_at(
+    items: &[HeldItem],
+    shown: &Shown,
+    controls: Controls<'_>,
+    picture: egui::Rect,
+    pixels_per_point: f32,
+) -> Vec<Looked> {
+    let cuts: Vec<_> = items
+        .iter()
+        .map(|item| shown.cut_of(item, &controls))
+        .collect();
+    let drawn = controls.finish();
+    let pixels = |points: f32| (points * pixels_per_point).round();
+    items
+        .iter()
+        .zip(cuts)
+        .map(|(item, cut)| {
+            let place = drawn.items.get(&item.id);
+            let seen = match place {
+                Some(place) => {
+                    let seen = place.seen.intersect(picture);
+                    if !seen.is_positive() {
+                        Seen::None
+                    } else if (seen.width() - place.rect.width()).abs() < 0.5
+                        && (seen.height() - place.rect.height()).abs() < 0.5
+                    {
+                        Seen::All
+                    } else {
+                        Seen::Part
+                    }
+                }
+                None => Seen::None,
+            };
+            let image = match (&item.content, drawn.images.get(&item.id)) {
+                (HeldContent::Image { width, height, .. }, Some((place, true))) => Some((
+                    [
+                        pixels(place.rect.width()) as u32,
+                        pixels(place.rect.height()) as u32,
+                    ],
+                    [*width, *height],
+                )),
+                _ => None,
+            };
+            Looked {
+                id: item.id.clone(),
+                at: place.map(|place| {
+                    [
+                        pixels(place.rect.left() - picture.left()) as i32,
+                        pixels(place.rect.top() - picture.top()) as i32,
+                        pixels(place.rect.width()) as i32,
+                        pixels(place.rect.height()) as i32,
+                    ]
+                }),
+                seen,
+                cut,
+                drawn: image.map(|(drawn, _)| drawn),
+                pixels: image.map(|(_, pixels)| pixels),
+            }
+        })
+        .collect()
 }
 
 /// The readback landed: its bytes are the picture, taken over rather than copied, as they can be 64 MiB. This is the
@@ -1085,8 +1187,13 @@ fn free_textures(world: &mut World, camera: Entity) {
 
 /// The picture is read back, each of its frames, `drawn` in their order, the last at `drawn_at`: it is put together,
 /// written as a PNG and answered off the frame, as a large one takes a while. What of a strip no frame takes is filled
-/// with `ground`.
-fn finish(asked: Asked, drawn: Vec<Vec<u8>>, drawn_at: u64, ground: [u8; 3]) {
+/// with `ground`. `looked` is what the picture shows of each item, for a call that asked for it.
+fn finish(
+    asked: Asked,
+    (drawn, looked): (Vec<Vec<u8>>, Option<Vec<Looked>>),
+    drawn_at: u64,
+    ground: [u8; 3],
+) {
     let Asked {
         page,
         strip,
@@ -1120,6 +1227,7 @@ fn finish(asked: Asked, drawn: Vec<Vec<u8>>, drawn_at: u64, ground: [u8; 3]) {
                         moments: with_moments
                             .then(|| u32::try_from(page.moments.len()).unwrap_or(u32::MAX)),
                         frames: strip.frames(&page),
+                        items: looked,
                     })
                 }
                 Err(failure) => failure.into(),
@@ -1561,6 +1669,7 @@ mod tests {
                 size,
                 moments: None,
                 full: false,
+                look: false,
             },
         )
     }
@@ -1575,6 +1684,7 @@ mod tests {
                 size,
                 moments: Some(serde_json::from_value(moments).unwrap()),
                 full: false,
+                look: false,
             },
         )
     }
@@ -1785,6 +1895,7 @@ mod tests {
                     size,
                     moments,
                     full: true,
+                    look: false,
                 },
             )
         };

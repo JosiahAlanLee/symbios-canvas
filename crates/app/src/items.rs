@@ -22,7 +22,7 @@ use symbios_canvas_protocol::{
 };
 
 use crate::sound::check_decodes;
-use crate::store::Store;
+use crate::store::Keeps;
 
 /// How many images the canvas decodes at once, for puts and for the window together. An image can take hundreds of
 /// mebibytes while it unpacks, and nothing else bounds how many puts arrive at once.
@@ -96,7 +96,7 @@ impl ReadBack {
     /// spans name with the index of the first span that names it.
     fn content(
         &mut self,
-        store: &Store,
+        store: &dyn Keeps,
         kind: Kind,
         hash: &ContentHash,
         alt: Option<&str>,
@@ -127,7 +127,7 @@ impl ReadBack {
     /// [`MAX_MODEL_DECODED`](symbios_canvas_protocol::scene::MAX_MODEL_DECODED) of reading and hashing its files,
     /// which a call of many models would multiply. A model's file, and each file it names, is checked to hold at most
     /// [`MAX_PARTED_BYTES`] before it is read.
-    fn model(&mut self, store: &Store, hash: &ContentHash) -> Result<ModelFacts, Failure> {
+    fn model(&mut self, store: &dyn Keeps, hash: &ContentHash) -> Result<ModelFacts, Failure> {
         if let Some(found) = self.1.get(hash) {
             return found.clone();
         }
@@ -164,7 +164,7 @@ const MODEL_HINT: &str = "decimate it, or scale its textures down, until its fil
 /// or holds only a spoiled copy, so that the model is refused with what to put first; a file the store cannot read is
 /// [`Code::Io`], and one past [`MAX_PARTED_BYTES`], the most a content put in parts holds, is refused before it is
 /// read.
-fn model_file(store: &Store, hash: &ContentHash) -> Result<Option<Vec<u8>>, Failure> {
+fn model_file(store: &dyn Keeps, hash: &ContentHash) -> Result<Option<Vec<u8>>, Failure> {
     match store.size(hash.as_str()) {
         Ok(size) if size > MAX_PARTED_BYTES => {
             return Err(past_cap(
@@ -193,11 +193,12 @@ fn model_file(store: &Store, hash: &ContentHash) -> Result<Option<Vec<u8>>, Fail
     }
 }
 
-/// Keeps an item's content in the store, and answers the item as the board will hold it. A content the item names
+/// Keeps an item's content in `store`, the store itself or the batch of the item's call, whose contents are in the
+/// store once it has settled ([`Keeps`]), and answers the item as the board will hold it. A content the item names
 /// by its hash, the store holds already: it is read back and checked as its kind ([`from_store`]). A control holds no
 /// content: the board holds it as it was put, once it is checked
 /// ([`Control::check`](symbios_canvas_protocol::Control::check)).
-pub fn keep(store: &Store, item: &Item) -> Result<HeldItem, Failure> {
+pub fn keep(store: &dyn Keeps, item: &Item) -> Result<HeldItem, Failure> {
     keep_reading(store, item, &mut ReadBack::default())
 }
 
@@ -206,7 +207,7 @@ pub fn keep(store: &Store, item: &Item) -> Result<HeldItem, Failure> {
 /// with the links a styled text's spans name, then its `live`, as the command line checks them, so that an item with
 /// more than one fault is refused with the same one on both sides. A styled text named by its hash is checked against
 /// its item's `links` as it is read back, at the first span that names a link the item lacks.
-fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldItem, Failure> {
+fn keep_reading(store: &dyn Keeps, item: &Item, read: &mut ReadBack) -> Result<HeldItem, Failure> {
     item.check_labels()?;
     let (content, named) = match &item.content {
         Content::Stored { kind, hash, alt } => {
@@ -374,7 +375,7 @@ fn keep_reading(store: &Store, item: &Item, read: &mut ReadBack) -> Result<HeldI
 /// finds its expressions past their cap together. A failure that is the canvas's rather than the document's, a store
 /// that is full or a disk that fails, ends the check: no item after it is kept, and the call fails with it.
 pub fn keep_document(
-    store: &Store,
+    store: &dyn Keeps,
     title: Option<&str>,
     items: &[Item],
     layout: Option<&Node>,
@@ -544,7 +545,7 @@ pub fn keep_document(
 /// each drawing a track names a shape of, and only then. A drawing that does not read back says nothing of its
 /// shapes, and the store's own failure is told when the board draws it.
 fn motion_problems(
-    store: &Store,
+    store: &dyn Keeps,
     (tracks, transitions): (&[Track], &[Transition]),
     clocks: &Clocks,
     (items, held, held_at): (&[Item], &[HeldItem], &[usize]),
@@ -595,7 +596,7 @@ fn motion_problems(
 /// ([`crate::boards::Boards::patch_marked`]); nothing for any other change. A failure that is the canvas's rather than the
 /// item's, a store that is full or a disk that fails, ends it, and the call fails with it.
 pub fn keep_patch(
-    store: &Store,
+    store: &dyn Keeps,
     changes: &[Change],
 ) -> Result<Vec<Result<Option<HeldItem>, Failure>>, Failure> {
     let mut read = ReadBack::default();
@@ -618,10 +619,10 @@ fn canvas_failed(failure: &Failure) -> bool {
     matches!(failure.code, Code::StoreFull | Code::Io | Code::Internal)
 }
 
-/// Keeps a content an item carries in the store, checked first, and describes it as the board holds it. An image is
+/// Keeps a content an item carries in `store`, checked first, and describes it as the board holds it. An image is
 /// decoded whole first, so that one the canvas could not show is refused now, and takes no room in the store, rather
 /// than shown broken later.
-fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure> {
+fn keep_carried(store: &dyn Keeps, content: &Content) -> Result<HeldContent, Failure> {
     let stored = content.stored()?;
     let size = count(stored.len());
     Ok(match content {
@@ -724,7 +725,7 @@ fn keep_carried(store: &Store, content: &Content) -> Result<HeldContent, Failure
 /// text, a code view or a drawing read with its caps and checked. An image has no words yet: they are the item's
 /// ([`ReadBack::content`]). Nothing is written: a put keeps nothing it has not checked, but `content_put` keeps bytes
 /// of any kind, and only the item says what they are.
-fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Failure> {
+fn from_store(store: &dyn Keeps, kind: Kind, hash: &ContentHash) -> Result<Found, Failure> {
     // Its length first, from the disk, within the most its kind may hold (canvas #60), so that a content far past it,
     // such as a model of 256 MiB named as a text, is never read.
     let hint = if kind.most_bytes() > MAX_CONTENT_BYTES as u64 {
@@ -872,7 +873,7 @@ fn from_store(store: &Store, kind: Kind, hash: &ContentHash) -> Result<Found, Fa
 /// Whether the store's content `hash`, which `what` names, holds at most `most` bytes, as the disk says, before it is
 /// read: past it, [`Code::TooLarge`] with `hint`; one the store lacks, [`Code::NoSuchContent`].
 fn within(
-    store: &Store,
+    store: &dyn Keeps,
     hash: &ContentHash,
     most: u64,
     what: &str,
@@ -1036,6 +1037,7 @@ fn too_large(message: String) -> Failure {
 pub(crate) mod tests {
     use super::*;
     use crate::control::tests::TestDir;
+    use crate::store::Store;
     use image::{ImageEncoder, Rgba, RgbaImage};
     use symbios_canvas_protocol::{
         Bytes, Cell, Id, Links, MAX_STATE_TEXT_BYTES, MAX_STORE_BYTES, Span, StateValue,
@@ -1084,6 +1086,62 @@ pub(crate) mod tests {
             caption: None,
             content,
         }
+    }
+
+    #[test]
+    fn a_document_kept_in_a_batch_reads_its_own_drawing_back_for_the_shapes_its_tracks_name() {
+        let dir = TestDir::new("items-batch-tracks");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let items: Vec<Item> = serde_json::from_value(serde_json::json!([
+            {"id": "bars", "content": {"kind": "draw", "view": [0, 0, 640, 100], "shapes": [
+                {"id": "playhead", "group": [{"rect": [-3, 0, 6, 100], "fill": "#0000ff"}]}
+            ]}}
+        ]))
+        .unwrap();
+        let clocks: Clocks =
+            serde_json::from_value(serde_json::json!({"song": {"tempo": 120}})).unwrap();
+        let moving = |shape: &str| -> Vec<Track> {
+            serde_json::from_value(serde_json::json!([
+                {"clock": "song", "item": "bars", "shape": shape, "property": "move",
+                 "keys": [[0, [0, 0]], [16, [640, 0]]]}
+            ]))
+            .unwrap()
+        };
+        let keep = |batch: &crate::store::Batch<'_>, shape: &str| {
+            keep_document(
+                batch,
+                None,
+                &items,
+                None,
+                &State::default(),
+                (&Default::default(), &[], &clocks),
+                (&moving(shape), &[]),
+            )
+        };
+
+        // The drawing is only written beside its place yet, and the batch reads it back all the same.
+        let batch = store.batch();
+        let refused = keep(&batch, "cursor").unwrap_err();
+        drop(batch);
+        let batch = store.batch();
+        let kept = keep(&batch, "playhead").unwrap();
+        let HeldContent::Draw { hash, .. } = &kept[0].content else {
+            panic!("{:?}", kept[0].content);
+        };
+        let before = store.get(hash).is_ok();
+        batch.settle().unwrap();
+
+        assert_eq!(refused.code, Code::BadDocument);
+        assert!(
+            refused.problems.len() == 1
+                && refused.problems[0]
+                    .message
+                    .contains("has no shape of the id `cursor`"),
+            "{:?}",
+            refused.problems
+        );
+        assert!(!before, "in the store only once its batch has settled");
+        assert!(store.get(hash).is_ok());
     }
 
     #[test]

@@ -71,8 +71,8 @@ use bevy_egui::egui;
 use symbios_canvas_protocol::scene::Pose;
 use symbios_canvas_protocol::track::{Ease, Transition};
 use symbios_canvas_protocol::{
-    CameraAt, Cell, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable, read_code, read_draw,
-    read_styled,
+    CameraAt, Cell, Cut, HeldContent, HeldItem, Id, Mark, Node, Part, StoredTable, read_code,
+    read_draw, read_styled,
 };
 
 use crate::control::Waker;
@@ -146,11 +146,105 @@ pub struct ShownTable {
     more: usize,
 }
 
+/// How many of its first rows an item shows of a table of `columns` columns: as many as [`SHOWN_CELLS`] and
+/// [`SHOWN_ROWS`] allow, and always one.
+fn rows_shown(columns: usize) -> usize {
+    let width = columns.max(1);
+    (SHOWN_CELLS.saturating_sub(width) / width).clamp(1, SHOWN_ROWS)
+}
+
+/// A count as an answer says it.
+fn said(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+/// What an item leaves out of a text of which `more` bytes follow the characters it shows (canvas #82); nothing when
+/// none do.
+fn text_cut(more: usize) -> Cut {
+    Cut {
+        chars: (more > 0).then(|| said(SHOWN_CHARS)),
+        more_bytes: (more > 0).then(|| said(more)),
+        ..Cut::default()
+    }
+}
+
+/// What an item leaves out of a document whose first characters make `blocks` blocks, and of which `more` bytes
+/// follow them.
+fn document_cut(blocks: usize, more: usize) -> Cut {
+    Cut {
+        blocks: (blocks > SHOWN_BLOCKS).then(|| [said(SHOWN_BLOCKS), said(blocks)]),
+        ..text_cut(more)
+    }
+}
+
+/// What an item leaves out of a table of which it shows `shown` rows, and `more` follow them.
+fn table_cut(shown: u64, more: u64) -> Cut {
+    Cut {
+        rows: (more > 0).then(|| [shown, shown.saturating_add(more)]),
+        ..Cut::default()
+    }
+}
+
+/// How many bytes of `text` follow its first `most` characters.
+fn bytes_past(text: &str, most: usize) -> usize {
+    text.char_indices()
+        .nth(most)
+        .map_or(0, |(end, _)| text.len() - end)
+}
+
+/// Whether an item may leave out some of `content`, by what the board holds of it alone (canvas #82): the look that
+/// costs a change nothing for the usual item, before [`cut_put`] reads what only the content says. A character takes
+/// a byte at least, and a block of a document two but for the last, a character and its line's end.
+pub fn may_cut(content: &HeldContent) -> bool {
+    match content {
+        HeldContent::Text { size, .. } | HeldContent::Styled { size, .. } => {
+            *size > said(SHOWN_CHARS)
+        }
+        HeldContent::Markdown { size, .. } => *size > said(SHOWN_CHARS.min(SHOWN_BLOCKS * 2)),
+        HeldContent::Table { columns, rows, .. } => *rows > said(rows_shown(columns.len())),
+        _ => false,
+    }
+}
+
+/// What an item leaves out of `content` as the board holds it, which a change's answer says of what the change put
+/// (canvas #82): the same as a picture that drew it would say ([`Shown::cut_of`]). A table's rows are the board's to
+/// say; a text, a document and a styled text are read from `store`, and one that does not read back says nothing
+/// here, as the board says why once it draws it.
+pub fn cut_put(store: &Store, content: &HeldContent) -> Cut {
+    let text = |hash: &str| String::from_utf8(store.get(hash).ok()?).ok();
+    match content {
+        HeldContent::Table { columns, rows, .. } => {
+            let shown = said(rows_shown(columns.len())).min(*rows);
+            table_cut(shown, rows - shown)
+        }
+        HeldContent::Text { hash, .. } => text(hash).map_or_else(Cut::default, |text| {
+            text_cut(bytes_past(&text, SHOWN_CHARS))
+        }),
+        HeldContent::Markdown { hash, .. } => text(hash).map_or_else(Cut::default, |text| {
+            let (source, more) = first_chars(text, SHOWN_CHARS);
+            // A block takes a line at least, so a document of few lines is not read into blocks to count them.
+            let blocks = if source.lines().nth(SHOWN_BLOCKS).is_some() {
+                markdown::parse(&source).len()
+            } else {
+                0
+            };
+            document_cut(blocks, more)
+        }),
+        HeldContent::Styled { hash, .. } => store
+            .get(hash)
+            .ok()
+            .and_then(|bytes| read_styled(&bytes).ok())
+            .map_or_else(Cut::default, |spans| {
+                text_cut(ShownStyled::of(&spans, SHOWN_CHARS).more())
+            }),
+        _ => Cut::default(),
+    }
+}
+
 impl ShownTable {
-    /// As many of the table's first rows as [`SHOWN_CELLS`] and [`SHOWN_ROWS`] allow, and always one.
+    /// As many of the table's first rows as [`rows_shown`] says.
     fn of(table: &StoredTable) -> Self {
-        let width = table.columns.len().max(1);
-        let shown = (SHOWN_CELLS.saturating_sub(width) / width).clamp(1, SHOWN_ROWS);
+        let shown = rows_shown(table.columns.len());
         Self {
             columns: table
                 .columns
@@ -171,6 +265,11 @@ impl ShownTable {
         let text = |text: &String| size_of::<String>() + text.len();
         self.columns.iter().map(text).sum::<usize>()
             + self.rows.iter().flatten().map(text).sum::<usize>()
+    }
+
+    /// What it leaves out of its table.
+    fn cut(&self) -> Cut {
+        table_cut(said(self.rows.len()), said(self.more))
     }
 }
 
@@ -230,6 +329,22 @@ impl Entry {
             Self::Code(code) => code.bytes(),
             Self::Draw(drawing) => drawing.bytes(),
             Self::Failed { why, .. } => why.len(),
+        }
+    }
+
+    /// What an item leaves out of the content (canvas #82): nothing of one it shows whole, of one that is not
+    /// ready, and of an image and a drawing, which are scaled and never cut.
+    fn cut(&self) -> Cut {
+        match self {
+            Self::Text { more, .. } => text_cut(*more),
+            Self::Markdown { blocks, more } => document_cut(blocks.len(), *more),
+            Self::Table(table) => table.cut(),
+            Self::Styled(styled) => text_cut(styled.more()),
+            Self::Loading
+            | Self::Image(_)
+            | Self::Code(_)
+            | Self::Draw(_)
+            | Self::Failed { .. } => Cut::default(),
         }
     }
 }
@@ -1671,6 +1786,37 @@ impl Shown {
         true
     }
 
+    /// What the item `item` leaves out of what it shows, as the pass `controls` are of drew it (canvas #82): of
+    /// what its live `text` or `markdown` gave, which is drawn in its content's place, and else of its content as
+    /// it is ready here. None for an item that shows all it has, for one whose content is not ready, and for a
+    /// kind that is never cut.
+    pub fn cut_of(&self, item: &HeldItem, controls: &Controls<'_>) -> Option<Cut> {
+        let live = match &item.content {
+            HeldContent::Text { .. } => controls
+                .content_text(item, "text")
+                .map(|text| text_cut(bytes_past(&text, SHOWN_CHARS))),
+            HeldContent::Markdown { .. } => controls.content_text(item, "markdown").map(|_| {
+                self.live
+                    .get(&(controls.salt(), item.id.clone()))
+                    .map_or_else(Cut::default, |kept| {
+                        document_cut(kept.blocks.len(), kept.more)
+                    })
+            }),
+            _ => None,
+        };
+        let cut = match live {
+            Some(cut) => cut,
+            None => {
+                let (hash, kind) = Kind::of(&item.content)?;
+                self.entries
+                    .get(&(hash.to_owned(), kind, None))?
+                    .entry
+                    .cut()
+            }
+        };
+        (!cut.is_none()).then_some(cut)
+    }
+
     /// A content as the window has it, now drawn: asked for when it was not yet, or when it failed [`RETRY_AFTER`]
     /// ago or more. A control has none, and is never asked for: [`Shown::draw_item`] draws it with its values.
     fn kept(
@@ -2983,6 +3129,167 @@ mod tests {
             "a text is no image"
         );
         assert!(make_ready(&store, "0123456789abcdef0123456789abcdef", Kind::Text, None).is_err());
+    }
+
+    #[test]
+    fn what_an_item_leaves_out_is_said_alike_as_it_is_put_and_as_a_pass_drew_it() {
+        let dir = TestDir::new("shown-cut");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let table = |id: &str, columns: usize, rows: usize| {
+            let names: Vec<String> = (0..columns).map(|column| format!("c{column}")).collect();
+            let stored: StoredTable = StoredTable {
+                columns: names.clone(),
+                rows: vec![vec![Cell::Bool(true); columns]; rows],
+            };
+            held(
+                &store,
+                id,
+                |hash, size| HeldContent::Table {
+                    hash,
+                    size,
+                    columns: names,
+                    rows: rows as u64,
+                },
+                &serde_json::to_vec(&stored).unwrap(),
+            )
+        };
+        let text = |id: &str, text: &str| {
+            held(
+                &store,
+                id,
+                |hash, size| HeldContent::Text { hash, size },
+                text.as_bytes(),
+            )
+        };
+        let document = |id: &str, text: &str| {
+            held(
+                &store,
+                id,
+                |hash, size| HeldContent::Markdown { hash, size },
+                text.as_bytes(),
+            )
+        };
+        let spans =
+            serde_json::json!({"spans": [{"text": "a"}, {"text": "y".repeat(SHOWN_CHARS + 6)}]});
+        let items = [
+            text("small", "the plan"),
+            // Two bytes a character: the characters shown are counted, and what follows them in bytes.
+            text("long", &"é".repeat(SHOWN_CHARS + 10)),
+            document("list", &"- a\n".repeat(SHOWN_BLOCKS + 5)),
+            // Long enough to be looked at, with too few blocks to be cut.
+            document("essay", &"word ".repeat(SHOWN_BLOCKS)),
+            table("fits", 3, SHOWN_ROWS),
+            table("tall", 3, SHOWN_ROWS + 100),
+            table("wide", 10, 300),
+            held(
+                &store,
+                "styled",
+                |hash, size| HeldContent::Styled {
+                    hash,
+                    size,
+                    spans: 2,
+                    links: Vec::new(),
+                },
+                &serde_json::to_vec(&spans).unwrap(),
+            ),
+        ];
+
+        let put: Vec<(&str, bool, Cut)> = items
+            .iter()
+            .map(|item| {
+                (
+                    item.id.as_str(),
+                    may_cut(&item.content),
+                    cut_put(&store, &item.content),
+                )
+            })
+            .collect();
+        let shown = draw_until_ready(store.clone(), &items);
+        let values = State::new();
+        let controls = Controls::still(&values);
+
+        let chars = |more: u64| Cut {
+            chars: Some(SHOWN_CHARS as u64),
+            more_bytes: Some(more),
+            ..Cut::default()
+        };
+        let rows = |shown: u64, all: u64| Cut {
+            rows: Some([shown, all]),
+            ..Cut::default()
+        };
+        assert_eq!(
+            put,
+            [
+                ("small", false, Cut::default()),
+                ("long", true, chars(20)),
+                (
+                    "list",
+                    true,
+                    Cut {
+                        blocks: Some([SHOWN_BLOCKS as u64, SHOWN_BLOCKS as u64 + 5]),
+                        ..Cut::default()
+                    }
+                ),
+                ("essay", true, Cut::default()),
+                ("fits", false, Cut::default()),
+                ("tall", true, rows(500, 600)),
+                ("wide", true, rows(199, 300)),
+                ("styled", true, chars(7)),
+            ]
+        );
+        for (item, (id, _, put)) in items.iter().zip(&put) {
+            assert_eq!(
+                shown.cut_of(item, &controls),
+                (!put.is_none()).then(|| put.clone()),
+                "{id}: a pass that drew it says what its put said"
+            );
+        }
+        // A content the store lacks says nothing as it is put: the board says why once it draws it.
+        let lacking = HeldContent::Text {
+            hash: "0123456789abcdef0123456789abcdef".into(),
+            size: SHOWN_CHARS as u64 * 2,
+        };
+        assert!(may_cut(&lacking) && cut_put(&store, &lacking).is_none());
+    }
+
+    #[test]
+    fn what_a_live_document_leaves_out_is_said_of_what_it_gave_and_not_of_the_items_content() {
+        let dir = TestDir::new("shown-cut-live");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let (wake, _wakes) = mpsc::channel();
+        let loader = Loader::start(store, Waker::Headless(wake)).unwrap();
+        let doc = item(serde_json::json!({
+            "id": "doc",
+            "content": {"kind": "markdown", "hash": "00000000000000000000000000000000", "size": 3},
+            "live": {"markdown": {"value": "notes"}},
+        }));
+        let mut shown = Shown::default();
+        let ctx = egui::Context::default();
+        let mut cut_with = |notes: &str| {
+            let values: State =
+                serde_json::from_value(serde_json::json!({ "notes": notes })).unwrap();
+            let mut cut = None;
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut controls = Controls::still(&values);
+                shown.draw(ui, std::slice::from_ref(&doc), None, &loader, &mut controls);
+                cut = shown.cut_of(&doc, &controls);
+            })
+            .textures_delta
+            .clear();
+            cut
+        };
+
+        let long = cut_with(&"- a\n".repeat(SHOWN_BLOCKS + 3));
+        let short = cut_with("# Notes");
+
+        assert_eq!(
+            long,
+            Some(Cut {
+                blocks: Some([SHOWN_BLOCKS as u64, SHOWN_BLOCKS as u64 + 3]),
+                ..Cut::default()
+            })
+        );
+        assert_eq!(short, None);
     }
 
     #[test]

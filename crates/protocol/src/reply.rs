@@ -293,6 +293,11 @@ pub struct BoardApplied {
     /// Whether the document changed the board, and so made a revision: false when the board was already what it
     /// says.
     pub changed: bool,
+    /// Since 0.1.0 (canvas #82): the items of the document whose content is longer than an item shows, each with
+    /// what it leaves out ([`ItemCut`]), when the document changed the board. Left out when none is, and by a
+    /// canvas from before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<ItemCut>,
 }
 
 /// What `board_patch` answers.
@@ -305,6 +310,11 @@ pub struct BoardPatched {
     /// Whether the patch changed the board, and so made a revision: false when its changes left the board as it
     /// was.
     pub changed: bool,
+    /// Since 0.1.0 (canvas #82): the items the patch put whose content is longer than an item shows, each with what
+    /// it leaves out ([`ItemCut`]), when the patch changed the board. Left out when none is, and by a canvas from
+    /// before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<ItemCut>,
 }
 
 /// What `board_list` answers.
@@ -415,6 +425,102 @@ pub struct ItemWritten {
     pub revision: u64,
     /// Whether an item of that id was there before, and is replaced.
     pub replaced: bool,
+    /// Since 0.1.0 (canvas #82): the item, when its content is longer than an item shows, with what it leaves out
+    /// ([`ItemCut`]). Left out when it shows its content whole, and by a canvas from before it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<ItemCut>,
+}
+
+/// What an item leaves out of a content that is longer than an item shows (canvas #82): the answer to a change says
+/// it of what the change put ([`ItemCut`]), and a look of what a picture shows ([`Looked`]), so that an agent learns
+/// without a picture that the person sees less than it sent. The store keeps the content whole. Each field is given
+/// for the kind it is of, and only when something is left out.
+///
+/// It tells of the rows, the characters and the blocks an item does not show. The smaller cuts it does not tell
+/// of, each of which the item marks with "…": a long cell of a table, a long line of a code view, a long title,
+/// caption or words of an image.
+///
+/// ```json
+/// {"rows": [500, 10000]}
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cut {
+    /// A table's: how many of its rows the item shows, its first, and how many it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<[u64; 2]>,
+    /// A text's, a document's or a styled text's: how many characters the item shows, its first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chars: Option<u64>,
+    /// With `chars`: how many bytes of text follow them, as UTF-8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_bytes: Option<u64>,
+    /// A document's: how many of its blocks the item draws, the first, and how many the characters it shows make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocks: Option<[u64; 2]>,
+}
+
+impl Cut {
+    /// Whether nothing is left out.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// An item whose content is longer than the item shows, and what it leaves out (canvas #82), as the answer to a
+/// change says it: [`Cut`]'s fields beside the item's id.
+///
+/// ```json
+/// {"item": "builds", "rows": [500, 10000]}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemCut {
+    /// The item.
+    pub item: Id,
+    /// What it leaves out.
+    #[serde(flatten)]
+    pub cut: Cut,
+}
+
+/// How much of an item's place is in a picture (canvas #82, [`Looked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Seen {
+    /// All of it.
+    All,
+    /// A part of it: the rest is past the picture's edge, or past the edge of a region that scrolls.
+    Part,
+    /// None of it: it is further down than the picture reaches, or scrolled out of its region, or the picture did
+    /// not draw it at all.
+    None,
+}
+
+/// What a picture shows of one item (canvas #82), as a `snapshot` with `look` answers it: a look in words, for
+/// what an agent would else read a picture for.
+///
+/// ```json
+/// {"id": "builds", "at": [8, 96, 1264, 540], "seen": "all", "cut": {"rows": [500, 10000]}}
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Looked {
+    /// The item.
+    pub id: Id,
+    /// Where the picture drew it, its title and caption with it, in the picture's pixels: x and y of its top left
+    /// corner from the picture's, then its width and height. A place can reach past the picture. Left out for an
+    /// item the picture did not draw: one whose `shown` gives false, one on a page of a `pages` node that does not
+    /// show, one the layout does not place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<[i32; 4]>,
+    /// How much of that place is in the picture.
+    pub seen: Seen,
+    /// What the item leaves out of its content; left out when it shows it whole, and while its content is not ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Cut>,
+    /// For an image the picture drew: the width and height it is drawn at, in the picture's pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn: Option<[u32; 2]>,
+    /// With `drawn`: the width and height of the image's file in pixels, so that the two say how far it is scaled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pixels: Option<[u32; 2]>,
 }
 
 /// What `item_remove` answers.
@@ -533,6 +639,11 @@ pub struct SnapshotTaken {
     /// the order of the moments. Empty, and left out, for a picture of one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<SnapshotFrame>,
+    /// Since 0.1.0 (canvas #82): for a call with `look`, what the picture shows of each item, in the order of the
+    /// board's items; of the one item for a picture of an item alone. Left out without `look`, and by a canvas from
+    /// before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<Looked>>,
 }
 
 /// Where one moment's frame is in a strip (canvas #51): the board's picture at the moment, of the snapshot's size,
@@ -584,6 +695,27 @@ pub struct SnapshotSaved {
     /// [`SnapshotTaken`] says it; left out for a picture of one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frames: Vec<SnapshotFrame>,
+    /// Since 0.1.0 (canvas #82): with `--look`, what the picture shows of each item, as the canvas's
+    /// [`SnapshotTaken`] says it; left out without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<Looked>>,
+}
+
+/// What the command line prints for `look` (canvas #82): what a picture of a board shows of each of its items, in
+/// words, with no picture written. The canvas draws the picture all the same, as only a drawn board says where its
+/// items are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookTaken {
+    /// The board.
+    pub board: Id,
+    /// The board's revision the look is of.
+    pub revision: u64,
+    /// The width of the picture the items' places are in, in pixels.
+    pub width: u32,
+    /// Its height.
+    pub height: u32,
+    /// What it shows of each item.
+    pub items: Vec<Looked>,
 }
 
 /// What `watch` answers, as the first line of its connection, before the events it sends one a line: where it
@@ -831,9 +963,66 @@ mod tests {
                 revision: 4,
                 created: false,
                 changed: false,
+                cut: Vec::new(),
             },
             json!({ "board": "plan", "revision": 4, "created": false, "changed": false }),
         );
+        round_trip(
+            &BoardApplied {
+                board: id("data"),
+                revision: 2,
+                created: false,
+                changed: true,
+                cut: vec![
+                    ItemCut {
+                        item: id("builds"),
+                        cut: Cut {
+                            rows: Some([500, 10_000]),
+                            ..Cut::default()
+                        },
+                    },
+                    ItemCut {
+                        item: id("log"),
+                        cut: Cut {
+                            chars: Some(100_000),
+                            more_bytes: Some(4_096),
+                            ..Cut::default()
+                        },
+                    },
+                ],
+            },
+            json!({ "board": "data", "revision": 2, "created": false, "changed": true, "cut": [
+                { "item": "builds", "rows": [500, 10000] },
+                { "item": "log", "chars": 100000, "more_bytes": 4096 },
+            ]}),
+        );
+        round_trip(
+            &Looked {
+                id: id("photo"),
+                at: Some([8, 96, 1264, 540]),
+                seen: Seen::Part,
+                cut: None,
+                drawn: Some([640, 360]),
+                pixels: Some([1920, 1080]),
+            },
+            json!({ "id": "photo", "at": [8, 96, 1264, 540], "seen": "part", "drawn": [640, 360],
+                "pixels": [1920, 1080] }),
+        );
+        round_trip(
+            &Looked {
+                id: id("later"),
+                at: None,
+                seen: Seen::None,
+                cut: Some(Cut {
+                    blocks: Some([2_000, 2_450]),
+                    ..Cut::default()
+                }),
+                drawn: None,
+                pixels: None,
+            },
+            json!({ "id": "later", "seen": "none", "cut": { "blocks": [2000, 2450] } }),
+        );
+        assert!(Cut::default().is_none());
         round_trip(
             &BoardList {
                 boards: vec![
@@ -930,6 +1119,7 @@ mod tests {
                 item: id("intro"),
                 revision: 5,
                 replaced: true,
+                cut: Vec::new(),
             },
             json!({ "board": "plan", "item": "intro", "revision": 5, "replaced": true }),
         );
@@ -1000,6 +1190,7 @@ mod tests {
                 drawn_at: Some(1_765_400_000_125_000),
                 moments: None,
                 frames: Vec::new(),
+                items: None,
             },
             json!({
                 "png": "iVBORw==", "width": 640, "height": 400, "revision": 7, "drawn_at": 1_765_400_000_125_000_u64
@@ -1014,6 +1205,7 @@ mod tests {
                 drawn_at: Some(1_765_400_000_125_000),
                 moments: None,
                 frames: Vec::new(),
+                items: None,
             },
             json!({
                 "path": "/home/me/plan.png", "width": 640, "height": 400, "revision": 7,
@@ -1037,6 +1229,7 @@ mod tests {
                 drawn_at: Some(1_765_400_000_125_000),
                 moments: Some(2),
                 frames: vec![frame(0, "song 0"), frame(320, "song 8, bar=2")],
+                items: None,
             },
             json!({
                 "png": "iVBORw==", "width": 640, "height": 222, "revision": 7, "drawn_at": 1_765_400_000_125_000_u64,
@@ -1055,6 +1248,7 @@ mod tests {
                 drawn_at: None,
                 moments: Some(1),
                 frames: Vec::new(),
+                items: None,
             },
             json!({"path": "/home/me/song.png", "width": 320, "height": 200, "revision": 7, "moments": 1}),
         );
@@ -1197,6 +1391,7 @@ mod tests {
             drawn_at: taken.drawn_at,
             moments: taken.moments,
             frames: taken.frames,
+            items: None,
         };
         assert_eq!(
             serde_json::to_value(&saved).unwrap(),

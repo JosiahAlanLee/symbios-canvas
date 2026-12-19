@@ -1866,8 +1866,20 @@ board with its state, and the same board started again:
 The canvas checks the whole call before it changes anything. A call with problems changes nothing, not even the
 title, and answers `bad_document` with every problem it found, each in its place, so that one try shows them all
 ([Failures, by example](#failures-by-example)). A store that is full or a disk that fails ends the call at once,
-with that failure. The contents a call carries are kept in the store as they are checked, so those of a call with
-problems may stay there, as a content a client put does.
+with that failure. The contents a call carries are written as they are checked and are in the store once the whole
+call is: they are made durable together, at the call's end (canvas #83), and those of a call with problems are not
+kept.
+
+Since 0.1.0 (canvas #82), the answer to a document that changed the board says, as `cut`, which of its items show
+their content in part, each with its id as `item` and what it leaves out, as a [snapshot](#snapshot)'s `look` says
+it: a table's `rows`, a text's `chars` and `more_bytes`, a document's `blocks`. It is left out when every item shows
+all it has, as on most boards, and by a document that changed nothing. So an agent learns from the change itself that
+the person sees 500 of its table's 10,000 rows:
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "board_apply", "board": "builds", "items": [{"id": "builds", "content": {"kind": "table", "hash": "7c2f9a1e5b3d4c6f8a0e1d2c3b4a5968"}}]}}
+{"ok": true, "result": {"board": "builds", "revision": 2, "created": false, "changed": true, "cut": [{"item": "builds", "rows": [500, 10000]}]}}
+```
 
 `canvas board apply <board> --file <document>` reads a document, the request without its `command` and `board`, in
 which a content may give `file`, a path read as `canvas item put --file` reads it, in place of its own field, such as
@@ -1904,7 +1916,9 @@ Each change meets the board as the changes before it left it, so a `set` or a `l
 before it puts. The call is read past the small line cap, as [board_apply](#board_apply) is: its tables hold 250,000
 cells together, its layouts 1,048,576 bytes of JSON together, and it holds at most 1,000 changes
 ([Content and limits](#content-and-limits)). A patch that leaves the board as it was makes no revision: the answer
-says `changed: false` and the revision as it was. Values that start again in a patch that leaves the document as it
+says `changed: false` and the revision as it was. Since 0.1.0 (canvas #82), the answer to a patch that changed the
+board says, as `cut`, which of the items it put show their content in part, as [board_apply](#board_apply)'s does:
+an item's last put in the patch counts, and one the patch removes again is not named. Values that start again in a patch that leaves the document as it
 was, such as a name declared no more and then declared again, are no revision either, as with `reset_state`.
 `"show": true` brings the board's tab to the front once the patch is made, as for [board_apply](#board_apply), and
 since 0.1.0 `"transient": true` makes its revision a refresh, as for [board_apply](#board_apply). A
@@ -2068,7 +2082,9 @@ view ends as well when the board in front goes. [status](#status) says which boa
 
 Puts an item on a board, replacing the item of the same id, which keeps its place. A put that changes nothing, the
 same item put again, makes no revision: it answers `replaced: true` and the revision as it was. Since 0.1.0,
-`"transient": true` makes its revision a refresh, as for [board_apply](#board_apply). Markdown:
+`"transient": true` makes its revision a refresh, as for [board_apply](#board_apply). Since 0.1.0 (canvas #82), the
+answer says, as `cut`, when the item shows its content in part, as [board_apply](#board_apply)'s does:
+`"cut": [{"item": "times", "rows": [500, 10000]}]` for a table of 10,000 rows. Markdown:
 
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "item_put", "board": "plan", "item": {"id": "intro", "title": "Two ways to go", "content": {"kind": "markdown", "markdown": "The hair round left **two** choices."}}}}
@@ -2364,6 +2380,43 @@ the command line refuses `canvas snapshot --full` for it before sending, with th
 ```json
 {"protocol": 1, "session": "s1", "request": {"command": "snapshot", "board": "talk", "size": {"width": 1920, "height": 1080}, "full": true}}
 {"ok": true, "result": {"png": "iVBORw0KGgoAAAANSUhEUg==", "width": 1920, "height": 1080, "revision": 4, "drawn_at": 1765400000125000}}
+```
+
+Since 0.1.0 (canvas #82), `"look": true` adds `items` to the answer: what the picture shows of each item, in words, so
+that an agent learns what the person sees without reading a picture. [board_get](#board_get) says what was put; only
+a board that is drawn says where an item is, whether the first screen shows it, and how much of a long content it
+shows. `items` holds an object for each item of the board, in the board's order, or for the one item of `item`:
+
+| Field | What |
+| --- | --- |
+| `id` | The item. |
+| `at`, optional | Where the picture drew it, its title and caption with it: x and y of its top left corner from the picture's, then its width and height, in the picture's pixels. A place can reach past the picture. Left out for an item the picture did not draw: one whose `shown` is false, one on a page of a `pages` node that is not in front, one the layout does not place. |
+| `seen` | How much of that place is in the picture, and in the region that scrolls it, if one does: `all`, `part`, or `none`, as for an item further down than the picture reaches and for one that is not drawn. |
+| `cut`, optional | What the item leaves out of its content: `rows`, how many of a table's rows it shows and how many the table has; `chars`, how many characters of a text, a Markdown document or a styled text it shows, with `more_bytes`, how many bytes of UTF-8 follow them; `blocks`, how many of a document's blocks it draws and how many its characters make. Left out when the item shows all it has, and while its content is not ready. |
+| `drawn` and `pixels`, optional | For an image the picture drew: the width and height its picture is drawn at, in the picture's pixels, and the width and height of its file, which together say how far it is scaled. |
+
+An item shows the first 100,000 characters of a text, of a document and of a styled text, the first 2,000 blocks of a
+document, and of a table as many rows as make 2,000 cells with its columns' names, 500 at most and one at least: 500
+of a table of three columns, 199 of one of ten. The store keeps the content whole, and the item says how much more
+there is. A live `text` or `markdown` is told of as what it gives. The smaller cuts are not told, each of which the
+item marks with "…": a cell of a table past 200 characters, a line of a code view past 2,000, and a title, a caption
+or an image's words past 500. A look is of one picture: with two `moments` or more it is `bad_request`. It costs the
+canvas a picture all the same, so the answers to [board_apply](#board_apply), [board_patch](#board_patch) and
+[item_put](#item_put) say the `cut` of what they put on their own.
+
+```json
+{"protocol": 1, "session": "s1", "request": {"command": "snapshot", "board": "builds", "look": true}}
+{"ok": true, "result": {"png": "iVBORw0KGgoAAAANSUhEUg==", "width": 1280, "height": 800, "revision": 1, "drawn_at": 1765400000125000, "items": [{"id": "intro", "at": [8, 59, 1264, 54], "seen": "all"}, {"id": "builds", "at": [8, 116, 1264, 10565], "seen": "part", "cut": {"rows": [500, 10000]}}, {"id": "log", "at": [8, 10684, 1264, 93812], "seen": "none", "cut": {"chars": 100000, "more_bytes": 28000}}, {"id": "end", "at": [8, 104499, 1264, 23], "seen": "none"}]}}
+```
+
+`canvas look <board>` asks for it and prints the words alone, with the picture's size and the board's revision: no
+file is written, and the picture's bytes never reach the agent's context. It takes `--item`, `--size`, `--state`,
+`--full` and one `--at`, as `canvas snapshot` does. `canvas snapshot --look` adds `items` to what it prints beside the
+file. A canvas from before it does not name `look` in its description's `snapshot` and refuses the call as one it
+cannot read, which the command line prints as `older_canvas`, with the hint to restart it.
+
+```json printed
+{"ok": true, "result": {"board": "builds", "revision": 1, "width": 1280, "height": 800, "items": [{"id": "intro", "at": [8, 59, 1264, 54], "seen": "all"}, {"id": "builds", "at": [8, 116, 1264, 10565], "seen": "part", "cut": {"rows": [500, 10000]}}, {"id": "log", "at": [8, 10684, 1264, 93812], "seen": "none", "cut": {"chars": 100000, "more_bytes": 28000}}, {"id": "end", "at": [8, 104499, 1264, 23], "seen": "none"}]}}
 ```
 
 `canvas export` is built on these pictures. `--pages` takes each page of a deck whole, as the full view shows it, to a

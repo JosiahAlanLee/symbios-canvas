@@ -155,10 +155,10 @@ pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
     BoardSound, BoardSummary, ChimeStatus, ClockRead, CollectorPass, ContentKept, ContentLacking,
-    ContentPartKept, EventPage, Front, HeldBack, ItemRemoved, ItemWritten, LayoutWritten,
-    Listening, NoteAdded, NoteList, NoteRemoved, Said, SnapshotFrame, SnapshotSaved, SnapshotTaken,
-    SoundDevice, SoundSettings, SoundStatus, StateRead, StateWritten, Status, StoreStatus,
-    Watching, WindowStatus, Working, WorkingSet,
+    ContentPartKept, Cut, EventPage, Front, HeldBack, ItemCut, ItemRemoved, ItemWritten,
+    LayoutWritten, Listening, LookTaken, Looked, NoteAdded, NoteList, NoteRemoved, Said, Seen,
+    SnapshotFrame, SnapshotSaved, SnapshotTaken, SoundDevice, SoundSettings, SoundStatus,
+    StateRead, StateWritten, Status, StoreStatus, Watching, WindowStatus, Working, WorkingSet,
 };
 pub use request::{Call, Request, Size, check_working, read_call, search_words};
 pub use scene::{

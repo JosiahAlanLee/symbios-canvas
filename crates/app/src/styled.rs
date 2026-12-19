@@ -399,6 +399,11 @@ impl ShownStyled {
         }
     }
 
+    /// How many bytes of words follow the characters it shows.
+    pub fn more(&self) -> usize {
+        self.more
+    }
+
     /// About how many bytes it holds.
     pub fn bytes(&self) -> usize {
         self.runs.iter().map(Run::bytes).sum::<usize>()

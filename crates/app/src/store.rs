@@ -6,7 +6,9 @@
 //! The socket's threads keep what a put brings ([`Store::put`]), and what each part of a put in parts brings
 //! ([`Store::put_part`], canvas #60), and say which contents the store lacks ([`Store::lacking`]), so that hashing,
 //! reading and writing never hold up a frame; the app reads a content back to show it ([`Store::get`]), once it knows
-//! that its length is one its kind may have ([`Store::size`]).
+//! that its length is one its kind may have ([`Store::size`]). The contents one call brings are kept as one batch
+//! ([`Batch`], canvas #83): written as they come, and made durable together at the call's end, so that a document
+//! of many new contents waits for a few of the disk's commits and not for two a content.
 //!
 //! One canvas uses a store at a time: it holds the lock on its boards ([`crate::persist::Disk::open`]), which are
 //! beside the store in the canvas's data directory, before it opens the store.
@@ -18,14 +20,16 @@
 //! looks for the file, and the collector reads it and deletes the file in one step under the same lock, so that a call
 //! that found a content keeps it, and one that comes after it was deleted finds it gone and says so.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
+use std::{mem, process, thread};
 
 use bevy::log::{debug, warn};
 use bevy::prelude::Resource;
@@ -47,6 +51,16 @@ const PARTED: &str = ".parts";
 
 /// How long a put in parts waits for its next part ([`MAX_PART_IDLE_SECS`]).
 const PART_IDLE: Duration = Duration::from_secs(MAX_PART_IDLE_SECS);
+
+/// How many threads at most make the files of one batch durable at once ([`Batch::settle`], canvas #83). A new file
+/// is durable once the disk's journal has committed it, and syncs that wait at one time share a commit: on the
+/// owner's disk 401 new files took 2,616 ms synced one after another with the directory after each, 1,116 ms one
+/// after another with the directory once, 71 ms from 16 threads and 40 ms from 32 (`exports/m83/syncs.py`, its
+/// figures in `exports/m83/m/syncs.txt`). The threads wait for the disk and do nothing else.
+const SYNCING: usize = 32;
+
+/// How many batches this process has made: each takes its number from here ([`Batch`]).
+static BATCHES: AtomicU64 = AtomicU64::new(0);
 
 /// The name of a content: the first 128 bits of its BLAKE3 hash, as 32 lowercase hexadecimal digits, which the
 /// protocol crate computes for the canvas and its clients alike ([`ContentHash::of`]).
@@ -117,9 +131,12 @@ pub struct Store(Arc<Shared>);
 struct Shared {
     dir: PathBuf,
     cap: u64,
-    /// What the store holds, and the puts in parts under way. Held while a put writes, and while a part is added, so
-    /// that two puts never both pass the cap, nor write one content at once, and two clients that put one content in
-    /// parts add each part once; and while the collector deletes a content ([`Store::collect`]).
+    /// What the store holds, what the batches under way have written, and the puts in parts under way. Held while a
+    /// put is checked against the cap and written beside its place, while a batch moves its files into their places
+    /// and makes the directory durable, and while a part is added, so that two puts never both pass the cap, a
+    /// content found in its place is durable there, and two clients that put one content in parts add each part
+    /// once; and while the collector deletes a content ([`Store::collect`]). Two batches that bring one content at
+    /// one time each write a file of their own, and the second to settle takes the first's place.
     held: Mutex<Held>,
     /// When each content was last used, by its name: asked about, put, read or checked, or named by a revision as it
     /// was written (canvas #33, [`Store::touch`]). Taken after `held` where both are, never the other way round, and
@@ -147,6 +164,9 @@ type PutKey = (ContentHash, u64);
 struct Held {
     /// How many bytes the store's contents take.
     bytes: u64,
+    /// How many bytes the batches under way have written beside their places and not yet moved there (canvas #83,
+    /// [`Batch`]): room that is taken, from a content's write until its batch settles or is dropped.
+    batched: u64,
     /// The puts in parts under way, by the hash and the size of the content each makes (canvas #60).
     parted: HashMap<PutKey, Parted>,
 }
@@ -345,70 +365,47 @@ impl Store {
 
     /// Keeps `bytes`, and answers the hash that names them. A content the store has already is not written again.
     /// The file is written beside its place, made durable, and only then moved there, so that a canvas or a
-    /// machine that stops during a put leaves no half file under a hash.
+    /// machine that stops during a put leaves no half file under a hash. It is a batch of one ([`Batch`]): a call
+    /// that brings several contents keeps them in one batch of its own, which makes them durable together.
     ///
     /// The room the puts in parts under way reserve is not the store's to give (canvas #60), with two exceptions: a
     /// put in parts that got no part for [`MAX_PART_IDLE_SECS`] is dropped first, as at every put, and a put in
-    /// parts of these very bytes ends with this put, which makes its content, so that its room is this put's and is
-    /// not counted twice.
+    /// parts of these very bytes ends with this put, which makes its content, so that its room is not held against
+    /// this put.
     pub fn put(&self, bytes: &[u8]) -> Result<ContentHash, Failure> {
         self.put_at(bytes, Instant::now())
     }
 
     /// [`Store::put`], for a put that came at `now`.
     fn put_at(&self, bytes: &[u8], now: Instant) -> Result<ContentHash, Failure> {
-        let hash = ContentHash::of(bytes);
-        let path = self.0.dir.join(hash.as_str());
-        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let key = (hash.clone(), size);
-        let mut held = self.0.held.lock().unwrap_or_else(PoisonError::into_inner);
-        held.drop_idle(now);
-        // Used now, kept or not: its client names it next (canvas #33).
-        self.touch([hash.as_str()]);
-        // A copy that is not these bytes, of another length or spoiled where it lies, is written again; and what is
-        // no file is not read, as a pipe would keep the put waiting.
-        let before = fs::metadata(&path)
-            .ok()
-            .filter(fs::Metadata::is_file)
-            .map(|kept| kept.len());
-        if before == Some(size) && fs::read(&path).is_ok_and(|kept| kept == bytes) {
-            // Its client names it next, which may come after the canvas started again ([`written_now`]).
-            if let Ok(file) = File::open(&path) {
-                written_now(&file, hash.as_str());
-            }
-            held.end_parted(&key);
-            return Ok(hash);
-        }
-        let others = held.bytes.saturating_sub(before.unwrap_or(0));
-        // The puts in parts under way keep room for their whole sizes, but for the one this put ends.
-        let reserved = held
-            .reserved()
-            .saturating_sub(held.parted.get(&key).map_or(0, |parted| parted.size));
-        if others.saturating_add(reserved).saturating_add(size) > self.0.cap {
-            return Err(self.full(held.bytes, reserved, size));
-        }
-        let writing = self
-            .0
-            .dir
-            .join(format!("{WRITING}{}-{hash}", process::id()));
-        let written = write_whole(&writing, bytes).and_then(|()| fs::rename(&writing, &path));
-        if let Err(error) = written {
-            // INTENTIONAL: best effort; a file left is removed at the next start.
-            let _ = fs::remove_file(&writing);
-            return Err(could_not_keep(&path, &error));
-        }
-        // In its place now, and counted, whatever follows; the put in parts of it, if one was under way, is done.
-        held.bytes = others + size;
-        held.end_parted(&key);
-        self.sync_dir();
+        let batch = self.batch();
+        let hash = batch.put_at(bytes, now)?;
+        batch.settle()?;
         Ok(hash)
     }
 
-    /// The failure of a put of `size` bytes more than the store has room for, as it holds `bytes` and the puts in
-    /// parts under way keep `reserved` more. The room those puts keep frees itself, so the hint names it first.
-    fn full(&self, bytes: u64, reserved: u64, size: u64) -> Failure {
+    /// A batch for the contents one call brings (canvas #83): they are kept with [`Batch::put`], and are in the
+    /// store once [`Batch::settle`] has answered.
+    pub fn batch(&self) -> Batch<'_> {
+        Batch {
+            store: self,
+            number: BATCHES.fetch_add(1, Ordering::Relaxed),
+            waiting: RefCell::default(),
+        }
+    }
+
+    /// The failure of a put of `size` bytes more than the store has room for, as it holds `bytes`, the calls under
+    /// way have written `writing` more that it does not hold yet ([`Batch`]), the refused call's own earlier
+    /// contents among them, and the puts in parts under way keep `reserved` more. The room those puts keep frees itself, so the hint
+    /// names it first.
+    fn full(&self, bytes: u64, writing: u64, reserved: u64, size: u64) -> Failure {
         const CLEAR: &str = "the store keeps every content its boards have shown and every content a client put, until \
                              the person clears it while the canvas is stopped; keep less, such as an image scaled down";
+        let written = if writing > 0 {
+            format!("; contents that calls under way are writing take {writing} more")
+        } else {
+            String::new()
+        };
         let (kept, hint) = if reserved > 0 {
             (
                 format!(", and keeps {reserved} more for the puts in parts under way"),
@@ -424,7 +421,7 @@ impl Store {
         Failure::new(
             Code::StoreFull,
             format!(
-                "the canvas's store holds {bytes} of its {} bytes{kept}, and this content needs {size} more",
+                "the canvas's store holds {bytes} of its {} bytes{kept}{written}, and this content needs {size} more",
                 self.0.cap
             ),
             hint,
@@ -515,13 +512,9 @@ impl Store {
                     ),
                 ));
             }
-            if held
-                .bytes
-                .saturating_add(held.reserved())
-                .saturating_add(size)
-                > self.0.cap
-            {
-                return Err(self.full(held.bytes, held.reserved(), size));
+            let taken = held.bytes.saturating_add(held.batched);
+            if taken.saturating_add(held.reserved()).saturating_add(size) > self.0.cap {
+                return Err(self.full(held.bytes, held.batched, held.reserved(), size));
             }
             // Its size in the name too, as two puts of one hash may say different sizes.
             let writing = self
@@ -734,6 +727,16 @@ impl Store {
             .bytes
     }
 
+    /// How many bytes the batches under way have written and not yet settled.
+    #[cfg(test)]
+    fn batched(&self) -> u64 {
+        self.0
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .batched
+    }
+
     /// How many puts in parts are under way.
     #[cfg(test)]
     fn under_way(&self) -> usize {
@@ -743,6 +746,271 @@ impl Store {
             .unwrap_or_else(PoisonError::into_inner)
             .parted
             .len()
+    }
+}
+
+/// What keeping a call's contents needs of the store ([`crate::items`]): to keep a content, and to read back one it
+/// holds. The store answers with each put durable before it returns ([`Store::put`]); a call's batch answers with
+/// its puts written, and makes them durable together at the call's end ([`Batch`], canvas #83).
+pub trait Keeps {
+    /// Keeps `bytes`, and answers the hash that names them.
+    fn put(&self, bytes: &[u8]) -> Result<ContentHash, Failure>;
+
+    /// The content named `hash`, checked against its hash.
+    fn get(&self, hash: &str) -> io::Result<Vec<u8>>;
+
+    /// The length of the content named `hash`, without reading it.
+    fn size(&self, hash: &str) -> io::Result<u64>;
+}
+
+impl Keeps for Store {
+    fn put(&self, bytes: &[u8]) -> Result<ContentHash, Failure> {
+        Store::put(self, bytes)
+    }
+
+    fn get(&self, hash: &str) -> io::Result<Vec<u8>> {
+        Store::get(self, hash)
+    }
+
+    fn size(&self, hash: &str) -> io::Result<u64> {
+        Store::size(self, hash)
+    }
+}
+
+/// The contents one call brings, on their way into the store together (canvas #83). Each is written beside its
+/// place as it comes ([`Batch::put`]); at the call's end all of them are made durable at one time, then moved into
+/// their places, and the directory is made durable once ([`Batch::settle`]). So a call that brings 401 new contents
+/// waits for a few of the disk's commits, where a put of each on its own waited for two a content.
+///
+/// What a put alone promises holds for a batch: no file is under a hash before its bytes are on the disk, so that a
+/// canvas or a machine that stops leaves no half file there; and the call goes on to the app, which writes the
+/// revision that names the contents, only once the batch has settled, so that a revision names only contents that
+/// are on the disk.
+///
+/// Until then the batch itself reads back what it wrote ([`Batch::get`], [`Batch::size`]), as the keeping of a
+/// document does for a content one of its own items carries. Its bytes count as taken from the write on, for as
+/// long as its call is checked, so that two calls at once never both pass the cap. A batch that is dropped
+/// unsettled, as when its call is refused, removes what it wrote.
+///
+/// The count errs to the full side while a batch is under way, never to the other: a content it writes over a
+/// spoiled copy, or that another batch writes at the same time, counts twice until one has settled, and a put in
+/// parts of a content it brings ends, and gives its room back, only as the batch settles. A call that comes
+/// close to the cap in such a moment is refused, and fits when it is sent again.
+///
+/// One thread fills a batch and settles it.
+#[derive(Debug)]
+pub struct Batch<'s> {
+    store: &'s Store,
+    /// Which of the process's batches it is. Its files' names carry it, so that two calls that bring one content at
+    /// one time each write a file of their own.
+    number: u64,
+    /// The contents written beside their places and not yet moved there, by their names.
+    waiting: RefCell<HashMap<String, Waiting>>,
+}
+
+/// A content of a batch that is written beside its place and waits to be moved there.
+#[derive(Debug)]
+struct Waiting {
+    /// Its name.
+    hash: ContentHash,
+    /// Its length.
+    size: u64,
+    /// Where it is written.
+    writing: PathBuf,
+}
+
+impl Batch<'_> {
+    /// Keeps `bytes` for the batch, and answers the hash that names them: as [`Store::put`] does, but that a new
+    /// content is only written beside its place, and is in the store once the batch has settled. A content the
+    /// store has already, or the batch has written, is not written again.
+    pub fn put(&self, bytes: &[u8]) -> Result<ContentHash, Failure> {
+        self.put_at(bytes, Instant::now())
+    }
+
+    /// [`Batch::put`], for a put that came at `now`.
+    fn put_at(&self, bytes: &[u8], now: Instant) -> Result<ContentHash, Failure> {
+        let store = &self.store.0;
+        let hash = ContentHash::of(bytes);
+        let path = store.dir.join(hash.as_str());
+        let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let key = (hash.clone(), size);
+        let mut held = store.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.drop_idle(now);
+        // Used now, kept or not: its client names it next (canvas #33).
+        self.store.touch([hash.as_str()]);
+        if self.waiting.borrow().contains_key(hash.as_str()) {
+            return Ok(hash);
+        }
+        // A copy that is not these bytes, of another length or spoiled where it lies, is written again; and what is
+        // no file is not read, as a pipe would keep the put waiting.
+        let before = fs::metadata(&path)
+            .ok()
+            .filter(fs::Metadata::is_file)
+            .map(|kept| kept.len());
+        if before == Some(size) && fs::read(&path).is_ok_and(|kept| kept == bytes) {
+            // Its client names it next, which may come after the canvas started again ([`written_now`]).
+            if let Ok(file) = File::open(&path) {
+                written_now(&file, hash.as_str());
+            }
+            held.end_parted(&key);
+            return Ok(hash);
+        }
+        // What the batches under way wrote is taken too, this one's among it.
+        let taken = held.bytes.saturating_add(held.batched);
+        let others = taken.saturating_sub(before.unwrap_or(0));
+        // The puts in parts under way keep room for their whole sizes, but for the one this put ends.
+        let reserved = held
+            .reserved()
+            .saturating_sub(held.parted.get(&key).map_or(0, |parted| parted.size));
+        if others.saturating_add(reserved).saturating_add(size) > store.cap {
+            return Err(self.store.full(held.bytes, held.batched, reserved, size));
+        }
+        let writing = store
+            .dir
+            .join(format!("{WRITING}{}-{}-{hash}", process::id(), self.number));
+        if let Err(error) = write_new(&writing, bytes) {
+            // INTENTIONAL: best effort; a file left is removed at the next start.
+            let _ = fs::remove_file(&writing);
+            return Err(could_not_keep(&path, &error));
+        }
+        held.batched = held.batched.saturating_add(size);
+        self.waiting.borrow_mut().insert(
+            hash.to_string(),
+            Waiting {
+                hash: hash.clone(),
+                size,
+                writing,
+            },
+        );
+        Ok(hash)
+    }
+
+    /// The content named `hash`: the batch's own when it wrote it, checked against its hash as the store's is, else
+    /// the store's ([`Store::get`]).
+    pub fn get(&self, hash: &str) -> io::Result<Vec<u8>> {
+        let writing = self
+            .waiting
+            .borrow()
+            .get(hash)
+            .map(|waiting| waiting.writing.clone());
+        let Some(writing) = writing else {
+            return self.store.get(hash);
+        };
+        self.store.touch([hash]);
+        let bytes = fs::read(&writing)?;
+        if content_hash(&bytes) != hash {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the batch's copy of {hash} does not match its name"),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// The length of the content named `hash`: of the batch's own when it wrote it, else of the store's
+    /// ([`Store::size`]).
+    pub fn size(&self, hash: &str) -> io::Result<u64> {
+        let size = self.waiting.borrow().get(hash).map(|waiting| waiting.size);
+        match size {
+            Some(size) => {
+                self.store.touch([hash]);
+                Ok(size)
+            }
+            None => self.store.size(hash),
+        }
+    }
+
+    /// Puts what the batch wrote into the store: makes every file durable, up to [`SYNCING`] at one time, moves
+    /// each into its place, and makes the directory durable once. A batch that wrote nothing touches no disk.
+    ///
+    /// When a file cannot be made durable none is moved, all are removed, and the call fails. When one cannot be
+    /// moved the call fails too, and the others stay in the store, as contents nothing names, for the collector.
+    ///
+    /// The files are moved and the directory is made durable in one step no other put shares, as a put's own move
+    /// always was: a put that finds a content in its place finds it durable there.
+    pub fn settle(self) -> Result<(), Failure> {
+        self.settle_syncing(&sync_file)
+    }
+
+    /// [`Batch::settle`], with `sync` to make the file at a path durable.
+    fn settle_syncing(self, sync: &Syncs<'_>) -> Result<(), Failure> {
+        if self.waiting.borrow().is_empty() {
+            return Ok(());
+        }
+        let store = &self.store.0;
+        // What it wrote stays the batch's until every file is durable: one that ends before then, by a failure
+        // here or a panic, removes its files and frees their room as it is dropped.
+        {
+            let waiting = self.waiting.borrow();
+            let files: Vec<&Waiting> = waiting.values().collect();
+            if let Err((at, error)) = sync_together(&files, sync) {
+                let path = store.dir.join(files[at].hash.as_str());
+                return Err(could_not_keep(&path, &error));
+            }
+        }
+        let waiting = mem::take(&mut *self.waiting.borrow_mut());
+        let mut failure = None;
+        {
+            let mut held = store.held.lock().unwrap_or_else(PoisonError::into_inner);
+            for one in waiting.values() {
+                let path = store.dir.join(one.hash.as_str());
+                let before = fs::metadata(&path)
+                    .ok()
+                    .filter(fs::Metadata::is_file)
+                    .map_or(0, |kept| kept.len());
+                held.batched = held.batched.saturating_sub(one.size);
+                match fs::rename(&one.writing, &path) {
+                    Ok(()) => {
+                        // In its place now, and counted, whatever follows; the put in parts of it, if one was
+                        // under way, is done.
+                        held.bytes = held.bytes.saturating_sub(before).saturating_add(one.size);
+                        held.end_parted(&(one.hash.clone(), one.size));
+                    }
+                    Err(error) => {
+                        // INTENTIONAL: best effort; a file left is removed at the next start.
+                        let _ = fs::remove_file(&one.writing);
+                        failure.get_or_insert_with(|| could_not_keep(&path, &error));
+                    }
+                }
+            }
+            self.store.sync_dir();
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+impl Keeps for Batch<'_> {
+    fn put(&self, bytes: &[u8]) -> Result<ContentHash, Failure> {
+        Batch::put(self, bytes)
+    }
+
+    fn get(&self, hash: &str) -> io::Result<Vec<u8>> {
+        Batch::get(self, hash)
+    }
+
+    fn size(&self, hash: &str) -> io::Result<u64> {
+        Batch::size(self, hash)
+    }
+}
+
+impl Drop for Batch<'_> {
+    /// A batch that ends unsettled removes what it wrote, and its room is free again.
+    fn drop(&mut self) {
+        let waiting = mem::take(self.waiting.get_mut());
+        if waiting.is_empty() {
+            return;
+        }
+        let mut held = self
+            .store
+            .0
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for one in waiting.values() {
+            // INTENTIONAL: best effort; a file left is removed at the next start.
+            let _ = fs::remove_file(&one.writing);
+            held.batched = held.batched.saturating_sub(one.size);
+        }
     }
 }
 
@@ -885,15 +1153,62 @@ fn json_within(path: &Path) -> io::Result<Vec<u8>> {
     Ok(json)
 }
 
-/// Writes `bytes` to a new file at `path`, private to its owner, and makes sure they are on the disk.
-fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = fs::OpenOptions::new()
+/// Writes `bytes` to a new file at `path`, private to its owner. They are not on the disk yet: the file's batch
+/// sees to that before it moves the file into its place ([`Batch::settle`]).
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+        .open(path)?
+        .write_all(bytes)
+}
+
+/// What makes the file at a path durable: [`sync_file`], or a test's stand-in for it.
+type Syncs<'a> = dyn Fn(&Path) -> io::Result<()> + Sync + 'a;
+
+/// Makes the file at `path` durable: its bytes and its length are on the disk when this answers.
+fn sync_file(path: &Path) -> io::Result<()> {
+    File::open(path).and_then(|file| file.sync_all())
+}
+
+/// Makes each file of `waiting` durable with `sync`, up to [`SYNCING`] of them at a time, so that they share the
+/// disk's commits. This thread syncs too, and alone when no other can be started. Once a file could not be made
+/// durable no further one is begun, as none of the batch is kept then. Where in `waiting` the first of the files is
+/// that could not be made durable, and why.
+fn sync_together(waiting: &[&Waiting], sync: &Syncs<'_>) -> Result<(), (usize, io::Error)> {
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let failed: Mutex<Option<(usize, io::Error)>> = Mutex::new(None);
+    // Each thread takes the next file nobody has taken, until none is left, or one failed.
+    let work = || {
+        while !stop.load(Ordering::Relaxed) {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(one) = waiting.get(at) else {
+                break;
+            };
+            if let Err(error) = sync(&one.writing) {
+                stop.store(true, Ordering::Relaxed);
+                let mut failed = failed.lock().unwrap_or_else(PoisonError::into_inner);
+                if failed.as_ref().is_none_or(|(first, _)| at < *first) {
+                    *failed = Some((at, error));
+                }
+            }
+        }
+    };
+    thread::scope(|scope| {
+        for _ in 1..waiting.len().min(SYNCING) {
+            // INTENTIONAL: a thread that cannot be started leaves its share to the others, and to this one.
+            let _ = thread::Builder::new()
+                .name("store sync".to_owned())
+                .spawn_scoped(scope, work);
+        }
+        work();
+    });
+    failed
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
@@ -952,6 +1267,232 @@ mod tests {
             refused.message
         );
         assert_eq!(reopened.held(), 6);
+    }
+
+    #[test]
+    fn a_batch_writes_beside_the_store_reads_its_own_back_and_is_in_the_store_once_it_settles() {
+        let dir = TestDir::new("store-batch");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let old = store.put(b"kept before").unwrap();
+        let batch = store.batch();
+
+        let plan = batch.put(b"the plan").unwrap();
+        let again = batch.put(b"the plan").unwrap();
+        let known = batch.put(b"kept before").unwrap();
+        let notes = batch.put(b"the notes").unwrap();
+        let in_place = |names: &[String]| names.iter().filter(|name| is_content_hash(name)).count();
+        let before = (
+            in_place(&files(&store)),
+            files(&store).len(),
+            store.held(),
+            store.get(plan.as_str()).unwrap_err().kind(),
+            batch.get(plan.as_str()).unwrap(),
+            batch.size(notes.as_str()).unwrap(),
+            batch.get(old.as_str()).unwrap(),
+        );
+        batch.settle().unwrap();
+
+        assert_eq!((again, known), (plan.clone(), old.clone()));
+        assert_eq!(
+            before,
+            (
+                1,
+                3,
+                11,
+                io::ErrorKind::NotFound,
+                b"the plan".to_vec(),
+                9,
+                b"kept before".to_vec()
+            ),
+            "two written beside, the one the store had left as it was, and the batch reads all three"
+        );
+        let mut names = vec![old.to_string(), plan.to_string(), notes.to_string()];
+        names.sort();
+        assert_eq!((files(&store), store.held()), (names, 11 + 8 + 9));
+        assert_eq!(store.get(notes.as_str()).unwrap(), b"the notes");
+        assert_eq!(mode(&store.dir().join(plan.as_str())), 0o600);
+        // A batch that kept nothing new settles without a word.
+        let idle = store.batch();
+        idle.put(b"the plan").unwrap();
+        idle.settle().unwrap();
+        assert_eq!(store.held(), 11 + 8 + 9);
+    }
+
+    #[test]
+    fn a_canvas_that_stops_before_a_batch_settles_leaves_no_file_under_a_hash() {
+        let dir = TestDir::new("store-batch-stop");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let batch = store.batch();
+        let plan = batch.put(b"the plan").unwrap();
+        batch.put(b"the notes").unwrap();
+
+        // The canvas stops here: nothing settles the batch, and nothing drops it.
+        mem::forget(batch);
+        let left = files(&store);
+        let reopened = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+
+        assert_eq!(left.len(), 2);
+        assert!(
+            left.iter().all(|name| name.starts_with(WRITING)),
+            "{left:?}"
+        );
+        assert_eq!((files(&reopened), reopened.held()), (Vec::new(), 0));
+        assert_eq!(
+            reopened.get(plan.as_str()).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn a_batch_moves_no_file_into_place_before_every_file_is_durable_and_none_when_one_cannot_be() {
+        let dir = TestDir::new("store-batch-order");
+        // Room for the 40 contents of a batch and one of 400 bytes, and for no byte more.
+        let store = Store::open(&dir.join("store"), 800).unwrap();
+        let batch = store.batch();
+        let hashes: Vec<ContentHash> = (0..40)
+            .map(|n| batch.put(format!("content {n:02}").as_bytes()).unwrap())
+            .collect();
+        let (synced, placed_early) = (AtomicUsize::new(0), AtomicUsize::new(0));
+
+        batch
+            .settle_syncing(&|path: &Path| {
+                // While any file is still being made durable, no content of the batch is under its name.
+                let placed = fs::read_dir(path.parent().unwrap())
+                    .unwrap()
+                    .filter(|entry| {
+                        is_content_hash(&entry.as_ref().unwrap().file_name().to_string_lossy())
+                    })
+                    .count();
+                placed_early.fetch_add(placed, Ordering::Relaxed);
+                synced.fetch_add(1, Ordering::Relaxed);
+                sync_file(path)
+            })
+            .unwrap();
+
+        assert_eq!((synced.into_inner(), placed_early.into_inner()), (40, 0));
+        assert!(hashes.iter().all(|hash| store.get(hash.as_str()).is_ok()));
+        assert_eq!((files(&store).len(), store.held()), (40, 400));
+        assert_eq!(store.batched(), 0, "settled, its room is the store's own");
+
+        // One file of the next batch cannot be made durable: none of it is moved, all of it is removed.
+        let batch = store.batch();
+        let more: Vec<ContentHash> = (0..40)
+            .map(|n| batch.put(format!("another {n:02}").as_bytes()).unwrap())
+            .collect();
+        let unlucky = more[17].to_string();
+        let refused = batch
+            .settle_syncing(&|path: &Path| {
+                if path.to_string_lossy().ends_with(&unlucky) {
+                    Err(io::Error::other("the disk said no"))
+                } else {
+                    sync_file(path)
+                }
+            })
+            .unwrap_err();
+
+        assert_eq!(refused.code, Code::Io);
+        assert!(
+            refused.message.contains(&unlucky) && refused.message.contains("the disk said no"),
+            "{}",
+            refused.message
+        );
+        assert_eq!((files(&store).len(), store.held()), (40, 400));
+        assert!(more.iter().all(|hash| store.get(hash.as_str()).is_err()));
+        // Its room is free again, to the byte: a content that needs all that is left is kept.
+        assert_eq!(store.batched(), 0);
+        store.put(&[b'x'; 400]).unwrap();
+        assert_eq!((store.held(), store.batched()), (800, 0));
+    }
+
+    #[test]
+    fn a_batch_one_of_whose_files_cannot_be_moved_keeps_the_others_and_gives_all_its_room_back() {
+        let dir = TestDir::new("store-batch-move");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let batch = store.batch();
+        let one = batch.put(b"one").unwrap();
+        let two = batch.put(b"two!").unwrap();
+        let three = batch.put(b"three").unwrap();
+        // Something that is no file is in the second one's place, and a file cannot be moved onto it.
+        fs::create_dir(store.dir().join(two.as_str())).unwrap();
+        fs::write(store.dir().join(two.as_str()).join("in the way"), b"x").unwrap();
+
+        let refused = batch.settle().unwrap_err();
+
+        assert_eq!(refused.code, Code::Io);
+        assert!(
+            refused.message.contains(two.as_str()),
+            "{}",
+            refused.message
+        );
+        assert_eq!(store.get(one.as_str()).unwrap(), b"one");
+        assert_eq!(store.get(three.as_str()).unwrap(), b"three");
+        let mut left = files(&store);
+        left.sort();
+        let mut expected = vec![one.to_string(), two.to_string(), three.to_string()];
+        expected.sort();
+        assert_eq!(left, expected, "no file is left beside its place");
+        assert_eq!((store.held(), store.batched()), (8, 0));
+    }
+
+    #[test]
+    fn what_a_batch_wrote_takes_room_until_it_settles_or_is_dropped() {
+        let dir = TestDir::new("store-batch-room");
+        let store = Store::open(&dir.join("store"), 10).unwrap();
+        let batch = store.batch();
+        batch.put(b"123456").unwrap();
+
+        let its_own = batch.put(b"7890ab").unwrap_err();
+        let another = store.put(b"7890ab").unwrap_err();
+        let parted = store
+            .put_part(&ContentHash::of(b"7890ab"), 6, 0, b"7890ab")
+            .unwrap_err();
+        drop(batch);
+        let after = store.put(b"7890ab").unwrap();
+
+        for refused in [its_own, another, parted] {
+            assert_eq!(refused.code, Code::StoreFull);
+            assert!(
+                refused.message.contains(
+                    "holds 0 of its 10 bytes; contents that calls under way are writing take 6 more"
+                ),
+                "{}",
+                refused.message
+            );
+        }
+        assert_eq!(
+            (files(&store), store.held(), store.batched()),
+            (vec![after.to_string()], 6, 0),
+            "the dropped batch left no file, and its room went to the put after it"
+        );
+
+        // A batch that settles gives its room to the store, which holds its contents then, and no byte twice.
+        let batch = store.batch();
+        batch.put(b"cd").unwrap();
+        let written = (store.held(), store.batched());
+        batch.settle().unwrap();
+        assert_eq!(written, (6, 2));
+        assert_eq!((store.held(), store.batched()), (8, 0));
+        store.put(b"ef").unwrap();
+        assert_eq!(store.put(b"g").unwrap_err().code, Code::StoreFull);
+        assert_eq!((store.held(), store.batched()), (10, 0));
+    }
+
+    #[test]
+    fn two_batches_that_bring_one_content_each_write_a_file_and_settle_to_one_counted_once() {
+        let dir = TestDir::new("store-batch-twice");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let (first, second) = (store.batch(), store.batch());
+
+        let one = first.put(b"the plan").unwrap();
+        let other = second.put(b"the plan").unwrap();
+        let written = files(&store).len();
+        first.settle().unwrap();
+        second.settle().unwrap();
+
+        assert_eq!((other, written), (one.clone(), 2));
+        assert_eq!((files(&store), store.held()), (vec![one.to_string()], 8));
+        assert_eq!(store.batched(), 0, "each gave back what it wrote");
+        assert_eq!(store.get(one.as_str()).unwrap(), b"the plan");
     }
 
     #[test]

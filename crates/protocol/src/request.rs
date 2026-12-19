@@ -338,6 +338,12 @@ pub enum Request {
         /// board, and an item with `item`, as without it. False when not given.
         #[serde(default, skip_serializing_if = "is_false")]
         full: bool,
+        /// Since 0.1.0 (canvas #82): whether the answer also says in words what the picture shows of each item, its
+        /// `items` ([`Looked`](crate::Looked)): where the item is, how much of it is in the picture, what of its
+        /// content the item leaves out, and how large an image is drawn. Of one picture: with two moments or more it
+        /// is [`Code::BadRequest`]. False when not given.
+        #[serde(default, skip_serializing_if = "is_false")]
+        look: bool,
     },
     /// The session's events after `since`, waiting up to `wait_secs` for one when there are none:
     /// [`EventPage`](crate::EventPage).
@@ -1569,6 +1575,7 @@ mod tests {
                 }),
                 moments: None,
                 full: false,
+                look: false,
             },
             json!({
                 "command": "snapshot",
@@ -1584,8 +1591,20 @@ mod tests {
                 size: None,
                 moments: None,
                 full: true,
+                look: false,
             },
             json!({ "command": "snapshot", "board": "talk", "full": true }),
+        );
+        round_trip(
+            Request::Snapshot {
+                board: id("data"),
+                item: None,
+                size: None,
+                moments: None,
+                full: false,
+                look: true,
+            },
+            json!({ "command": "snapshot", "board": "data", "look": true }),
         );
         round_trip(
             Request::Snapshot {
@@ -1604,6 +1623,7 @@ mod tests {
                     crate::Moment::default(),
                 ]),
                 full: false,
+                look: false,
             },
             json!({
                 "command": "snapshot",

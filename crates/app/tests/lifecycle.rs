@@ -7172,6 +7172,148 @@ fn reds_and_greens(picture: &image::RgbImage, x: u32, by: u8) -> (usize, usize) 
     (reds, greens)
 }
 
+/// Canvas #82: an agent learns in words, without a picture, what the person sees of its board. The answer to the
+/// change says that its table is cut, and a look says where each item is drawn, which of them the first screen
+/// shows, and how far an image is scaled.
+#[test]
+fn a_change_says_that_its_table_is_cut_and_a_look_says_in_words_what_a_picture_shows_of_each_item()
+{
+    let place = Place::rendering("look");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let s1 = |line: &[&str]| {
+        let mut line = line.to_vec();
+        line.extend(["--session", "s1"]);
+        place.run(&line)
+    };
+    let path = |name: &str| place.dir.join(name).to_str().unwrap().to_owned();
+    fs::write(place.dir.join("wide.png"), png_of(&noise(1600, 400, 7))).unwrap();
+    let rows: Vec<Value> = (0..10_000).map(|n| json!([n, "ok", true])).collect();
+    let document = json!({
+        "title": "Builds",
+        "items": [
+            {"id": "photo", "content": {"kind": "image", "file": path("wide.png"), "alt": "noise"}},
+            {"id": "builds", "title": "Every build", "content": {
+                "kind": "table", "columns": ["build", "state", "passed"], "rows": rows}},
+            {"id": "end", "content": {"kind": "text", "text": "the end"}},
+            {"id": "aside", "content": {"kind": "text", "text": "not now"},
+             "live": {"shown": {"value": "more"}}}
+        ],
+        "state": {"more": false}
+    });
+    fs::write(place.dir.join("builds.json"), document.to_string()).unwrap();
+
+    let applied = s1(&["board", "apply", "builds", "--file", &path("builds.json")]);
+    let again = s1(&["board", "apply", "builds", "--file", &path("builds.json")]);
+    let looked = s1(&["look", "builds"]);
+    let alone = s1(&["look", "builds", "--item", "photo", "--size", "400x300"]);
+    let saved = s1(&["snapshot", "builds", "--out", &path("builds.png"), "--look"]);
+    let plain = s1(&["snapshot", "builds", "--out", &path("plain.png")]);
+    // The canvas itself refuses a look of two moments, which the command line refuses before it asks.
+    let strip: Call = serde_json::from_value(json!({
+        "protocol": PROTOCOL_VERSION, "session": "s1",
+        "request": {"command": "snapshot", "board": "builds", "look": true,
+                    "moments": [{"state": {"more": true}}, {"state": {"more": false}}]}
+    }))
+    .unwrap();
+    let strip = client::call(&place.socket(), &strip).unwrap().answer;
+
+    // The change says it: 500 of the table's 10,000 rows are shown. One that changes nothing says nothing again.
+    let cut = json!({"rows": [500, 10_000]});
+    assert_eq!(
+        result(&applied)["cut"],
+        json!([{"item": "builds", "rows": [500, 10_000]}]),
+        "{:?}",
+        applied.answer()
+    );
+    assert_eq!(result(&again)["changed"], false);
+    assert!(result(&again).get("cut").is_none(), "{:?}", again.answer());
+
+    let look = result(&looked);
+    assert_eq!(
+        (
+            &look["board"],
+            &look["revision"],
+            &look["width"],
+            &look["height"]
+        ),
+        (&json!("builds"), &json!(1), &json!(1280), &json!(800)),
+        "{look}"
+    );
+    let items = look["items"].as_array().unwrap();
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["photo", "builds", "end", "aside"]);
+    let at = |item: &Value| -> [i64; 4] {
+        serde_json::from_value(item["at"].clone()).unwrap_or_else(|_| panic!("no place: {item}"))
+    };
+    let (photo, builds, end, aside) = (&items[0], &items[1], &items[2], &items[3]);
+    // The image is whole in the first screen, drawn narrower than its file, its shape kept.
+    assert_eq!(photo["seen"], "all", "{photo}");
+    assert_eq!(photo["pixels"], json!([1600, 400]));
+    let drawn: [i64; 2] = serde_json::from_value(photo["drawn"].clone()).unwrap();
+    assert!(
+        drawn[0] <= 1280 && drawn[0] > 640 && (drawn[0] - drawn[1] * 4).abs() <= 4,
+        "{photo}"
+    );
+    assert!(photo.get("cut").is_none(), "{photo}");
+    // The table begins below it and runs out of the picture: a part of it is seen, and of its rows 500.
+    assert_eq!(
+        (&builds["seen"], &builds["cut"]),
+        (&json!("part"), &cut),
+        "{builds}"
+    );
+    assert!(
+        at(builds)[1] >= at(photo)[1] + at(photo)[3] && at(builds)[1] < 800,
+        "{builds} under {photo}"
+    );
+    assert!(at(builds)[1] + at(builds)[3] > 800, "{builds}");
+    assert!(
+        builds.get("drawn").is_none() && builds.get("pixels").is_none(),
+        "{builds}"
+    );
+    // The text after the table is drawn, further down than the picture reaches.
+    assert_eq!(end["seen"], "none", "{end}");
+    assert!(at(end)[1] >= at(builds)[1] + at(builds)[3], "{end}");
+    // The item its `shown` hides is not drawn at all.
+    assert_eq!(aside, &json!({"id": "aside", "seen": "none"}));
+
+    // One item alone, in a smaller picture: the image fits it.
+    let alone = result(&alone);
+    assert_eq!(
+        (&alone["width"], &alone["height"]),
+        (&json!(400), &json!(300))
+    );
+    let only = alone["items"].as_array().unwrap();
+    assert_eq!(only.len(), 1, "{alone}");
+    assert_eq!(
+        (&only[0]["id"], &only[0]["seen"]),
+        (&json!("photo"), &json!("all"))
+    );
+    let drawn: [i64; 2] = serde_json::from_value(only[0]["drawn"].clone()).unwrap();
+    assert!(drawn[0] <= 400 && drawn[0] > 200, "{alone}");
+
+    // With the picture, the same words beside the file; without `--look`, none.
+    assert_eq!(
+        result(&saved)["items"],
+        look["items"],
+        "{:?}",
+        saved.answer()
+    );
+    assert!(place.dir.join("builds.png").is_file());
+    assert!(
+        result(&plain).get("items").is_none(),
+        "{:?}",
+        plain.answer()
+    );
+    let Answer::Failed(refused) = strip else {
+        panic!("a look of two moments was taken: {strip:?}")
+    };
+    assert_eq!(refused.code, Code::BadRequest, "{refused:?}");
+    assert!(refused.message.contains("2 moments"), "{}", refused.message);
+}
+
 #[test]
 fn a_styled_text_and_a_diff_of_two_hunks_reach_a_board_and_draw_in_their_colours_in_a_snapshot() {
     let place = Place::rendering("styled");

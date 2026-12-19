@@ -26,15 +26,16 @@ use std::{process, thread};
 
 use bevy::log::warn;
 use symbios_canvas_protocol::{
-    Answer, Call, Code, ContentKept, ContentLacking, ContentPartKept, Failure, Id,
-    MAX_CONTENT_BYTES, MAX_LINE_BYTES, MAX_WAIT_SECS, MAX_WATCH_QUEUE, Request, read_call,
-    read_line,
+    Answer, Call, Change, Code, ContentKept, ContentLacking, ContentPartKept, Failure, HeldContent,
+    Id, ItemCut, MAX_CONTENT_BYTES, MAX_LINE_BYTES, MAX_WAIT_SECS, MAX_WATCH_QUEUE, Request,
+    read_call, read_line,
 };
 
 use super::{
     CallState, Connections, Envelope, Kept, Waiting, Waker, Watch, WatchLine, WatchState, Written,
 };
 use crate::items;
+use crate::shown;
 use crate::store::Store;
 
 /// How long a connection may take to send its call, and to take in its answer. The command line does both at once.
@@ -324,17 +325,86 @@ fn answer(
     }
     Some(match prepare(&call, store) {
         Ok(kept) => {
+            let may_cut = kept
+                .as_ref()
+                .map_or_else(Vec::new, |kept| may_cut(&call.request, kept));
             let wait = waiting(&call.request);
             let paging = Paging::of(&call, wait.as_ref(), stream, waker, connections);
             let (answer, following) = ask_the_app(call, kept, wait, calls, waker, connections);
             Answered {
-                answer,
+                answer: saying_cut(answer, &may_cut, store),
                 following,
                 paging,
             }
         }
         Err(failure) => Answer::from(failure).into(),
     })
+}
+
+/// The items a call puts that may leave out some of their content once they are drawn, each with its content as the
+/// board will hold it (canvas #82): those [`shown::may_cut`] names by what the board holds alone, so for the usual
+/// call none. The last word of a patch on an item counts: its last put of it, and none once it removes it.
+fn may_cut(request: &Request, kept: &Kept) -> Vec<(Id, HeldContent)> {
+    let mut found: Vec<(Id, HeldContent)> = Vec::new();
+    let mut note = |id: &Id, content: Option<&HeldContent>| {
+        found.retain(|(noted, _)| noted != id);
+        if let Some(content) = content.filter(|content| shown::may_cut(content)) {
+            found.push((id.clone(), content.clone()));
+        }
+    };
+    match kept {
+        Kept::Item(held) => note(&held.id, Some(&held.content)),
+        Kept::Items(held) => {
+            for held in held {
+                note(&held.id, Some(&held.content));
+            }
+        }
+        Kept::Changes(kept) => {
+            if let Request::BoardPatch { changes, .. } = request {
+                for (change, kept) in changes.iter().zip(kept) {
+                    match (change, kept) {
+                        (_, Ok(Some(held))) => note(&held.id, Some(&held.content)),
+                        (Change::Remove(id), _) => note(id, None),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The answer the app gave to a change, saying as its `cut` what the items of `may_cut` leave out of their contents
+/// once they are drawn (canvas #82, [`shown::cut_put`]), so that an agent learns it without a picture: read from the
+/// store on this thread, after the app answered, so that it holds up no frame, and only for a change that worked and
+/// changed its board. An `item_put` always writes its item; a document and a patch say whether they changed theirs.
+/// Any other answer is given as it came.
+fn saying_cut(mut answer: Answer, may_cut: &[(Id, HeldContent)], store: &Store) -> Answer {
+    if may_cut.is_empty() {
+        return answer;
+    }
+    if let Answer::Done(serde_json::Value::Object(result)) = &mut answer
+        && result
+            .get("changed")
+            .is_none_or(|changed| changed.as_bool() == Some(true))
+    {
+        let cut: Vec<ItemCut> = may_cut
+            .iter()
+            .filter_map(|(item, content)| {
+                let cut = shown::cut_put(store, content);
+                (!cut.is_none()).then(|| ItemCut {
+                    item: item.clone(),
+                    cut,
+                })
+            })
+            .collect();
+        if !cut.is_empty()
+            && let Ok(cut) = serde_json::to_value(cut)
+        {
+            result.insert("cut".to_owned(), cut);
+        }
+    }
+    answer
 }
 
 /// The answer to a call about the store alone, which this thread gives without the app, so that keeping a content
@@ -389,11 +459,18 @@ fn put_content(store: &Store, bytes: &[u8]) -> Result<ContentKept, Failure> {
 /// content is checked, an image decoded, and kept in the store; a `board_apply`'s document is checked whole, and
 /// each of its items kept so; and each item a `board_patch` puts is kept so, or its problem noted for the board to
 /// tell with the rest. A call without a session keeps nothing.
+///
+/// What a call keeps goes into the store as one batch (canvas #83): written as each item is kept, and made durable
+/// together before this answers, so that the app, which writes the revision, is handed only contents that are on
+/// the disk. A call that is refused here leaves nothing of its own in the store, but one whose file could not be
+/// moved into its place: the others it brought stay there, as contents nothing names
+/// ([`Batch::settle`](crate::store::Batch::settle)).
 fn prepare(call: &Call, store: &Store) -> Result<Option<Kept>, Failure> {
-    match &call.request {
+    let batch = store.batch();
+    let kept = match &call.request {
         Request::ItemPut { item, .. } => {
             call.require_session()?;
-            items::keep(store, item).map(|held| Some(Kept::Item(Box::new(held))))
+            Kept::Item(Box::new(items::keep(&batch, item)?))
         }
         Request::BoardApply {
             title,
@@ -408,23 +485,24 @@ fn prepare(call: &Call, store: &Store) -> Result<Option<Kept>, Failure> {
             ..
         } => {
             call.require_session()?;
-            items::keep_document(
-                store,
+            Kept::Items(items::keep_document(
+                &batch,
                 title.as_deref(),
                 document,
                 layout.as_ref(),
                 state,
                 (keys, when, clocks),
                 (tracks, transitions),
-            )
-            .map(|held| Some(Kept::Items(held)))
+            )?)
         }
         Request::BoardPatch { changes, .. } => {
             call.require_session()?;
-            items::keep_patch(store, changes).map(|kept| Some(Kept::Changes(kept)))
+            Kept::Changes(items::keep_patch(&batch, changes)?)
         }
-        _ => Ok(None),
-    }
+        _ => return Ok(None),
+    };
+    batch.settle()?;
+    Ok(Some(kept))
 }
 
 /// Hands `call` to the app, wakes its loop, and waits for the answer it gives in its next frame: up to
@@ -830,16 +908,143 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_to_a_change_says_what_its_items_leave_out_when_the_change_changed_the_board() {
+        use serde_json::json;
+        use symbios_canvas_protocol::{Cell, Content, Item};
+
+        let dir = TestDir::new("conn-cut");
+        let (path, inbox) = listening(&dir);
+        // The app answers each call in turn: a patch that changed its board, an `item_put`, which has no `changed` to
+        // say, a patch that changed nothing, and one it refuses.
+        let app = thread::spawn(move || {
+            let patched =
+                |changed: bool| json!({"board": "data", "revision": 2, "changed": changed});
+            let written = json!({"board": "data", "item": "tall", "revision": 3, "replaced": true});
+            for answer in [
+                Answer::done(patched(true)),
+                Answer::done(written),
+                Answer::done(patched(false)),
+                Answer::from(Failure::new(
+                    Code::NoSuchBoard,
+                    "no board `data`",
+                    "make it",
+                )),
+            ] {
+                inbox.recv().unwrap().reply.send(answer).unwrap();
+            }
+        });
+        let id = |name: &str| Id::new(name).unwrap();
+        let item = |name: &str, content: Content| Item {
+            links: Default::default(),
+            mark: false,
+            marks: Vec::new(),
+            actions: Vec::new(),
+            live: Default::default(),
+            id: id(name),
+            title: None,
+            caption: None,
+            content,
+        };
+        let table = |name: &str, rows: usize| {
+            item(
+                name,
+                Content::Table {
+                    columns: vec!["built".to_owned()],
+                    rows: (0..rows).map(|_| vec![Cell::Bool(true)]).collect(),
+                },
+            )
+        };
+        let text = |name: &str, chars: usize| {
+            item(
+                name,
+                Content::Text {
+                    text: "x".repeat(chars),
+                },
+            )
+        };
+        let line = |request: Request| {
+            let call = Call::new(Some(id("s1")), request);
+            format!("{}\n", serde_json::to_string(&call).unwrap())
+        };
+        let patch = |changes: Vec<Change>| {
+            line(Request::BoardPatch {
+                board: id("data"),
+                changes,
+                show: false,
+                transient: false,
+            })
+        };
+        // What a patch says last of an item counts: `twice` is put long and then short, `gone` put and removed.
+        let changes = || {
+            vec![
+                Change::Put(table("tall", 10_000)),
+                Change::Put(text("note", 12)),
+                Change::Put(text("log", 100_004)),
+                Change::Put(table("twice", 501)),
+                Change::Put(table("twice", 500)),
+                Change::Put(table("gone", 9_000)),
+                Change::Remove(id("gone")),
+            ]
+        };
+
+        let patched = call(&path, &patch(changes()));
+        let put = call(
+            &path,
+            &line(Request::ItemPut {
+                board: id("data"),
+                item: table("tall", 10_000),
+                transient: false,
+            }),
+        );
+        let unchanged = call(&path, &patch(changes()));
+        let refused = call(&path, &patch(changes()));
+        app.join().unwrap();
+
+        let Answer::Done(patched) = patched else {
+            panic!("{patched:?}")
+        };
+        assert_eq!(
+            patched,
+            json!({"board": "data", "revision": 2, "changed": true, "cut": [
+                {"item": "tall", "rows": [500, 10000]},
+                {"item": "log", "chars": 100000, "more_bytes": 4},
+            ]})
+        );
+        let Answer::Done(put) = put else {
+            panic!("{put:?}")
+        };
+        assert_eq!(put["cut"], json!([{"item": "tall", "rows": [500, 10000]}]));
+        assert_eq!(
+            unchanged,
+            Answer::done(json!({"board": "data", "revision": 2, "changed": false})),
+            "a change that changed nothing put nothing to say it of"
+        );
+        assert_eq!(code(&refused), Code::NoSuchBoard);
+    }
+
+    #[test]
     fn a_document_reaches_the_app_with_its_items_kept_and_one_with_problems_does_not() {
         use symbios_canvas_protocol::{Content, Id, Item};
 
         let dir = TestDir::new("conn-apply");
         let (path, inbox) = listening(&dir);
+        let in_store = |store: &std::path::Path| {
+            let mut names: Vec<String> = std::fs::read_dir(store)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let store = dir.join("store");
+        let seen = store.clone();
         let app = thread::spawn(move || {
             let envelope = inbox.recv().unwrap();
             let kept = envelope.kept.clone();
+            // What the app is handed is in the store by now (canvas #83).
+            let there = in_store(&seen);
             envelope.reply.send(Answer::done(())).unwrap();
-            (kept, inbox)
+            (kept, there, inbox)
         });
         let text = |name: &str| Item {
             links: Default::default(),
@@ -875,8 +1080,8 @@ mod tests {
         };
 
         let applied = call(&path, &apply(vec![text("a"), text("b")], Some("s1")));
-        let (kept, inbox) = app.join().unwrap();
-        let refused = call(&path, &apply(vec![text("a"), text("a")], Some("s1")));
+        let (kept, there, inbox) = app.join().unwrap();
+        let refused = call(&path, &apply(vec![text("z"), text("z")], Some("s1")));
         let without_session = call(&path, &apply(vec![text("c")], None));
 
         assert!(applied.is_ok());
@@ -894,6 +1099,16 @@ mod tests {
         assert!(
             inbox.try_recv().is_err(),
             "neither refused document reached the app"
+        );
+        assert_eq!(there.len(), 2, "{there:?}");
+        assert!(
+            there.iter().all(|name| crate::store::is_content_hash(name)),
+            "both contents were under their names as the app was handed the document: {there:?}"
+        );
+        assert_eq!(
+            in_store(&store),
+            there,
+            "a refused document leaves neither a content nor a file being written"
         );
     }
 

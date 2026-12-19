@@ -288,6 +288,7 @@ canvas item put | remove, canvas layout set        one change each
 canvas state get | set <board> [NAME[=VALUE]]...
 canvas clock <board> <clock> play | pause | seek T | tempo BPM
 canvas snapshot <board> [--item ID] [--at T]... [--size WxH] --out F.png
+canvas look <board> [--item ID] [--size WxH]        what a picture shows of each item, in words: place, seen, cut
 canvas events [--since N] [--wait S]               one page; for a harness that runs a command to its end
 canvas watch [--since N]                           one line per event, as it happens
 canvas wait [--board B] [--by W] [--for S]         the first event that matches, read on from where the agent was
