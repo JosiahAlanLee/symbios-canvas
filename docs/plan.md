@@ -666,12 +666,13 @@ bevy_render 0.20.1, and a third where a queue of two frames becomes one. At 30 H
   field takes the keyboard or after a menu opened, and a key let go under another name than it went down with.
   Where a page begins to take held keys, a key counts a frame later, as before.
 - **No pipelined rendering,** in the window and in a canvas that renders without one, so that tests render as the
-  window does. Its price, measured on 2026-12-19: a call that comes while a frame is rendered waits for it. The
-  second of two calls 5 ms apart took 1.1 ms with pipelined rendering (the owner's canvas, release build) and 7.1 ms
-  without (a test window, debug build, so the build is in that figure too). Calls back to back took a frame of the
-  display each, 16.5 ms at 60 Hz, with it and without, and a call by itself 1.6 ms and 3.6 ms (release and debug).
-  And a frame is computed and rendered one after the other, so that both must fit in a frame of the display: the
-  game's frames came 33.0 ms apart on the 30 Hz display (a median, debug build); at 60 Hz it was not measured.
+  window does. Its price: a call that comes while a frame is rendered waits for it, and a frame is computed and
+  rendered one after the other, so that both must fit in a frame of the display. Measured on the owner's canvas on
+  2026-12-19, release builds, before and after: a call by itself 1.6 ms and 1.2 ms, the second of two calls 5 ms
+  apart 1.1 ms and 1.0 ms, calls back to back a frame of the display each, 16.5 ms and 16.4 ms at 60 Hz, a picture
+  of the game's board 379 ms and 400 ms (medians). So a frame of an idle board is rendered in under 5 ms, and the
+  price did not show. In a debug build the second of two calls took 7.1 ms. The game's frames came 33.0 ms apart on
+  the 30 Hz display (a median, debug build); at 60 Hz they were not timed.
 - **The shortest queue to the display** is a wish (`desired_maximum_frame_latency` 1, where Bevy asks for 2): the
   renderer holds it to what the window system allows, and makes the swapchain one image larger than it, which need
   not be the depth of the queue. Whether the owner's driver grants two images was not found out.
