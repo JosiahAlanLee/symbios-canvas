@@ -9865,7 +9865,7 @@ fn guitar_progression_in_numerals_is_the_blues_written_out_keeps_the_sliders_tem
     let (written, numerals) = (result(&written).clone(), result(&numerals).clone());
     assert_eq!(written["snapshot"]["ok"], true, "{written}");
     assert_eq!(written["chords"], numerals["chords"]);
-    assert_eq!(written["chords"].as_array().unwrap().len(), 9);
+    assert_eq!(written["chords"], json!(["A7", "D7", "E7"]));
     let (blues, in_numerals) = (
         result(&s1(&["board", "get", "blues"])).clone(),
         result(&s1(&["board", "get", "numerals"])).clone(),

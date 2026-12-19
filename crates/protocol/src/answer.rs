@@ -74,7 +74,9 @@ impl Failure {
     }
 
     /// The failure for a document with `problems`, of which there is at least one: [`Code::BadDocument`], whose
-    /// message names the first, so that a reader of the message alone still learns what to fix first.
+    /// message names the first, so that a reader of the message alone still learns what to fix first; of a long one
+    /// its first 200 characters, as the list has it whole (canvas #87). A long hint that several problems share is
+    /// said once, and a later problem names where the first is.
     pub fn document(problems: Vec<Problem>) -> Self {
         Self::problems_in("document", problems)
     }
@@ -92,9 +94,15 @@ impl Failure {
         Self::problems_in("call", problems)
     }
 
-    fn problems_in(what: &str, problems: Vec<Problem>) -> Self {
+    fn problems_in(what: &str, mut problems: Vec<Problem>) -> Self {
+        said_once(&mut problems);
+        // The first problem's words, up to their first MOST_FIRST_CHARS characters: `problems` has them whole.
         let first = problems.first().map_or_else(String::new, |first| {
-            format!(": {}: {}", first.at, first.message)
+            let mut words: String = first.message.chars().take(MOST_FIRST_CHARS).collect();
+            if words.len() < first.message.len() {
+                words.push_str("...");
+            }
+            format!(": {}: {words}", first.at)
         });
         let message = match problems.len() {
             1 => format!("the {what} has a problem, and nothing was changed{first}"),
@@ -141,8 +149,30 @@ pub struct Problem {
     pub code: Code,
     /// What is wrong.
     pub message: String,
-    /// What to do about it.
+    /// What to do about it. Where an earlier problem of the same failure was given the same words, and they are
+    /// long, where that one is, as "the same as at `items[0]`", in place of the words.
     pub hint: String,
+}
+
+/// The longest hint that problems of one failure repeat as it is: about what naming an earlier problem takes.
+const MOST_REPEATED_HINT: usize = 80;
+
+/// The most characters of the first problem's message that the failure's own message repeats.
+const MOST_FIRST_CHARS: usize = 200;
+
+/// Says each long hint once (canvas #87): a problem whose hint an earlier one of `problems` gave word for word names
+/// where that one is, in place of the words. A document with the same fault in many items was told what a document
+/// looks like, 350 bytes of it, once an item.
+fn said_once(problems: &mut [Problem]) {
+    for index in 1..problems.len() {
+        let (earlier, later) = problems.split_at_mut(index);
+        let problem = &mut later[0];
+        if problem.hint.len() > MOST_REPEATED_HINT
+            && let Some(first) = earlier.iter().find(|first| first.hint == problem.hint)
+        {
+            problem.hint = format!("the same as at `{}`", first.at);
+        }
+    }
 }
 
 impl Problem {
@@ -448,6 +478,84 @@ mod tests {
         assert_eq!(failure.code, Code::Unknown);
         assert_eq!(failure.message, "the board is frozen");
         assert_eq!(failure.hint, "unfreeze it");
+    }
+
+    #[test]
+    fn a_long_hint_that_several_problems_share_is_said_once_and_the_later_ones_name_where() {
+        let long = "write the document as JSON, with each of its many parts as the reference for a document says it";
+        assert!(long.len() > MOST_REPEATED_HINT);
+        let problem = |at: &str, hint: &str| {
+            Problem::new(
+                at,
+                None,
+                Failure::new(Code::BadDocument, "it does not read", hint),
+            )
+        };
+        let failure = Failure::document(vec![
+            problem("items[0]", long),
+            problem("items[1]", "name a file"),
+            problem("items[2]", long),
+            problem("items[3]", "name a file"),
+            problem(
+                "items[4]",
+                "another long hint, of more than eighty bytes, that only this one problem is given here",
+            ),
+            problem("items[5]", long),
+        ]);
+        let hints: Vec<&str> = failure
+            .problems
+            .iter()
+            .map(|problem| problem.hint.as_str())
+            .collect();
+        assert_eq!(
+            hints,
+            [
+                long,
+                "name a file",
+                "the same as at `items[0]`",
+                "name a file",
+                "another long hint, of more than eighty bytes, that only this one problem is given here",
+                "the same as at `items[0]`",
+            ],
+            "a short hint is repeated as it is: naming the first would be no shorter"
+        );
+        assert!(failure.message.contains("6 problems"));
+        assert!(
+            failure
+                .message
+                .ends_with("the first: items[0]: it does not read")
+        );
+        // The first problem's words begin the failure's own, which leaves the rest of a long one to the list.
+        let long_words = format!(
+            "unknown field `words`, expected one of {}",
+            "`a`, ".repeat(100)
+        );
+        let wordy = Failure::document(vec![Problem::new(
+            "items[0]",
+            None,
+            Failure::new(Code::BadDocument, long_words.clone(), "h"),
+        )]);
+        let said: String = long_words.chars().take(MOST_FIRST_CHARS).collect();
+        assert!(
+            wordy.message.ends_with(&format!(": items[0]: {said}...")),
+            "{}",
+            wordy.message
+        );
+        assert_eq!(wordy.problems[0].message, long_words);
+        // A patch's and a call's problems alike, and a list of one is as it was.
+        let patch = Failure::patch(vec![
+            problem("changes[0]", long),
+            problem("changes[1]", long),
+        ]);
+        assert_eq!(patch.problems[1].hint, "the same as at `changes[0]`");
+        let values = Failure::values(vec![problem("values.bpm", long)]);
+        assert_eq!(values.problems[0].hint, long);
+        // Read back, it is what was written: a reader gets the place, as the writer gave it.
+        let line = serde_json::to_string(&Answer::Failed(patch.clone())).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Answer>(&line).unwrap(),
+            Answer::Failed(patch)
+        );
     }
 
     #[test]

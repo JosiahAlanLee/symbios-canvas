@@ -66,10 +66,10 @@ document carries. The chart below lights the bar being played, and a playhead cr
 shows 6, the line being played at the top, and moves on a line as each ends. The board's clock is `song`, and its state
 holds `bpm`, the tempo, and `part`: -1 for the whole song, or the beat the part looped starts at.
 `canvas state get blues` shows both and where the clock stands; `canvas state set blues bpm=100` sets the tempo, and
-`part=32` loops the part that starts at beat 32, as the person's pick does. The answer gives `beats_per_bar`, the
-`parts` with the beats each goes `from` and `to`, and the `chords` with theirs, so that
+`part=32` loops the part that starts at beat 32, as the person's pick does. The answer gives `beats_per_bar` and the
+`parts` with the beats each goes `from` and `to`, so that
 `canvas snapshot blues --out bars.png --at 0 --at 16 --at 32` shows the board at bars 1, 5 and 9 without moving what the
-person sees. The same command again keeps the person's tempo, part and clock: `--tempo` gives a new board its tempo, and
+person sees, and `chords`, the name of each chord once, as a numeral came out in the key. The same command again keeps the person's tempo, part and clock: `--tempo` gives a new board its tempo, and
 `state set` changes it on a board in use.
 
 `canvas guitar metronome --tempo 90 --beats 4 --show` writes a metronome on the board `metronome`, or the one `--board`

@@ -3484,8 +3484,6 @@ mod tests {
             ("items[5]", Some("lines")),
             ("items[6]", Some("rows")),
             ("items[7]", None),
-            ("items[8]", None),
-            ("items[9]", None),
         ]
         .into_iter()
         .map(|(at, field)| {
@@ -3494,6 +3492,11 @@ mod tests {
                 field.map_or_else(|| UNREAD_HINT.to_owned(), described_hint),
             )
         })
+        // What a document looks like is said once, at the first item it is said of (canvas #87).
+        .chain(
+            ["items[8]", "items[9]"]
+                .map(|at| (at.to_owned(), "the same as at `items[7]`".to_owned())),
+        )
         .collect();
         assert_eq!(told, expected);
     }

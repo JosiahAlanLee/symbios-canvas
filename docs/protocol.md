@@ -54,7 +54,7 @@ its own, such as `canvas start`, which `canvas help` describes. Each request's r
 | `code` | The kind of failure, for an agent to match on: one of the codes below. |
 | `message` | What went wrong. |
 | `hint` | What to do next. |
-| `problems` | For `bad_document` alone: each problem found, in the document's order, with `at`, where it is (`title`, `items[2]` for the third item, `layout`, `state.bpm` for the starting value of `bpm`, `values.bpm` for the value of `bpm` in a `state_set`), `item`, the id of the item it is in where it has one, and its own `code`, `message` and `hint`. |
+| `problems` | For `bad_document` alone: each problem found, in the document's order, with `at`, where it is (`title`, `items[2]` for the third item, `layout`, `state.bpm` for the starting value of `bpm`, `values.bpm` for the value of `bpm` in a `state_set`), `item`, the id of the item it is in where it has one, and its own `code`, `message` and `hint`. A hint of more than 80 bytes that an earlier problem of the list was given word for word is said once: the later problem's `hint` names where the earlier one is, as "the same as at `items[0]`" (since 0.1.0, canvas #87). The error's own `message` names the first problem, with the first 200 characters of its message. |
 
 | Code | When |
 | --- | --- |

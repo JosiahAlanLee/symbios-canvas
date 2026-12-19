@@ -199,7 +199,8 @@ pub const PROGRESSION_DOES: &str = "write a board that plays a song's chords at 
                                     --show brings its tab to the front inside the canvas, and with --snapshot <path> \
                                     the board is drawn to that file once it is applied. The answer adds `clock`, \
                                     `beats`, `bars`, `beats_per_bar`, `parts`, each its label and the beats it goes \
-                                    `from` and `to`, and `chords`, each change of chord with its beats";
+                                    `from` and `to`, and `chords`, the name of each chord once, in the order \
+                                    they first sound";
 
 /// An example of `canvas guitar progression`, as a shell takes it.
 pub const PROGRESSION_EXAMPLE: &str = "canvas guitar progression blues \"I7 | IV7 | I7 | I7 | IV7 | IV7 | I7 | I7 | \

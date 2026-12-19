@@ -449,15 +449,24 @@ fn board(song: &Song, title: &str, left_handed: bool) -> (Value, Map<String, Val
                 .map(|(name, from, to, _)| json!({"label": name, "from": from, "to": to}))
                 .collect(),
         ),
-        (
-            "chords".to_owned(),
-            spans
-                .iter()
-                .map(|span| json!({"chord": span.sound.name(), "from": span.from, "to": span.to}))
-                .collect(),
-        ),
+        // Each chord once, in the order it first sounds: what the chart's names and numerals came to. Where each
+        // stands the chart says, which the agent wrote: every change with its beats made the answer to a song
+        // longer than the song (canvas #87).
+        ("chords".to_owned(), json!(sounding(&spans))),
     ]);
     (document, adds)
+}
+
+/// The name of each chord of `spans`, once, in the order they first sound, with `N.C.` where none sounds.
+fn sounding(spans: &[Span]) -> Vec<&str> {
+    let mut names = Vec::new();
+    for span in spans {
+        let name = span.sound.name();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// How long a chord of `beats` lasts, as the line under its box says it: 1 beat, 3 beats, or a whole number of bars
@@ -1133,13 +1142,8 @@ mod tests {
         );
         assert_eq!(
             adds["chords"],
-            json!([
-                {"chord": "A7", "from": 0, "to": 4}, {"chord": "D7", "from": 4, "to": 8},
-                {"chord": "A7", "from": 8, "to": 16}, {"chord": "D7", "from": 16, "to": 24},
-                {"chord": "A7", "from": 24, "to": 32}, {"chord": "E7", "from": 32, "to": 36},
-                {"chord": "D7", "from": 36, "to": 40}, {"chord": "A7", "from": 40, "to": 44},
-                {"chord": "E7", "from": 44, "to": 48}
-            ])
+            json!(["A7", "D7", "E7"]),
+            "each once, in the order it first sounds, and not every change the chart wrote"
         );
         assert_eq!(adds.len(), 6);
         assert_eq!(written.document["title"], "Blues in A");
@@ -1524,8 +1528,13 @@ mod tests {
             let document = &written.document;
             let parts = if intro { 19 } else { 20 };
 
+            assert_eq!(
+                changes,
+                CHANGES - 1,
+                "the song changes chord as often as it may"
+            );
             assert_eq!(written.adds["bars"], 160);
-            assert_eq!(written.adds["chords"].as_array().unwrap().len(), CHANGES);
+            assert_eq!(written.adds["chords"], json!(chords), "each chord once");
             assert_eq!(written.adds["parts"].as_array().unwrap().len(), parts);
             let items = document["items"].as_array().unwrap();
             assert!(items.len() <= MAX_BOARD_ITEMS);
@@ -1661,7 +1670,7 @@ mod tests {
         let example: Vec<&str> = example.iter().map(String::as_str).collect();
         let written = written(&example);
         assert!(written.show);
-        assert_eq!(written.adds["chords"][2]["chord"], "A7");
+        assert_eq!(written.adds["chords"], json!(["A7", "D7", "E7"]));
 
         let right = self::written(&["song", "A7 | N.C."]);
         let left = self::written(&["song", "A7 | N.C.", "--left-handed"]);
@@ -1827,11 +1836,17 @@ mod tests {
         let dir = TestDir::new("progression-whole-song");
         let written = from_file(&dir, &text, &[]);
         let document = &written.document;
-        assert_eq!(written.adds["bars"], 512);
         assert_eq!(
-            written.adds["chords"].as_array().unwrap().len(),
-            MOST_CHANGES
+            changes,
+            MOST_CHANGES - 1,
+            "the song changes chord as often as it may"
         );
+        assert_eq!(written.adds["bars"], 512);
+        assert_eq!(written.adds["chords"], json!(chords), "each chord once");
+        // What the command adds to its answer stays small for the longest song: it says what the kit made of the
+        // chart, and repeats none of it (canvas #87).
+        let added = serde_json::to_string(&written.adds).unwrap().len();
+        assert!(added < 1_500, "{added} bytes");
         assert_eq!(written.adds["parts"].as_array().unwrap().len(), MOST_PARTS);
         let items = document["items"].as_array().unwrap();
         assert!(items.len() <= MAX_BOARD_ITEMS);
