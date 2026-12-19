@@ -191,7 +191,9 @@ Making, changing, looking at and watching a board, in full: the [quick start](RE
    call of it waits, and for 10 seconds after it last looked: an answer of `canvas events` or of a `--wait` call, a
    line of a watch, or a watch ending. When it does not, the subtitle says when it last looked, and either way how
    many of the person's sends on the board wait unread. So read your events when you come back to a board, and keep
-   a watch open while you work with the person on one. `canvas status` shows each session's `listening`.
+   a watch open while you work with the person on one. `canvas status` shows each session's `listening`. After
+   "read", the subtitle says that you are at work, and on what, once you say so with `canvas working <words>`, until
+   your next change ([README.md](README.md), "Waiting for the person").
 7. The person keeps your boards too. From a tab's menu they pin a board, step through its history and restore a past
    revision, archive it, or delete it once they say yes. You hear what changes a board: `restored`, with `from`, the
    revision it went back to, and `revision`, the new one that holds it, so read the board again before you patch it;

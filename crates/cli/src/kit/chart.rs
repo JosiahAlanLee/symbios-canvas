@@ -314,7 +314,15 @@ fn written_to(path: &str, words: &Words, env: &Env) -> Result<Value, Failure> {
     let made = make(words, env)?;
     let bytes = made.drawing.to_string();
     Content::Draw(read_draw(bytes.as_bytes())?).check()?;
-    std::fs::write(&file, &bytes).map_err(|error| cannot(error.to_string()))?;
+    // To a file beside it first, which then takes its name, as a snapshot is written: a new file, so that one there
+    // already is replaced whole and keeps none of its rights, such as the right to run (canvas #80).
+    crate::commands::write_whole_as(
+        &file,
+        bytes.as_bytes(),
+        "the chart",
+        "name a file in a directory that can be written to; a relative path starts in the directory the command \
+         runs in",
+    )?;
     let mut chart = made.answer;
     if let Some(fields) = chart.as_object_mut() {
         fields.remove("item");

@@ -49,8 +49,9 @@ use symbios_canvas_protocol::{
     MAX_SOUND_SECS, MAX_SOUNDS, MAX_SPANS, MAX_STATE_BYTES, MAX_STATE_NAMES, MAX_STATE_TEXT_BYTES,
     MAX_STORE_BYTES, MAX_TABLE_CELLS, MAX_TABLE_COLUMNS, MAX_TRIGGER_ACTIONS,
     MAX_TRIGGER_SEND_BYTES, MAX_TRIGGER_SENDS, MAX_WAIT_SECS, MAX_WATCH_QUEUE, MAX_WATCHES,
-    MAX_WHENS, Node, Note, NoteAdded, NoteList, NoteRemoved, PROTOCOL_VERSION, Request, Said, Size,
-    SnapshotSaved, SnapshotTaken, StateRead, StateWritten, Status, Watching, describe, read_call,
+    MAX_WHENS, MAX_WORKING_BYTES, MAX_WORKING_SECS, Node, Note, NoteAdded, NoteList, NoteRemoved,
+    PROTOCOL_VERSION, Request, Said, Size, SnapshotSaved, SnapshotTaken, StateRead, StateWritten,
+    Status, Watching, WorkingSet, describe, read_call,
 };
 
 const PAGE: &str = include_str!("../../../docs/protocol.md");
@@ -137,6 +138,7 @@ fn check_result(command: &str, result: &Value) {
         "note_add" => fits::<NoteAdded>(result),
         "note_remove" => fits::<NoteRemoved>(result),
         "say" => fits::<Said>(result),
+        "working" => fits::<WorkingSet>(result),
         "note_list" => {
             let notes = result["notes"]
                 .as_array()
@@ -1100,6 +1102,13 @@ fn the_limits_on_the_page_are_the_crates() {
                 "{} spans, and {} bytes of words",
                 thousands(MAX_SAY_SPANS),
                 thousands(MAX_SAY_BYTES)
+            ),
+        ),
+        (
+            "A `working` line",
+            format!(
+                "{MAX_WORKING_BYTES} bytes of words, and {} seconds",
+                thousands(MAX_WORKING_SECS)
             ),
         ),
         (

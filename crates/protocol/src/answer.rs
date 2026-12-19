@@ -224,6 +224,11 @@ pub enum Code {
     FellBehind,
     /// A file could not be read or written.
     Io,
+    /// Since 0.1.0 (canvas #80): a script of the kit, which the command line runs as `canvas <name>`, may not run or
+    /// did not answer as a command does: it is no file that may be run, it or its directory can be written by others,
+    /// it printed something other than one answer, or its exit code disagrees with its answer. The canvas never
+    /// answers with it: the command line does.
+    BadScript,
     /// Something went wrong inside the canvas: a bug.
     Internal,
     /// A code this build does not know, read from a canvas of another build. The canvas never answers with it, and
@@ -233,7 +238,7 @@ pub enum Code {
 
 impl Code {
     /// Every code a failure carries, from the canvas or from the command line: all but [`Code::Unknown`].
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::UnknownCommand,
         Self::BadArguments,
         Self::BadRequest,
@@ -256,6 +261,7 @@ impl Code {
         Self::StoreFull,
         Self::FellBehind,
         Self::Io,
+        Self::BadScript,
         Self::Internal,
     ];
 
@@ -284,6 +290,7 @@ impl Code {
             Self::StoreFull => "store_full",
             Self::FellBehind => "fell_behind",
             Self::Io => "io",
+            Self::BadScript => "bad_script",
             Self::Internal => "internal",
             Self::Unknown => "unknown",
         }
@@ -468,6 +475,7 @@ mod tests {
             (Code::StoreFull, "store_full"),
             (Code::FellBehind, "fell_behind"),
             (Code::Io, "io"),
+            (Code::BadScript, "bad_script"),
             (Code::Internal, "internal"),
         ];
         assert_eq!(

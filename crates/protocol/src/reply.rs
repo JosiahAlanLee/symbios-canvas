@@ -235,6 +235,38 @@ pub struct Listening {
     /// that ended; in seconds since the Unix epoch, to the millisecond; null when it has not since the canvas started.
     #[serde(default)]
     pub looked: Option<f64>,
+    /// Since 0.1.0 (canvas #79): the session's line that its agent is at work, while it stands; left out when the
+    /// session has none, and when a canvas leaves it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working: Option<Working>,
+}
+
+/// A session's line that its agent is at work (canvas #79), as `working` answers it and `status` reports it in
+/// `listening`: what the agent said, when, and for how long it expects to work. The line under the title of each of
+/// the session's boards says it, until the session's next change, a `working` call that replaces it or takes it back,
+/// or `until`, whichever comes first. The canvas knows no more than that the agent said so.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Working {
+    /// What the agent works on, in its own words.
+    pub words: String,
+    /// When the agent said so, in seconds since the Unix epoch, to the millisecond.
+    #[serde(default)]
+    pub since: f64,
+    /// How long the agent expects to work from then, in seconds.
+    #[serde(default)]
+    pub secs: u32,
+    /// When the line goes by itself, in seconds since the Unix epoch, to the millisecond: once twice `secs` have
+    /// passed since `since`.
+    #[serde(default)]
+    pub until: f64,
+}
+
+/// What `working` answers (canvas #79): the session's line as it stands after the call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkingSet {
+    /// The line, or null once it is taken back.
+    #[serde(default)]
+    pub working: Option<Working>,
 }
 
 /// What `board_new` answers.
@@ -665,6 +697,12 @@ mod tests {
                         read: 42,
                         newest: 43,
                         looked: Some(1_765_400_031.5),
+                        working: Some(Working {
+                            words: "running the gate".into(),
+                            since: 1_765_400_030.25,
+                            secs: 300,
+                            until: 1_765_400_630.25,
+                        }),
                     },
                     Listening {
                         session: id("s2"),
@@ -673,6 +711,7 @@ mod tests {
                         read: 0,
                         newest: 0,
                         looked: None,
+                        working: None,
                     },
                 ],
                 window: Some(WindowStatus {
@@ -722,7 +761,9 @@ mod tests {
                               "contents": 3, "bytes": 40_960,
                               "held_up": ["/home/me/.local/share/symbios-canvas/boards/s1/chart/7.json: it is of format 2, which a newer build wrote"]}},
                     "listening": [
-                        {"session": "s1", "watches": 1, "waiting": 0, "read": 42, "newest": 43, "looked": 1_765_400_031.5},
+                        {"session": "s1", "watches": 1, "waiting": 0, "read": 42, "newest": 43, "looked": 1_765_400_031.5,
+                         "working": {"words": "running the gate", "since": 1_765_400_030.25, "secs": 300,
+                                     "until": 1_765_400_630.25}},
                         {"session": "s2", "watches": 0, "waiting": 0, "read": 0, "newest": 0, "looked": null}
                     ],
                     "window": {"focused": false, "visible": null, "last_input": 1_765_400_020.25,
@@ -754,6 +795,27 @@ mod tests {
                 dropped: 0,
             },
             json!({ "since": 41, "dropped": 0 }),
+        );
+        // A line that an agent is at work (canvas #79), and the answer once it is taken back.
+        round_trip(
+            &WorkingSet {
+                working: Some(Working {
+                    words: "reading the plan".into(),
+                    since: 1_765_400_030.25,
+                    secs: 60,
+                    until: 1_765_400_150.25,
+                }),
+            },
+            json!({ "working": {"words": "reading the plan", "since": 1_765_400_030.25, "secs": 60,
+                                "until": 1_765_400_150.25} }),
+        );
+        round_trip(&WorkingSet { working: None }, json!({ "working": null }));
+        // A canvas from before the line leaves `working` out of how a session listens.
+        assert_eq!(
+            serde_json::from_value::<Listening>(json!({ "session": "s1", "looked": null }))
+                .unwrap()
+                .working,
+            None
         );
         round_trip(
             &BoardCreated {

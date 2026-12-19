@@ -73,6 +73,10 @@
 //!   beside the board by the feed's id, never in a revision. The session's agent adds a line with `say`, whose spans
 //!   [`check_say`] checks; the person writes one in the feed's own field, which no request fills, and each line of
 //!   theirs reaches the session as a `chat` event.
+//! - A session's agent says that it is at work, in a few words and for how long it expects to be, with `working`
+//!   (canvas #79, [`Working`]): the line under the title of the session's boards says so until the session's next
+//!   change, or until twice that time has passed. It is the agent's own line, which [`check_working`] checks: no
+//!   event, no revision, and kept in memory only.
 //! - A canvas started for tests takes input in the person's place, `stand_in`, each a [`Step`]: a click, a drag, text
 //!   typed, a key, a turn of the mouse wheel, a note written or a chat line sent. No other canvas takes it.
 //! - An [`Event`] is something that happened on a board that its session's agent should hear about, such as a
@@ -154,9 +158,9 @@ pub use reply::{
     ContentPartKept, EventPage, Front, HeldBack, ItemRemoved, ItemWritten, LayoutWritten,
     Listening, NoteAdded, NoteList, NoteRemoved, Said, SnapshotFrame, SnapshotSaved, SnapshotTaken,
     SoundDevice, SoundSettings, SoundStatus, StateRead, StateWritten, Status, StoreStatus,
-    Watching, WindowStatus,
+    Watching, WindowStatus, Working, WorkingSet,
 };
-pub use request::{Call, Request, Size, read_call, search_words};
+pub use request::{Call, Request, Size, check_working, read_call, search_words};
 pub use scene::{
     CameraAt, CameraField, CameraValue, Ground, GroundDisc, LightKind, ModelFacts, ModelFile,
     ModelFiles, ModelFormat, ModelLights, ModelLightsWith, NodeAnimation, NodeGeometry, Scene,
@@ -408,6 +412,17 @@ pub const MAX_SAY_BYTES: usize = 16 * 1024;
 /// The most bytes of the words a `board_list` searches for (canvas #34, [`search_words`]). Past it, the call is
 /// refused with [`Code::TooLarge`].
 pub const MAX_SEARCH_BYTES: usize = 1_024;
+
+/// The most bytes of the words of a `working` line (canvas #79, [`check_working`]): a few words, read at a glance on
+/// the line under a board's title. Past it, the call is refused with [`Code::TooLarge`].
+pub const MAX_WORKING_BYTES: usize = 160;
+
+/// The longest an agent says it expects to work, the `secs` of a `working` call, in seconds (canvas #79,
+/// [`check_working`]): an hour. An agent that works for longer says so again.
+pub const MAX_WORKING_SECS: u32 = 3_600;
+
+/// How long an agent that gives a `working` call no `secs` expects to work, in seconds (canvas #79).
+pub const DEFAULT_WORKING_SECS: u32 = 60;
 
 /// The most bytes of a line the person writes in a feed's field, which takes no more ([`check_chat_line`]); a
 /// stand-in's `chat` step of more is refused with [`Code::TooLarge`].

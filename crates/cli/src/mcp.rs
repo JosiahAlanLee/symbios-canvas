@@ -62,7 +62,7 @@ const INTERNAL_ERROR: i64 = -32_603;
 const INDEX: &str = include_str!("../../../docs/agent/README.md");
 
 /// The guide's other pages, by the names `canvas_help` takes.
-const PAGES: [(&str, &str); 11] = [
+const PAGES: [(&str, &str); 12] = [
     ("boards", include_str!("../../../docs/agent/boards.md")),
     ("person", include_str!("../../../docs/agent/person.md")),
     ("craft", include_str!("../../../docs/agent/craft.md")),
@@ -74,6 +74,7 @@ const PAGES: [(&str, &str); 11] = [
     ("guitar", include_str!("../../../docs/agent/guitar.md")),
     ("slides", include_str!("../../../docs/agent/slides.md")),
     ("helpers", include_str!("../../../docs/agent/helpers.md")),
+    ("kit", include_str!("../../../docs/agent/kit.md")),
 ];
 
 /// The protocol's reference, from which `canvas_help` gives one section at a time.
@@ -89,7 +90,8 @@ with no topic: the guide for agents, which names its other pages. To show someth
 (`canvas_help` topic \"boards\").\n\n\
 To hear the person, `canvas_wait`: it waits for their next event, 600 seconds unless `secs` says otherwise, and gives \
 `next`, to pass as `since` to the next wait. Write in a chat with `canvas` [\"say\", \"<board>\", \"--stdin\"] and \
-the line as `stdin`.\n\n\
+the line as `stdin`. Before work that takes more than a few seconds, say what you are at with `canvas` \
+[\"working\", \"<a few words>\", \"--secs\", \"<n>\"]: the person's board says so until your next change.\n\n\
 Boards last: [\"board\", \"list\"] lists the session's, and [\"board\", \"list\", \"--search\", \"<words>\"] finds \
 one by what it holds.";
 
@@ -100,7 +102,8 @@ answer you with chat lines, notes, presses and values. Give the words after `can
 a shell would split them: [\"status\"], [\"board\", \"list\"], [\"show\", \"plan\", \"--file\", \
 \"/home/me/plan.md\"]. Every command answers one JSON object, {\"ok\": true, \"result\": ...}, or {\"ok\": false, \
 \"error\": {\"code\": ..., \"message\": ..., \"hint\": ...}} as a tool error. `stdin` is the text a command reads \
-with --stdin, such as [\"say\", \"chat\", \"--stdin\"]; nothing else reads it. `picture`: true adds the PNG that \
+with --stdin, such as [\"say\", \"chat\", \"--stdin\"], and what a script of the kit reads as its input; \
+nothing else reads it. `picture`: true adds the PNG that \
 `snapshot --out <path>`, or a change's `--snapshot <path>`, wrote, as an image to look at. The session is the \
 server's (CANVAS_SESSION) unless --session names another. Paths are this machine's, read and written as the user \
 may; a relative one is the server's working directory's, so give absolute ones. `canvas_help` explains the commands \
@@ -110,7 +113,7 @@ time; `wait`, which is `canvas_wait`; and `mcp`, which is this server.";
 /// The `canvas_help` tool's description.
 const HELP_TOOL: &str = "The canvas's guides for agents, as this build has them. With no topic: the index page, \
 how to work with the person, which names the other pages. A page by its name: boards, person, craft, code, drawings, \
-3d, time, sound, guitar, slides, helpers. `protocol` lists the sections of the protocol's reference, and `protocol \
+3d, time, sound, guitar, slides, helpers, kit. `protocol` lists the sections of the protocol's reference, and `protocol \
 <section>`, such as `protocol board_apply` or `protocol Events`, gives one. A command, such as `board apply` or \
 `say`, gives what `canvas help` prints for it; `kinds` lists the kinds of item, and `kinds <kind>`, such as `kinds \
 image`, gives what one takes.";
@@ -612,12 +615,20 @@ fn guide(topic: &str, env: &Env) -> Result<String, String> {
         }
     };
     if page == "kinds" {
-        return printed(&words).map_err(|output| refusal(&output));
+        // The command by its own name: the word as it was given, such as `KINDS`, could be a script's of the kit,
+        // which this tool never runs for more than its line.
+        let mut kinds = vec!["kinds".to_owned()];
+        kinds.extend(words[1..].iter().cloned());
+        return printed(&kinds).map_err(|output| refusal(&output));
     }
     let mut asked = vec!["help".to_owned()];
     asked.extend(words.iter().cloned());
     match printed(&asked) {
         Ok(line) => Ok(line),
+        // A script of the kit that may not run: why, as `canvas help <name>` says it.
+        Err(output) if matches!(output.answer(), Answer::Failed(failure) if failure.code == Code::BadScript) => {
+            Err(refusal(&output))
+        }
         Err(_) => {
             let mut kinds = vec!["kinds".to_owned()];
             kinds.extend(words.iter().cloned());
@@ -971,6 +982,89 @@ mod tests {
     }
 
     #[test]
+    fn a_script_of_the_kit_runs_through_the_canvas_tool_with_the_tools_stdin_and_never_the_servers()
+    {
+        let kit = crate::scripts::tests::Kit::new("mcp-kit");
+        kit.put(
+            "echo",
+            r#"read line; echo "{\"ok\": true, \"result\": \"$line\"}""#,
+        );
+        kit.put(
+            "fails",
+            r#"echo '{"ok": false, "error": {"code": "mine", "message": "m", "hint": "h"}}'; exit 1"#,
+        );
+        let answers = served(
+            &[
+                call(
+                    1,
+                    "canvas",
+                    &json!({"args": ["echo"], "stdin": "from the tool\n"}),
+                ),
+                call(2, "canvas", &json!({"args": ["echo"]})),
+                call(3, "canvas", &json!({"args": ["fails"]})),
+            ],
+            &kit.env(),
+        );
+
+        let (text, failed) = said(&answers[0]);
+        assert!(!failed, "{text}");
+        let answer: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(answer["result"], "from the tool");
+        let (text, failed) = said(&answers[1]);
+        assert!(!failed, "{text}");
+        let answer: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            answer["result"], "",
+            "without `stdin`, the script reads nothing"
+        );
+        let (text, failed) = said(&answers[2]);
+        assert!(failed, "{text}");
+        let answer: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(answer["error"]["code"], "mine", "the script's own failure");
+    }
+
+    #[test]
+    fn the_help_tool_asks_a_script_of_the_kit_for_its_line_and_never_runs_one_for_more() {
+        let kit = crate::scripts::tests::Kit::new("mcp-kit-help");
+        let worked = kit.dir().join("worked");
+        let work = format!(
+            "touch {}; echo '{{\"ok\": true, \"result\": \"worked\"}}'",
+            worked.display()
+        );
+        // A script named as a command of the canvas is, in other letters, and one that says what it does.
+        kit.put("KINDS", &work);
+        kit.put(
+            "tidy",
+            &format!(
+                "if [ \"$1\" = \"--describe\" ]; then echo 'tidies the desk'; exit 0; fi\n{work}"
+            ),
+        );
+        kit.put_as("shared", 0o770, &work);
+        let env = kit.env();
+
+        assert_eq!(
+            guide("KINDS image", &env).unwrap(),
+            guide("kinds image", &env).unwrap(),
+            "what `canvas kinds image` prints"
+        );
+        assert_eq!(guide("KINDS", &env).unwrap(), guide("kinds", &env).unwrap());
+        let tidy: Value = serde_json::from_str(&guide("tidy", &env).unwrap()).unwrap();
+        assert_eq!(tidy["result"]["commands"][0]["does"], "tidies the desk");
+        // One that may not run says why, as `canvas help shared` does.
+        let shared = guide("shared", &env).unwrap_err();
+        assert!(
+            shared.contains("bad_script") && shared.contains("chmod go-w"),
+            "{shared}"
+        );
+        assert!(
+            guide("nothing-of-the-kind", &env)
+                .unwrap_err()
+                .starts_with("no topic")
+        );
+        assert!(!worked.exists(), "no script did its work");
+    }
+
+    #[test]
     fn a_picture_a_command_wrote_is_added_as_an_image_when_asked_for() {
         let dir = std::env::temp_dir().join(format!("canvas-mcp-picture-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1016,6 +1110,18 @@ mod tests {
         assert!(index.contains("boards, person, craft") && index.ends_with(INDEX));
         assert_eq!(guide("boards", &env).unwrap(), PAGES[0].1);
         assert_eq!(guide("boards.md", &env).unwrap(), PAGES[0].1);
+        assert!(
+            guide("kit", &env)
+                .unwrap()
+                .starts_with("# Scripts in the kit\n")
+        );
+        // Every page the index's table of topics names is one the tool gives.
+        for (name, _) in PAGES {
+            assert!(
+                INDEX.contains(&format!("| [{name}.md]({name}.md) |")),
+                "{name}"
+            );
+        }
         assert_eq!(guide("README.md", &env).unwrap(), index);
         let sections = guide("protocol", &env).unwrap();
         assert!(sections.contains("\n- Keeping boards") && sections.contains("\n  - board_apply"));

@@ -10,6 +10,10 @@
 //! - [`client`] sends one call to the running canvas and reads its answer, or follows a watch.
 //! - [`launch`] starts, stops and restarts the canvas.
 //! - [`mcp`] serves the commands over MCP, `canvas mcp`, for a harness that gives its agent no shell.
+//!
+//! A name no command has is looked for in the kit's directory: `canvas <name>` runs the executable `canvas-<name>`
+//! there, a script of the person's, and holds it to what holds for a command: one JSON object and the exit code
+//! (canvas #80).
 
 pub mod client;
 mod commands;
@@ -22,6 +26,7 @@ mod known;
 pub mod launch;
 pub mod mcp;
 mod pdf;
+mod scripts;
 mod words;
 
 pub use commands::{Output, run, run_os, run_os_to, run_to};

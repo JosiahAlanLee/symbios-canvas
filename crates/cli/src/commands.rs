@@ -22,7 +22,7 @@ use crate::document::Document;
 use crate::kit::{Kit, Wait, Written, ask, chart, chat, code, compare, diff, guitar, show, slides};
 use crate::known::{self, Described};
 use crate::words::{Takes, Words, id, refused};
-use crate::{content, document, export, launch};
+use crate::{content, document, export, launch, scripts};
 
 /// What a command prints: one JSON object, and whether the command worked, which the exit code follows.
 #[derive(Debug, Clone, PartialEq)]
@@ -114,6 +114,7 @@ enum Runs {
     Watch,
     Note(OnNote),
     Say,
+    Working,
     Kinds,
     Quiz,
     Mcp,
@@ -175,7 +176,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 45] = [
+static COMMANDS: [Command; 46] = [
     Command {
         takes: Takes {
             name: "help",
@@ -188,7 +189,11 @@ static COMMANDS: [Command; 45] = [
         does: "print the commands this canvas has, as JSON: an index of every command's usage and example; with a \
                command, such as `canvas help board apply`, what it does in full; with a group of commands, such as \
                `canvas help board`, the index of those; and with --all, every command's whole text. `-h` or \
-               `--help` after a command prints what it does",
+               `--help` after a command prints what it does. With no command, and with --all, it also lists the \
+               kit, as `kit`: its directory `dir`, and as `scripts` each executable `canvas-<name>` in it, which \
+               runs as `canvas <name>` when no command has the name, with the line it prints for `--describe` as \
+               `does`, or with why it has none or does not run as `problem`; `canvas help <name>` gives one script \
+               (docs/agent/kit.md)",
         example: "canvas help board apply",
         runs: Runs::Help,
     },
@@ -873,6 +878,30 @@ static COMMANDS: [Command; 45] = [
     },
     Command {
         takes: Takes {
+            name: "working",
+            usage: "canvas working (<words>... [--secs <secs>] | --done) [--session <session>]",
+            arguments: &["[<words>...]"],
+            values: &["secs", SESSION],
+            flags: &["done"],
+            repeats: &[],
+        },
+        does: "say that the session's agent is at work, and on what, so that the person sees it between \"read\" and \
+               the answer: the line under the title of each of the session's boards then ends with since when, for \
+               about how long, and the words, such as \"at work since 14:05, about 5 min: running the tests\". The \
+               words are the arguments, joined by a space: 1 to 160 bytes on one line, not blank; none begins with \
+               `-`. --secs is how long the work is expected to take, 1 to 3,600, and 60 when not given. The line \
+               goes with the session's next change, such as a `board apply`, a `state set` or a `say`, which the work \
+               it named has become; with the next `canvas working`, which replaces it; with --done, which takes it \
+               back and takes no words; and by itself once twice --secs have passed, so say it again when the work \
+               takes longer or moves on. It prints the line as it stands, `working`, with its `words`, `since`, \
+               `secs` and `until`, when it goes by itself, both in seconds since the Unix epoch, or `null` once it \
+               is taken back. It is the agent's own line: no event, no revision, kept in memory only, and \
+               `canvas status` reports it in the session's `listening`",
+        example: "canvas working running the tests --secs 300",
+        runs: Runs::Working,
+    },
+    Command {
+        takes: Takes {
             name: "kinds",
             usage: "canvas kinds [<kind> | <part> | --all]",
             arguments: &["[<kind>|<part>]"],
@@ -966,7 +995,16 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
             .map(String::as_str)
             .filter(|word| !matches!(*word, "-h" | "--help"))
             .collect();
-        return Output::Made(help(&named));
+        return Output::Made(help(&named, env));
+    }
+    // A name no command of this build has is a script of the kit's, when the kit holds one (canvas #80): the words
+    // after it are the script's own, `--help` among them.
+    if let Some(name) = args.first().filter(|name| !built_in(name)) {
+        match scripts::find(name, env) {
+            Ok(Some(script)) => return scripts::run(&script, &args[1..], env).into(),
+            Ok(None) => {}
+            Err(failure) => return Output::Made(Answer::Failed(failure)),
+        }
     }
     let read =
         find(args).and_then(|(command, rest)| Ok((command, Words::read(&command.takes, rest)?)));
@@ -976,10 +1014,10 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
     };
     if words.asks_help() {
         let named: Vec<&str> = command.takes.name.split(' ').collect();
-        return Output::Made(help(&named));
+        return Output::Made(help(&named, env));
     }
     match command.runs {
-        Runs::Help => Output::Made(help(&[])),
+        Runs::Help => Output::Made(help(&[], env)),
         Runs::Start => launch::start(env).into(),
         Runs::Status => status(env).into(),
         Runs::Stop => launch::stop(env).into(),
@@ -1003,6 +1041,7 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
         Runs::Watch => watch(&command.takes, &words, env, out),
         Runs::Note(on) => note(on, &command.takes, &words, env).into(),
         Runs::Say => say(&command.takes, &words, env),
+        Runs::Working => working(&command.takes, &words, env).into(),
         Runs::Quiz => guitar::quiz::run(&words, env, out),
         // The program runs `canvas mcp` itself, on its own stdin and stdout ([`crate::mcp::serve`]).
         Runs::Mcp => Output::Made(Answer::Failed(Failure::new(
@@ -1028,6 +1067,15 @@ pub fn run_to(args: &[String], env: &Env, out: &mut dyn Write) -> Output {
             }
         }
     }
+}
+
+/// Whether a command of this build, or a group of them, has the name `word`, such as `status` or `board`: such a
+/// name is never a script's (canvas #80).
+fn built_in(word: &str) -> bool {
+    word == "help"
+        || COMMANDS
+            .iter()
+            .any(|command| command.takes.name.split(' ').next() == Some(word))
 }
 
 /// The command `args` begin with, and the words after its name.
@@ -2321,7 +2369,12 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
 /// Writes `bytes`, `what` such as "the snapshot", to `path` whole: to a file beside it first, which then takes its
 /// name, so that the file is never seen half written, and one there already is replaced only by a whole one. A file
 /// that cannot be written is told with `hint`.
-fn write_whole_as(path: &Path, bytes: &[u8], what: &str, hint: &str) -> Result<(), Failure> {
+pub(crate) fn write_whole_as(
+    path: &Path,
+    bytes: &[u8],
+    what: &str,
+    hint: &str,
+) -> Result<(), Failure> {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy())
@@ -2427,6 +2480,58 @@ fn clock(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
         transport,
         seek,
     };
+    Call::new(session.clone(), request.clone()).require_session()?;
+    let socket = socket_path(|name| env.var(name))?;
+    ask(&socket, &Call::new(session, request))
+}
+
+/// `canvas working` (canvas #79), for the session that `--session` or `CANVAS_SESSION` names, with the canvas's
+/// answer as it came: the words, joined by a space, and `--secs`, how long the work is expected to take, checked here
+/// as the canvas checks them; or `--done`, which takes the session's line back. A command line the request cannot be
+/// made from is refused before any call.
+fn working(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
+    let said = words.arguments_from(0).join(" ");
+    let secs = words
+        .value("secs")
+        .map(|secs| {
+            secs.parse::<u32>().map_err(|_| {
+                refused(
+                    takes,
+                    format!(
+                        "`--secs {secs}` is no number of seconds: a whole number from 1 to 3600"
+                    ),
+                )
+            })
+        })
+        .transpose()?;
+    let request = match (words.flag("done"), said.is_empty()) {
+        (true, true) if secs.is_none() => Request::Working {
+            words: None,
+            secs: None,
+        },
+        (true, _) => {
+            return Err(refused(
+                takes,
+                "`--done` takes the session's line back, and takes neither words nor `--secs`"
+                    .to_owned(),
+            ));
+        }
+        (false, true) => {
+            return Err(refused(
+                takes,
+                "`working` needs what the agent works on, in a few words, or `--done` to take the line back"
+                    .to_owned(),
+            ));
+        }
+        (false, false) => {
+            symbios_canvas_protocol::check_working(Some(&said), secs)?;
+            Request::Working {
+                words: Some(said),
+                secs,
+            }
+        }
+    };
+    let session = session(words, env)?;
     Call::new(session.clone(), request.clone()).require_session()?;
     let socket = socket_path(|name| env.var(name))?;
     ask(&socket, &Call::new(session, request))
@@ -3197,7 +3302,11 @@ pub(crate) fn session(words: &Words, env: &Env) -> Result<Option<Id>, Failure> {
 /// The commands this build has: every one, or those whose name begins with the words `named`, such as `board` or
 /// `board new`. Several are an index, each by its name, usage and example, so that no help is long unless asked for
 /// (canvas #76); one, or every one with `--all`, comes whole, with what it does.
-fn help(named: &[&str]) -> Answer {
+///
+/// Every one comes with the kit, `kit`, when `env` has a place for one (canvas #80): its directory, and its scripts,
+/// each with the line it prints for `--describe` ([`scripts::listed`]). A name no command has is the kit's script of
+/// that name, when it holds one ([`scripts::help_of`]).
+fn help(named: &[&str], env: &Env) -> Answer {
     let all = named.contains(&"--all");
     let named: Vec<&str> = named
         .iter()
@@ -3212,11 +3321,24 @@ fn help(named: &[&str]) -> Answer {
         })
         .collect();
     if found.is_empty() {
-        return Answer::Failed(Failure::new(
-            Code::UnknownCommand,
-            format!("this canvas has no command `{}`", named.join(" ")),
-            "run `canvas help` for the commands it has",
-        ));
+        let script = match named[..] {
+            [name] => scripts::help_of(name, env),
+            _ => Ok(None),
+        };
+        return match script {
+            Ok(Some(script)) => Answer::Done(json!({
+                "program": "canvas",
+                "version": env!("CARGO_PKG_VERSION"),
+                "protocol": PROTOCOL_VERSION,
+                "commands": [script],
+            })),
+            Ok(None) => Answer::Failed(Failure::new(
+                Code::UnknownCommand,
+                format!("this canvas has no command `{}`", named.join(" ")),
+                "run `canvas help` for the commands it has",
+            )),
+            Err(failure) => Answer::Failed(failure),
+        };
     }
     // One command, or --all, in full; otherwise an index, so that no help is long unless asked for (canvas #76).
     let whole = all || found.len() == 1;
@@ -3246,6 +3368,12 @@ fn help(named: &[&str]) -> Answer {
             "`canvas help <command>` says what one does, such as `canvas help board apply`, and `canvas help \
              --all` every command's whole text; `canvas kinds` lists the kinds of item"
         );
+    }
+    // The kit's scripts come with every command, not with one command or a group.
+    if named.is_empty()
+        && let Some(kit) = scripts::listed(env, built_in)
+    {
+        printed["kit"] = kit;
     }
     Answer::Done(printed)
 }
@@ -3364,6 +3492,7 @@ mod tests {
                     "note list",
                     "note remove",
                     "say",
+                    "working",
                     "kinds",
                     "mcp"
                 ]
@@ -5861,7 +5990,7 @@ mod tests {
 
     #[test]
     fn help_names_chart_and_chart_write_writes_its_drawing_without_a_canvas_or_a_session() {
-        let Answer::Done(help) = help(&["chart"]) else {
+        let Answer::Done(help) = help(&["chart"], &Env::default()) else {
             panic!("no help for `chart`");
         };
         assert_eq!(help["commands"].as_array().unwrap().len(), 1);
@@ -5933,7 +6062,7 @@ mod tests {
     #[test]
     fn help_names_code_and_diff_with_what_each_takes() {
         for (name, takes) in [("code", "--mark <n>|<a>-<b>"), ("diff", "--context <n>")] {
-            let Answer::Done(help) = help(&[name]) else {
+            let Answer::Done(help) = help(&[name], &Env::default()) else {
                 panic!("no help for `{name}`");
             };
             let text = help.to_string();
@@ -5945,7 +6074,7 @@ mod tests {
     #[test]
     fn help_slides_says_how_a_deck_is_cut_and_turned_and_slides_without_a_session_applies_nothing()
     {
-        let Answer::Done(help) = help(&["slides"]) else {
+        let Answer::Done(help) = help(&["slides"], &Env::default()) else {
             panic!("no help for `slides`");
         };
         assert_eq!(help["commands"].as_array().unwrap().len(), 1);
@@ -5988,7 +6117,7 @@ mod tests {
     #[test]
     fn help_guitar_names_its_boards_and_its_quiz_with_what_each_takes_and_guitar_alone_names_them_too()
      {
-        let Answer::Done(help) = help(&["guitar"]) else {
+        let Answer::Done(help) = help(&["guitar"], &Env::default()) else {
             panic!("no help for `guitar`");
         };
         let names: Vec<&str> = help["commands"]
@@ -8888,7 +9017,7 @@ mod tests {
                 "canvas chat <board> [--title <title>] [--show] [--snapshot <path>]",
             ),
         ] {
-            let Answer::Done(help) = help(&[name]) else {
+            let Answer::Done(help) = help(&[name], &Env::default()) else {
                 panic!("no help for `{name}`");
             };
             let command = &help["commands"][0];
@@ -8908,6 +9037,165 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    #[test]
+    fn working_sends_its_words_joined_and_its_time_and_done_takes_the_line_back() {
+        let dir = TestDir::new("working");
+        let socket = dir.join("c.sock");
+        let canvas = canvas_by_command(&socket, 3, |call| {
+            let request = &call["request"];
+            let working = match request.get("words") {
+                Some(words) => json!({
+                    "words": words, "since": 1_765_400_030.25, "secs": request.get("secs").unwrap_or(&json!(60)),
+                    "until": 1_765_400_630.25
+                }),
+                None => Value::Null,
+            };
+            json!({"ok": true, "result": {"working": working}}).to_string()
+        });
+        let env = session_env(&socket);
+
+        let said = run(
+            &args(&["working", "running", "the tests", "--secs", "300"]),
+            &env,
+        );
+        let quoted = run(&args(&["working", "reading the plan"]), &env);
+        let done = run(&args(&["working", "--done"]), &env);
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(
+            calls[0]["request"],
+            json!({"command": "working", "words": "running the tests", "secs": 300})
+        );
+        assert_eq!(calls[0]["session"], "s1");
+        assert_eq!(
+            calls[1]["request"],
+            json!({"command": "working", "words": "reading the plan"}),
+            "the canvas gives the time when the command line gives none"
+        );
+        assert_eq!(calls[2]["request"], json!({"command": "working"}));
+        // The canvas's answer is printed as it came.
+        assert_eq!(
+            said.line().unwrap(),
+            r#"{"ok":true,"result":{"working":{"secs":300,"since":1765400030.25,"until":1765400630.25,"words":"running the tests"}}}"#
+        );
+        assert!(quoted.is_ok());
+        assert_eq!(
+            done.line().unwrap(),
+            r#"{"ok":true,"result":{"working":null}}"#
+        );
+    }
+
+    #[test]
+    fn a_working_command_line_that_makes_no_request_is_refused_before_any_call() {
+        // No canvas: a call would fail with `not_running`.
+        let dir = TestDir::new("working-args");
+        let env = session_env(&dir.join("c.sock"));
+        let long = "a".repeat(161);
+        for (line, code, says) in [
+            (
+                &["working"][..],
+                Code::BadArguments,
+                "needs what the agent works on",
+            ),
+            (
+                &["working", "--secs", "30"],
+                Code::BadArguments,
+                "needs what the agent works on",
+            ),
+            (
+                &["working", "x", "--done"],
+                Code::BadArguments,
+                "takes neither words nor `--secs`",
+            ),
+            (
+                &["working", "--done", "--secs", "30"],
+                Code::BadArguments,
+                "takes neither words",
+            ),
+            (
+                &["working", "x", "--secs", "soon"],
+                Code::BadArguments,
+                "is no number of seconds",
+            ),
+            (
+                &["working", "x", "--secs", "-5"],
+                Code::BadArguments,
+                "is no number of seconds",
+            ),
+            (
+                &["working", "x", "--secs", "0"],
+                Code::BadContent,
+                "out of range",
+            ),
+            (
+                &["working", "x", "--secs", "3601"],
+                Code::BadContent,
+                "out of range",
+            ),
+            (&["working", " "], Code::BadContent, "blank"),
+            (&["working", "one\ntwo"], Code::BadContent, "line end"),
+            (&["working", &long], Code::TooLarge, "past the cap of 160"),
+            (
+                &["working", "x", "--words", "y"],
+                Code::BadArguments,
+                "no option `--words`",
+            ),
+        ] {
+            let output = run(&args(line), &env);
+            let failure = failure(&output);
+            assert_eq!(failure.code, code, "{line:?}: {failure:?}");
+            assert!(
+                failure.message.contains(says),
+                "{line:?}: {}",
+                failure.message
+            );
+        }
+        // And without a session, as the canvas would refuse it.
+        let output = run(
+            &args(&["working", "x"]),
+            &Env::new([("CANVAS_SOCKET", dir.join("c.sock"))], None),
+        );
+        assert_eq!(failure(&output).code, Code::SessionRequired);
+        // Its help says what ends the line.
+        let Answer::Done(help) = help(&["working"], &Env::default()) else {
+            panic!("no help for `working`");
+        };
+        let does = help["commands"][0]["does"].as_str().unwrap();
+        for said in ["next change", "--done", "twice --secs", "160 bytes"] {
+            assert!(does.contains(said), "{said}: {does}");
+        }
+    }
+
+    #[test]
+    fn working_on_a_canvas_from_before_the_line_says_that_the_canvas_is_older() {
+        let dir = TestDir::new("working-older");
+        let socket = dir.join("c.sock");
+        let mut older = describe::description();
+        older.build = "0.0.9".into();
+        older.requests.retain(|command| command != "working");
+        let said = described(&older);
+        let canvas = canvas_by_command(&socket, 2, move |call| {
+            match call["request"]["command"].as_str().unwrap() {
+                "describe" => said.clone(),
+                _ => r#"{"ok": false, "error": {"code": "bad_request", "message": "unknown variant `working`", "hint": "check the call"}}"#.to_owned(),
+            }
+        });
+
+        let output = run(
+            &args(&["working", "running the tests"]),
+            &session_env(&socket),
+        );
+
+        canvas.join().unwrap();
+        let lacks = failure(&output);
+        assert_eq!(lacks.code, Code::OlderCanvas);
+        assert!(
+            lacks.message.contains("the request `working`"),
+            "{}",
+            lacks.message
+        );
     }
 
     /// The commands of `calls`, in their order.

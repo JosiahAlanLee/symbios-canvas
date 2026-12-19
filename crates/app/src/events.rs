@@ -67,12 +67,12 @@ use bevy::prelude::{AppExit, MessageReader, Res, ResMut, Resource};
 use serde::{Deserialize, Serialize};
 use symbios_canvas_protocol::{
     Answer, Code, Event, EventKind, EventPage, Failure, Id, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES,
-    MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_WATCHES, Point, State, Watching,
+    MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_WATCHES, Point, State, Watching, Working,
 };
 
 use crate::boards::Source;
 use crate::control::{CallState, Waker, Watch, WatchLine, WatchState, Written};
-use crate::heard::{CHECK_FOR, Heard, LISTEN_AFTER, Mark, Owned, Ranges};
+use crate::heard::{CHECK_FOR, Heard, LISTEN_AFTER, Mark, Owned, Ranges, WORK_STANDS};
 
 /// The extension of a session's log: one JSON line an event.
 const EXTENSION: &str = "jsonl";
@@ -841,7 +841,8 @@ impl EventLog {
     /// How the session's board stands with the session's agent at `now`, as the window and the stand-in's page show it
     /// ([`Heard`]), its log read from disk the first time, with what each of the person's and the stand-in's entries
     /// and notes on the board in `owned` says of its event ([`crate::heard::owned`]); and when that next changes as
-    /// time passes, if it does: a session that stops listening, or a check whose [`CHECK_FOR`] is over.
+    /// time passes, if it does: a session that stops listening, a check whose [`CHECK_FOR`] is over, or the session's
+    /// line that its agent is at work, which goes by itself (canvas #79).
     pub fn heard(
         &mut self,
         session: &Id,
@@ -852,6 +853,15 @@ impl EventLog {
         self.session(session);
         let listening = self.listening(session, now);
         let mut next = listening.ends;
+        let work = self
+            .sessions
+            .get(session)
+            .and_then(|log| log.work.as_ref())
+            .filter(|work| work.until > now);
+        if let Some(work) = work {
+            next = Some(next.map_or(work.until, |next| next.min(work.until)));
+        }
+        let working = work.map(|work| work.said.clone());
         let mut marks = HashMap::new();
         let (waiting, receipts) = match self.sessions.get(session) {
             Some(log) => {
@@ -897,13 +907,77 @@ impl EventLog {
             waiting,
             receipts,
             marks,
+            working,
         };
         (heard, next)
     }
 
+    /// Sets the session's line that its agent is at work (canvas #79), or takes it back: `line` is what the agent
+    /// works on, and for how many seconds it expects to, as the protocol's `check_working` checked them; none takes
+    /// the line back. A line replaces the one before it, and goes by itself once [`WORK_STANDS`] times those seconds
+    /// have passed since `now`. Answers the line as it stands then. It is kept in memory only, makes no event, and
+    /// the session's log is read from disk the first time, so that `status` lists the session.
+    pub fn work(
+        &mut self,
+        session: &Id,
+        line: Option<(String, u32)>,
+        now: Instant,
+    ) -> Option<Working> {
+        let work = line.map(|(words, secs)| {
+            let stands = Duration::from_secs(u64::from(secs) * u64::from(WORK_STANDS));
+            let since = self::now();
+            Work {
+                said: Working {
+                    words,
+                    since,
+                    secs,
+                    until: since + stands.as_secs_f64(),
+                },
+                until: now + stands,
+            }
+        });
+        let log = self.session(session);
+        if log.work != work {
+            log.work = work;
+            self.changes += 1;
+        }
+        self.working(session, now)
+    }
+
+    /// The session changed something, by a request of its agent's that the canvas answered: its line that its agent
+    /// is at work goes with it (canvas #79), as the work it named has shown. Answers whether it had one.
+    pub fn end_work(&mut self, session: &Id) -> bool {
+        let had = self
+            .sessions
+            .get_mut(session)
+            .is_some_and(|log| log.work.take().is_some());
+        if had {
+            self.changes += 1;
+        }
+        had
+    }
+
+    /// Whether the session's log holds a line that its agent is at work, one whose time has passed included.
+    pub fn has_work(&self, session: &Id) -> bool {
+        self.sessions
+            .get(session)
+            .is_some_and(|log| log.work.is_some())
+    }
+
+    /// The session's line that its agent is at work, while it stands at `now` (canvas #79): none once
+    /// [`WORK_STANDS`] times the seconds it expected have passed.
+    pub fn working(&self, session: &Id, now: Instant) -> Option<Working> {
+        self.sessions
+            .get(session)
+            .and_then(|log| log.work.as_ref())
+            .filter(|work| work.until > now)
+            .map(|work| work.said.clone())
+    }
+
     /// How each session whose log the canvas holds listens, ordered by session, for `status`: the watches open, those
     /// whose readers have gone dropped first, and the calls that wait; the newest event given to its agent, 0 for
-    /// none; its log's newest; and when it last looked.
+    /// none; its log's newest; when it last looked; and its line that its agent is at work, while it stands (canvas
+    /// #79).
     pub fn listening_all(&mut self) -> Vec<symbios_canvas_protocol::Listening> {
         self.drop_gone();
         let now = Instant::now();
@@ -921,6 +995,7 @@ impl EventLog {
                     read: log.read.newest(),
                     newest: log.newest,
                     looked: listening.looked,
+                    working: self.working(session, now),
                 }
             })
             .collect()
@@ -999,6 +1074,9 @@ impl EventLog {
         let back = |at: Instant| at.checked_sub(by).unwrap_or(at);
         for log in self.sessions.values_mut() {
             log.heard_until = log.heard_until.map(back);
+            if let Some(work) = &mut log.work {
+                work.until = back(work.until);
+            }
             for sent in log.sent.values_mut() {
                 sent.read_at = sent.read_at.map(back);
             }
@@ -1242,6 +1320,18 @@ struct SessionLog {
     heard_until: Option<Instant>,
     /// When the session last looked, in seconds since the Unix epoch; none when it has not since the canvas started.
     looked: Option<f64>,
+    /// The session's line that its agent is at work (canvas #79), kept in memory only; none while it has none. One
+    /// whose time has passed stays until the next line or the session's next change, and shows no more.
+    work: Option<Work>,
+}
+
+/// A session's line that its agent is at work (canvas #79), as its log keeps it.
+#[derive(Debug, Clone, PartialEq)]
+struct Work {
+    /// What the agent said, and when, as `working` answers it and `status` reports it.
+    said: Working,
+    /// When the line goes by itself.
+    until: Instant,
 }
 
 impl SessionLog {
@@ -3012,6 +3102,92 @@ mod tests {
         assert_eq!(
             at_exit, r#"{"format":1,"session":"s1","read":[[1,3]]}"#,
             "the end passes over the wait"
+        );
+    }
+
+    #[test]
+    fn a_working_line_stands_until_it_is_replaced_ended_or_twice_its_time_has_passed_and_wakes_the_window_then()
+     {
+        let mut log = EventLog::default();
+        let (s1, s2, plan) = (id("s1"), id("s2"), id("plan"));
+        let now = Instant::now();
+        let changes = log.changes();
+        assert_eq!(log.working(&s1, now), None);
+        assert!(!log.end_work(&s1), "none to end");
+        assert_eq!(log.changes(), changes);
+
+        let said = log
+            .work(&s1, Some(("running the gate".to_owned(), 30)), now)
+            .unwrap();
+
+        assert_eq!((said.words.as_str(), said.secs), ("running the gate", 30));
+        assert!((said.since - super::now()).abs() < 5.0, "{said:?}");
+        assert_eq!(said.until, said.since + 60.0);
+        assert_eq!(log.changes(), changes + 1, "the window draws it");
+        assert!(log.has_work(&s1) && !log.has_work(&s2));
+        // The board in front says it, and the window is woken as it goes by itself.
+        let (heard, due) = log.heard(&s1, &plan, now, &[]);
+        assert_eq!(heard.working.as_ref(), Some(&said));
+        assert_eq!(due, Some(now + Duration::from_secs(60)));
+        assert_eq!(log.heard(&s2, &plan, now, &[]).0.working, None);
+        // `status` reports it with how the session listens, and none for another session.
+        let listed = log.listening_all();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert_eq!(listed[0].working.as_ref(), Some(&said));
+        assert_eq!(listed[1].working, None);
+
+        // Twice the time it expected, and it shows no more.
+        let before = now + Duration::from_secs(59);
+        assert_eq!(log.working(&s1, before), Some(said.clone()));
+        let after = now + Duration::from_secs(60);
+        assert_eq!(log.working(&s1, after), None);
+        let (heard, due) = log.heard(&s1, &plan, after, &[]);
+        assert_eq!((heard.working, due), (None, None));
+        log.rewind(Duration::from_secs(60));
+        assert_eq!(log.working(&s1, now), None, "as time passes");
+        assert_eq!(log.listening_all()[0].working, None);
+
+        // A line replaces the one before it, one past its time included; none takes it back.
+        let next = log
+            .work(&s1, Some(("writing it up".to_owned(), 5)), now)
+            .unwrap();
+        assert_eq!((next.words.as_str(), next.secs), ("writing it up", 5));
+        assert_eq!(
+            log.heard(&s1, &plan, now, &[]).1,
+            Some(now + Duration::from_secs(10))
+        );
+        assert_eq!(log.work(&s1, None, now), None);
+        assert!(!log.has_work(&s1));
+        // A change of the session's ends it, and says that it did.
+        log.work(&s1, Some(("on it".to_owned(), 5)), now);
+        log.work(&s2, Some(("elsewhere".to_owned(), 5)), now);
+        let changes = log.changes();
+        assert!(log.end_work(&s1));
+        assert_eq!(log.changes(), changes + 1);
+        assert_eq!(log.working(&s1, now), None);
+        assert_eq!(log.working(&s2, now).unwrap().words, "elsewhere");
+    }
+
+    #[test]
+    fn a_working_line_goes_before_a_session_stops_listening_when_it_ends_first() {
+        let mut log = EventLog::default();
+        let (s1, plan) = (id("s1"), id("plan"));
+        log.read(&s1, 0);
+        let now = Instant::now();
+        log.work(&s1, Some(("a look".to_owned(), 2)), now);
+
+        let (_, due) = log.heard(&s1, &plan, now, &[]);
+
+        assert_eq!(
+            due,
+            Some(now + Duration::from_secs(4)),
+            "before the ten seconds"
+        );
+        log.work(&s1, Some(("a longer look".to_owned(), 600)), now);
+        let (_, due) = log.heard(&s1, &plan, now, &[]);
+        assert!(
+            due.is_some_and(|due| due < now + Duration::from_secs(11)),
+            "it stops listening first: {due:?}"
         );
     }
 

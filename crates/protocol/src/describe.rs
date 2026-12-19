@@ -2784,6 +2784,10 @@ pub fn limits() -> BTreeMap<String, u64> {
         ("feeds_bytes", count(MAX_FEEDS_BYTES)),
         ("say_spans", count(MAX_SAY_SPANS)),
         ("say_bytes", count(MAX_SAY_BYTES)),
+        // The most bytes of a `working` line's words, and the longest it expects to work, in seconds (canvas #79): a
+        // canvas that describes them has the line.
+        ("working_bytes", count(crate::MAX_WORKING_BYTES)),
+        ("working_secs", u64::from(crate::MAX_WORKING_SECS)),
         ("chat_line_bytes", count(MAX_CHAT_LINE_BYTES)),
         ("clocks", count(MAX_CLOCKS)),
         ("sounds", count(MAX_SOUNDS)),
@@ -3929,7 +3933,7 @@ mod tests {
         assert_eq!(described.values, value_types());
         assert_eq!(described.event, event_fields());
         assert_eq!(described.events, event_kinds());
-        assert_eq!(described.limits.len(), 79);
+        assert_eq!(described.limits.len(), 81);
         assert_eq!(described.limits["scene_nodes"], 1_000);
         assert_eq!(described.limits["scene_shadowed_lamps"], 4);
         assert_eq!(described.limits["board_shadowed_lamps"], 8);
@@ -3965,9 +3969,11 @@ mod tests {
         assert_eq!(described.limits["say_spans"], 1_000);
         assert_eq!(described.limits["say_bytes"], 16_384);
         assert_eq!(described.limits["chat_line_bytes"], 4_096);
+        assert_eq!(described.limits["working_bytes"], 160);
+        assert_eq!(described.limits["working_secs"], 3_600);
         assert_eq!(described.limits["notes"], 200);
         assert_eq!(described.limits["note_bytes"], 4_096);
-        for command in ["note_add", "note_list", "note_remove", "say"] {
+        for command in ["note_add", "note_list", "note_remove", "say", "working"] {
             assert!(
                 described
                     .requests

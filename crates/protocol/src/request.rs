@@ -10,9 +10,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
-    Bytes, Change, Clocks, Code, ContentHash, Failure, Id, Item, ItemSet, Keys, MAX_ANSWER_SECS,
-    MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS, Node, PROTOCOL_VERSION,
-    State, StateValue, Step, Track, Transition, Transport, When,
+    Bytes, Change, Clocks, Code, ContentHash, DEFAULT_WORKING_SECS, Failure, Id, Item, ItemSet,
+    Keys, MAX_ANSWER_SECS, MAX_LINE_BYTES, MAX_PATCH_CHANGES, MAX_SMALL_LINE_BYTES, MAX_WAIT_SECS,
+    MAX_WORKING_BYTES, MAX_WORKING_SECS, Node, PROTOCOL_VERSION, State, StateValue, Step, Track,
+    Transition, Transport, When,
 };
 
 /// One request with what surrounds it: the line a client writes to the socket.
@@ -447,6 +448,22 @@ pub enum Request {
         /// at most [`MAX_SAY_BYTES`](crate::MAX_SAY_BYTES) of words together.
         spans: Vec<crate::Span>,
     },
+    /// Since 0.1.0 (canvas #79): say that the session's agent is at work, in a few words and for how long it expects
+    /// to be, or take that back: [`WorkingSet`](crate::WorkingSet), the line as it stands then. The line under the
+    /// title of each of the session's boards says so, after what the canvas says of the session itself, until the
+    /// session's next change, a `working` call that replaces it or takes it back, or twice `secs` have passed since
+    /// the call. It is the agent's own line: it makes no event and no revision, marks no tab, and is kept in memory
+    /// only. The canvas checks the words and the time ([`check_working`]) before it changes anything.
+    Working {
+        /// What the agent works on: 1 to [`MAX_WORKING_BYTES`] bytes on one line, not blank. Left out, the session's
+        /// line is taken back.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        words: Option<String>,
+        /// How long the agent expects to work, in seconds: 1 to [`MAX_WORKING_SECS`]; [`DEFAULT_WORKING_SECS`] when
+        /// left out. Only with `words`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secs: Option<u32>,
+    },
     /// Input in the person's place, for tests: the board's values after it, as
     /// [`StateRead`](crate::StateRead) gives them. Only a canvas started for tests (with `CANVAS_HEADLESS` set) takes
     /// it, and a canvas with a window refuses it with [`Code::BadRequest`], as the person's input is the person's.
@@ -497,6 +514,7 @@ impl Request {
         "note_list",
         "note_remove",
         "say",
+        "working",
         "stand_in",
     ];
 
@@ -529,6 +547,7 @@ impl Request {
             Self::NoteList { .. } => "note_list",
             Self::NoteRemove { .. } => "note_remove",
             Self::Say { .. } => "say",
+            Self::Working { .. } => "working",
             Self::StandIn { .. } => "stand_in",
         }
     }
@@ -662,6 +681,61 @@ pub fn search_words(search: &str) -> Result<Vec<String>, Failure> {
         }
     }
     Ok(words)
+}
+
+/// Checks what a `working` call carries (canvas #79), for the canvas and the command line alike, and answers how
+/// long the agent expects to work, in seconds, or none for a call that takes the session's line back, which carries
+/// no `words`. The words are a few, read at a glance on the line under a board's title: past [`MAX_WORKING_BYTES`]
+/// bytes they are refused with [`Code::TooLarge`], and blank, or with a line end or another control character, with
+/// [`Code::BadContent`]. Then the time: `secs` of 0 or past [`MAX_WORKING_SECS`] is [`Code::BadContent`], and none is
+/// [`DEFAULT_WORKING_SECS`]. A call with `secs` and no words is [`Code::BadRequest`], as there is no work whose time
+/// it could be.
+pub fn check_working(words: Option<&str>, secs: Option<u32>) -> Result<Option<u32>, Failure> {
+    let Some(words) = words else {
+        return match secs {
+            None => Ok(None),
+            Some(_) => Err(Failure::new(
+                Code::BadRequest,
+                "a `working` call gives `secs` and no `words`: there is no work whose time it could be",
+                "give `words`, what the agent works on, or leave `secs` out to take the session's line back",
+            )),
+        };
+    };
+    if words.len() > MAX_WORKING_BYTES {
+        return Err(Failure::new(
+            Code::TooLarge,
+            format!(
+                "the words of a `working` line hold {} bytes, past the cap of {MAX_WORKING_BYTES}",
+                words.len()
+            ),
+            "say what the work is in a few words, read at a glance: a longer text goes on a board",
+        ));
+    }
+    if words.trim().is_empty() {
+        return Err(Failure::new(
+            Code::BadContent,
+            "a `working` line carries no words: they are blank",
+            "say what the agent works on, or leave `words` out to take the session's line back",
+        ));
+    }
+    if words.chars().any(char::is_control) {
+        return Err(Failure::new(
+            Code::BadContent,
+            "the words of a `working` line hold a line end or another control character",
+            "write the words on one line",
+        ));
+    }
+    match secs {
+        None => Ok(Some(DEFAULT_WORKING_SECS)),
+        Some(secs) if (1..=MAX_WORKING_SECS).contains(&secs) => Ok(Some(secs)),
+        Some(secs) => Err(Failure::new(
+            Code::BadContent,
+            format!("a `working` line that expects {secs} seconds of work is out of range"),
+            format!(
+                "give `secs` 1 to {MAX_WORKING_SECS}; an agent that works for longer says so again"
+            ),
+        )),
+    }
 }
 
 fn bad_size(text: &str) -> Failure {
@@ -1745,6 +1819,27 @@ mod tests {
             }),
         );
         round_trip(
+            Request::Working {
+                words: Some("running the gate".into()),
+                secs: Some(300),
+            },
+            json!({ "command": "working", "words": "running the gate", "secs": 300 }),
+        );
+        round_trip(
+            Request::Working {
+                words: Some("reading the plan".into()),
+                secs: None,
+            },
+            json!({ "command": "working", "words": "reading the plan" }),
+        );
+        round_trip(
+            Request::Working {
+                words: None,
+                secs: None,
+            },
+            json!({ "command": "working" }),
+        );
+        round_trip(
             Request::StandIn {
                 board: id("song"),
                 input: vec![],
@@ -2108,6 +2203,10 @@ mod tests {
                 item: id("c"),
                 spans: vec![crate::Span::plain("x")],
             },
+            Request::Working {
+                words: Some("x".into()),
+                secs: None,
+            },
         ];
         for request in requests {
             assert_eq!(
@@ -2299,6 +2398,22 @@ mod tests {
             (
                 r#"{"protocol": 1, "request": {"command": "say", "board": "a", "item": "c", "spans": [], "by": "person"}}"#,
                 "unknown field `by`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "working", "words": "x", "by": "person"}}"#,
+                "unknown field `by`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "working", "words": "x", "board": "a"}}"#,
+                "unknown field `board`",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "working", "words": ["x"]}}"#,
+                "invalid type",
+            ),
+            (
+                r#"{"protocol": 1, "request": {"command": "working", "words": "x", "secs": -1}}"#,
+                "invalid value",
             ),
             (
                 r#"{"protocol": 1, "request": {"command": "note_list", "board": "a", "since": 1}}"#,
@@ -2952,6 +3067,45 @@ mod tests {
     }
 
     #[test]
+    fn a_working_line_is_a_few_words_on_one_line_for_a_time_within_an_hour_and_none_takes_it_back()
+    {
+        assert_eq!(
+            check_working(Some("running the gate"), Some(300)),
+            Ok(Some(300))
+        );
+        assert_eq!(
+            check_working(Some("reading"), None),
+            Ok(Some(DEFAULT_WORKING_SECS)),
+            "no time given is a minute"
+        );
+        assert_eq!(check_working(Some("x"), Some(1)), Ok(Some(1)));
+        assert_eq!(
+            check_working(Some("x"), Some(MAX_WORKING_SECS)),
+            Ok(Some(MAX_WORKING_SECS))
+        );
+        assert_eq!(check_working(None, None), Ok(None), "no words take it back");
+        let longest = "ä".repeat(MAX_WORKING_BYTES / 2);
+        assert_eq!(check_working(Some(&longest), None), Ok(Some(60)));
+        let code = |words: Option<&str>, secs| check_working(words, secs).unwrap_err().code;
+        let longer = format!("{longest}a");
+        assert_eq!(code(Some(&longer), None), Code::TooLarge);
+        assert_eq!(code(Some(""), None), Code::BadContent);
+        assert_eq!(code(Some(" \u{a0} "), Some(5)), Code::BadContent);
+        for words in ["one\ntwo", "tab\there", "bell\u{7}", "next\u{85}line"] {
+            assert_eq!(code(Some(words), None), Code::BadContent, "{words:?}");
+        }
+        assert_eq!(code(Some("x"), Some(0)), Code::BadContent);
+        assert_eq!(
+            code(Some("x"), Some(MAX_WORKING_SECS + 1)),
+            Code::BadContent
+        );
+        // The words are checked first, so that a call with two faults names the one an agent mends first.
+        assert_eq!(code(Some(""), Some(0)), Code::BadContent);
+        assert_eq!(code(Some(&longer), Some(0)), Code::TooLarge);
+        assert_eq!(code(None, Some(30)), Code::BadRequest);
+    }
+
+    #[test]
     fn every_request_but_six_needs_a_session() {
         assert!(!Request::Status.needs_session());
         assert!(!Request::Stop.needs_session());
@@ -2985,6 +3139,14 @@ mod tests {
             .needs_session()
         );
         assert!(Request::NoteList { board: id("b") }.needs_session());
+        // A line that an agent is at work is its session's (canvas #79).
+        assert!(
+            Request::Working {
+                words: None,
+                secs: None
+            }
+            .needs_session()
+        );
         assert!(
             Request::NoteRemove {
                 board: id("b"),

@@ -251,6 +251,10 @@ not the protocol; a kit command would write it from the chord names):
   `canvas help` lists it with an example. It is tested by the document it writes and by a snapshot.
 - A one-off needs none of that: any script can write a document and hand it to `canvas board apply`. One that proves
   itself moves into the kit.
+- It moves there as it is: when no command has the name, `canvas <name>` runs the executable `canvas-<name>` from the
+  kit's directory of the person, with the session's environment, and holds it to what holds for a command, one JSON
+  object and an exit code (#80, [agent/kit.md](agent/kit.md)). `canvas help` lists the scripts. A module of the CLI
+  crate is for what every person's canvas should have.
 - A helper is a kit command that stays: it reads `canvas watch` and answers events with patches, for logic a board
   cannot hold.
 
@@ -289,9 +293,11 @@ canvas watch [--since N]                           one line per event, as it hap
 canvas wait [--board B] [--by W] [--for S]         the first event that matches, read on from where the agent was
 canvas ask <board> ... [--wait S]                  kit: a question; with --wait the answer in the same call
 canvas say <board> (--file F | --stdin)            kit: a line in the board's chat
+canvas working <words>... [--secs S] | --done      "at work, and on what", under the board's title until the next change
 canvas code | diff | chart | slides | compare | guitar ...  kit: a board from a few arguments
 canvas help [<command>] [--all]                    an index, one command whole, or every one
 canvas kinds [<kind> | <part>] [--all]             an index, one kind or part whole, or everything
+canvas <name> [<words>...]                         the kit's script `canvas-<name>`, when no command has the name
 ```
 
 `board show` brings a board's tab to the front inside the canvas and marks it. It does not raise the window over the

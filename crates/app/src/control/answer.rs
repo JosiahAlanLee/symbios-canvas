@@ -9,7 +9,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use symbios_canvas_protocol::{
     Answer, BoardShown, Call, ChimeKind, Code, Failure, Id, NoteAdded, PROTOCOL_VERSION, Request,
-    Said, Status, StoreStatus, check_label, describe, search_words,
+    Said, Status, StoreStatus, WorkingSet, check_label, check_working, describe, search_words,
 };
 
 use super::{Envelope, Kept, Waiting, Watch};
@@ -159,11 +159,61 @@ fn event_log(world: &mut World) -> Result<Mut<'_, EventLog>, Failure> {
 }
 
 /// The answer to one call, with what the socket's thread kept for it. A request reaches only the boards of the
-/// session it comes from.
+/// session it comes from. A change the canvas made for a session ends that session's line that its agent is at work
+/// (canvas #79, [`ends_work`]); a request it refused ends none, as the agent is still at it.
 fn answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Answer {
     match try_answer(world, call, kept) {
-        Ok(answer) => answer,
+        Ok(answer) => {
+            // Looked up first, so that a call of a session with no such line leaves the log unchanged.
+            if ends_work(&call.request)
+                && let Some(session) = &call.session
+                && world
+                    .get_resource::<EventLog>()
+                    .is_some_and(|log| log.has_work(session))
+            {
+                world.resource_mut::<EventLog>().end_work(session);
+            }
+            answer
+        }
         Err(failure) => failure.into(),
+    }
+}
+
+/// Whether `request`, once the canvas has answered it, ends its session's line that its agent is at work (canvas
+/// #79): every request that changes what the person sees of the session's boards, or brings one to the front, as the
+/// work the line named has become that change. One that only reads, or keeps a content, ends none; nor does a
+/// `working`, which sets the line, or the stand-in's input, which is the person's in a test. Each request is named, so
+/// that one added later is decided here.
+fn ends_work(request: &Request) -> bool {
+    match request {
+        Request::BoardNew { .. }
+        | Request::BoardApply { .. }
+        | Request::BoardPatch { .. }
+        | Request::BoardRemove { .. }
+        | Request::BoardShow { .. }
+        | Request::ItemPut { .. }
+        | Request::ItemRemove { .. }
+        | Request::LayoutSet { .. }
+        | Request::StateSet { .. }
+        | Request::Clock { .. }
+        | Request::NoteAdd { .. }
+        | Request::NoteRemove { .. }
+        | Request::Say { .. } => true,
+        Request::Status
+        | Request::Stop
+        | Request::Describe
+        | Request::BoardList { .. }
+        | Request::BoardGet { .. }
+        | Request::StateGet { .. }
+        | Request::ContentPut { .. }
+        | Request::ContentPart { .. }
+        | Request::ContentHas { .. }
+        | Request::Snapshot { .. }
+        | Request::Events { .. }
+        | Request::Watch { .. }
+        | Request::NoteList { .. }
+        | Request::Working { .. }
+        | Request::StandIn { .. } => false,
     }
 }
 
@@ -496,6 +546,16 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
                 *note,
                 Source::Agent,
             )?)
+        }
+        // The agent's own line, that it is at work (canvas #79): no event, no revision, and no tab marked. It is checked
+        // before the session's log is touched.
+        Request::Working { words, secs } => {
+            let session = call.require_session()?;
+            let line = check_working(words.as_deref(), *secs)?
+                .zip(words.clone())
+                .map(|(secs, words)| (words, secs));
+            let working = event_log(world)?.work(session, line, Instant::now());
+            Answer::done(WorkingSet { working })
         }
         // A watch comes with its connection's channel, and is answered by `answer_watch`.
         Request::Watch { .. } => {
@@ -1252,12 +1312,265 @@ mod tests {
                 item: id("chat"),
                 spans: vec![symbios_canvas_protocol::Span::plain("hi")],
             },
+            Request::Working {
+                words: Some("n".into()),
+                secs: None,
+            },
             Request::StandIn {
                 board: id("plan"),
                 input: vec![],
                 size: None,
             },
         ]
+    }
+
+    fn working(words: &str, secs: Option<u32>) -> Request {
+        Request::Working {
+            words: Some(words.to_owned()),
+            secs,
+        }
+    }
+
+    /// The line that its agent is at work which `status` reports of `session`, or null.
+    fn works(world: &mut World, session: &str) -> serde_json::Value {
+        let listening = done(from(world, None, Request::Status))["listening"].clone();
+        listening
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["session"] == session)
+            .map_or(serde_json::Value::Null, |entry| entry["working"].clone())
+    }
+
+    #[test]
+    fn working_sets_the_sessions_own_line_which_status_reports_and_makes_no_event_and_no_tab() {
+        let (mut world, _calls) = world_with_inbox();
+        done(from(&mut world, Some("s1"), board_new("plan", "The plan")));
+        let before = now();
+
+        let set = done(from(
+            &mut world,
+            Some("s1"),
+            working("running the gate", Some(300)),
+        ));
+
+        let line = &set["working"];
+        assert_eq!(line["words"], "running the gate");
+        assert_eq!(line["secs"], 300);
+        let since = line["since"].as_f64().unwrap();
+        assert!((before..=now()).contains(&since), "{since}");
+        assert_eq!(
+            line["until"].as_f64().unwrap(),
+            since + 600.0,
+            "it goes by itself after twice the time"
+        );
+        assert_eq!(&works(&mut world, "s1"), line, "status reports the line");
+        assert_eq!(works(&mut world, "s2"), serde_json::Value::Null);
+        // The agent's own line: no event, no revision, and its board's tab is not marked.
+        let mut log = world.resource_mut::<EventLog>();
+        assert_eq!(log.newest(&id("s1")), 0);
+        assert!(log.page(&id("s1"), 0, None).events.is_empty());
+        let boards = world.resource::<Boards>();
+        assert_eq!(boards.find(&id("s1"), &id("plan")).unwrap().revision, 1);
+
+        // Another one replaces it, a minute when it gives no time, and one without words takes it back.
+        let next = done(from(
+            &mut world,
+            Some("s1"),
+            working("writing the report", None),
+        ));
+        assert_eq!(next["working"]["words"], "writing the report");
+        assert_eq!(next["working"]["secs"], 60);
+        assert_eq!(works(&mut world, "s1"), next["working"]);
+        let back = done(from(
+            &mut world,
+            Some("s1"),
+            Request::Working {
+                words: None,
+                secs: None,
+            },
+        ));
+        assert_eq!(back, serde_json::json!({ "working": null }));
+        assert_eq!(works(&mut world, "s1"), serde_json::Value::Null);
+        // Taken back with none there, it is null again.
+        let again = done(from(
+            &mut world,
+            Some("s1"),
+            Request::Working {
+                words: None,
+                secs: None,
+            },
+        ));
+        assert_eq!(again, serde_json::json!({ "working": null }));
+    }
+
+    /// Seconds since the Unix epoch, to the millisecond, as the log says them.
+    fn now() -> f64 {
+        crate::events::now()
+    }
+
+    #[test]
+    fn working_needs_a_session_and_a_line_with_a_fault_is_refused_and_leaves_the_one_there() {
+        let (mut world, _calls) = world_with_inbox();
+        assert_eq!(
+            failed(from(&mut world, None, working("x", None))).code,
+            Code::SessionRequired
+        );
+        let stands = done(from(
+            &mut world,
+            Some("s1"),
+            working("running the gate", Some(30)),
+        ));
+
+        for (request, code) in [
+            (working("", None), Code::BadContent),
+            (working("one\ntwo", None), Code::BadContent),
+            (working(&"a".repeat(161), None), Code::TooLarge),
+            (working("x", Some(0)), Code::BadContent),
+            (working("x", Some(3_601)), Code::BadContent),
+            (
+                Request::Working {
+                    words: None,
+                    secs: Some(30),
+                },
+                Code::BadRequest,
+            ),
+        ] {
+            let failure = failed(from(&mut world, Some("s1"), request.clone()));
+            assert_eq!(failure.code, code, "{request:?}: {failure:?}");
+            assert_eq!(
+                works(&mut world, "s1"),
+                stands["working"],
+                "{request:?} changed nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_the_canvas_made_for_a_session_ends_its_working_line_and_a_read_or_a_refusal_does_not()
+     {
+        let (mut world, _calls) = world_with_inbox();
+        done(from(&mut world, Some("s1"), board_new("plan", "The plan")));
+        let at_work = |world: &mut World| {
+            done(from(world, Some("s1"), working("on it", Some(600))));
+            done(from(world, Some("s2"), working("elsewhere", Some(600))));
+        };
+        let stands = |world: &mut World| works(world, "s1") != serde_json::Value::Null;
+
+        // What only reads ends nothing.
+        at_work(&mut world);
+        for request in [
+            Request::Status,
+            Request::Describe,
+            Request::BoardList {
+                all: false,
+                search: None,
+            },
+            Request::BoardGet {
+                board: id("plan"),
+                revision: None,
+            },
+            Request::StateGet {
+                board: id("plan"),
+                names: vec![],
+            },
+            Request::NoteList { board: id("plan") },
+            Request::Events {
+                since: 0,
+                wait_secs: 0,
+                peek: false,
+                until: None,
+            },
+        ] {
+            done(from(&mut world, Some("s1"), request.clone()));
+            assert!(stands(&mut world), "{request:?} ended the line");
+        }
+        // Nor does a change the canvas refused: the agent is still at it.
+        for request in [
+            Request::BoardShow {
+                board: id("gone"),
+                full: None,
+            },
+            Request::LayoutSet {
+                board: id("gone"),
+                layout: None,
+            },
+            Request::StateSet {
+                board: id("gone"),
+                values: Default::default(),
+            },
+            working("", None),
+        ] {
+            failed(from(&mut world, Some("s1"), request.clone()));
+            assert!(stands(&mut world), "{request:?}, refused, ended the line");
+        }
+        // Each change made ends it, and the line of another session stands.
+        let note_add = Request::NoteAdd {
+            board: id("plan"),
+            text: "n".into(),
+            item: None,
+            point: None,
+            at: None,
+            node: None,
+            to: None,
+        };
+        for request in [
+            board_new("plan", "The plan, again"),
+            board_new("more", "More"),
+            Request::BoardShow {
+                board: id("plan"),
+                full: None,
+            },
+            Request::LayoutSet {
+                board: id("plan"),
+                layout: None,
+            },
+            Request::StateSet {
+                board: id("plan"),
+                values: Default::default(),
+            },
+            note_add,
+            Request::NoteRemove {
+                board: id("plan"),
+                note: 1,
+            },
+            Request::BoardRemove { board: id("more") },
+            // One the canvas answered, though it found nothing to change.
+            Request::BoardRemove { board: id("gone") },
+        ] {
+            at_work(&mut world);
+            assert!(stands(&mut world));
+            done(from(&mut world, Some("s1"), request.clone()));
+            assert!(!stands(&mut world), "{request:?} left the line");
+            assert_eq!(works(&mut world, "s2")["words"], "elsewhere", "{request:?}");
+        }
+    }
+
+    #[test]
+    fn every_request_that_changes_what_a_session_shows_ends_its_working_line_and_no_other() {
+        let ending: Vec<&str> = every_request()
+            .iter()
+            .filter(|request| ends_work(request))
+            .map(Request::command)
+            .collect();
+        assert_eq!(
+            ending,
+            [
+                "board_new",
+                "board_apply",
+                "board_patch",
+                "board_remove",
+                "board_show",
+                "item_put",
+                "item_remove",
+                "layout_set",
+                "state_set",
+                "clock",
+                "note_add",
+                "note_remove",
+                "say",
+            ]
+        );
     }
 
     #[test]

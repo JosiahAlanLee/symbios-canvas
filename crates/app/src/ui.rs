@@ -3958,6 +3958,41 @@ mod tests {
     }
 
     #[test]
+    fn the_line_under_the_title_says_that_the_agent_is_at_work_and_on_what_until_the_line_goes() {
+        let mut windowed = button_and_key("ui-heard-working");
+        let now = std::time::Instant::now();
+        let said = windowed
+            .events
+            .work(&id("s1"), Some(("running the gate".to_owned(), 300)), now)
+            .unwrap();
+        let at_work = subtitle(&windowed.pass(Vec::new()));
+        // The window asked to be woken as the line goes by itself, and draws it no more then.
+        windowed.events.rewind(std::time::Duration::from_secs(600));
+        let gone = subtitle(&windowed.pass(Vec::new()));
+        windowed
+            .events
+            .work(&id("s1"), Some(("writing it up".to_owned(), 30)), now);
+        let again = subtitle(&windowed.pass(Vec::new()));
+        // The session's next change ends it.
+        windowed.events.end_work(&id("s1"));
+        let ended = subtitle(&windowed.pass(Vec::new()));
+
+        let since = crate::clock::hh_mm(said.since);
+        let rest = "s1 / board, revision 1 - s1 is not listening, and has not looked since the canvas started";
+        assert_eq!(
+            at_work,
+            format!("{rest}; at work since {since}, about 5 min: running the gate")
+        );
+        assert_eq!(gone, rest);
+        assert!(
+            again.starts_with(&format!("{rest}; at work since "))
+                && again.ends_with(", about 30 s: writing it up"),
+            "{again}"
+        );
+        assert_eq!(ended, rest);
+    }
+
+    #[test]
     fn the_line_under_the_title_wraps_in_a_narrow_window_and_keeps_every_word() {
         let mut windowed = button_and_key("ui-heard-narrow");
         windowed.click_words("Play");

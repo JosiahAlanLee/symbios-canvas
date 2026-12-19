@@ -16,6 +16,17 @@ pub struct Env {
     input: Input,
 }
 
+/// How a process the command starts gets the command's standard input ([`Env::hand_input`]).
+#[derive(Debug, Clone)]
+pub(crate) enum Handed {
+    /// None: the process reads nothing.
+    Nothing,
+    /// The command line's own, which the process reads in its place.
+    Inherited,
+    /// These bytes, written to it.
+    Bytes(Arc<[u8]>),
+}
+
 /// Where a command's standard input comes from.
 #[derive(Debug, Clone, Default)]
 enum Input {
@@ -74,6 +85,16 @@ impl Env {
     /// Where the command line's own program is, when that could be found out.
     pub fn exe(&self) -> Option<&Path> {
         self.exe.as_deref()
+    }
+
+    /// The standard input, for a process the command starts in its place, such as a script of the kit: the
+    /// process's own is inherited, and bytes a test or the MCP server gave are written to it.
+    pub(crate) fn hand_input(&self) -> Handed {
+        match &self.input {
+            Input::Empty => Handed::Nothing,
+            Input::Process => Handed::Inherited,
+            Input::Given(given) => Handed::Bytes(given.clone()),
+        }
     }
 
     /// The standard input, up to `most` bytes: reading stops there, so that a reader can tell that there was more

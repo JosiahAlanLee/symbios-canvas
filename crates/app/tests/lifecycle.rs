@@ -8749,6 +8749,128 @@ fn listening_of_s1_once(place: &Place, holds: impl Fn(&Value) -> bool) -> Value 
     }
 }
 
+#[test]
+fn an_agent_says_that_it_is_at_work_and_its_next_change_ends_the_line_while_a_read_leaves_it() {
+    let place = Place::new("working");
+    place.watch(pid(result(&place.run(&["start"]))));
+    assert!(
+        place
+            .run(&[
+                "board",
+                "new",
+                "plan",
+                "--title",
+                "The plan",
+                "--session",
+                "s1"
+            ])
+            .is_ok()
+    );
+    let asked = unix_now();
+
+    // 1. The line, as the command prints it and as `status` reports it with how the session listens.
+    let said = place.run(&[
+        "working",
+        "running",
+        "the tests",
+        "--secs",
+        "300",
+        "--session",
+        "s1",
+    ]);
+    let line = result(&said)["working"].clone();
+    assert_eq!(line["words"], "running the tests");
+    assert_eq!(line["secs"], 300);
+    let since = line["since"].as_f64().unwrap();
+    assert!((asked - 1.0..=unix_now() + 1.0).contains(&since), "{line}");
+    assert_eq!(line["until"].as_f64().unwrap(), since + 600.0);
+    let listed = listening_of_s1(&place).expect("the line touched the session's log");
+    assert_eq!(listed["working"], line);
+    assert_eq!(listed["newest"], 0, "it is no event");
+
+    // 2. What reads leaves it: the board, its values, its events, a picture of the stand-in's page.
+    for line in [
+        &["board", "get", "plan", "--session", "s1"][..],
+        &["board", "list", "--session", "s1"],
+        &["state", "get", "plan", "--session", "s1"],
+        &["events", "--session", "s1"],
+        &["note", "list", "plan", "--session", "s1"],
+    ] {
+        assert!(place.run(line).is_ok(), "{line:?}");
+    }
+    stand_in(&place, "plan", json!([]));
+    assert_eq!(listening_of_s1(&place).unwrap()["working"], line);
+    // Nor does a change the canvas refuses, or another session's change.
+    assert_eq!(
+        code(&place.run(&["board", "show", "gone", "--session", "s1"])),
+        Code::NoSuchBoard
+    );
+    assert!(
+        place
+            .run(&[
+                "board",
+                "new",
+                "plan",
+                "--title",
+                "Theirs",
+                "--session",
+                "s2"
+            ])
+            .is_ok()
+    );
+    assert_eq!(listening_of_s1(&place).unwrap()["working"], line);
+
+    // 3. The session's next change ends it: `working` is left out of how it listens.
+    assert!(
+        place
+            .run(&[
+                "board",
+                "new",
+                "plan",
+                "--title",
+                "The plan, done",
+                "--session",
+                "s1"
+            ])
+            .is_ok()
+    );
+    assert_eq!(listening_of_s1(&place).unwrap().get("working"), None);
+
+    // 4. A line again, replaced by the next, and taken back.
+    assert!(
+        place
+            .run(&["working", "a first look", "--session", "s1"])
+            .is_ok()
+    );
+    let next = place.run(&["working", "writing it up", "--secs", "5", "--session", "s1"]);
+    assert_eq!(result(&next)["working"]["words"], "writing it up");
+    assert_eq!(
+        listening_of_s1(&place).unwrap()["working"],
+        result(&next)["working"]
+    );
+    let done = place.run(&["working", "--done", "--session", "s1"]);
+    assert_eq!(result(&done), &json!({"working": null}));
+    assert_eq!(listening_of_s1(&place).unwrap().get("working"), None);
+
+    // 5. One the canvas refuses changes nothing, and the canvas describes the request and its limits.
+    assert_eq!(
+        code(&place.run_with_input(&["working", "--session", "s1"], b"")),
+        Code::BadArguments
+    );
+    let kinds = place.run(&["kinds", "limits"]);
+    assert_eq!(result(&kinds)["limits"]["working_bytes"], 160);
+    assert_eq!(result(&kinds)["limits"]["working_secs"], 3600);
+    let requests = place.run(&["kinds", "requests"]);
+    assert!(
+        result(&requests)["requests"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("working")),
+        "{:?}",
+        requests.answer()
+    );
+}
+
 /// Seconds since the Unix epoch, now.
 fn unix_now() -> f64 {
     std::time::SystemTime::now()

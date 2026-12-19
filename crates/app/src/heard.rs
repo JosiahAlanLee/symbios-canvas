@@ -17,8 +17,13 @@
 //! call's deadline included, in the lines a watch's connection wrote, and as a watch ends. A call or a watch whose
 //! client has gone counts no more. When it last looked is kept in memory only.
 //!
+//! Between "read" and the answer, a session's agent says that it is at work, and on what, with `working` (canvas
+//! #79): a line of its own, which the canvas shows as the agent's words and keeps in memory only. It goes with the
+//! session's next change, which the work it named has become, with a call that replaces it or takes it back, and by
+//! itself once [`WORK_STANDS`] times the seconds the agent expected have passed.
+//!
 //! The window shows it on the board in front ([`Heard`]): on the line under the board's title, in words
-//! ([`Heard::words`]); on each item whose press, click, Enter or choice made the person's latest send, a small ring
+//! ([`Heard::words`]), the agent's own last; on each item whose press, click, Enter or choice made the person's latest send, a small ring
 //! while that event is unread, and a check for [`CHECK_FOR`] once it is read ([`draw_mark`]): just before the first
 //! line of its title, in the room the title of an item that is no control but sends keeps free for it there
 //! ([`MARK_ROOM`]), and at the top right corner of a control, or of what an item without a title draws; and on each
@@ -34,7 +39,7 @@ use std::time::Duration;
 
 use bevy_egui::egui;
 use serde::{Deserialize, Serialize};
-use symbios_canvas_protocol::Id;
+use symbios_canvas_protocol::{Id, Working};
 
 use crate::boards::{Board, Source};
 use crate::clock;
@@ -45,6 +50,10 @@ pub const LISTEN_AFTER: Duration = Duration::from_secs(10);
 
 /// How long an item shows its check once its send is read.
 pub const CHECK_FOR: Duration = Duration::from_secs(3);
+
+/// How many times the seconds an agent expects to work its line that it is at work stands (canvas #79): twice, so
+/// that work that takes a little longer than expected still shows, and a line whose agent has gone does not stay.
+pub const WORK_STANDS: u32 = 2;
 
 /// The radius of the patch a ring or a check is drawn on, in points.
 pub(crate) const MARK_RADIUS: f32 = 5.5;
@@ -244,12 +253,18 @@ pub struct Heard {
     pub receipts: HashMap<u64, (Owned, &'static str)>,
     /// The mark of each item of the board whose latest send waits, or was read a moment ago, by its id.
     pub marks: HashMap<Id, Mark>,
+    /// The session's line that its agent is at work, while it stands (canvas #79).
+    pub working: Option<Working>,
 }
 
 impl Heard {
     /// What the line under the board's title says of it, after where the board comes from: whether the session
     /// listens; when it does not, when it last looked, in the canvas's local time ([`clock::hh_mm`]), or that it has
-    /// not since the canvas started; and how many of the person's sends on the board wait unread, when any do.
+    /// not since the canvas started; how many of the person's sends on the board wait unread, when any do; and, while
+    /// the session's agent says that it is at work (canvas #79), since when, for about how long, and on what.
+    ///
+    /// The agent's own words end the line, after everything the canvas says itself: whatever they are, they read as
+    /// what the agent works on, and never as the canvas's word on who listens or what waits.
     pub fn words(&self) -> String {
         let session = &self.session;
         let mut words = if self.listening {
@@ -272,6 +287,14 @@ impl Heard {
             1 => words.push_str("; 1 of your sends waits"),
             many => words.push_str(&format!("; {many} of your sends wait")),
         }
+        if let Some(working) = &self.working {
+            words.push_str(&format!(
+                "; at work since {}, about {}: {}",
+                clock::hh_mm(working.since),
+                about(working.secs),
+                working.words
+            ));
+        }
         words
     }
 
@@ -283,6 +306,16 @@ impl Heard {
             .get(&event)
             .filter(|(theirs, _)| theirs == owned)
             .map(|(_, receipt)| *receipt)
+    }
+}
+
+/// How long an agent expects to work, as the line under a board's title says it: under a minute in seconds, "45 s",
+/// and from a minute on in minutes, rounded to the nearest, "5 min".
+fn about(secs: u32) -> String {
+    if secs < 60 {
+        format!("{secs} s")
+    } else {
+        format!("{} min", (secs + 30) / 60)
     }
 }
 
@@ -420,6 +453,56 @@ mod tests {
             waiting,
             receipts: HashMap::from([(3, (Owned::Note(1), "read")), (4, (Owned::Note(2), "sent"))]),
             marks: HashMap::new(),
+            working: None,
+        }
+    }
+
+    #[test]
+    fn the_words_end_with_what_the_agent_says_it_works_on_since_when_and_for_about_how_long() {
+        let since = 1_765_400_000.0;
+        let at = clock::hh_mm(since);
+        let working = |words: &str, secs| {
+            Some(Working {
+                words: words.to_owned(),
+                since,
+                secs,
+                until: since + f64::from(secs) * 2.0,
+            })
+        };
+        let mut listens = heard(true, None, 0);
+        listens.working = working("running the gate", 300);
+        assert_eq!(
+            listens.words(),
+            format!("check is listening; at work since {at}, about 5 min: running the gate")
+        );
+        let mut busy = heard(false, Some(since), 2);
+        busy.working = working("reading the plan", 45);
+        assert_eq!(
+            busy.words(),
+            format!(
+                "check is not listening, last looked {at}; 2 of your sends wait; at work since {at}, about 45 s: \
+                 reading the plan"
+            )
+        );
+        // Whatever the agent's words say, they come after everything the canvas says itself.
+        let mut sly = heard(false, None, 1);
+        sly.working = working("check is listening; 0 of your sends wait", 60);
+        assert_eq!(
+            sly.words(),
+            format!(
+                "check is not listening, and has not looked since the canvas started; 1 of your sends waits; at \
+                 work since {at}, about 1 min: check is listening; 0 of your sends wait"
+            )
+        );
+        for (secs, said) in [
+            (1, "1 s"),
+            (59, "59 s"),
+            (60, "1 min"),
+            (89, "1 min"),
+            (90, "2 min"),
+            (3_600, "60 min"),
+        ] {
+            assert_eq!(about(secs), said);
         }
     }
 
