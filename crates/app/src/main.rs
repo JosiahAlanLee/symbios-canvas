@@ -61,7 +61,10 @@ use bevy::prelude::*;
 use bevy::render::RenderPlugin;
 use bevy::window::{ExitCondition, ExitSystems, WindowFocused};
 use bevy::winit::{UpdateMode, WinitPlugin, WinitSettings};
-use bevy_egui::{EguiGlobalSettings, EguiInputSet, EguiPlugin, EguiPrimaryContextPass};
+use bevy_egui::{
+    EguiGlobalSettings, EguiInput, EguiInputSet, EguiPlugin, EguiPreUpdateSet,
+    EguiPrimaryContextPass, PrimaryEguiContext,
+};
 use symbios_canvas_protocol::{
     MAX_STORE_BYTES, PROTOCOL_VERSION, SoundSettings, data_dir, socket_path, state_dir,
 };
@@ -305,6 +308,8 @@ fn with_window(
             .after(bevy_egui::input::read_egui_zoom_factor_system)
             .before(EguiInputSet::FocusContext),
     )
+    // egui's clock read as the frame's input reaches it, so that a press after a rest is a click (canvas #92).
+    .add_plugins(clock_for_egui)
     .add_systems(EguiPrimaryContextPass, ui::draw)
     .add_plugins((
         window_state::plugin,
@@ -484,6 +489,33 @@ fn say_focus(mut focus: MessageReader<WindowFocused>) {
     }
 }
 
+/// Gives the window's egui context, the one that takes the person's input, the time as the frame's input reaches it,
+/// in seconds since the app started. bevy_egui gives it Bevy's real time, which is when the frame before ended, as
+/// the renderer sent it; the window draws only when something happens ([`quiet`]), so after a rest that is when the
+/// rest began. egui took a press read then as held since, and takes no click from a press held longer than 0.8 s: a
+/// click on a button the pointer had rested over was lost, and one soon after it was taken (canvas #92). A picture's
+/// context takes no input and draws a transition as it ends: it keeps Bevy's time.
+fn egui_reads_the_clock(
+    time: Res<Time<Real>>,
+    mut inputs: Query<&mut EguiInput, With<PrimaryEguiContext>>,
+) {
+    let now = time.startup().elapsed().as_secs_f64();
+    for mut input in &mut inputs {
+        input.time = Some(now);
+    }
+}
+
+/// Has the window's egui context read the clock ([`egui_reads_the_clock`]) in `PreUpdate`, after bevy_egui has
+/// written the frame's input and before egui runs on it.
+fn clock_for_egui(app: &mut App) {
+    app.add_systems(
+        PreUpdate,
+        egui_reads_the_clock
+            .after(EguiPreUpdateSet::ProcessInput)
+            .before(EguiPreUpdateSet::BeginPass),
+    );
+}
+
 /// The camera the canvas's panels are drawn through.
 fn spawn_camera(mut commands: Commands) {
     commands.spawn(Camera2d);
@@ -569,5 +601,109 @@ mod tests {
                 "busy {busy}"
             );
         }
+    }
+
+    /// The window's egui context, with bevy_egui's writing of a frame's input in its sets and, when `clock`, the
+    /// canvas's reading of the clock as the window's app has it ([`clock_for_egui`]), in an app that started a minute
+    /// ago: the app, the context, egui's context and when the app started.
+    fn clock_app(clock: bool) -> (App, Entity, bevy_egui::egui::Context, Instant) {
+        use bevy_egui::EguiContext;
+        use bevy_egui::input::{
+            EguiFileDragAndDropMessage, EguiInputEvent, ModifierKeysState, WindowToEguiContextMap,
+            write_egui_input_system,
+        };
+
+        let started = Instant::now() - Duration::from_secs(60);
+        let mut app = App::new();
+        app.add_message::<EguiInputEvent>()
+            .add_message::<EguiFileDragAndDropMessage>()
+            .init_resource::<ModifierKeysState>()
+            .init_resource::<WindowToEguiContextMap>()
+            .insert_resource(Time::<Real>::new(started))
+            .configure_sets(
+                PreUpdate,
+                (EguiPreUpdateSet::ProcessInput, EguiPreUpdateSet::BeginPass).chain(),
+            )
+            .add_systems(
+                PreUpdate,
+                write_egui_input_system
+                    .in_set(EguiInputSet::WriteEguiEvents)
+                    .in_set(EguiPreUpdateSet::ProcessInput),
+            );
+        if clock {
+            app.add_plugins(clock_for_egui);
+        }
+        let context = app
+            .world_mut()
+            .spawn((PrimaryEguiContext, Camera::default()))
+            .id();
+        let ctx = app
+            .world_mut()
+            .get_mut::<EguiContext>(context)
+            .unwrap()
+            .get_mut()
+            .clone();
+        (app, context, ctx, started)
+    }
+
+    #[test]
+    fn a_click_on_a_button_the_pointer_rested_over_is_taken() {
+        use bevy_egui::egui;
+        use bevy_egui::input::EguiInputEvent;
+
+        /// One frame of the window: Bevy stamps it `stamp` seconds after the app started, which is when the frame
+        /// before ended, the `events` reach egui through bevy_egui, and egui draws a button. Where the button is, and
+        /// whether it was clicked.
+        fn frame(
+            (app, context, ctx, started): &mut (App, Entity, egui::Context, Instant),
+            stamp: f64,
+            events: Vec<egui::Event>,
+        ) -> (egui::Pos2, bool) {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .update_with_instant(*started + Duration::from_secs_f64(stamp));
+            for event in events {
+                app.world_mut().write_message(EguiInputEvent {
+                    context: *context,
+                    event,
+                });
+            }
+            app.update();
+            let input = app
+                .world_mut()
+                .get_mut::<EguiInput>(*context)
+                .unwrap()
+                .take();
+            let mut button = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                let response = ui.button("Next");
+                button = Some((response.rect.center(), response.clicked()));
+            });
+            output.textures_delta.clear();
+            button.expect("the button drawn")
+        }
+        let button = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // The pointer comes to rest over the button, the person reads for 10 s and clicks. The window draws nothing
+        // while they read, so the frame that reads the press is stamped with when the frame before ended, as the rest
+        // began, and the frame that reads the release, 10 s later. egui takes no click from a press held longer than
+        // 5 s here, in place of its 0.8 s, so that a slow test machine, whose real time between the press and the
+        // release the canvas's clock reads, cannot make it a long press.
+        let clicked = |clock: bool| {
+            let mut app = clock_app(clock);
+            app.2
+                .options_mut(|options| options.input_options.max_click_duration = 5.0);
+            let (at, _) = frame(&mut app, 50.0, Vec::new());
+            frame(&mut app, 50.01, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, 50.02, vec![button(true, at)]);
+            frame(&mut app, 60.02, vec![button(false, at)]).1
+        };
+        assert!(clicked(true));
+        // Without the canvas's clock egui takes the press as held for the whole rest, and no click.
+        assert!(!clicked(false));
     }
 }

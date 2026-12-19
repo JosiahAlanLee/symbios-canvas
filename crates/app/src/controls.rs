@@ -538,8 +538,8 @@ impl<'v> Controls<'v> {
     }
 
     /// The controls, which ease the properties the board's `transitions` name as they change, by the time `now`, the
-    /// pass's, in seconds of the system clock: egui's input time, which bevy_egui takes from Bevy's real time
-    /// ([`crate::shown`]).
+    /// pass's, in seconds of the system clock: egui's input time, which the window's app reads as the frame's input
+    /// reaches egui ([`crate::egui_reads_the_clock`], [`crate::shown`]).
     pub fn with_transitions(self, transitions: &'v [Transition], now: f64) -> Self {
         let mut eases = Eases::default();
         for transition in transitions {
