@@ -10,7 +10,9 @@
 //!    the collector cannot read, a revision that does not read or a file of a newer format, is left as it is.
 //! 2. **Names.** Every file under the boards' directory is read as bytes, and each content's name in it is noted
 //!    ([`names_in`]): revisions, the files beside them, and what was set aside for the person to look into; a file
-//!    longer than any the canvas writes is read a piece at a time, for its names alone, and a link is passed over. A
+//!    longer than any the canvas writes is read a piece at a time, for its names alone, and a link is passed over.
+//!    So is every file of the events' directory (canvas #81): a content the person handed over is kept as long as a
+//!    session's log keeps the event that names it, and a log set aside keeps what it names. A
 //!    file being written is passed over, as what it names was noted as used before it was written
 //!    ([`crate::persist::Disk::save`]), and so is a board being removed; a board's directory that moves as the pass
 //!    reads, as one set aside or removed does, keeps the pass from deleting any content. A revision of a board that
@@ -115,16 +117,29 @@ impl Times {
     }
 }
 
-/// Starts the collector's thread for the boards in `boards` and the contents of `store`, with `times`, writing what
-/// each pass did into `collecting`. It runs until the canvas ends.
-pub fn start(boards: &Path, store: Store, times: Times, collecting: Collecting) {
+/// Starts the collector's thread for the boards in `boards`, the sessions' logs in `events`, when the canvas keeps
+/// them on disk, and the contents of `store`, with `times`, writing what each pass did into `collecting`. It runs
+/// until the canvas ends.
+pub fn start(
+    boards: &Path,
+    events: Option<PathBuf>,
+    store: Store,
+    times: Times,
+    collecting: Collecting,
+) {
     let boards = boards.to_owned();
     let started = thread::Builder::new()
         .name("collector".into())
         .spawn(move || {
             thread::sleep(times.first);
             loop {
-                let done = pass(&boards, &store, times.grace, KEEP_AUTHORED);
+                let done = pass(
+                    &boards,
+                    events.as_deref(),
+                    &store,
+                    times.grace,
+                    KEEP_AUTHORED,
+                );
                 if done.held_up.is_empty() {
                     if done.revisions > 0 || done.contents > 0 {
                         info!(
@@ -155,7 +170,13 @@ pub fn start(boards: &Path, store: Store, times: Times, collecting: Collecting) 
 
 /// One pass over the boards in `boards` and the contents of `store`, keeping `keep` authored revisions a board and
 /// contents used within `grace` (see the module's documentation). What it did.
-pub fn pass(boards: &Path, store: &Store, grace: Duration, keep: usize) -> CollectorPass {
+pub fn pass(
+    boards: &Path,
+    events: Option<&Path>,
+    store: &Store,
+    grace: Duration,
+    keep: usize,
+) -> CollectorPass {
     let mut revisions = 0;
     for session_dir in ids_in(boards) {
         for board_dir in ids_in(&session_dir) {
@@ -172,6 +193,9 @@ pub fn pass(boards: &Path, store: &Store, grace: Duration, keep: usize) -> Colle
     let mut held_up = Vec::new();
     let mut moved = false;
     read_names(boards, (0, false), &mut named, &mut held_up, &mut moved);
+    if let Some(events) = events {
+        read_event_names(events, &mut named, &mut held_up);
+    }
     // What a model names beside it, its buffers and images, is kept as long as the model is.
     if held_up.is_empty() {
         held_up.extend(store.names_within(&mut named));
@@ -371,6 +395,38 @@ fn read_names(
     }
 }
 
+/// Adds to `named` every content's name the files of the events' directory `dir` show (canvas #81): each session's
+/// log, whose `handed` events name what the person handed over, a log being written anew, and one set aside. Each is
+/// read a piece at a time, for its names alone. A file that went as the directory was read is passed over, as a log
+/// written anew takes its place under its own name; any other that cannot be read is added to `held_up`, with why,
+/// as what it names is not known. A canvas without the directory keeps its events in memory, and what they name
+/// only for the store's grace.
+fn read_event_names(dir: &Path, named: &mut HashSet<String>, held_up: &mut Vec<String>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            held_up.push(format!("{}: it cannot be read: {error}", dir.display()));
+            return;
+        }
+    };
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) if entry.file_type().is_ok_and(|kind| kind.is_file()) => entry.path(),
+            Ok(_) => continue,
+            Err(error) => {
+                held_up.push(format!("{}: it cannot be read: {error}", dir.display()));
+                continue;
+            }
+        };
+        match File::open(&path).and_then(|file| names_in_reader(file, named)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => held_up.push(format!("{}: it cannot be read: {error}", path.display())),
+        }
+    }
+}
+
 /// The directories in `dir` whose names are ids: a session's in the boards' directory, a board's in a session's.
 fn ids_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -478,6 +534,41 @@ mod tests {
     }
 
     #[test]
+    fn a_content_a_sessions_log_names_is_kept_as_long_as_the_log_names_it() {
+        let dir = TestDir::new("collect-events");
+        let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
+        let [handed, aside, forgotten] =
+            [b"handed over".as_slice(), b"in a log set aside", b"gone"]
+                .map(|bytes| store.put(bytes).unwrap());
+        let boards = dir.join("boards");
+        fs::create_dir_all(&boards).unwrap();
+        let events = dir.join("events");
+        fs::create_dir_all(&events).unwrap();
+        let line = |hash: &ContentHash| {
+            format!(
+                r#"{{"seq":1,"time":1.0,"board":"plan","by":"person","what":{{"handed":{{"how":"paste","what":"text","size":11,"hash":"{hash}"}}}}}}"#
+            )
+        };
+        fs::write(events.join("s1.jsonl"), line(&handed)).unwrap();
+        fs::write(events.join(".unread-s2-1.jsonl"), line(&aside)).unwrap();
+
+        // What a log names is kept, a log set aside too, and what nothing names goes.
+        let done = pass(&boards, Some(&events), &store, Duration::ZERO, 0);
+        assert_eq!((done.contents, done.held_up.len()), (1, 0), "{done:?}");
+        assert!(store.has(&handed) && store.has(&aside) && !store.has(&forgotten));
+
+        // The log written anew without the event, as its oldest events go, lets the content go.
+        fs::write(events.join("s1.jsonl"), b"").unwrap();
+        let done = pass(&boards, Some(&events), &store, Duration::ZERO, 0);
+        assert_eq!(done.contents, 1, "{done:?}");
+        assert!(!store.has(&handed) && store.has(&aside));
+
+        // A directory that is not there holds nothing up: a canvas that keeps its events in memory has none.
+        let done = pass(&boards, Some(&dir.join("none")), &store, Duration::ZERO, 0);
+        assert_eq!((done.contents, done.held_up.len()), (1, 0), "{done:?}");
+    }
+
+    #[test]
     fn a_pass_deletes_the_contents_no_file_kept_names_once_the_revisions_past_keeping_are_gone() {
         let dir = TestDir::new("collect-pass");
         let store = Store::open(&dir.join("store"), MAX_STORE_BYTES).unwrap();
@@ -513,7 +604,7 @@ mod tests {
         fs::write(plan.join("writing-4.json"), format!("\"{written}\"")).unwrap();
         revision(&session.join(".removing-gone"), 1, false, &[&removed]);
 
-        let done = pass(&boards, &store, Duration::ZERO, 0);
+        let done = pass(&boards, None, &store, Duration::ZERO, 0);
 
         assert!(done.held_up.is_empty(), "{:?}", done.held_up);
         assert_eq!(done.revisions, 1);
@@ -599,7 +690,7 @@ mod tests {
             &[&gltf, &binary],
         );
 
-        let done = pass(&boards, &store, Duration::ZERO, 0);
+        let done = pass(&boards, None, &store, Duration::ZERO, 0);
 
         assert!(done.held_up.is_empty(), "{:?}", done.held_up);
         for kept in [&gltf, &binary, &bin, &png, &jpg] {
@@ -622,17 +713,17 @@ mod tests {
         revision(&plan, 1, false, &[]);
         fs::write(plan.join("2.json"), b"{\"items\": [").unwrap();
 
-        let cut = pass(&boards, &store, Duration::ZERO, 0);
+        let cut = pass(&boards, None, &store, Duration::ZERO, 0);
         fs::remove_file(plan.join("2.json")).unwrap();
         fs::write(
             plan.join("notes.json"),
             format!(r#"{{"format": {}}}"#, FORMAT + 1),
         )
         .unwrap();
-        let newer = pass(&boards, &store, Duration::ZERO, 0);
+        let newer = pass(&boards, None, &store, Duration::ZERO, 0);
         let kept = store.has(&nothing);
         fs::remove_file(plan.join("notes.json")).unwrap();
-        let read = pass(&boards, &store, Duration::ZERO, 0);
+        let read = pass(&boards, None, &store, Duration::ZERO, 0);
 
         assert_eq!((cut.contents, newer.contents), (0, 0));
         assert!(kept);

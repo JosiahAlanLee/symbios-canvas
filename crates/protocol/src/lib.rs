@@ -136,7 +136,7 @@ pub use clock::{
 pub use control::{Control, Shows, TransportControl, control_problems, synth_shows};
 pub use document::document_problems;
 pub use draw::{Drawing, Geometry, Shape, read_draw};
-pub use event::{By, Event, EventKind, Point};
+pub use event::{By, Event, EventKind, HandedHow, HandedWhat, Point};
 pub use expression::{Expression, Live, Operator, board_expression_problem, live_problems};
 pub use feed::{Feed, check_chat_line, check_say};
 pub use hash::{ContentHash, ContentHasher, HashError};
@@ -154,11 +154,12 @@ pub use patch::{Change, ItemSet, check_layouts_len};
 pub use place::{MAX_SOCKET_PATH_BYTES, data_dir, lock_holder, lock_path, socket_path, state_dir};
 pub use reply::{
     Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
-    BoardSound, BoardSummary, ChimeStatus, ClockRead, CollectorPass, ContentKept, ContentLacking,
-    ContentPartKept, Cut, EventPage, Front, HeldBack, ItemCut, ItemRemoved, ItemWritten,
-    LayoutWritten, Listening, LookTaken, Looked, NoteAdded, NoteList, NoteRemoved, Said, Seen,
-    SnapshotFrame, SnapshotSaved, SnapshotTaken, SoundDevice, SoundSettings, SoundStatus,
-    StateRead, StateWritten, Status, StoreStatus, Watching, WindowStatus, Working, WorkingSet,
+    BoardSound, BoardSummary, ChimeStatus, ClockRead, CollectorPass, ContentGot, ContentKept,
+    ContentLacking, ContentPartKept, ContentRead, Cut, EventPage, Front, HeldBack, ItemCut,
+    ItemRemoved, ItemWritten, LayoutWritten, Listening, LookTaken, Looked, NoteAdded, NoteList,
+    NoteRemoved, Said, Seen, SnapshotFrame, SnapshotSaved, SnapshotTaken, SoundDevice,
+    SoundSettings, SoundStatus, StateRead, StateWritten, Status, StoreStatus, Watching,
+    WindowStatus, Working, WorkingSet,
 };
 pub use request::{Call, Request, Size, check_working, read_call, search_words};
 pub use scene::{

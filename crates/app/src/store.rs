@@ -629,6 +629,35 @@ impl Store {
         Ok(bytes)
     }
 
+    /// Up to `most` bytes of the content named `hash`, from `offset` on, and the whole's length (canvas #81): what a
+    /// `content_get` answers, read without the rest, so that a long content is read back a part at a time in little
+    /// memory. The part is not checked against the content's name, as only the whole can be: the client that has the
+    /// whole checks it. An `offset` past the content's end is refused as [`io::ErrorKind::InvalidInput`]; what is no
+    /// file under its name is not found, as for [`Store::get`], and it is used now as there, so that the collector
+    /// keeps it while it is being read.
+    pub fn read_part(&self, hash: &str, offset: u64, most: usize) -> io::Result<(Vec<u8>, u64)> {
+        if !is_content_hash(hash) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("`{hash}` is not a content's name"),
+            ));
+        }
+        self.touch([hash]);
+        let mut file = open_kept(&self.0.dir.join(hash))?;
+        let size = file.metadata()?.len();
+        if offset > size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the content holds {size} bytes, and none at {offset}"),
+            ));
+        }
+        io::Seek::seek(&mut file, io::SeekFrom::Start(offset))?;
+        let mut bytes = Vec::new();
+        file.take(u64::try_from(most).unwrap_or(u64::MAX))
+            .read_to_end(&mut bytes)?;
+        Ok((bytes, size))
+    }
+
     /// The length of the store's file named `hash`, from what the disk says of it, without reading it: so that a
     /// content far longer than its kind may be is refused before it is read. What is no file under its name is not
     /// found, as for [`Store::get`], and it is used now as there.
@@ -1219,6 +1248,40 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_part_of_a_content_is_read_back_from_where_it_is_asked_with_the_wholes_length() {
+        let dir = TestDir::new("store-read-part");
+        let store = Store::open(&dir.join("store"), 1_000).unwrap();
+        let hash = store.put(b"the plan, read back").unwrap();
+        let hash = hash.as_str();
+
+        assert_eq!(
+            store.read_part(hash, 0, 8).unwrap(),
+            (b"the plan".to_vec(), 19)
+        );
+        assert_eq!(
+            store.read_part(hash, 10, 100).unwrap(),
+            (b"read back".to_vec(), 19)
+        );
+        // At its end there is nothing more, and past it nothing to read.
+        assert_eq!(store.read_part(hash, 19, 100).unwrap(), (Vec::new(), 19));
+        assert_eq!(
+            store.read_part(hash, 20, 100).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            store
+                .read_part(content_hash(b"never put").as_str(), 0, 8)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            store.read_part("../plan", 0, 8).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

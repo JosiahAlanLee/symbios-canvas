@@ -18,6 +18,9 @@ serde_json.workspace = true
 # Sound (M4, #30): the sound device, WAV and OGG; opened by the canvas itself when a sound first plays, not by
 # Bevy's audio plugin, which opens it at start.
 rodio = { version = "0.22", default-features = false, features = ["playback", "hound", "lewton"] }
+# What the person hands over with Ctrl+V (#81): the clipboard as a Wayland compositor gives it to a client of its
+# data-control protocol, read as bytes of one type, with a cap. winit 0.30 tells a Wayland window of no dropped file.
+wl-clipboard-rs = "0.9.5"
 # The Symbios family's content (M6), each behind its feature below.
 bevy_symbios_avatar = { workspace = true, optional = true }
 symbios-avatar = { workspace = true, optional = true }

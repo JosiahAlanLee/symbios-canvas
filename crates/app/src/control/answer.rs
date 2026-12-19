@@ -208,6 +208,7 @@ fn ends_work(request: &Request) -> bool {
         | Request::ContentPut { .. }
         | Request::ContentPart { .. }
         | Request::ContentHas { .. }
+        | Request::ContentGet { .. }
         | Request::Snapshot { .. }
         | Request::Events { .. }
         | Request::Watch { .. }
@@ -453,7 +454,10 @@ fn try_answer(world: &mut World, call: &Call, kept: Option<Kept>) -> Result<Answ
             chime(world, ChimeKind::Show, looked_at);
             Answer::done(shown)
         }
-        Request::ContentPut { .. } | Request::ContentPart { .. } | Request::ContentHas { .. } => {
+        Request::ContentPut { .. }
+        | Request::ContentPart { .. }
+        | Request::ContentHas { .. }
+        | Request::ContentGet { .. } => {
             return Err(Failure::new(
                 Code::Internal,
                 format!(
@@ -1281,6 +1285,10 @@ mod tests {
                 bytes: symbios_canvas_protocol::Bytes(b"n".to_vec()),
             },
             Request::ContentHas { hashes: vec![] },
+            Request::ContentGet {
+                hash: symbios_canvas_protocol::ContentHash::of(b"n"),
+                offset: None,
+            },
             Request::Snapshot {
                 board: id("plan"),
                 item: None,

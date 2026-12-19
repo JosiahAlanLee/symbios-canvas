@@ -94,7 +94,9 @@ given. A question and its answer take one call:
 up to 100 seconds, the most one call waits.
 `canvas state get plan` reads what a board's controls hold. The person may also restore a board's past revision,
 archive a board or delete one, which reach you as `restored`, `archived` and `removed` events
-([boards.md](boards.md), step 7).
+([boards.md](boards.md), step 7). And they hand you a text, a picture or files of their own with Ctrl+V on a board:
+a `handed` event names each by its hash, and `canvas content get <hash> --out <path>` reads it into a file
+([person.md](person.md), "What the person hands you").
 
 Once you have read what the person sent, their board says "read", and then nothing until you answer. When the
 answer takes more than a few seconds, say what you are at: `canvas working reading the three reports --secs 120`.
@@ -121,7 +123,7 @@ you gave, so say it again when the work takes longer or moves on, and say it aft
 | Page | Read it before |
 | --- | --- |
 | [boards.md](boards.md) | more than a first board: documents, patches, layouts, state, controls, events, snapshots, a before and after, and what the person keeps |
-| [person.md](person.md) | asking the person which one, notes, a question, a chat, and whose words count |
+| [person.md](person.md) | asking the person which one, notes, a question, a chat, what the person hands you, and whose words count |
 | [craft.md](craft.md) | composing a board: what helps a person see something |
 | [code.md](code.md) | showing code, diffs and words in colour |
 | [drawings.md](drawings.md) | drawing shapes and diagrams, and charts |

@@ -30,6 +30,7 @@ mod feeds;
 mod format;
 mod full;
 mod grown;
+mod handed;
 mod heard;
 mod items;
 mod markdown;
@@ -144,6 +145,7 @@ fn main() -> AppExit {
     if let Some(dir) = boards.collect_with(store.clone()) {
         collect::start(
             &dir,
+            events.as_ref().and_then(events::EventLog::dir),
             store.clone(),
             collect::Times::from_env(),
             collecting.clone(),
@@ -324,6 +326,12 @@ fn with_window(
     // counted and said.
     .add_systems(Last, (count_frames, say_frames).chain().after(ExitSystems));
     let waker = control::Waker::window(app);
+    // What the person hands over (canvas #81): a drop where the window system tells the window of one, and what a
+    // thread read of the clipboard or of the files, taken before the frame's input reaches egui, so that a text a
+    // field takes is typed into it in that frame.
+    app.insert_resource(handed::Handing::new(store.clone(), waker.clone()))
+        .add_systems(First, handed::take_done)
+        .add_systems(Update, handed::take_drops);
     let link = app.world_mut().resource_mut::<views::Views>().link(true);
     app.insert_resource(shown::Loader::start(store.clone(), waker.clone())?.with_views(link))
         .init_resource::<shown::Shown>();

@@ -502,7 +502,8 @@ recommendations, and answered its eight questions the same day:
    shapes it, and what a harness defers, caps or starts a turn on is checked when it is built.
 5. **An older build is never started on data a newer one wrote**, so the format number in the files is strict: a
    newer format is refused with its number, and a board with a file of one is held back as it is (#74).
-6. **The person may hand the agent content**, a dropped file, a paste or a sketch (#81), after M7.
+6. **The person may hand the agent content**, a dropped file, a paste or a sketch (#81), after M7: built on
+   2026-12-19 but for the sketch, see the decisions of that day.
 7. **The kit may take scripts** as commands: `canvas <name>` runs `canvas-<name>` (#80).
 8. **A "working" line** on the board says that the agent is at work (#79).
 
@@ -543,9 +544,59 @@ recommended answer, and note each choice"):
   the harness's own, `watch` and `guitar quiz` stay with the shell, and the rules are the shell's: the session is
   `CANVAS_SESSION`'s, and the commands read and write what the user may.
 
+## Owner decisions (2026-12-19)
+
+Content from the person (#81), each the answer recommended in the chat and agreed there:
+
+1. **The act is the consent.** What the person hands over on a board reaches the agent at once, without a question;
+   the board's document stays as it is; a line in the window says what was handed over, by name and size; the agent
+   hears a `handed` event that names the content by its hash.
+2. **Any file,** within the caps of what an agent may put, several at once, no folder. The canvas never opens or runs
+   one. The agent reads it back with `canvas content get <hash> --out <file>`.
+3. **A paste as well,** Ctrl+V on a board, a text or a picture, as the licence check of the gate passed.
+4. **The sketch waits,** an issue of its own, until a use needs it.
+5. **What is handed over stays** in the store while its event is in the session's log, and for good once a board
+   names it.
+
+Choices made while building it, Claude's, each told to the owner with the change:
+
+- **Ctrl+V is the main way.** Under Wayland the window system tells this build's window of no dropped file (winit
+  0.30), so Ctrl+V reads the files copied in a file manager too, and a drop goes the same way where the window hears
+  of one, under X11.
+- **The clipboard is read through the compositor's data-control protocol,** on a connection of its own, off the
+  frame, one type at a time and up to a cap (`wl-clipboard-rs`, which the lock file held already). So paste works
+  under KDE and the wlroots compositors, and not under X11 or a compositor without the protocol. A library that
+  decodes a picture and reads without a cap was passed over.
+- **One cap for a file, 256 MiB,** in place of 256 MiB for a picture, a sound or a model and 16 MiB for the rest: the
+  store keeps any bytes in parts up to that, and the canvas need not tell what a file is. A text and a picture of the
+  clipboard keep to 16 MiB.
+- **Only a paste names an item,** the one the pointer was over: during a drop the window is not told where the
+  pointer is.
+- **A field takes a text itself.** With the keyboard in a field, Ctrl+V types the clipboard's text into it, which the
+  canvas could not do before, and makes no event; what is no text is handed over even then. Copying and cutting out of
+  a field are not added.
+- **`what` is `text`, `image` or `file`,** not a MIME type: the canvas does not open a file to tell.
+- **`content_get` needs no session,** as the store is the canvas's: who has the socket reads every board already.
+  `canvas content get` without `--out` prints a short text, so that a pasted line costs one call.
+- **The collector reads the sessions' logs** as it reads the boards' files, so a content handed over is kept while an
+  event names it, with no list of its own to keep in step.
+- **After the critic:** `Ctrl+V` is the canvas's own key, which no board binds, as F5 and F6 are; one hand-over
+  holds at most 1 GiB of files, so that one press cannot fill the store, and at most four are read at once; a read
+  of the clipboard waits 20 seconds for its owner, on a thread of its own, as a pipe has no time limit; the line
+  says "Reading ..." while a hand-over is read and names the first three files of several; a text is typed only into
+  the field that had the keyboard at the press, and only a text field counts as one; an empty file is refused, and
+  a file that shrinks as it is read is kept as it stands or refused, never named without being kept. Left as they
+  are: a put in parts given up on an error keeps its room for the store's 600 seconds; an event that a failing disk
+  left in memory alone does not keep its content past the hour; `canvas content get` killed mid-read leaves its
+  `.part` file.
+
 ## Open decisions (the owner's)
 
-None open (2026-12-18).
+- **How long a content handed over stays** (#81, found by the critic on 2026-12-19). It stays while its event is in
+  its session's log, as decided, and a log that gets no further events keeps it for good: a person who hands over
+  many large files fills the store's 16 GiB, and every later put is refused until the store is cleared by hand.
+  One hand-over is capped at 1 GiB, which slows it and does not bound it. Recommended: a cap on what the contents
+  that only events name may hold together, 2 GiB, the oldest going first, as the collector runs.
 
 ## Not planned, noted
 

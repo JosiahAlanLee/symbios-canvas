@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Id, State};
+use crate::{ContentHash, Id, State};
 
 /// Something that happened on a board, numbered: what `events` answers.
 ///
@@ -91,8 +91,30 @@ impl From<[u32; 2]> for Point {
     }
 }
 
+/// How the person handed a content over, as a `handed` event says it in `how` (canvas #81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandedHow {
+    /// With Ctrl+V on the board: what the clipboard held.
+    Paste,
+    /// Dropped on the board from another window.
+    Drop,
+}
+
+/// What a content the person handed over is, as a `handed` event says it in `what` (canvas #81).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandedWhat {
+    /// A text, in UTF-8, as the clipboard gave it.
+    Text,
+    /// A picture, the PNG file the clipboard gave for it.
+    Image,
+    /// A file of the person's disk, its bytes as they are, with its `name`.
+    File,
+}
+
 /// What happened, by `kind`, with the kind's `payload`. The canvas of this build sends every kind: `press`, `send`,
-/// `note`, `rating`, `chat`, `restored`, `archived` and `removed`. A question the agent puts with `canvas ask` is a board like any other, and its answer
+/// `note`, `rating`, `chat`, `restored`, `archived`, `removed` and `handed`. A question the agent puts with `canvas ask` is a board like any other, and its answer
 /// a `send`; a line of the person's in a feed's field is a `chat`, of its own, never an answer.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
@@ -158,6 +180,31 @@ pub enum EventKind {
     /// Since 0.1.0 (canvas #33): the person deleted the board in the canvas's window, with every revision of it, its
     /// values, its notes and its feeds, as a `board_remove` does. A board of its id made anew starts empty.
     Removed {},
+    /// Since 0.1.0 (canvas #81): the person handed the agent a content on the board: pasted what the clipboard held,
+    /// with Ctrl+V while no field had the keyboard, or dropped a file on the board, where the window system tells
+    /// the canvas's window of a drop. The canvas kept it in its store as it came, without opening it, and
+    /// `content_get` reads it back by `hash`. Several files handed over at once are an event each, in their order.
+    /// Nothing of the board changes: neither its document nor its values. The store keeps the content while the
+    /// session's log keeps the event, and as long as a board names it, as an item may once the agent puts one that
+    /// does.
+    Handed {
+        /// How it came ([`HandedHow`]).
+        how: HandedHow,
+        /// What it is ([`HandedWhat`]).
+        what: HandedWhat,
+        /// A file's name, without its directory, as the person's disk has it, bytes that are no UTF-8 replaced; none
+        /// for a text and an image.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// The item the pointer was over, when it was over one that the window draws; none beside every item, and
+        /// when the window was not told where the pointer is, as for most drops.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        item: Option<Id>,
+        /// The content's length in bytes.
+        size: u64,
+        /// The content's hash, by which `content_get` reads it and an item may name it.
+        hash: ContentHash,
+    },
     /// A button was pressed: each press is one, as a button is how the person tells the agent something. Its
     /// count goes up in the board's state as well. A button whose item has `do` runs its actions in its place.
     Press {
@@ -308,6 +355,34 @@ mod tests {
                 },
                 "rating",
                 json!({ "helpful": true, "revision": 3 }),
+            ),
+            (
+                5,
+                EventKind::Handed {
+                    how: HandedHow::Paste,
+                    what: HandedWhat::Image,
+                    name: None,
+                    item: None,
+                    size: 48_211,
+                    hash: crate::ContentHash::of(b"a screenshot"),
+                },
+                "handed",
+                json!({ "how": "paste", "what": "image", "size": 48_211,
+                        "hash": crate::ContentHash::of(b"a screenshot") }),
+            ),
+            (
+                6,
+                EventKind::Handed {
+                    how: HandedHow::Drop,
+                    what: HandedWhat::File,
+                    name: Some("riff.ogg".into()),
+                    item: Some(item("song")),
+                    size: 3,
+                    hash: crate::ContentHash::of(b"ogg"),
+                },
+                "handed",
+                json!({ "how": "drop", "what": "file", "name": "riff.ogg", "item": "song", "size": 3,
+                        "hash": crate::ContentHash::of(b"ogg") }),
             ),
             (
                 4,

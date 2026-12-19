@@ -962,6 +962,11 @@ pub const EGUI_ZOOM_KEYS: [&str; 4] = ["Plus", "Equals", "Minus", "Num0"];
 /// kept from before binds one still, and the binding never runs.
 pub const CANVAS_KEYS: [&str; 2] = ["F5", "F6"];
 
+/// The key that, with Ctrl, hands the agent what the clipboard holds (canvas #81): `Ctrl+V` is the canvas's own,
+/// which a board cannot bind ([`read_key`]), and a binding of it kept from before never runs. `V` alone is a board's
+/// to bind.
+pub const CANVAS_PASTE_KEY: &str = "V";
+
 /// The names of [`KEY_NAMES`] a board may bind a key by, as `describe` lists them in `key_names`: all but the
 /// canvas's own ([`CANVAS_KEYS`]).
 pub fn bindable_key_names() -> impl Iterator<Item = &'static str> {
@@ -995,7 +1000,7 @@ pub fn key_binding(ctrl: bool, shift: bool, name: &str) -> String {
 /// The key a document binds as `written`: whether it holds Ctrl, whether it holds Shift, and the key's name; or the
 /// failure that says why egui names no such key, or why a board cannot bind it: `Shift+` before a character, which
 /// is part of the character ([`CHARACTER_KEYS`]), a key egui takes for itself ([`EGUI_ZOOM_KEYS`]), and a key the
-/// canvas takes for itself ([`CANVAS_KEYS`]).
+/// canvas takes for itself ([`CANVAS_KEYS`], and Ctrl with [`CANVAS_PASTE_KEY`]).
 pub fn read_key(written: &str) -> Result<(bool, bool, &'static str), Failure> {
     let (ctrl, rest) = match written.strip_prefix("Ctrl+") {
         Some(rest) => (true, rest),
@@ -1015,6 +1020,14 @@ pub fn read_key(written: &str) -> Result<(bool, bool, &'static str), Failure> {
                  and F6 opens and closes the panel of notes"
             ),
             "bind another key; F5 and F6 stay the canvas's, with or without Ctrl or Shift",
+        )),
+        Some(known) if ctrl && *known == CANVAS_PASTE_KEY => Err(Failure::new(
+            Code::BadDocument,
+            format!(
+                "the canvas takes `{written}` for itself: with it the person hands the agent what the clipboard \
+                 holds"
+            ),
+            "bind another key; V alone is free",
         )),
         Some(&"Tab") => Err(Failure::new(
             Code::BadDocument,
@@ -1724,6 +1737,7 @@ mod tests {
         assert_eq!(read_key("Ctrl+Plus").ok(), None);
         assert_eq!(read_key("Plus").unwrap(), (false, false, "Plus"));
         assert_eq!(read_key("Num0").unwrap(), (false, false, "Num0"));
+        assert_eq!(read_key("V").unwrap(), (false, false, "V"));
         for (refused, says) in [
             (
                 "Shift+Questionmark",
@@ -1745,6 +1759,8 @@ mod tests {
             ("Ctrl+F5", "F5 and F6 stay the canvas's"),
             ("Shift+F6", "the canvas takes F6"),
             ("Ctrl+Shift+F6", "opens and closes the panel of notes"),
+            ("Ctrl+V", "the canvas takes `Ctrl+V` for itself"),
+            ("Ctrl+Shift+V", "V alone is free"),
         ] {
             let failure = read_key(refused).unwrap_err();
             assert_eq!(failure.code, Code::BadDocument, "{refused}");

@@ -66,8 +66,9 @@ use bevy::log::warn;
 use bevy::prelude::{AppExit, MessageReader, Res, ResMut, Resource};
 use serde::{Deserialize, Serialize};
 use symbios_canvas_protocol::{
-    Answer, Code, Event, EventKind, EventPage, Failure, Id, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES,
-    MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_WATCHES, Point, State, Watching, Working,
+    Answer, Code, ContentHash, Event, EventKind, EventPage, Failure, HandedHow, HandedWhat, Id,
+    MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE, MAX_EVENTS_PAGE_BYTES, MAX_WATCHES,
+    Point, State, Watching, Working,
 };
 
 use crate::boards::Source;
@@ -209,6 +210,21 @@ impl Record {
                 },
                 Happened::Archived {} => EventKind::Archived {},
                 Happened::Removed {} => EventKind::Removed {},
+                Happened::Handed {
+                    how,
+                    what,
+                    name,
+                    item,
+                    size,
+                    hash,
+                } => EventKind::Handed {
+                    how: *how,
+                    what: *what,
+                    name: name.clone(),
+                    item: item.clone(),
+                    size: *size,
+                    hash: hash.clone(),
+                },
             },
         }
     }
@@ -326,12 +342,30 @@ pub enum Happened {
     Archived {},
     /// The board was deleted (canvas #33).
     Removed {},
+    /// A content was handed over on the board, and kept in the store (canvas #81).
+    Handed {
+        /// How it came.
+        how: HandedHow,
+        /// What it is.
+        what: HandedWhat,
+        /// A file's name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// The item the pointer was over.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<Id>,
+        /// The content's length in bytes.
+        size: u64,
+        /// The content's hash: its name in the store, which the collector reads here ([`crate::collect`]).
+        hash: ContentHash,
+    },
 }
 
 impl Happened {
     /// The item whose press, click, Enter or choice made it, for an item to show its mark ([`crate::heard`]): a
     /// press's button, and a `send`'s item; none for a `send` of a key or a `when`, and for every other kind, which
-    /// shows elsewhere.
+    /// shows elsewhere: a content handed over with the pointer over an item is the board's, as the window's line of
+    /// it says.
     fn sent_from(&self) -> Option<&Id> {
         match self {
             Self::Press { item, .. } => Some(item),
@@ -341,7 +375,8 @@ impl Happened {
             | Self::Chat { .. }
             | Self::Restored { .. }
             | Self::Archived {}
-            | Self::Removed {} => None,
+            | Self::Removed {}
+            | Self::Handed { .. } => None,
         }
     }
 
@@ -418,6 +453,12 @@ pub struct Listening {
 }
 
 impl EventLog {
+    /// The events' directory, for the collector to read what the logs name (canvas #81); none for a log kept in
+    /// memory only.
+    pub fn dir(&self) -> Option<PathBuf> {
+        self.dir.clone()
+    }
+
     /// [`EventLog::open_checked`] with no check of the directory, for tests.
     #[cfg(test)]
     pub fn open(dir: PathBuf, wait: Duration) -> Result<Self, String> {

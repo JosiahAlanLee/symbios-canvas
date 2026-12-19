@@ -63,7 +63,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use bevy_egui::egui;
-use symbios_canvas_protocol::action::{CANVAS_KEYS, key_binding};
+use symbios_canvas_protocol::action::{CANVAS_KEYS, CANVAS_PASTE_KEY, key_binding};
 use symbios_canvas_protocol::clock::ClockNow;
 use symbios_canvas_protocol::control::{
     Button, Choice, ChoiceStyle, Field, Number, Slider, Toggle, TransportControl, shown,
@@ -1680,7 +1680,8 @@ impl<'v> Controls<'v> {
     /// field, the Enter that sends from it, a key a focused button or slider takes, or the Escape that closes the menu,
     /// runs nothing more. A key held down runs its actions once, not again as it repeats. The canvas's own keys, F5 and F6,
     /// run no binding, which a board kept from before them may hold ([`CANVAS_KEYS`]); nor does Escape in the full
-    /// view, which the canvas takes to leave it.
+    /// view, which the canvas takes to leave it, nor Ctrl+V, with which the person hands the agent what the
+    /// clipboard holds (canvas #81, [`CANVAS_PASTE_KEY`]).
     pub fn press_keys(&mut self, ctx: &egui::Context) {
         let Some(keys) = self.keys.filter(|keys| self.live && !keys.is_empty()) else {
             return;
@@ -1699,7 +1700,8 @@ impl<'v> Controls<'v> {
                     } if !modifiers.alt => {
                         let name = format!("{key:?}");
                         let canvas = CANVAS_KEYS.contains(&name.as_str())
-                            || (self.full && *key == egui::Key::Escape);
+                            || (self.full && *key == egui::Key::Escape)
+                            || (modifiers.ctrl && name == CANVAS_PASTE_KEY);
                         (!canvas).then(|| key_binding(modifiers.ctrl, modifiers.shift, &name))
                     }
                     _ => None,

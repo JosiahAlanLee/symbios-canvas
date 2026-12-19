@@ -1,19 +1,19 @@
 //! The commands: what each one runs, and what it prints.
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use symbios_canvas_protocol::{
-    Answer, By, Bytes, Call, Code, Content, ContentHash, ContentKept, ContentLacking,
-    ContentPartKept, Failure, Id, Item, Kind, Listening, LookTaken, MAX_CONTENT_BYTES,
-    MAX_EVENTS_PAGE, MAX_MOMENTS, MAX_NOTE_BYTES, MAX_SAY_BYTES, MAX_SMALL_LINE_BYTES,
-    MAX_WAIT_SECS, Moment, NotePlace, PROTOCOL_VERSION, Problem, Request, Size, SnapshotSaved,
-    SnapshotTaken, Span, State, StateRead, StateType, StateValue, Transport, check_label,
-    check_moments, check_note, check_say, socket_path,
+    Answer, By, Bytes, Call, Code, Content, ContentGot, ContentHash, ContentHasher, ContentKept,
+    ContentLacking, ContentPartKept, ContentRead, Failure, Id, Item, Kind, Listening, LookTaken,
+    MAX_CONTENT_BYTES, MAX_EVENTS_PAGE, MAX_MOMENTS, MAX_NOTE_BYTES, MAX_SAY_BYTES,
+    MAX_SMALL_LINE_BYTES, MAX_STATE_TEXT_BYTES, MAX_WAIT_SECS, Moment, NotePlace, PROTOCOL_VERSION,
+    Problem, Request, Size, SnapshotSaved, SnapshotTaken, Span, State, StateRead, StateType,
+    StateValue, Transport, check_label, check_moments, check_note, check_say, socket_path,
 };
 
 use crate::Env;
@@ -141,6 +141,7 @@ enum OnState {
 enum OnContent {
     Put,
     Has,
+    Get,
 }
 
 /// What an item command does with an item on one of the session's boards.
@@ -177,7 +178,7 @@ pub(crate) const SESSION: &str = "session";
 pub(crate) const SNAPSHOT: &str = "snapshot";
 
 /// The commands this build has, in the order `canvas help` lists them.
-static COMMANDS: [Command; 47] = [
+static COMMANDS: [Command; 48] = [
     Command {
         takes: Takes {
             name: "help",
@@ -679,6 +680,25 @@ static COMMANDS: [Command; 47] = [
                put before items name them",
         example: "canvas content has 4a7d1ed414474e40c3b2a19f0e5d6c7b",
         runs: Runs::Content(OnContent::Has),
+    },
+    Command {
+        takes: Takes {
+            name: "content get",
+            usage: "canvas content get <hash> [--out <path>]",
+            arguments: &["<hash>"],
+            values: &["out"],
+            flags: &[],
+            repeats: &[],
+        },
+        does: "read a content of the canvas's store back by its hash: what the person handed over, which a \
+               `handed` event names, or any other content of the store. With --out it is written to that file, \
+               whole and checked against its hash, a file there already replaced, and the file's absolute path and \
+               the content's size are printed: the bytes never pass through the agent's context. Without --out a \
+               text of at most 65,536 bytes is printed as `text`; anything else asks for --out. A content of any \
+               size is read, in parts of 16 MiB. The store keeps what the person handed over while the session's \
+               log keeps the event, and as long as a board names it",
+        example: "canvas content get 4a7d1ed414474e40c3b2a19f0e5d6c7b --out handed/photo.png",
+        runs: Runs::Content(OnContent::Get),
     },
     Command {
         takes: Takes {
@@ -2067,9 +2087,11 @@ fn source<'a>(takes: &Takes, words: &'a Words) -> Result<Source<'a>, Failure> {
 
 /// A content command, for the canvas's store, which is no session's: `content put` keeps a content read and checked
 /// as its kind, as `item put` reads it, a glTF's files beside it first, those the store lacks (canvas #22), in parts
-/// past what one call carries ([`put_content`], canvas #60), and `content has` asks which hashes the store lacks.
+/// past what one call carries ([`put_content`], canvas #60), `content has` asks which hashes the store lacks, and
+/// `content get` reads a content back ([`get_content`], canvas #81).
 fn in_store(on: OnContent, takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
     let request = match on {
+        OnContent::Get => return get_content(takes, words, env),
         OnContent::Put => {
             let kind = words.value("kind").ok_or_else(|| {
                 refused(
@@ -2134,6 +2156,177 @@ fn in_store(on: OnContent, takes: &Takes, words: &Words, env: &Env) -> Result<Re
     };
     let socket = socket_path(|name| env.var(name))?;
     ask(&socket, &Call::new(None, request))
+}
+
+/// `canvas content get` (canvas #81): the content of the canvas's store that the hash names, read back part by part
+/// (`content_get`), each part asked for where the last ended, and checked whole against the hash, as the canvas reads
+/// a part without the rest. With `--out` it goes to that file, checked before any call ([`writable`]): written beside
+/// it as the parts come, and moved into its place once it is whole and matches, so that the file is never seen half
+/// written or spoiled. Without `--out` a text of at most [`MAX_STATE_TEXT_BYTES`] bytes is printed in the answer;
+/// a longer content, and one that is no UTF-8, are refused with a hint at `--out`. Prints a [`ContentGot`]; an answer
+/// of the canvas that refuses a part is printed as it came. A canvas from before `content_get` is told as older
+/// ([`ask()`]).
+fn get_content(takes: &Takes, words: &Words, env: &Env) -> Result<Reply, Failure> {
+    let word = words.argument(0);
+    let hash = word.parse::<ContentHash>().map_err(|error| {
+        let mut failure = Failure::from(error);
+        failure.message = format!("`{word}` is not a hash: {}", failure.message);
+        failure
+    })?;
+    let out = words
+        .value("out")
+        .map(|out| writable(out, "the content"))
+        .transpose()?;
+    let socket = socket_path(|name| env.var(name))?;
+    let beside = out.as_ref().map(|path| {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        path.with_file_name(format!(".{name}.{}.part", std::process::id()))
+    });
+    let read = read_content(takes, &socket, &hash, beside.as_deref());
+    let got = match (read, &out, &beside) {
+        (Ok(Ok((size, _))), Some(out), Some(beside)) => fs::rename(beside, out)
+            .map(|()| ContentGot {
+                hash,
+                size,
+                path: Some(out.to_string_lossy().into_owned()),
+                text: None,
+            })
+            .map_err(|error| {
+                Failure::new(
+                    Code::Io,
+                    format!("could not write the content to {}: {error}", out.display()),
+                    "check that the directory can be written to, then ask again",
+                )
+            }),
+        (Ok(Ok((size, text))), ..) => String::from_utf8(text)
+            .map(|text| ContentGot {
+                hash,
+                size,
+                path: None,
+                text: Some(text),
+            })
+            .map_err(|_| {
+                refused(
+                    takes,
+                    "the content is no text in UTF-8, which alone is printed: name a file to write it to with \
+                     --out <path>"
+                        .to_owned(),
+                )
+            }),
+        // The canvas's own refusal of a part, as it came.
+        (Ok(Err(reply)), ..) => {
+            clear_away(beside.as_deref());
+            return Ok(reply);
+        }
+        (Err(failure), ..) => Err(failure),
+    };
+    let got = got.inspect_err(|_| clear_away(beside.as_deref()))?;
+    let whole = Answer::done(got);
+    let line = serde_json::to_string(&whole).map_err(|error| {
+        Failure::new(
+            Code::Internal,
+            format!("the answer of a content read back could not be written: {error}"),
+            "this is a bug in the command line: report it with the command",
+        )
+    })?;
+    Ok(Reply {
+        line,
+        answer: whole,
+    })
+}
+
+/// Removes the file a content was being written to beside its place, when there is one.
+fn clear_away(beside: Option<&Path>) {
+    if let Some(beside) = beside {
+        // INTENTIONAL: the file beside may never have been made; then there is nothing to clear away.
+        let _ = fs::remove_file(beside);
+    }
+}
+
+/// Reads the content `hash` from the canvas on `socket`, part by part: into the file `beside`, or without one into
+/// memory, for a text of at most [`MAX_STATE_TEXT_BYTES`] bytes. Answers the content's size, and the bytes read into
+/// memory; or the canvas's answer that refused a part. The whole is checked against `hash`: a content that does not
+/// match its name is [`Code::BadContent`], and an answer that does not go on where the last ended is
+/// [`Code::Internal`].
+fn read_content(
+    takes: &Takes,
+    socket: &Path,
+    hash: &ContentHash,
+    beside: Option<&Path>,
+) -> Result<Result<(u64, Vec<u8>), Reply>, Failure> {
+    let unwritten = |error: io::Error| {
+        Failure::new(
+            Code::Io,
+            format!("could not write the content beside the file --out names: {error}"),
+            "check that the directory can be written to and that the disk has room, then ask again",
+        )
+    };
+    let mut file = beside.map(File::create).transpose().map_err(unwritten)?;
+    let mut hasher = ContentHasher::new();
+    let mut text = Vec::new();
+    let mut at = 0_u64;
+    loop {
+        let part = Request::ContentGet {
+            hash: hash.clone(),
+            offset: (at > 0).then_some(at),
+        };
+        let reply = ask(socket, &Call::new(None, part))?;
+        let Answer::Done(result) = &reply.answer else {
+            return Ok(Err(reply));
+        };
+        let read = serde_json::from_value::<ContentRead>(result.clone())
+            .ok()
+            .filter(|read| {
+                let ends = at.checked_add(u64::try_from(read.bytes.len()).unwrap_or(u64::MAX));
+                read.hash == *hash
+                    && read.offset == at
+                    && ends.is_some_and(|ends| ends <= read.size)
+                    && (!read.bytes.is_empty() || at == read.size)
+            })
+            .ok_or_else(|| {
+                Failure::new(
+                    Code::Internal,
+                    format!("the canvas's answer to a read of `{hash}` from {at} is not the content's next part"),
+                    "this is a bug in the canvas or in this command line: report it with the command",
+                )
+            })?;
+        hasher.update(read.bytes.as_slice());
+        match &mut file {
+            Some(file) => file.write_all(read.bytes.as_slice()).map_err(unwritten)?,
+            None if read.size > MAX_STATE_TEXT_BYTES as u64 => {
+                return Err(refused(
+                    takes,
+                    format!(
+                        "the content holds {} bytes, and a text of at most {MAX_STATE_TEXT_BYTES} is printed: name \
+                         a file to write it to with --out <path>",
+                        read.size
+                    ),
+                ));
+            }
+            None => text.extend_from_slice(read.bytes.as_slice()),
+        }
+        at += u64::try_from(read.bytes.len()).unwrap_or(u64::MAX);
+        if at == read.size {
+            break;
+        }
+    }
+    if hasher.finish() != *hash {
+        return Err(Failure::new(
+            Code::BadContent,
+            format!(
+                "what the canvas's store holds as `{hash}` does not match its name: the disk spoiled it"
+            ),
+            "a content the agent put is mended by putting it again; one the person handed over, by their handing \
+             it over again",
+        ));
+    }
+    if let Some(file) = &file {
+        file.sync_all().map_err(unwritten)?;
+    }
+    Ok(Ok((at, text)))
 }
 
 /// `canvas snapshot`: the picture the canvas takes of one of the session's boards, or of one item of it, for the
@@ -3600,6 +3793,7 @@ mod tests {
                     "clock",
                     "content put",
                     "content has",
+                    "content get",
                     "snapshot",
                     "look",
                     "export",
@@ -7221,6 +7415,229 @@ mod tests {
         assert!(
             names.iter().all(|name| !name.ends_with(".part")),
             "{names:?}"
+        );
+    }
+
+    /// A canvas that answers `connections` calls of `content_get` for the content `served` under the name `named`,
+    /// 16 bytes a part, and gives the calls it was sent.
+    fn serving(
+        socket: &Path,
+        connections: usize,
+        named: &ContentHash,
+        served: &[u8],
+    ) -> std::thread::JoinHandle<Vec<Value>> {
+        let (named, served) = (named.clone(), served.to_vec());
+        canvas_by_command(socket, connections, move |call| {
+            let request = &call["request"];
+            assert_eq!(request["command"], "content_get", "{call}");
+            assert_eq!(request["hash"], json!(named), "{call}");
+            assert!(call.get("session").is_none(), "{call}");
+            let offset = request.get("offset").and_then(Value::as_u64).unwrap_or(0);
+            let from = usize::try_from(offset).unwrap();
+            let part = &served[from..served.len().min(from + 16)];
+            serde_json::to_string(&Answer::done(ContentRead {
+                hash: named.clone(),
+                size: served.len() as u64,
+                offset,
+                bytes: Bytes(part.to_vec()),
+            }))
+            .unwrap()
+        })
+    }
+
+    /// The files in `dir` but the socket, by their names.
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| !name.ends_with(".sock"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn content_get_reads_a_content_part_by_part_checks_it_and_writes_it_to_the_file_out_names() {
+        let dir = TestDir::new("content-get");
+        let socket = dir.join("c.sock");
+        let bytes: Vec<u8> = (0..40_u8).collect();
+        let hash = ContentHash::of(&bytes);
+        let canvas = serving(&socket, 3, &hash, &bytes);
+        let env = Env::new([("CANVAS_SOCKET", socket.clone().into_os_string())], None);
+        let out = dir.join("photo.png");
+        fs::write(&out, b"an older file").unwrap();
+
+        let output = run(
+            &args(&[
+                "content",
+                "get",
+                hash.as_str(),
+                "--out",
+                out.to_str().unwrap(),
+            ]),
+            &env,
+        );
+
+        let calls = canvas.join().unwrap();
+        assert_eq!(
+            output.answer(),
+            &Answer::done(ContentGot {
+                hash,
+                size: 40,
+                path: Some(out.to_string_lossy().into_owned()),
+                text: None,
+            })
+        );
+        assert_eq!(fs::read(&out).unwrap(), bytes);
+        // Each part is asked for where the last ended, and the first without an offset.
+        let offsets: Vec<Option<u64>> = calls
+            .iter()
+            .map(|call| call["request"].get("offset").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(offsets, [None, Some(16), Some(32)]);
+        assert_eq!(files_in(&dir), ["photo.png"]);
+    }
+
+    #[test]
+    fn content_get_without_out_prints_a_short_text_and_asks_for_a_file_for_anything_else() {
+        let dir = TestDir::new("content-get-text");
+        let asked = |name: &str, hash: &ContentHash, served: &[u8], connections: usize| {
+            let socket = dir.join(name);
+            let canvas = serving(&socket, connections, hash, served);
+            let env = Env::new([("CANVAS_SOCKET", socket.into_os_string())], None);
+            let output = run(&args(&["content", "get", hash.as_str()]), &env);
+            canvas.join().unwrap();
+            output
+        };
+
+        let words = "Less shine, pl\u{e9}ase.";
+        let hash = ContentHash::of(words.as_bytes());
+        let printed = asked("a.sock", &hash, words.as_bytes(), 2);
+        assert_eq!(
+            printed.answer(),
+            &Answer::done(ContentGot {
+                hash,
+                size: words.len() as u64,
+                path: None,
+                text: Some(words.to_owned()),
+            })
+        );
+
+        // A picture is no text.
+        let picture = [0x89, b'P', b'N', b'G', 0xff, 0xfe];
+        let binary = asked("b.sock", &ContentHash::of(&picture), &picture, 1);
+        let refusal = failure(&binary);
+        assert_eq!(refusal.code, Code::BadArguments);
+        assert!(
+            refusal.message.contains("no text in UTF-8")
+                && refusal.message.contains("--out <path>"),
+            "{}",
+            refusal.message
+        );
+
+        // A long text is refused at its first part, which says how long it is.
+        let long = vec![b'a'; MAX_STATE_TEXT_BYTES + 1];
+        let hash = ContentHash::of(&long);
+        let socket = dir.join("c.sock");
+        let (named, size) = (hash.clone(), long.len() as u64);
+        let canvas = canvas_by_command(&socket, 1, move |_| {
+            serde_json::to_string(&Answer::done(ContentRead {
+                hash: named.clone(),
+                size,
+                offset: 0,
+                bytes: Bytes(vec![b'a'; 16]),
+            }))
+            .unwrap()
+        });
+        let env = Env::new([("CANVAS_SOCKET", socket.into_os_string())], None);
+        let output = run(&args(&["content", "get", hash.as_str()]), &env);
+        canvas.join().unwrap();
+        let refusal = failure(&output);
+        assert_eq!(refusal.code, Code::BadArguments);
+        assert!(
+            refusal.message.contains("holds 65537 bytes")
+                && refusal.message.contains("--out <path>"),
+            "{}",
+            refusal.message
+        );
+        assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
+    }
+
+    #[test]
+    fn content_get_leaves_no_file_for_a_content_that_does_not_match_its_hash_or_that_the_canvas_refuses()
+     {
+        let dir = TestDir::new("content-get-refused");
+        let out = dir.join("photo.png");
+        let line = |hash: &ContentHash| {
+            args(&[
+                "content",
+                "get",
+                hash.as_str(),
+                "--out",
+                out.to_str().unwrap(),
+            ])
+        };
+
+        // The store's copy was spoiled: its bytes are not those its name is the hash of.
+        let hash = ContentHash::of(b"the picture as it was put");
+        let socket = dir.join("a.sock");
+        let canvas = serving(&socket, 1, &hash, b"spoiled");
+        let env = Env::new([("CANVAS_SOCKET", socket.into_os_string())], None);
+        let spoiled = run(&line(&hash), &env);
+        canvas.join().unwrap();
+        let refusal = failure(&spoiled);
+        assert_eq!(refusal.code, Code::BadContent);
+        assert!(
+            refusal.message.contains("does not match its name"),
+            "{}",
+            refusal.message
+        );
+        assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
+
+        // The canvas's own refusal is printed as it came.
+        let refused = json!({"ok": false, "error": {"code": "no_such_content",
+            "message": "the canvas's store holds no content", "hint": "read it while the log keeps the event",
+            "of_a_newer_canvas": true}})
+        .to_string();
+        let socket = dir.join("b.sock");
+        let canvas = stand_in(&socket, &refused);
+        let env = Env::new([("CANVAS_SOCKET", socket.into_os_string())], None);
+        let output = run(&line(&hash), &env);
+        canvas.join().unwrap();
+        assert_eq!(output.line().unwrap(), refused);
+        assert!(!output.is_ok());
+        assert!(files_in(&dir).is_empty(), "{:?}", files_in(&dir));
+
+        // A word that is no hash, and a file no directory holds, are refused before any call: no canvas runs here.
+        let env = Env::new(
+            [("CANVAS_SOCKET", dir.join("none.sock").into_os_string())],
+            None,
+        );
+        let no_hash = run(&args(&["content", "get", "photo.png"]), &env);
+        assert!(
+            failure(&no_hash)
+                .message
+                .contains("`photo.png` is not a hash"),
+            "{}",
+            failure(&no_hash).message
+        );
+        let nowhere = run(
+            &args(&[
+                "content",
+                "get",
+                hash.as_str(),
+                "--out",
+                "/nowhere/at/all/x.png",
+            ]),
+            &env,
+        );
+        assert_eq!(failure(&nowhere).code, Code::Io);
+        assert!(
+            failure(&nowhere)
+                .message
+                .contains("cannot write the content"),
+            "{}",
+            failure(&nowhere).message
         );
     }
 

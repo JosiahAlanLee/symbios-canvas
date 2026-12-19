@@ -23,6 +23,7 @@ use crate::curation::{self, ArchiveAfter, BandAsk, Curation, TabAsk};
 use crate::events::EventLog;
 use crate::feeds::{self, Feeds};
 use crate::full::{self, CanvasKeys};
+use crate::handed::{self, Handing};
 use crate::heard::Heard;
 use crate::notes::{self, Note, Panel};
 use crate::persist::Saved;
@@ -33,6 +34,9 @@ use crate::tabs::{Tab, Tabs};
 /// Draws the tabs, the board in front and the panel of its notes, and takes the person's pick of a tab, what the
 /// person does through the board's controls and what the person asks of the panel, in the same frame, after the page
 /// is drawn ([`window`]). The tab in front counts as seen while the person is in the window.
+///
+/// Ctrl+V hands the agent of the board in front what the clipboard holds (canvas #81, [`crate::handed`]), with the
+/// item the pointer is over; and the line of the last hand-over shows at the window's foot while it stays.
 ///
 /// Since egui 0.36 a panel is shown inside a `Ui`, so the canvas draws into one root `Ui` over the whole viewport,
 /// as bevy_egui's own side-panel example does.
@@ -45,7 +49,8 @@ pub fn draw(
     (mut shown, loader): (ResMut<Shown>, Res<Loader>),
     windows: Query<&Window, With<PrimaryWindow>>,
     (mut styled, mut panel, mut curation): (Local<bool>, Local<Panel>, Local<Curation>),
-    mut archive_after: ResMut<ArchiveAfter>,
+    // What the person set of archiving, and what they hand the agent.
+    (mut archive_after, mut handing): (ResMut<ArchiveAfter>, ResMut<Handing>),
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -61,6 +66,13 @@ pub fn draw(
     if in_window && tabs.front_tab().is_some_and(Tab::is_marked) {
         tabs.look();
     }
+    // A paste is the person's while no menu is open and no spot is being picked, as a board's key is; a field that
+    // has the keyboard as the pass begins takes the clipboard's text itself, and a button or a slider that has it
+    // takes none (canvas #81).
+    let pasted = handed::pasted(ctx) && !panel.picking() && !egui::Popup::is_any_open(ctx);
+    let field = ctx
+        .memory(|memory| memory.focused())
+        .filter(|_| ctx.text_edit_focused());
     window(
         ctx,
         &mut tabs,
@@ -68,6 +80,22 @@ pub fn draw(
         (&mut shown, &loader),
         (&mut panel, &mut curation, &mut archive_after),
     );
+    // Taken in every pass that noted one, so that none is left for a later paste.
+    let over = handed::over(ctx);
+    if pasted {
+        match tabs
+            .front_tab()
+            .filter(|tab| boards.find(&tab.session, &tab.board).is_some())
+        {
+            Some(tab) => handing.paste(&tab.session, &tab.board, over, field),
+            None => handing.refuse("no board is in front to hand it to"),
+        }
+        // The line shows in the next frame.
+        ctx.request_repaint();
+    }
+    if let Some(words) = handing.notice(Instant::now()) {
+        handed::show(ctx, words);
+    }
 }
 
 /// One pass of the window in `ctx`: the tabs, in a pulldown per session ([`session_menu`]), with the toggle of the
@@ -349,6 +377,10 @@ fn window(
                 None => page(ui, &shows, shown, loader, &mut controls),
             }
             let drawn = controls.finish();
+            // The item the pointer is over as the person pastes, which the hand-over names (canvas #81).
+            if handed::pasted(ui.ctx()) {
+                handed::note_over(ui.ctx(), &drawn.items);
+            }
             // A 3D view drawn before another one's turn of the values both name turns with it in this frame.
             if let Some(link) = loader.views() {
                 crate::views::follow(link, &drawn.changed);
@@ -5076,7 +5108,8 @@ mod tests {
                     "Escape": [{"step": "outs"}],
                     "F5": [{"step": "canvas"}],
                     "Ctrl+F5": [{"step": "canvas"}],
-                    "F6": [{"step": "canvas"}]
+                    "F6": [{"step": "canvas"}],
+                    "Ctrl+V": [{"step": "canvas"}]
                 }
             }),
         )
@@ -5264,6 +5297,14 @@ mod tests {
         windowed.window_frame(pixels, tap(egui::Key::Escape));
         windowed.window_frame(pixels, tap(egui::Key::F6));
         windowed.window_frame(pixels, tap(egui::Key::F6));
+        // Nor does Ctrl+V, with which the person hands the agent what the clipboard holds (canvas #81).
+        windowed.window_frame(
+            pixels,
+            vec![
+                key(egui::Key::V, true, egui::Modifiers::CTRL, false),
+                key(egui::Key::V, false, egui::Modifiers::CTRL, false),
+            ],
+        );
         assert_eq!(windowed.value("canvas"), StateValue::Number(0.0));
         assert_eq!(windowed.value("outs"), StateValue::Number(1.0));
         assert!(

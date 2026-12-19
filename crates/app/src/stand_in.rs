@@ -618,6 +618,22 @@ impl Pass<'_> {
                 )?;
                 self.canvas_key(world, named, keyboard_free);
             }
+            Step::Hand {
+                hash,
+                what,
+                name,
+                on,
+            } => {
+                let store = world.resource::<crate::store::Store>().clone();
+                crate::handed::hand(
+                    (self.session, self.board),
+                    (hash, *what, name.as_deref()),
+                    on.as_ref(),
+                    &store,
+                    &mut world.resource_mut::<EventLog>(),
+                )
+                .map_err(|failure| at_step(index, failure))?;
+            }
             Step::AllowSound => {
                 let spot = self.allow_now(page, index)?;
                 self.draw(world, page, vec![egui::Event::PointerMoved(spot)])?;
@@ -1326,9 +1342,11 @@ pub fn answer(
             // A click reaches a control, or an item with a `do`, or a scene a node of which has one (canvas #56), which
             // runs as it is clicked; a drag only a control.
             let reaches = match step {
-                Step::Scroll { .. } | Step::Note { .. } | Step::Link { .. } | Step::Chat { .. } => {
-                    true
-                }
+                Step::Scroll { .. }
+                | Step::Note { .. }
+                | Step::Link { .. }
+                | Step::Chat { .. }
+                | Step::Hand { .. } => true,
                 Step::Click { .. } => {
                     matches!(
                         held.content,
@@ -1459,6 +1477,7 @@ pub fn answer(
                 | Step::Type { .. }
                 | Step::Key { .. }
                 | Step::Rate { .. }
+                | Step::Hand { .. }
                 | Step::AllowSound => {}
             }
         }

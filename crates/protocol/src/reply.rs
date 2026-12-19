@@ -614,6 +614,41 @@ pub struct ContentLacking {
     pub lacking: Vec<ContentHash>,
 }
 
+/// What `content_get` answers (canvas #81): bytes of a content of the store, from `offset` on, and how long the whole
+/// is. The canvas reads the part alone and does not check it against the content's hash: a client that has the whole
+/// does, so that a copy the disk spoiled is never taken for the content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentRead {
+    /// The content's hash, as the request named it.
+    pub hash: ContentHash,
+    /// The whole content's length in bytes.
+    pub size: u64,
+    /// Where in the content `bytes` start, as the request said, or 0.
+    pub offset: u64,
+    /// The content's bytes from `offset` on: all that follow, or the first
+    /// [`MAX_CONTENT_BYTES`](crate::MAX_CONTENT_BYTES) of them. The content goes on where they end, until `offset`
+    /// and their count make `size`.
+    pub bytes: Bytes,
+}
+
+/// What the command line prints for `content get` (canvas #81), in place of the canvas's [`ContentRead`]s: it reads
+/// the content part by part, checks the whole against its hash, and writes it to the file `--out` names, so that an
+/// agent's context never carries a file's bytes; without `--out` it prints a short text as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentGot {
+    /// The content's hash.
+    pub hash: ContentHash,
+    /// Its length in bytes.
+    pub size: u64,
+    /// The file it was written to, as an absolute path; with `--out`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The content itself, a text in UTF-8 of at most [`MAX_STATE_TEXT_BYTES`](crate::MAX_STATE_TEXT_BYTES) bytes;
+    /// without `--out`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 /// What `snapshot` answers: the picture itself, which the command line writes where the agent asked. The canvas
 /// keeps no copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -36,8 +36,8 @@ use symbios_canvas_protocol::track::{
 };
 use symbios_canvas_protocol::{
     Answer, Board, BoardApplied, BoardCreated, BoardList, BoardPatched, BoardRemoved, BoardShown,
-    By, ClockRead, Code, Content, ContentKept, ContentLacking, ContentPartKept, Event, EventKind,
-    EventPage, Id, ItemRemoved, ItemWritten, LayoutWritten, LookTaken, MAX_ACTION_NAMES,
+    By, ClockRead, Code, Content, ContentKept, ContentLacking, ContentPartKept, ContentRead, Event,
+    EventKind, EventPage, Id, ItemRemoved, ItemWritten, LayoutWritten, LookTaken, MAX_ACTION_NAMES,
     MAX_ACTIONS, MAX_ANSWER_SECS, MAX_BOARD_EXPRESSION_NODES, MAX_BOARD_ITEMS, MAX_BOARD_MARKS,
     MAX_CHAT_LINE_BYTES, MAX_CLOCKS, MAX_CODE_LINES, MAX_CONTENT_BYTES, MAX_CUES, MAX_CUES_A_FRAME,
     MAX_DRAW_POINTS, MAX_DRAW_SHAPES, MAX_EVENTS_KEPT, MAX_EVENTS_KEPT_BYTES, MAX_EVENTS_PAGE,
@@ -132,6 +132,7 @@ fn check_result(command: &str, result: &Value) {
         "content_put" => fits::<ContentKept>(result),
         "content_part" => fits::<ContentPartKept>(result),
         "content_has" => fits::<ContentLacking>(result),
+        "content_get" => fits::<ContentRead>(result),
         "snapshot" => fits::<SnapshotTaken>(result),
         "stand_in" => fits::<StateRead>(result),
         "watch" => fits::<Watching>(result),
@@ -340,6 +341,17 @@ fn rebuild_event(event: &Value) -> Event {
         },
         Some("archived") => EventKind::Archived {},
         Some("removed") => EventKind::Removed {},
+        Some("handed") => EventKind::Handed {
+            how: serde_json::from_value(payload["how"].clone())
+                .unwrap_or_else(|error| panic!("{event}: {error}")),
+            what: serde_json::from_value(payload["what"].clone())
+                .unwrap_or_else(|error| panic!("{event}: {error}")),
+            name: payload.get("name").map(text),
+            item: payload.get("item").map(id),
+            size: whole(&payload["size"]),
+            hash: serde_json::from_value(payload["hash"].clone())
+                .unwrap_or_else(|error| panic!("{event}: {error}")),
+        },
         _ => panic!("an event of no kind the crate has: {event}"),
     };
     let by = By::ALL
@@ -457,6 +469,14 @@ fn event_kinds() -> Vec<String> {
         },
         EventKind::Archived {},
         EventKind::Removed {},
+        EventKind::Handed {
+            how: symbios_canvas_protocol::HandedHow::Paste,
+            what: symbios_canvas_protocol::HandedWhat::Text,
+            name: None,
+            item: None,
+            size: 1,
+            hash: symbios_canvas_protocol::ContentHash::of(b"a"),
+        },
     ];
     for kind in &every {
         // No wildcard: a kind added to the crate stops this compiling until the list above has it.
@@ -468,7 +488,8 @@ fn event_kinds() -> Vec<String> {
             | EventKind::Send { .. }
             | EventKind::Restored { .. }
             | EventKind::Archived {}
-            | EventKind::Removed {} => {}
+            | EventKind::Removed {}
+            | EventKind::Handed { .. } => {}
         }
     }
     every

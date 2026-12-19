@@ -907,7 +907,13 @@ pub(crate) mod tests {
                 bytes: vec![1, 2, 3].into(),
             },
         );
-        let content_has = Call::new(None, Request::ContentHas { hashes: vec![hash] });
+        let content_has = Call::new(
+            None,
+            Request::ContentHas {
+                hashes: vec![hash.clone()],
+            },
+        );
+        let content_get = Call::new(None, Request::ContentGet { hash, offset: None });
 
         assert_eq!(
             missing(&named, &before),
@@ -925,8 +931,18 @@ pub(crate) mod tests {
             missing(&content_has, &before),
             ["the request `content_has`"]
         );
+        assert_eq!(
+            missing(&content_get, &before),
+            ["the request `content_get`"]
+        );
         let own = describe::description();
-        for call in [&named, &content_put, &content_part, &content_has] {
+        for call in [
+            &named,
+            &content_put,
+            &content_part,
+            &content_has,
+            &content_get,
+        ] {
             assert!(missing(call, &own).is_empty(), "{call:?}");
         }
         assert_eq!(
@@ -935,6 +951,7 @@ pub(crate) mod tests {
                 "the request `content_put`",
                 "the request `content_part`",
                 "the request `content_has`",
+                "the request `content_get`",
                 "the field `hash` of the kind `text`",
                 "the field `hash` of the kind `markdown`",
                 "the field `hash` of the kind `image`",

@@ -622,10 +622,11 @@ pub fn layout_fields() -> Vec<FieldInfo> {
 }
 
 /// The keys of a step of a `stand_in`, which only a canvas started for tests takes: `click`, `drag`, `type`, `key`,
-/// `scroll`, `note`, `rate`, `chat` and `allow`, of which a step has exactly one, and what each takes beside it, such as a
-/// `click`'s `link`.
+/// `scroll`, `note`, `rate`, `chat`, `allow` and `hand`, of which a step has exactly one, and what each takes beside
+/// it, such as a `click`'s `link`.
 pub fn step_fields() -> Vec<FieldInfo> {
-    let one = "a step has exactly one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate`, `chat` and `allow`";
+    let one = "a step has exactly one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate`, `chat`, `allow` \
+               and `hand`";
     vec![
         field(
             "click",
@@ -744,7 +745,8 @@ pub fn step_fields() -> Vec<FieldInfo> {
             false,
             "with `note`: the item the note is on, and with `at`, an image, the one whose pixel it is at, once its \
              picture is there, or, since 0.1.0, a 3D view, the one at whose point of its scene the ray through the \
-             spot hits it is, with the node round it, once the view is ready to pick; on the board when not given",
+             spot hits it is, with the node round it, once the view is ready to pick; on the board when not given. \
+             With `hand`: the item the pointer is over, which the event names; beside every item when not given",
         ),
         field(
             "rate",
@@ -783,6 +785,31 @@ pub fn step_fields() -> Vec<FieldInfo> {
                 "`sound`: a press of the board's \"Allow sound here\", the button under its title that shows once a \
                  sound was refused on it, as the person presses it, which allows sound on the board until the canvas \
                  ends; {one}"
+            ),
+        ),
+        field(
+            "hand",
+            "hash",
+            false,
+            format!(
+                "a content handed over as the person hands one over, by `stand_in`: the hash of one the store \
+                 holds already, as a `content_put` kept it, which is a `handed` event as the person's is, a text \
+                 and an image as a `paste` and a file as a `drop`; a content the store lacks is refused; {one}"
+            ),
+        ),
+        field(
+            "what",
+            "string",
+            false,
+            "with `hand`, which needs it: what the content is handed over as, `text`, `image` or `file`",
+        ),
+        field(
+            "name",
+            "string",
+            false,
+            format!(
+                "with `hand` of a `file`, which needs it: the file's name, without a directory, from 1 to {} bytes",
+                crate::Step::MOST_NAME
             ),
         ),
     ]
@@ -1633,6 +1660,46 @@ pub fn event_kinds() -> Vec<EventInfo> {
                 .to_owned(),
             since: FIRST.to_owned(),
             payload: Vec::new(),
+        },
+        EventInfo {
+            kind: "handed".to_owned(),
+            means: "the person handed the agent a content on the board: pasted what the clipboard held, with \
+                    Ctrl+V while no field had the keyboard, or dropped a file on the board. The canvas kept it in \
+                    its store as it came, without opening it, and `content_get` reads it back by `hash`; several \
+                    files at once are an event each. Nothing of the board changes. The store keeps the content \
+                    while the session's log keeps the event, and as long as a board names it"
+                .to_owned(),
+            since: FIRST.to_owned(),
+            payload: vec![
+                field("how", "string", true, "how it came: `paste` or `drop`"),
+                field(
+                    "what",
+                    "string",
+                    true,
+                    "what it is: `text`, in UTF-8; `image`, a PNG file; or `file`, a file of the person's disk as \
+                     it is, with its `name`",
+                ),
+                field(
+                    "name",
+                    "string",
+                    false,
+                    "a file's name, without its directory; none for a text and an image",
+                ),
+                field(
+                    "item",
+                    "id",
+                    false,
+                    "the item the pointer was over; none beside every item, and when the window was not told \
+                     where the pointer is, as for most drops",
+                ),
+                field("size", "number", true, "the content's length in bytes"),
+                field(
+                    "hash",
+                    "hash",
+                    true,
+                    "the content's hash, by which `content_get` reads it and an item may name it",
+                ),
+            ],
         },
     ]
 }
@@ -3618,6 +3685,7 @@ mod tests {
             json!({"rate": "not_helpful"}),
             json!({"chat": "chat", "text": "Yes, go ahead."}),
             json!({"allow": "sound"}),
+            json!({"hand": crate::ContentHash::of(b"ogg"), "what": "file", "name": "riff.ogg", "on": "song"}),
         ];
         for field in &fields {
             let sample = samples
@@ -3649,14 +3717,14 @@ mod tests {
         );
         for field in &fields {
             if [
-                "click", "drag", "type", "key", "scroll", "note", "rate", "chat", "allow",
+                "click", "drag", "type", "key", "scroll", "note", "rate", "chat", "allow", "hand",
             ]
             .contains(&field.name.as_str())
             {
                 assert!(
                     field
                         .means
-                        .ends_with("`scroll`, `note`, `rate`, `chat` and `allow`"),
+                        .ends_with("`scroll`, `note`, `rate`, `chat`, `allow` and `hand`"),
                     "`{}` names every step: {}",
                     field.name,
                     field.means
@@ -4077,6 +4145,14 @@ mod tests {
             },
             EventKind::Archived {},
             EventKind::Removed {},
+            EventKind::Handed {
+                how: crate::HandedHow::Drop,
+                what: crate::HandedWhat::File,
+                name: Some("riff.ogg".into()),
+                item: Some(item.clone()),
+                size: 3,
+                hash: crate::ContentHash::of(b"ogg"),
+            },
             EventKind::Press {
                 item: item.clone(),
                 label: "Play".into(),
@@ -4112,6 +4188,7 @@ mod tests {
                 | EventKind::Restored { .. }
                 | EventKind::Archived {}
                 | EventKind::Removed {}
+                | EventKind::Handed { .. }
                 | EventKind::Press { .. }
                 | EventKind::Send { .. } => {}
             }
@@ -4173,7 +4250,8 @@ mod tests {
                 .map(|info| info.kind.as_str())
                 .collect::<Vec<_>>(),
             [
-                "press", "send", "note", "rating", "chat", "restored", "archived", "removed"
+                "press", "send", "note", "rating", "chat", "restored", "archived", "removed",
+                "handed"
             ]
         );
         // This build sends every kind, and a question's answer is a `send`: no list has a kind `answer` any more.

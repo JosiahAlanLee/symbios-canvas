@@ -1,10 +1,10 @@
 //! The socket's threads: one accepts connections, and each connection gets a thread of its own, which reads its
 //! call, hands it to the app, and writes the answer back. A slow client never holds up another, and none holds up a
-//! frame. A call about the store alone, `content_put`, `content_part` and `content_has`, the thread answers itself, and so it
-//! answers an `events` call that waited for an event in vain, with the empty page the app left it, at the call's
-//! deadline: the app keeps no timer of its own for it. While such a call waits, a second thread blocks on reading the
-//! socket, to notice the client's end closing, mark the call, and wake the app, which drops it in that frame
-//! ([`notice_left`]).
+//! frame. A call about the store alone, `content_put`, `content_part`, `content_has` and `content_get`, the thread
+//! answers itself, and so it answers an `events` call that waited for an event in vain, with the empty page the app
+//! left it, at the call's deadline: the app keeps no timer of its own for it. While such a call waits, a second
+//! thread blocks on reading the socket, to notice the client's end closing, mark the call, and wake the app, which
+//! drops it in that frame ([`notice_left`]).
 //!
 //! Once the thread has written the answer to an `events` call, it tells the app what it wrote, and wakes it: the
 //! events of the page are given to the session's agent only then ([`Paging`], canvas #46). A page the thread never
@@ -26,9 +26,9 @@ use std::{process, thread};
 
 use bevy::log::warn;
 use symbios_canvas_protocol::{
-    Answer, Call, Change, Code, ContentKept, ContentLacking, ContentPartKept, Failure, HeldContent,
-    Id, ItemCut, MAX_CONTENT_BYTES, MAX_LINE_BYTES, MAX_WAIT_SECS, MAX_WATCH_QUEUE, Request,
-    read_call, read_line,
+    Answer, Call, Change, Code, ContentHash, ContentKept, ContentLacking, ContentPartKept,
+    ContentRead, Failure, HeldContent, Id, ItemCut, MAX_CONTENT_BYTES, MAX_LINE_BYTES,
+    MAX_WAIT_SECS, MAX_WATCH_QUEUE, Request, read_call, read_line,
 };
 
 use super::{
@@ -433,7 +433,42 @@ fn answer_here(call: &Call, store: &Store) -> Option<Answer> {
         Request::ContentHas { hashes } => Some(Answer::done(ContentLacking {
             lacking: store.lacking(hashes),
         })),
+        Request::ContentGet { hash, offset } => {
+            Some(read_content(store, hash, offset.unwrap_or(0)))
+        }
         _ => None,
+    }
+}
+
+/// A part of the store's content `hash` from `offset` on, at most [`MAX_CONTENT_BYTES`] of it, as a `content_get`
+/// answers it (canvas #81): what the person handed over, or any other content of the store.
+fn read_content(store: &Store, hash: &ContentHash, offset: u64) -> Answer {
+    match store.read_part(hash.as_str(), offset, MAX_CONTENT_BYTES) {
+        Ok((bytes, size)) => Answer::done(ContentRead {
+            hash: hash.clone(),
+            size,
+            offset,
+            bytes: bytes.into(),
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Failure::new(
+            Code::NoSuchContent,
+            format!("the canvas's store holds no content {hash}"),
+            "a content is kept while a board or an event of a session's log names it, and for an hour after it \
+             was put or used: read what a `handed` event names while the log keeps the event",
+        )
+        .into(),
+        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Failure::new(
+            Code::BadRequest,
+            format!("the content {hash} is not read from {offset}: {error}"),
+            "ask from 0, and then from where the bytes of each answer end, until they reach `size`",
+        )
+        .into(),
+        Err(error) => Failure::new(
+            Code::Io,
+            format!("the canvas could not read the content {hash} from its store: {error}"),
+            "the canvas's log may say more",
+        )
+        .into(),
     }
 }
 
@@ -1302,6 +1337,34 @@ mod tests {
         );
         assert_eq!(last, kept(size));
         assert_eq!(after, Answer::done(ContentLacking { lacking: vec![] }));
+
+        // And read back as it was put (canvas #81): a part of 16 MiB from its start, and the rest from there.
+        let get = |hash: &symbios_canvas_protocol::ContentHash, offset: Option<u64>| {
+            call(
+                &path,
+                &line(Request::ContentGet {
+                    hash: hash.clone(),
+                    offset,
+                }),
+            )
+        };
+        let read = |answer: Answer| -> ContentRead {
+            let Answer::Done(result) = answer else {
+                panic!("{answer:?}")
+            };
+            serde_json::from_value(result).unwrap()
+        };
+        let start = read(get(&hash, None));
+        let rest = read(get(&hash, Some(MAX_CONTENT_BYTES as u64)));
+        let end = read(get(&hash, Some(size)));
+        assert_eq!((start.size, start.offset), (size, 0));
+        assert!(start.bytes.as_slice() == &whole[..MAX_CONTENT_BYTES]);
+        assert_eq!((rest.size, rest.offset), (size, MAX_CONTENT_BYTES as u64));
+        assert!(rest.bytes.as_slice() == &whole[MAX_CONTENT_BYTES..]);
+        assert_eq!((end.size, end.bytes.len()), (size, 0));
+        assert_eq!(code(&get(&hash, Some(size + 1))), Code::BadRequest);
+        let never = symbios_canvas_protocol::ContentHash::of(b"never put");
+        assert_eq!(code(&get(&never, None)), Code::NoSuchContent);
         assert!(inbox.try_recv().is_err(), "the parts never reached the app");
     }
 

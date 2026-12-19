@@ -12137,6 +12137,113 @@ fn a_deck_exports_each_page_whole_and_a_pdf_and_an_animation_a_frame_for_each_st
 }
 
 #[test]
+fn a_picture_handed_over_on_a_board_is_an_event_that_names_it_and_the_agent_reads_it_back() {
+    // The collector passes a second after the start and every second, with a second of grace (canvas #81).
+    let place = Place::new("handed");
+    let mut vars = place.vars();
+    vars.push(("CANVAS_COLLECT_SECS", "1".into()));
+    let started = run(&["start".to_owned()], &Env::new(vars, None));
+    place.watch(pid(result(&started)));
+    let document = place.dir.join("review.json");
+    fs::write(
+        &document,
+        json!({"title": "Review", "items": [
+            {"id": "notes", "content": {"kind": "text", "text": "Hand me the picture."}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "review",
+        "--file",
+        document.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert!(applied.is_ok(), "{:?}", applied.answer());
+    let picture = png(4, 3);
+    let words = "Less shine, please.";
+    let hash = put_content(&place, picture.clone());
+    let said = put_content(&place, words.as_bytes().to_vec());
+    let nothing = put_content(&place, b"named by nothing".to_vec());
+
+    // The stand-in hands over, in the person's place, what the store holds: no request makes the canvas read a file.
+    stand_in(
+        &place,
+        "review",
+        json!([
+            {"hand": hash, "what": "image", "on": "notes"},
+            {"hand": hash, "what": "file", "name": "photo.png"},
+            {"hand": said, "what": "text"}
+        ]),
+    );
+    let never = ContentHash::of(b"never put");
+    let lacking = stand_in_fails(&place, "review", json!([{"hand": never, "what": "text"}]));
+    let nowhere = stand_in_fails(
+        &place,
+        "review",
+        json!([{"hand": hash, "what": "image", "on": "nowhere"}]),
+    );
+    let page = place.run(&["events", "--since", "0", "--session", "s1"]);
+
+    assert_eq!(lacking.code, Code::NoSuchContent);
+    assert!(lacking.message.starts_with("input[0]: "), "{lacking:?}");
+    assert_eq!(nowhere.code, Code::NoSuchItem);
+    let events = result(&page)["events"].as_array().unwrap().clone();
+    assert_eq!(events.len(), 3, "{events:?}");
+    for event in &events {
+        assert_eq!(
+            (&event["by"], &event["kind"], &event["board"]),
+            (&json!("stand_in"), &json!("handed"), &json!("review"))
+        );
+    }
+    let size = picture.len();
+    assert_eq!(
+        events[0]["payload"],
+        json!({"how": "paste", "what": "image", "item": "notes", "size": size, "hash": hash})
+    );
+    assert_eq!(
+        events[1]["payload"],
+        json!({"how": "drop", "what": "file", "name": "photo.png", "size": size, "hash": hash})
+    );
+    assert_eq!(
+        events[2]["payload"],
+        json!({"how": "paste", "what": "text", "size": words.len(), "hash": said})
+    );
+
+    // The log's events keep what they name from the collector, which deletes what nothing names.
+    let until = Instant::now() + Duration::from_secs(20);
+    while place.store().join(&nothing).exists() {
+        assert!(Instant::now() < until, "the collector is done in time");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(place.store().join(&hash).exists() && place.store().join(&said).exists());
+
+    // The agent reads the picture back into a file, and the text in the answer.
+    let out = place.dir.join("handed.png");
+    let got = place.run(&["content", "get", &hash, "--out", out.to_str().unwrap()]);
+    assert_eq!(
+        result(&got),
+        &json!({"hash": hash, "size": size, "path": out.to_str().unwrap()})
+    );
+    assert_eq!(fs::read(&out).unwrap(), picture);
+    let read = place.run(&["content", "get", &said]);
+    assert_eq!(
+        result(&read),
+        &json!({"hash": said, "size": words.len(), "text": words})
+    );
+    assert_eq!(
+        code(&place.run(&["content", "get", &nothing])),
+        Code::NoSuchContent
+    );
+    // Nothing of the board changed.
+    let board = place.run(&["board", "get", "review", "--session", "s1"]);
+    assert_eq!(result(&board)["revision"], 1);
+}
+
+#[test]
 fn the_collector_trims_old_revisions_and_deletes_what_nothing_names_unless_a_file_it_cannot_read_holds_it_up()
  {
     // A pass a second after the start and every second, with a second of grace (canvas #33).

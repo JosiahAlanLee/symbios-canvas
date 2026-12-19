@@ -1,14 +1,15 @@
 //! The stand-in: input that a canvas started for tests takes in place of the person's, so that a test presses, drags
 //! and types through a board's controls, clicks a styled text's links, scrolls its scrolling regions, writes notes,
-//! rates the board, sends lines in a feed's field and allows sound on the board, as the person would (`stand_in`).
+//! rates the board, sends lines in a feed's field, allows sound on the board and hands a content over, as the person
+//! would (`stand_in`).
 //! A canvas with a window refuses it, as the person's input is the person's.
 
 use serde::{Deserialize, Serialize};
 
-use crate::Id;
+use crate::{ContentHash, HandedWhat, Id};
 
 /// One step of the stand-in's input, as `stand_in` carries it: an object of one key that names it, `click`, `drag`,
-/// `type`, `key`, `scroll`, `note`, `rate`, `chat` or `allow`, with what that step takes beside it; a `click` with
+/// `type`, `key`, `scroll`, `note`, `rate`, `chat`, `allow` or `hand`, with what that step takes beside it; a `click` with
 /// `link` clicks a link of a styled text. A spot of a control is two fractions of its width and height, from its top left corner,
 /// each from 0 to 1; of an image with a `do`, of the image as it is drawn, without its title and caption, so that a
 /// click aims at a pixel, which the `send` it records carries. A note's spot is one of an image as it is drawn too,
@@ -28,6 +29,7 @@ use crate::Id;
 /// {"rate": "helpful"}
 /// {"chat": "chat", "text": "Yes, go ahead."}
 /// {"allow": "sound"}
+/// {"hand": "b3c1f6e2a9d04c7e8f1a2b3c4d5e6f70", "what": "file", "name": "riff.ogg", "on": "song"}
 /// ```
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "StepWire", into = "StepWire")]
@@ -130,6 +132,20 @@ pub enum Step {
     /// title that shows once a sound was refused on it, which allows sound on the board until the canvas ends.
     /// `{"allow": "sound"}` on the wire, the only thing it allows yet. Since 0.1.0.
     AllowSound,
+    /// A content handed over as the person hands one over (canvas #81), by the stand-in: one the store holds already,
+    /// as a `content_put` kept it, named by its hash, so that the canvas reads no file a request names. It is a
+    /// `handed` event by `stand_in`, as the person's is by the person: a text and an image as a `paste`, a file as a
+    /// `drop`. A content the store lacks is refused. `{"hand": "<hash>", "what": "image"}` on the wire. Since 0.1.0.
+    Hand {
+        /// The content's hash.
+        hash: ContentHash,
+        /// What it is handed over as.
+        what: HandedWhat,
+        /// With `file`: the file's name, without a directory, from 1 to [`Step::MOST_NAME`] bytes.
+        name: Option<String>,
+        /// The item the pointer is over; none beside every item.
+        on: Option<Id>,
+    },
 }
 
 impl Step {
@@ -140,10 +156,13 @@ impl Step {
     pub const MOST_SCROLL: f64 = 100_000.0;
 
     /// The keys a step may give, as its wire form reads them: the one that names it, and what it takes beside it.
-    pub const KEYS: [&'static str; 18] = [
+    pub const KEYS: [&'static str; 21] = [
         "click", "at", "link", "drag", "from", "to", "type", "key", "ctrl", "shift", "scroll",
-        "by", "note", "on", "rate", "chat", "text", "allow",
+        "by", "note", "on", "rate", "chat", "text", "allow", "hand", "what", "name",
     ];
+
+    /// The most bytes the `name` of a `hand` step holds: as long as a file's name is on the person's disk.
+    pub const MOST_NAME: usize = 255;
 
     /// The item it aims at, for a click, a drag, a scroll or a chat line, or a note on an item.
     pub fn item(&self) -> Option<&Id> {
@@ -153,7 +172,7 @@ impl Step {
             | Self::Drag { item, .. }
             | Self::Scroll { item, .. }
             | Self::Chat { item, .. } => Some(item),
-            Self::Note { on, .. } => on.as_ref(),
+            Self::Note { on, .. } | Self::Hand { on, .. } => on.as_ref(),
             Self::Type { .. } | Self::Key { .. } | Self::Rate { .. } | Self::AllowSound => None,
         }
     }
@@ -199,6 +218,12 @@ struct StepWire {
     text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     allow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hand: Option<ContentHash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    what: Option<HandedWhat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -242,6 +267,7 @@ impl TryFrom<StepWire> for Step {
             ("rate", wire.rate.is_some()),
             ("chat", wire.chat.is_some()),
             ("allow", wire.allow.is_some()),
+            ("hand", wire.hand.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, here)| here.then_some(name))
@@ -257,8 +283,8 @@ impl TryFrom<StepWire> for Step {
                     .join(" and ")
             };
             return Err(format!(
-                "a step gives one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate`, `chat` and \
-                 `allow`, and this one gives {has}"
+                "a step gives one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate`, `chat`, `allow` \
+                 and `hand`, and this one gives {has}"
             ));
         };
         let besides: &[&str] = match *name {
@@ -268,6 +294,7 @@ impl TryFrom<StepWire> for Step {
             "scroll" => &["by", "ctrl"],
             "note" => &["on", "at"],
             "chat" => &["text"],
+            "hand" => &["what", "name", "on"],
             _ => &[],
         };
         let others = [
@@ -280,6 +307,8 @@ impl TryFrom<StepWire> for Step {
             ("by", wire.by.is_some()),
             ("on", wire.on.is_some()),
             ("text", wire.text.is_some()),
+            ("what", wire.what.is_some()),
+            ("name", wire.name.is_some()),
         ];
         if let Some((other, _)) = others
             .iter()
@@ -306,6 +335,39 @@ impl TryFrom<StepWire> for Step {
                      `{what}`"
                 )),
             };
+        }
+        if let Some(hash) = wire.hand {
+            let what = wire.what.ok_or(
+                "a `hand` step needs `what`, what the content is handed over as: `text`, `image` or `file`",
+            )?;
+            match (what, &wire.name) {
+                (HandedWhat::File, None) => {
+                    return Err("a `hand` step of a `file` needs `name`, the file's name".into());
+                }
+                (HandedWhat::File, Some(name)) => {
+                    if name.is_empty() || name.len() > Self::MOST_NAME || name.contains(['/', '\0'])
+                    {
+                        return Err(format!(
+                            "a `hand` step's `name` is a file's name without a directory, from 1 to {} bytes",
+                            Self::MOST_NAME
+                        ));
+                    }
+                }
+                (HandedWhat::Text | HandedWhat::Image, Some(_)) => {
+                    return Err(
+                        "a `hand` step has a `name` for a `file` alone, as a text and an image come from the \
+                         clipboard without one"
+                            .into(),
+                    );
+                }
+                (HandedWhat::Text | HandedWhat::Image, None) => {}
+            }
+            return Ok(Self::Hand {
+                hash,
+                what,
+                name: wire.name,
+                on: wire.on,
+            });
         }
         if let Some(item) = wire.chat {
             return Ok(Self::Chat {
@@ -378,8 +440,8 @@ impl TryFrom<StepWire> for Step {
             },
             (None, None, None, None) => {
                 return Err(
-                    "a step gives one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate`, `chat` and \
-                     `allow`"
+                    "a step gives one of `click`, `drag`, `type`, `key`, `scroll`, `note`, `rate`, `chat`, \
+                     `allow` and `hand`"
                         .into(),
                 );
             }
@@ -408,6 +470,9 @@ impl From<Step> for StepWire {
             chat: None,
             text: None,
             allow: None,
+            hand: None,
+            what: None,
+            name: None,
         };
         match step {
             Step::Click { item, at } => {
@@ -453,6 +518,17 @@ impl From<Step> for StepWire {
                 wire.text = Some(text);
             }
             Step::AllowSound => wire.allow = Some("sound".to_owned()),
+            Step::Hand {
+                hash,
+                what,
+                name,
+                on,
+            } => {
+                wire.hand = Some(hash);
+                wire.what = Some(what);
+                wire.name = name;
+                wire.on = on;
+            }
         }
         wire
     }
@@ -592,6 +668,24 @@ mod tests {
                 json!({"rate": "not_helpful"}),
             ),
             (Step::AllowSound, json!({"allow": "sound"})),
+            (
+                Step::Hand {
+                    hash: ContentHash::of(b"a screenshot"),
+                    what: HandedWhat::Image,
+                    name: None,
+                    on: None,
+                },
+                json!({"hand": ContentHash::of(b"a screenshot"), "what": "image"}),
+            ),
+            (
+                Step::Hand {
+                    hash: ContentHash::of(b"ogg"),
+                    what: HandedWhat::File,
+                    name: Some("riff.ogg".into()),
+                    on: Some(id("song")),
+                },
+                json!({"hand": ContentHash::of(b"ogg"), "what": "file", "name": "riff.ogg", "on": "song"}),
+            ),
         ] {
             assert_eq!(serde_json::to_value(&step).unwrap(), wire);
             assert_eq!(serde_json::from_value::<Step>(wire).unwrap(), step);
@@ -765,6 +859,35 @@ mod tests {
                 "gives `rate` and `allow`",
             ),
             (json!({"chat": "chat", "text": 3}), "invalid type"),
+            (
+                json!({"hand": ContentHash::of(b"x")}),
+                "a `hand` step needs `what`",
+            ),
+            (
+                json!({"hand": ContentHash::of(b"x"), "what": "file"}),
+                "a `hand` step of a `file` needs `name`",
+            ),
+            (
+                json!({"hand": ContentHash::of(b"x"), "what": "file", "name": "a/b.png"}),
+                "a file's name without a directory",
+            ),
+            (
+                json!({"hand": ContentHash::of(b"x"), "what": "text", "name": "a.txt"}),
+                "has a `name` for a `file` alone",
+            ),
+            (
+                json!({"hand": ContentHash::of(b"x"), "what": "sound"}),
+                "unknown variant",
+            ),
+            (json!({"hand": "abc", "what": "text"}), "digits"),
+            (
+                json!({"hand": ContentHash::of(b"x"), "what": "text", "at": [0.5, 0.5]}),
+                "a `hand` step has no `at`",
+            ),
+            (
+                json!({"click": "go", "what": "text"}),
+                "a `click` step has no `what`",
+            ),
         ] {
             let error = serde_json::from_value::<Step>(wrong.clone())
                 .unwrap_err()

@@ -27,8 +27,8 @@ pub struct Call {
     /// The protocol version the client speaks: the [`PROTOCOL_VERSION`] of its build.
     pub protocol: u32,
     /// The agent session the request comes from. A session reaches only its own boards and their events. Every
-    /// request names one but `status`, `stop`, `describe`, `board_list` with `all`, `content_put`, `content_part` and
-    /// `content_has` ([`Request::needs_session`]).
+    /// request names one but `status`, `stop`, `describe`, `board_list` with `all`, `content_put`, `content_part`,
+    /// `content_has` and `content_get` ([`Request::needs_session`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<Id>,
     /// What the client asks.
@@ -311,6 +311,19 @@ pub enum Request {
         /// The hashes to look for.
         hashes: Vec<ContentHash>,
     },
+    /// Since 0.1.0 (canvas #81): a content of the canvas's store read back, or one part of a long one:
+    /// [`ContentRead`](crate::ContentRead). What the person handed over, which a `handed` event names by its hash, is
+    /// read so, and so is any other content of the store, which is the canvas's and not a session's. The answer holds
+    /// at most [`MAX_CONTENT_BYTES`](crate::MAX_CONTENT_BYTES) of it from `offset` on, and says the whole's `size`:
+    /// a client asks on from where the bytes it has end, and checks the whole against `hash` once it has it all, as
+    /// the canvas reads a part without reading the rest. It needs no session.
+    ContentGet {
+        /// The content's hash.
+        hash: ContentHash,
+        /// Where in the content the answer's bytes start, at most its size; its first byte when not given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+    },
     /// Render a board, or one item of it, off screen to a PNG: [`SnapshotTaken`](crate::SnapshotTaken).
     Snapshot {
         /// The board.
@@ -513,6 +526,7 @@ impl Request {
         "content_put",
         "content_part",
         "content_has",
+        "content_get",
         "snapshot",
         "events",
         "watch",
@@ -546,6 +560,7 @@ impl Request {
             Self::ContentPut { .. } => "content_put",
             Self::ContentPart { .. } => "content_part",
             Self::ContentHas { .. } => "content_has",
+            Self::ContentGet { .. } => "content_get",
             Self::Snapshot { .. } => "snapshot",
             Self::Events { .. } => "events",
             Self::Watch { .. } => "watch",
@@ -559,7 +574,7 @@ impl Request {
     }
 
     /// Whether the request needs a session: all but `status`, `stop`, `describe`, `board_list` with `all`,
-    /// `content_put`, `content_part` and `content_has`.
+    /// `content_put`, `content_part`, `content_has` and `content_get`.
     pub fn needs_session(&self) -> bool {
         !matches!(
             self,
@@ -570,6 +585,7 @@ impl Request {
                 | Self::ContentPut { .. }
                 | Self::ContentPart { .. }
                 | Self::ContentHas { .. }
+                | Self::ContentGet { .. }
         )
     }
 
