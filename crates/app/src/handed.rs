@@ -25,6 +25,9 @@
 //! [`MAX_CONTENT_BYTES`] so that it is never held whole in memory; a folder is refused, and so is what is no file. A
 //! text and a picture keep to [`MAX_CONTENT_BYTES`]. The store keeps a content handed over while the session's log
 //! keeps its event ([`crate::collect`]), and as long as a board names it.
+//!
+//! The window's line is the one place where the canvas tells the person of their clipboard, so it also says how a
+//! copy out of the canvas went ([`Handing::copied`], canvas #101, [`crate::copied`]).
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -69,6 +72,10 @@ const SHOWN_FOR: Duration = Duration::from_secs(8);
 
 /// How long the line stays when it says why something was not handed over, which takes longer to read.
 const REFUSAL_SHOWN_FOR: Duration = Duration::from_secs(15);
+
+/// How long the line stays when it says that the words the person marked were copied (canvas #101), which is read
+/// at a glance.
+const COPY_SHOWN_FOR: Duration = Duration::from_secs(3);
 
 /// The most hand-overs read at once: a further one is refused in a sentence, so that a key pressed again and again
 /// starts no more threads, and reads nothing over again.
@@ -240,7 +247,22 @@ impl Handing {
 
     /// Says `words` in the window's line, as why nothing is handed over.
     pub fn refuse(&mut self, words: impl Into<String>) {
-        self.say(format!("Not handed over: {}", words.into()), true);
+        self.say(
+            format!("Not handed over: {}", words.into()),
+            REFUSAL_SHOWN_FOR,
+        );
+    }
+
+    /// Says in the window's line how a copy of the person's went (canvas #101, [`crate::copied`]): how many
+    /// characters the clipboard holds of the words they marked, or why it holds none of them. The canvas is woken
+    /// for the frame that shows the line.
+    pub fn copied(&mut self, outcome: Result<usize, String>) {
+        match outcome {
+            Ok(1) => self.say("Copied 1 character".to_owned(), COPY_SHOWN_FOR),
+            Ok(characters) => self.say(format!("Copied {characters} characters"), COPY_SHOWN_FOR),
+            Err(why) => self.say(format!("Not copied: {why}"), REFUSAL_SHOWN_FOR),
+        }
+        self.waker.wake();
     }
 
     /// Starts the thread that reads what `ask` names into `done`, keeps it in the store, hands the outcome back and
@@ -327,7 +349,14 @@ impl Handing {
         }
         if !(kept.is_empty() && refused.is_empty()) {
             let (words, refusal) = notice_of(&kept, &refused);
-            self.say(words, refusal);
+            self.say(
+                words,
+                if refusal {
+                    REFUSAL_SHOWN_FOR
+                } else {
+                    SHOWN_FOR
+                },
+            );
         }
         typed
     }
@@ -347,18 +376,13 @@ impl Handing {
     fn not_typed(&mut self) {
         self.say(
             "Not pasted: the field lost the keyboard before the clipboard answered".to_owned(),
-            true,
+            REFUSAL_SHOWN_FOR,
         );
     }
 
-    /// Shows `words` in the window's line from now, and has the canvas woken when the line goes, so that a canvas at
-    /// rest draws the frame without it.
-    fn say(&mut self, words: String, refusal: bool) {
-        let stays = if refusal {
-            REFUSAL_SHOWN_FOR
-        } else {
-            SHOWN_FOR
-        };
+    /// Shows `words` in the window's line from now, for as long as `stays`, and has the canvas woken when the line
+    /// goes, so that a canvas at rest draws the frame without it.
+    fn say(&mut self, words: String, stays: Duration) {
         let until = Instant::now() + stays;
         self.notice = Some(Notice { words, until });
         // A moment after it goes, so that the frame drawn then is one without it.

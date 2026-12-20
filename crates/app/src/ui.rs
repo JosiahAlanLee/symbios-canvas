@@ -19,6 +19,7 @@ use crate::actions::{self, Run};
 use crate::boards::{Boards, Source, keep_or_start};
 use crate::chimes;
 use crate::controls::{ClockMove, Controls, Press};
+use crate::copied;
 use crate::curation::{self, ArchiveAfter, BandAsk, Curation, TabAsk};
 use crate::events::EventLog;
 use crate::feeds::{self, Feeds};
@@ -36,7 +37,9 @@ use crate::tabs::{Tab, Tabs};
 /// is drawn ([`window`]). The tab in front counts as seen while the person is in the window.
 ///
 /// Ctrl+V hands the agent of the board in front what the clipboard holds (canvas #81, [`crate::handed`]), with the
-/// item the pointer is over; and the line of the last hand-over shows at the window's foot while it stays.
+/// item the pointer is over; and the line of the last hand-over shows at the window's foot while it stays. So does
+/// the line of the last copy: Ctrl+C puts the words the person marked on the clipboard, which the pass is told of
+/// ([`copied::keys`]) and a system after it does ([`copied::take`], canvas #101).
 ///
 /// Since egui 0.36 a panel is shown inside a `Ui`, so the canvas draws into one root `Ui` over the whole viewport,
 /// as bevy_egui's own side-panel example does.
@@ -143,6 +146,8 @@ fn window(
         .front_tab()
         .map(|tab| (tab.session.clone(), tab.board.clone()));
     panel.follow(front.as_ref().map(|(session, board)| (session, board)));
+    // Before a label or a field is drawn, each of which reads it as it is (canvas #101).
+    copied::keys(ctx);
     let canvas_keys = CanvasKeys::pressed(ctx);
     if canvas_keys.notes {
         panel.flip();
@@ -1878,6 +1883,31 @@ mod tests {
             size: egui::Vec2,
             input: Vec<egui::Event>,
         ) -> (usize, Vec<egui::epaint::ClippedShape>) {
+            let (passes, output) = self.frame_output(size, input);
+            (passes, output.shapes)
+        }
+
+        /// One frame with `events` as its input: the words it drew, each with its rect, and the text it hands out
+        /// for the clipboard, when it copies one ([`copied::text`]). A frame, as egui marks the words of a label
+        /// and copies them in what it does around a frame's passes, which a pass alone leaves out.
+        fn copies(
+            &mut self,
+            events: Vec<egui::Event>,
+        ) -> (Vec<(String, egui::Rect)>, Option<String>) {
+            let (_, output) = self.frame_output(egui::vec2(1000.0, 700.0), events);
+            (
+                texts(&output.shapes),
+                copied::text(&output.platform_output).map(str::to_owned),
+            )
+        }
+
+        /// One frame of a window of `size` with `events` as its input, as [`Windowed::frame`] runs one: how many
+        /// passes it ran, and its output.
+        fn frame_output(
+            &mut self,
+            size: egui::Vec2,
+            input: Vec<egui::Event>,
+        ) -> (usize, egui::FullOutput) {
             self.time += 1.0 / 60.0;
             self.shown.take_ready(&self.loader, &self.ctx);
             let mut passes = 0;
@@ -1909,7 +1939,7 @@ mod tests {
                 },
             );
             output.textures_delta.clear();
-            (passes, output.shapes)
+            (passes, output)
         }
 
         /// A click at `spot`, over three passes, as the person's.
@@ -6446,5 +6476,132 @@ mod tests {
                 .save(dir.join(name))
                 .unwrap();
         }
+    }
+
+    /// The pointer pressed at `from`, dragged to `to` and let go there, over frames as a person's drag comes.
+    fn drag(windowed: &mut Windowed, from: egui::Pos2, to: egui::Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        windowed.copies(vec![egui::Event::PointerMoved(from)]);
+        windowed.copies(vec![button(from, true)]);
+        for step in 1..=4 {
+            windowed.copies(vec![egui::Event::PointerMoved(
+                from + (to - from) * (step as f32 / 4.0),
+            )]);
+        }
+        windowed.copies(vec![button(to, false)]);
+    }
+
+    /// Ctrl held and `pressed` pressed, and then let go, with Ctrl as the window gives it: egui's `command` as well,
+    /// where Ctrl is the key of commands.
+    fn with_ctrl(pressed: egui::Key) -> [Vec<egui::Event>; 2] {
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..egui::Modifiers::NONE
+        };
+        [
+            vec![key(pressed, true, ctrl, false)],
+            vec![key(pressed, false, ctrl, false)],
+        ]
+    }
+
+    #[test]
+    fn ctrl_c_copies_the_words_marked_on_a_board_and_runs_no_binding_a_board_kept_of_it() {
+        let words = "kquitapp6 plasmashell";
+        let mut windowed = Windowed::applied(
+            crate::control::tests::TestDir::new("ui-copy-words"),
+            json!({
+                "items": [{"id": "command", "content": {"kind": "markdown", "markdown": words}}],
+                "state": {"canvas": 0, "plain": 0},
+                // Bindings as a board kept from before the keys became the canvas's may hold them.
+                "keys": {
+                    "Ctrl+C": [{"step": "canvas"}],
+                    "Ctrl+X": [{"step": "canvas"}],
+                    "C": [{"step": "plain"}]
+                }
+            }),
+        );
+        let (drawn, _) = windowed.copies(Vec::new());
+        let (_, rect) = drawn
+            .iter()
+            .find(|(text, _)| text == words)
+            .unwrap_or_else(|| panic!("`{words}` is drawn: {drawn:?}"));
+        let [press, release] = with_ctrl(egui::Key::C);
+        // With no words marked, Ctrl+C copies nothing.
+        assert_eq!(windowed.copies(press.clone()).1, None);
+        windowed.copies(release.clone());
+
+        // Marked from the first letter's left edge to the last one's right edge, the whole of them is copied, once
+        // for the press.
+        drag(
+            &mut windowed,
+            rect.left_center() + egui::vec2(1.0, 0.0),
+            rect.right_center() - egui::vec2(1.0, 0.0),
+        );
+        assert_eq!(
+            windowed.copies(Vec::new()).1,
+            None,
+            "marking copies nothing"
+        );
+        assert_eq!(windowed.copies(press.clone()).1.as_deref(), Some(words));
+        assert_eq!(windowed.copies(release.clone()).1, None);
+        // A part of them: from the middle on.
+        drag(
+            &mut windowed,
+            rect.center(),
+            rect.right_center() - egui::vec2(1.0, 0.0),
+        );
+        let part = windowed.copies(press).1.unwrap();
+        assert!(
+            !part.is_empty() && part.len() < words.len() && words.ends_with(&part),
+            "{part}"
+        );
+        windowed.copies(release);
+        // Ctrl+X on marked words of a board copies them as well, as nothing is cut out of what the person cannot
+        // change.
+        let [press, release] = with_ctrl(egui::Key::X);
+        assert_eq!(windowed.copies(press).1, Some(part));
+        windowed.copies(release);
+
+        // Neither ran the binding the board kept of it, and C alone is the board's still.
+        assert_eq!(windowed.value("canvas"), StateValue::Number(0.0));
+        windowed.pass(tap(egui::Key::C));
+        assert_eq!(windowed.value("plain"), StateValue::Number(1.0));
+    }
+
+    #[test]
+    fn in_a_field_ctrl_c_copies_what_is_marked_and_ctrl_x_cuts_it_out() {
+        let mut windowed = Windowed::new(
+            crate::control::tests::TestDir::new("ui-copy-field"),
+            json!([{"id": "notes", "content": {"kind": "field", "value": "notes"}}]),
+            (json!({"notes": "a draft"}), json!({})),
+        );
+        let drawn = windowed.pass(Vec::new());
+        let (_, rect) = drawn
+            .iter()
+            .find(|(text, _)| text == "a draft")
+            .unwrap_or_else(|| panic!("the field's text is drawn: {drawn:?}"));
+        windowed.click_at(rect.center());
+        // Ctrl+A marks the whole of the field, as egui has it.
+        let [press, release] = with_ctrl(egui::Key::A);
+        windowed.pass(press);
+        windowed.pass(release);
+        let [press, release] = with_ctrl(egui::Key::C);
+        assert_eq!(windowed.copies(press).1.as_deref(), Some("a draft"));
+        windowed.pass(release);
+        assert_eq!(
+            windowed.value("notes"),
+            StateValue::Text("a draft".into()),
+            "a copy leaves the field as it is"
+        );
+        let [press, release] = with_ctrl(egui::Key::X);
+        assert_eq!(windowed.copies(press).1.as_deref(), Some("a draft"));
+        windowed.pass(release);
+        assert_eq!(windowed.value("notes"), StateValue::Text(String::new()));
     }
 }

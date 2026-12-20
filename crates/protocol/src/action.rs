@@ -967,6 +967,12 @@ pub const CANVAS_KEYS: [&str; 2] = ["F5", "F6"];
 /// to bind.
 pub const CANVAS_PASTE_KEY: &str = "V";
 
+/// The keys that, with Ctrl, put the words the person marked on the clipboard (canvas #101): `Ctrl+C` copies them,
+/// and `Ctrl+X` cuts them out of a field. Both are the canvas's own, as `Ctrl+V` is ([`CANVAS_PASTE_KEY`]): a board
+/// cannot bind one ([`read_key`]), and a binding of one kept from before never runs. `C` and `X` alone are a board's
+/// to bind.
+pub const CANVAS_COPY_KEYS: [&str; 2] = ["C", "X"];
+
 /// The modifier keys among [`KEY_NAMES`] (canvas #97). The window passes none of them on as a key of its own: Shift,
 /// Ctrl and Alt reach a board only as part of another key, so that a binding of one never runs, and an expression's
 /// `held` cannot ask about one ([`read_held_key`]).
@@ -1014,7 +1020,7 @@ pub fn key_binding(ctrl: bool, shift: bool, name: &str) -> String {
 /// The key a document binds as `written`: whether it holds Ctrl, whether it holds Shift, and the key's name; or the
 /// failure that says why egui names no such key, or why a board cannot bind it: `Shift+` before a character, which
 /// is part of the character ([`CHARACTER_KEYS`]), a key egui takes for itself ([`EGUI_ZOOM_KEYS`]), and a key the
-/// canvas takes for itself ([`CANVAS_KEYS`], and Ctrl with [`CANVAS_PASTE_KEY`]).
+/// canvas takes for itself ([`CANVAS_KEYS`], and Ctrl with [`CANVAS_PASTE_KEY`] or one of [`CANVAS_COPY_KEYS`]).
 pub fn read_key(written: &str) -> Result<(bool, bool, &'static str), Failure> {
     let (ctrl, rest) = match written.strip_prefix("Ctrl+") {
         Some(rest) => (true, rest),
@@ -1042,6 +1048,14 @@ pub fn read_key(written: &str) -> Result<(bool, bool, &'static str), Failure> {
                  holds"
             ),
             "bind another key; V alone is free",
+        )),
+        Some(known) if ctrl && CANVAS_COPY_KEYS.contains(known) => Err(Failure::new(
+            Code::BadDocument,
+            format!(
+                "the canvas takes `{written}` for itself: with Ctrl+C the person copies the words they marked, and \
+                 with Ctrl+X cuts them out of a field"
+            ),
+            format!("bind another key; {known} alone is free"),
         )),
         Some(&"Tab") => Err(Failure::new(
             Code::BadDocument,
@@ -1799,6 +1813,8 @@ mod tests {
         assert_eq!(read_key("Plus").unwrap(), (false, false, "Plus"));
         assert_eq!(read_key("Num0").unwrap(), (false, false, "Num0"));
         assert_eq!(read_key("V").unwrap(), (false, false, "V"));
+        assert_eq!(read_key("C").unwrap(), (false, false, "C"));
+        assert_eq!(read_key("X").unwrap(), (false, false, "X"));
         for (refused, says) in [
             (
                 "Shift+Questionmark",
@@ -1822,6 +1838,10 @@ mod tests {
             ("Ctrl+Shift+F6", "opens and closes the panel of notes"),
             ("Ctrl+V", "the canvas takes `Ctrl+V` for itself"),
             ("Ctrl+Shift+V", "V alone is free"),
+            ("Ctrl+C", "the canvas takes `Ctrl+C` for itself"),
+            ("Ctrl+Shift+C", "C alone is free"),
+            ("Ctrl+X", "cuts them out of a field"),
+            ("Ctrl+Shift+X", "X alone is free"),
         ] {
             let failure = read_key(refused).unwrap_err();
             assert_eq!(failure.code, Code::BadDocument, "{refused}");

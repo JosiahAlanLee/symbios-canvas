@@ -23,6 +23,7 @@ mod clocks;
 mod collect;
 mod control;
 mod controls;
+mod copied;
 mod curation;
 mod draw;
 mod events;
@@ -66,7 +67,7 @@ use bevy::render::view::Msaa;
 use bevy::window::{ExitCondition, ExitSystems, WindowFocused};
 use bevy::winit::{UpdateMode, WinitPlugin, WinitSettings};
 use bevy_egui::{
-    EguiGlobalSettings, EguiInput, EguiInputSet, EguiPlugin, EguiPreUpdateSet,
+    EguiGlobalSettings, EguiInput, EguiInputSet, EguiPlugin, EguiPostUpdateSet, EguiPreUpdateSet,
     EguiPrimaryContextPass, PrimaryEguiContext,
 };
 use symbios_canvas_protocol::{
@@ -346,7 +347,13 @@ fn with_window(
     // field takes is typed into it in that frame.
     app.insert_resource(handed::Handing::new(store.clone(), waker.clone()))
         .add_systems(First, handed::take_done)
-        .add_systems(Update, handed::take_drops);
+        .add_systems(Update, handed::take_drops)
+        // What the person copies out (canvas #101): the text egui hands out with the pass's output goes to the
+        // clipboard once bevy_egui has processed that output.
+        .add_systems(
+            PostUpdate,
+            copied::take.after(EguiPostUpdateSet::ProcessOutput),
+        );
     let link = app.world_mut().resource_mut::<views::Views>().link(true);
     app.insert_resource(shown::Loader::start(store.clone(), waker.clone())?.with_views(link))
         .init_resource::<shown::Shown>();

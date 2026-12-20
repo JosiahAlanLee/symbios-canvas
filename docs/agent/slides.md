@@ -24,7 +24,8 @@ starts it for them, and `--no-full` ends it. A deck's page is laid out at 1280 b
 them larger. While it is fitted the zoom keys do nothing, and the person's own zoom comes back as they leave. F6 opens
 the board's notes beside the page, in either view. `canvas status` names the board the full view shows in `window.full`.
 A board without a sized page shows whole, at the person's zoom. F5 and F6 are the canvas's own keys, so a board's `keys`
-cannot bind them, nor Ctrl+V, with which the person hands you what their clipboard holds.
+cannot bind them, nor Ctrl+V, with which the person hands you what their clipboard holds, nor Ctrl+C and Ctrl+X, with
+which they copy and cut the words they marked.
 
 `canvas export talk --pages --out talk --pdf talk.pdf` takes each page of the deck as the full view shows it, alone,
 fitted and fully built, to `talk/page-001.png` on, at 1920 by 1080 pixels or the `--size` you give, and puts them

@@ -1099,8 +1099,11 @@ opens and closes the panel of notes. A binding on one is `bad_document`, and `ke
 from a canvas before them that binds one loads as it is, and the binding never runs. Since 0.1.0 (canvas #81)
 `Ctrl+V` is the canvas's as well, with or without Shift: with it the person hands the agent what the clipboard holds
 ([Content from the person](#content-from-the-person)). A binding on it is `bad_document`, one kept from before never
-runs, and `V` alone is a board's to bind. While the full view is on, Escape is the canvas's too, and leaves it: a board's `Escape` runs in the
-normal view.
+runs, and `V` alone is a board's to bind. Since 0.1.0 (canvas #101) so are `Ctrl+C` and `Ctrl+X`, with or without
+Shift: with them the person copies the words they marked, and cuts them out of a field
+([Copying out](#copying-out)). A binding on one is `bad_document`, one kept from before never runs, and `C` and `X`
+alone are a board's to bind. While the full view is on, Escape is the canvas's too, and leaves it: a board's `Escape`
+runs in the normal view.
 
 One trigger, a press, a click, a key, a field's send, a stand-in's step, an agent's [state_set](#state_set) or a
 clock's cue, with
@@ -1769,8 +1772,7 @@ event comes once the store keeps the content; a board removed in between gets no
 The clipboard is read as a Wayland compositor gives it to a client of its data-control protocol (`ext-data-control`
 or `wlr-data-control`), which KWin and the wlroots compositors have: it needs no window and no focus, and each read
 asks for one type and stops at its cap. Under X11, and under a compositor without the protocol, Ctrl+V hands nothing
-over and types nothing, and the line says why. The canvas writes nothing to the clipboard: copying and cutting out of
-a board are not in this build.
+over and types nothing, and the line says why. The way out of the canvas is [Copying out](#copying-out).
 
 The store keeps a content handed over while its session's log keeps the event that names it, the newest 10,000 events
 of the session and 8 MiB of them ([Events](#events)), and for as long as a board names it
@@ -1779,6 +1781,28 @@ together (canvas #96): past that the oldest go as the collector runs, by when ea
 over again renews, and none within an hour of that. The event of a content that went stays in the log, and
 [content_get](#content_get) answers `no_such_content` for it. An agent that needs one for longer reads it into a file
 of its own, with `canvas content get <hash> --out <path>`, or puts it on a board by its hash.
+
+## Copying out
+
+Since 0.1.0 (canvas #101). The person copies words out of the canvas: they mark them by dragging the pointer over
+them, and **Ctrl+C** puts what is marked on the clipboard, as plain text. In a field, **Ctrl+X** cuts it out of the
+field as well; on a board's words, which the person does not change, Ctrl+X copies. Both are the canvas's own keys:
+no board binds them ([Actions](#actions)).
+
+What can be marked is what the canvas draws as words of their own: a text, the words of a markdown or styled content,
+a table's cells, the lines of a feed and a chat, a field's text. Words that are part of a picture cannot: those of a
+drawing, a chart, a scene, and a label painted over one. An agent that gives the person something to use elsewhere, a
+command, a path, a number, writes it as text.
+
+A line at the window's foot says "Copied 34 characters" for 3 seconds, or why nothing was copied, for 15. With nothing
+marked, Ctrl+C does nothing and says nothing. A copy is the person's alone: it records no event, changes no state, and
+no request makes the canvas write the clipboard.
+
+The clipboard is written as it is read, through the compositor's data-control protocol, on a connection of its own:
+the text is offered under the common names of plain text, and the canvas gives it to whoever pastes until something
+else is copied. It is the clipboard's while the canvas runs; a clipboard manager, as KDE's desktop has one, keeps it
+past that. Under X11, and under a compositor without the protocol, nothing is copied, and the line says why. The
+selection that a middle click pastes is not written.
 
 ## Keeping boards
 

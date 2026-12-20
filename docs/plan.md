@@ -582,7 +582,7 @@ Choices made while building #81, Claude's, each told to the owner with the chang
   pointer is.
 - **A field takes a text itself.** With the keyboard in a field, Ctrl+V types the clipboard's text into it, which the
   canvas could not do before, and makes no event; what is no text is handed over even then. Copying and cutting out of
-  a field are not added.
+  a field are not added (they came with #101, below).
 - **`what` is `text`, `image` or `file`,** not a MIME type: the canvas does not open a file to tell.
 - **`content_get` needs no session,** as the store is the canvas's: who has the socket reads every board already.
   `canvas content get` without `--out` prints a short text, so that a pasted line costs one call.
@@ -684,6 +684,26 @@ bevy_render 0.20.1, and a third where a queue of two frames becomes one. At 30 H
   And presenting without waiting for the display (`Mailbox`), which draws more frames than the display shows.
 - **The display's rate is the person's:** a frame of a 30 Hz display is 33 ms, so the same count of frames is twice
   the delay it is at 60 Hz.
+
+## Owner decisions (2026-12-20)
+
+Copying out (#101), the owner's in the chat: "Currently I can paste into the canvas, but not copy text out of it.
+Please check and fix that". Copying and cutting had been left out of #81, a choice of Claude's then. Choices made
+while building it, Claude's, each told to the owner with the change:
+
+- **The canvas carries both ends itself.** egui marks the words and makes the text; its integration tells it of the
+  key and takes the text to the clipboard. bevy_egui has both in one feature with a Ctrl+V of its own, which would
+  type the clipboard into the page beside the canvas's hand-over. So the feature stays off, the canvas tells a pass
+  of Ctrl+C and Ctrl+X, and a system after the pass takes the text egui hands out.
+- **Ctrl+C and Ctrl+X are the canvas's own keys,** as Ctrl+V is: a key that copies in one moment and runs a board's
+  action in the next would surprise. `C` and `X` alone stay a board's.
+- **Written as it is read,** through the compositor's data-control protocol, with the crate that reads it: no
+  window, no serial of the key pressed, no new dependency. The write waits for the compositor alone, so it is done
+  in the frame: 9 ms, measured once in a debug build against a KWin of its own.
+- **A copy is the person's alone:** no event, no state, and no request makes the canvas write the clipboard.
+- **The line says how many characters,** for 3 seconds, as egui gives no other sign that a copy went through.
+- **Not in it:** the selection a middle click pastes, a picture copied out, and marking words that are painted into
+  a drawing, a chart or a scene. Each waits for a use.
 
 ## Open decisions (the owner's)
 
