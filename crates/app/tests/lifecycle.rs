@@ -12577,3 +12577,37 @@ fn an_mcp_client_makes_a_board_shows_an_item_and_reads_the_event_the_press_on_it
     assert_eq!(events[0]["board"], "song");
     assert!(page["result"]["next"].as_u64().is_some());
 }
+
+#[test]
+fn xy_pad_moves_both_axes_and_clamps_to_the_grid() {
+    let place = Place::new("xy-pad");
+    place.watch(pid(result(&place.run(&["start"]))));
+    let path = place.dir.join("pad.json");
+    fs::write(&path,json!({
+        "title":"XY", "state":{"x":50,"y":50},
+        "items":[{"id":"pad","content":{"kind":"slider","value":"x","y_value":"y","min":0,"max":100,"step":1}}]
+    }).to_string()).unwrap();
+    let applied = place.run(&[
+        "board",
+        "apply",
+        "pad",
+        "--file",
+        path.to_str().unwrap(),
+        "--session",
+        "s1",
+    ]);
+    assert_eq!(result(&applied)["revision"], 1);
+    for (u, v, x, y) in [
+        (0.01, 0.01, 0, 100),
+        (0.99, 0.99, 100, 0),
+        (0.5, 0.5, 50, 50),
+    ] {
+        let state = stand_in(
+            &place,
+            "pad",
+            json!([{"drag":"pad","from":[0.25,0.25],"to":[u,v]}]),
+        );
+        assert_eq!(state, json!({"x":x,"y":y}));
+    }
+    assert!(place.run(&["stop"]).is_ok());
+}

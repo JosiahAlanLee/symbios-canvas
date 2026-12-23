@@ -1215,6 +1215,8 @@ struct ContentWire {
     #[serde(default)]
     value: Option<Id>,
     #[serde(default)]
+    y_value: Option<Id>,
+    #[serde(default)]
     options: Option<Vec<ChoiceOption>>,
     #[serde(default)]
     style: Option<ChoiceStyle>,
@@ -1286,6 +1288,7 @@ impl TryFrom<ContentWire> for Content {
             ("min", wire.min.is_some()),
             ("max", wire.max.is_some()),
             ("step", wire.step.is_some()),
+            ("y_value", wire.y_value.is_some()),
             ("lines", wire.lines.is_some()),
             ("placeholder", wire.placeholder.is_some()),
             ("chat", wire.chat.is_some()),
@@ -1321,7 +1324,8 @@ impl TryFrom<ContentWire> for Content {
             ),
             Kind::Button | Kind::Toggle => (&[], &["label", "value"]),
             Kind::Choice => (&[], &["label", "value", "options", "style"]),
-            Kind::Slider | Kind::Number => (&[], &["label", "value", "min", "max", "step"]),
+            Kind::Slider => (&[], &["label", "value", "y_value", "min", "max", "step"]),
+            Kind::Number => (&[], &["label", "value", "min", "max", "step"]),
             Kind::Field => (&[], &["label", "value", "lines", "placeholder"]),
             Kind::Feed => (&[], &["chat"]),
             Kind::Transport => (&[], &["label", "clock", "range"]),
@@ -1526,6 +1530,7 @@ fn control(wire: ContentWire) -> Result<Control, String> {
             style: wire.style,
         }),
         Kind::Slider => Control::Slider(Slider {
+            y_value: wire.y_value,
             label,
             value,
             min: wire.min.ok_or_else(|| missing("min"))?,

@@ -214,6 +214,9 @@ pub struct Slider {
     pub label: Option<String>,
     /// The number of the board's state it shows within its range, without changing it, and a move sets.
     pub value: Id,
+    /// Optional second number. When set, the slider is a two-axis pad.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_value: Option<Id>,
     /// Its lowest value, below `max`.
     #[serde(serialize_with = "write_number")]
     pub min: f64,
@@ -362,6 +365,18 @@ impl Control {
         }
     }
 
+    /// The vertical binding of a two-axis slider.
+    pub fn shows_y(&self) -> Option<Shows<'_>> {
+        let Self::Slider(slider) = self else {
+            return None;
+        };
+        Some(Shows {
+            kind: self.kind(),
+            name: slider.y_value.as_ref()?,
+            needs: StateType::Number,
+        })
+    }
+
     /// The value of its board's state it shows and changes; none for a button without `value`, whose item's `do` runs
     /// in its place.
     pub fn shows(&self) -> Option<Shows<'_>> {
@@ -442,6 +457,9 @@ impl Control {
                         ),
                         "give the slider a range, such as \"min\": 40, \"max\": 200",
                     ));
+                }
+                if slider.y_value.as_ref() == Some(&slider.value) {
+                    return Err(Failure::new(Code::BadContent,"both axes name the same value","use two different numbers"));
                 }
                 check_step("slider", slider.step)
             }
@@ -737,6 +755,7 @@ pub fn control_problems<'a>(
                     .shows()
                     .map(|shows| ("content.value".to_owned(), shows))
                     .into_iter()
+                    .chain(control.shows_y().map(|y| ("content.y_value".to_owned(), y)))
                     .collect(),
                 crate::Content::Scene(scene) => {
                     let mut shown = scene
