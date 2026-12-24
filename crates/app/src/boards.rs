@@ -2806,6 +2806,12 @@ impl<'b> Draft<'b> {
     fn shows(&self, item: &HeldItem) -> Result<(), (String, Failure)> {
         let declared = |name: &Id| self.state.get(name).map(StateValue::type_of);
         if let HeldContent::Control(control) = &item.content
+            && let Some(y) = control.shows_y()
+        {
+            y.check(declared(y.name))
+                .map_err(|failure| ("content.y_value".to_owned(), failure))?;
+        }
+        if let HeldContent::Control(control) = &item.content
             && let Some(shows) = control.shows()
         {
             shows
@@ -3291,7 +3297,11 @@ impl<'b> Draft<'b> {
         }
         for held in &self.items {
             let shown = match &held.content {
-                HeldContent::Control(control) => control.shows().into_iter().collect(),
+                HeldContent::Control(control) => control
+                    .shows()
+                    .into_iter()
+                    .chain(control.shows_y())
+                    .collect(),
                 content => scene_shows(content)
                     .into_iter()
                     .map(|(_, shows)| shows)

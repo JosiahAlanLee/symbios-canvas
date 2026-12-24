@@ -2006,6 +2006,81 @@ impl<'v> Controls<'v> {
         (rect, reached)
     }
 
+    fn xy_pad(&mut self, ui: &mut egui::Ui, slider: &Slider, y_name: &Id) -> (egui::Rect, bool) {
+        use egui::{Color32 as Color, Stroke, pos2, vec2};
+        let w = ui.available_width().clamp(1., 680.);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(w, w * 0.62), egui::Sense::click_and_drag());
+        let bounds = rect.shrink((w * 0.08).min(30.));
+        let range = Range {
+            min: Some(slider.min),
+            max: Some(slider.max),
+            step: slider.step,
+        };
+        let mut x = self.number_of(&slider.value).unwrap_or(slider.min);
+        let mut y = self.number_of(y_name).unwrap_or(slider.min);
+        if (response.is_pointer_button_down_on()
+            || response.clicked()
+            || response.dragged()
+            || response.drag_stopped())
+            && let Some(p) = response.interact_pointer_pos()
+        {
+            let read = |v: f32| {
+                let t = f64::from(v.clamp(0., 1.));
+                range.keep((1. - t) * slider.min + t * slider.max)
+            };
+            x = read((p.x - bounds.left()) / bounds.width());
+            y = read((bounds.bottom() - p.y) / bounds.height());
+            self.set(&slider.value, StateValue::Number(x));
+            self.set(y_name, StateValue::Number(y));
+        }
+        let painter = ui.painter_at(rect);
+        let cyan = Color::from_rgb(106, 231, 210);
+        let gold = Color::from_rgb(255, 182, 103);
+        painter.rect_filled(rect, 10., Color::from_rgb(13, 24, 32));
+        for i in 0..=16 {
+            let f = i as f32 / 16.;
+            let grid = Stroke::new(
+                1.,
+                if i % 4 == 0 {
+                    Color::from_rgb(51, 78, 89)
+                } else {
+                    Color::from_rgb(27, 46, 57)
+                },
+            );
+            painter.vline(bounds.left() + bounds.width() * f, bounds.y_range(), grid);
+            painter.hline(bounds.x_range(), bounds.top() + bounds.height() * f, grid);
+        }
+        let norm = |n: f64| {
+            ((range.keep(n) - slider.min) / (slider.max - slider.min)).clamp(0., 1.) as f32
+        };
+        let point = pos2(
+            bounds.left() + norm(x) * bounds.width(),
+            bounds.bottom() - norm(y) * bounds.height(),
+        );
+        painter.vline(point.x, bounds.y_range(), Stroke::new(1.5, cyan));
+        painter.hline(bounds.x_range(), point.y, Stroke::new(1.5, gold));
+        painter.circle_filled(point, 22., cyan.gamma_multiply(0.14));
+        painter.circle_stroke(point, 11., Stroke::new(2., Color::WHITE));
+        painter.circle_filled(point, 5., Color::WHITE);
+        let font = egui::FontId::monospace(14.);
+        painter.text(
+            rect.left_top() + vec2(12., 7.),
+            egui::Align2::LEFT_TOP,
+            format!("Y   {y:.2}"),
+            font.clone(),
+            gold,
+        );
+        painter.text(
+            rect.right_bottom() - vec2(12., 7.),
+            egui::Align2::RIGHT_BOTTOM,
+            format!("X   {x:.2}"),
+            font,
+            cyan,
+        );
+        (rect, reaches(&response))
+    }
+
     /// A slider from `min` to `max`, with its value beside it as it stands. The track shows the value within the
     /// range and on the step, without changing it; a move sets a value there. `label` is above it.
     fn slider(
@@ -2016,6 +2091,9 @@ impl<'v> Controls<'v> {
     ) -> (egui::Rect, bool) {
         if let Some(label) = label {
             ui.label(cut(label, SHOWN_LABEL_CHARS));
+        }
+        if let Some(y) = &slider.y_value {
+            return self.xy_pad(ui, slider, y);
         }
         let held = self.number_of(&slider.value);
         let range = Range {

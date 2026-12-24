@@ -249,3 +249,13 @@ window close and open again, and it may take their keyboard focus once. **While 
 person's call: ask them first**, and use what the running canvas has meanwhile. Where the canvas's description
 shows nothing missing, as for a request's own new field, which a description does not show, or where the canvas is
 from before `describe`, the answer says that the canvas is older and may lack what the call uses.
+
+## XY pad
+
+Give a slider a second numeric binding with `y_value`. Both bindings must name distinct numbers.
+The two axes share the range and optional step. Drag right to increase X or up to increase Y.
+The pad holds its position after release. A single state read returns the pair.
+
+```json
+{"title":"XY","state":{"x":50,"y":50},"items":[{"id":"pad","content":{"kind":"slider","value":"x","y_value":"y","min":0,"max":100,"step":0.1}}]}
+```
