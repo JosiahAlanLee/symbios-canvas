@@ -3,6 +3,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A persistent desktop canvas and CLI that lets AI agents and people work together visually in real time.
+See [Leviathan instrument boards on Linux](docs/leviathan-boards.md) for the Muse, FPGA and FOF workflow.
+
 
 Instead of squeezing tables, diffs, diagrams, 3D scenes, or interactive controls into a terminal scrollback, an agent drives a shared desktop window over a local socket (`canvas`), putting up whatever helps at the moment and reading back the person's clicks, slider moves, notes, and chat replies.
 
