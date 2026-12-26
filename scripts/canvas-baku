@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Publish one committed Baku edit as an orbitable Canvas revision."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+cli = os.environ.get("CANVAS_CLI", "canvas")
+os.environ.setdefault("CANVAS_SESSION", "baku")
+usage = "canvas baku (push NAME | run NAME FILE | feedback NAME) [--image FILE] [--title TITLE] [--label LABEL] [--show]"
+
+
+def command(*args, doc=None):
+    result = subprocess.run(args, input=json.dumps(doc) if doc else None,
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise RuntimeError((result.stdout or result.stderr)[-1800:])
+    obj = json.loads(result.stdout)
+    if args[0] == cli:
+        if not obj["ok"]:
+            raise RuntimeError(str(obj["error"]))
+        return obj["result"]
+    return obj
+
+
+def board(name, title, label, model, image, revision):
+    fields = {"yaw": 18, "pitch": 39, "comment": "", "keep": 0, "change": 0}
+    scene = {"kind": "scene", "size": [610, 510], "ground": False,
+             "nodes": [{"id": "asset", "file": str(model)}],
+             "camera": {"yaw": "yaw", "pitch": "pitch"}}
+    items = [{"id": "mesh", "title": label, "content": scene,
+              "caption": "Drag to orbit   ·   Shift-drag to pan   ·   Ctrl-wheel to zoom   ·   Click to flag a spot",
+              "do": [{"send": "pick-" + revision}]}]
+    views = [{"item": "mesh"}]
+    if image:
+        items.append({"id": "still", "title": "Reference", "content": {
+            "kind": "image", "file": str(image), "alt": label},
+            "do": [{"send": "image-" + revision}]})
+        views.append({"item": "still"})
+    items.append({"id": "comment", "content": {"kind": "field", "value": "comment",
+                  "label": "Feedback for this revision", "lines": 2}})
+    for action, text in [("keep", "Keep this version"), ("change", "Try another pass")]:
+        items.append({"id": action, "content": {"kind": "button", "label": text, "value": action},
+                      "do": [{"send": action + "-" + revision, "values": ["comment"]}]})
+    return {"title": title or "Baku / " + name, "state": fields, "items": items,
+            "layout": {"column": [{"row": views}, {"item": "comment"},
+                                   {"row": [{"item": "keep"}, {"item": "change"}]}]}}
+
+
+def main():
+    if sys.argv[1:] == ["--describe"]:
+        print("Review a Baku session in 3D and read feedback. " + usage)
+        return
+    if sys.argv[1:] in ([], ["--help"]):
+        return {"usage": usage}
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("action", choices=["run", "push", "feedback"])
+    p.add_argument("name")
+    p.add_argument("file", nargs="?", type=Path)
+    p.add_argument("--image", type=Path)
+    p.add_argument("--title")
+    p.add_argument("--label")
+    p.add_argument("--show", action="store_true")
+    p.add_argument("--since", type=int, default=0)
+    p.add_argument("--session", default=os.environ["CANVAS_SESSION"])
+    a = p.parse_args()
+    os.environ["CANVAS_SESSION"] = a.session
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,56}", a.name):
+        raise ValueError("Choose a short alphanumeric Baku name, optionally with - or _")
+    key = "baku-" + a.name
+    if a.action == "feedback":
+        page = command(cli, "events", "--since", str(a.since))
+        page["events"] = [e for e in page["events"] if e.get("board") == key and e.get("by") == "person"]
+        page["notes"] = command(cli, "note", "list", key)
+        return page
+    if (a.action == "run") != bool(a.file):
+        raise ValueError("Only run requires a script")
+    image = a.image.resolve(strict=True) if a.image else None
+    if image and image.suffix.lower() not in [".png", ".jpg", ".jpeg"]:
+        raise ValueError("Use a JPEG or PNG reference")
+    ba = [shutil.which("ba") or str(Path.home()/".local/bin/ba"), "--session", a.name]
+    command(cli, "start")
+    if a.file:
+        script = a.file.resolve(strict=True)
+        command(*ba, "script", str(script), "--root", str(script.parent))
+    with tempfile.TemporaryDirectory(prefix="baku-review-") as folder:
+        model = Path(folder)/"scene.glb"
+        export = command(*ba, "asset.export", "--path", str(model), "--format", "GLB")
+        rev = str(time.time_ns())
+        label = a.label or f"{a.name}   /   {export.get('gltf', {}).get('triangles', '?')} triangles"
+        doc = board(a.name, a.title, label, model, image, rev)
+        result = command(cli, "board", "apply", key, "--stdin", *(["--show"] if a.show else []), doc=doc)
+    return {"board": key, "revision": result.get("revision"), "tag": rev,
+            "triangles": export.get("gltf", {}).get("triangles"), "desk": a.session}
+
+
+if __name__ == "__main__":
+    try:
+        answer = main()
+        if answer is not None:
+            print(json.dumps({"ok": True, "result": answer}))
+    except (Exception, SystemExit) as error:
+        print(json.dumps({"ok": False, "error": {"code": "baku_review", "message": str(error),
+                          "hint": usage + ". Check the live scene before repeating an edit."}}))
+        sys.exit(1)
